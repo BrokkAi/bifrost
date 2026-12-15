@@ -2792,6 +2792,37 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon("#21011: catalog file ownership requires schema seven")]
+    fn catalog_file_target_ownership_requires_schema_seven() {
+        let mut definition = catalog("test.ownership", "request", "request");
+        let query =
+            CodeQuery::from_sexp("(file-target-ownership-of (file-of (language python (call))))")
+                .unwrap();
+        definition.sources[0].selector = PolicySelector::Inline {
+            schema: brokk_bifrost_analysis::schema_version::SchemaVersionResolution {
+                version: 1,
+                origin: SchemaVersionOrigin::Explicit,
+            },
+            query,
+            resolved_locators: Vec::new(),
+        };
+        for version in 1..=6 {
+            definition.schema_version = version;
+            assert!(
+                TaintCatalogRegistry::new_without_workspace(Default::default())
+                    .register(definition.clone())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("file target ownership requires policy schema 7")
+            );
+        }
+        definition.schema_version = 7;
+        TaintCatalogRegistry::new_without_workspace(Default::default())
+            .register(definition)
+            .unwrap();
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon("#21011: catalog code row path requires schema six")]
     fn catalog_code_row_path_requires_schema_six() {
         let mut definition = catalog("test.path", "request", "request");

@@ -121,7 +121,7 @@ pub(super) fn validate_regex(source: &str, range: Range<usize>, analysis: &mut A
             "invalid-query",
             format!("regex must be at most {MAX_STRING_PREDICATE_LENGTH} bytes"),
         );
-    } else if let Err(error) = Regex::new(source) {
+    } else if let Err(error) = crate::query::check_regex(source) {
         analysis.error(range, "invalid-query", format!("invalid regex: {error}"));
     }
 }

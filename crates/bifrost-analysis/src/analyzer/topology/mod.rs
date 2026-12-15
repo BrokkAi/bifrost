@@ -37,8 +37,231 @@ use std::path::{Path, PathBuf};
 
 use crate::analyzer::canonical_hash::{CanonicalHasher, lower_hex_string};
 
-const TOPOLOGY_ENTITY_DOMAIN: &[u8] = b"bifrost.topology.entity.v1";
-const TOPOLOGY_EDGE_DOMAIN: &[u8] = b"bifrost.topology.edge.v1";
+const TOPOLOGY_EDGE_DOMAIN: &[u8] = b"bifrost.topology.edge.v2";
+
+/// Stable identity of a build-model entity, distinct from its display name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TopologyEntityId(String);
+
+impl TopologyEntityId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for TopologyEntityId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// The build system whose semantics define an entity's coordinate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TopologyBuildSystem {
+    Maven,
+    Gradle,
+    Sbt,
+    Cargo,
+    Composer,
+    NuGet,
+    Go,
+    Npm,
+    Python,
+    RubyGems,
+}
+
+impl TopologyBuildSystem {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Maven => "maven",
+            Self::Gradle => "gradle",
+            Self::Sbt => "sbt",
+            Self::Cargo => "cargo",
+            Self::Composer => "composer",
+            Self::NuGet => "nuget",
+            Self::Go => "go",
+            Self::Npm => "npm",
+            Self::Python => "python",
+            Self::RubyGems => "rubygems",
+        }
+    }
+
+    /// Directory-owned projects keep their identity when build or lock files change.
+    /// NuGet needs the project file to distinguish projects in the same directory.
+    pub const fn includes_manifest_in_identity(self) -> bool {
+        match self {
+            Self::NuGet => true,
+            Self::Maven
+            | Self::Gradle
+            | Self::Sbt
+            | Self::Cargo
+            | Self::Composer
+            | Self::Go
+            | Self::Npm
+            | Self::Python
+            | Self::RubyGems => false,
+        }
+    }
+}
+
+/// A normalized relative path; missing and the workspace root are distinct.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CanonicalRelPath {
+    Missing,
+    WorkspaceRoot,
+    Components(Vec<String>),
+}
+
+impl CanonicalRelPath {
+    /// Reject paths whose spelling cannot be carried without losing identity.
+    pub fn new(path: Option<&Path>) -> Option<Self> {
+        let Some(path) = path else {
+            return Some(Self::Missing);
+        };
+        let mut components = Vec::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(name) => components.push(name.to_str()?.to_owned()),
+                _ => return None,
+            }
+        }
+        Some(if components.is_empty() {
+            Self::WorkspaceRoot
+        } else {
+            Self::Components(components)
+        })
+    }
+
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Missing | Self::WorkspaceRoot => true,
+            Self::Components(parts) => {
+                !parts.is_empty()
+                    && parts.iter().all(|part| {
+                        let mut components = Path::new(part).components();
+                        matches!(components.next(), Some(std::path::Component::Normal(name)) if name == part.as_str())
+                            && components.next().is_none()
+                    })
+            }
+        }
+    }
+
+    fn hash_into(&self, hash: &mut CanonicalHasher) {
+        match self {
+            Self::Missing => hash.field("path-kind", b"missing"),
+            Self::WorkspaceRoot => hash.field("path-kind", b"workspace-root"),
+            Self::Components(components) => {
+                hash.field("path-kind", b"components");
+                hash.sequence("components", components, |hash, part| {
+                    hash.value(part.as_bytes())
+                });
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TargetKindTag {
+    Default,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TopologyDefiningLocation {
+    Project {
+        root: CanonicalRelPath,
+        manifest: Option<CanonicalRelPath>,
+    },
+    Target {
+        project_id: TopologyEntityId,
+        target_kind: TargetKindTag,
+    },
+    SourceSet {
+        target_id: TopologyEntityId,
+        source_root: CanonicalRelPath,
+    },
+}
+
+/// Produce the same ID at every topology and dependency-evidence construction site.
+pub fn topology_entity_id(
+    system: TopologyBuildSystem,
+    kind: TopologyEntityKind,
+    location: &TopologyDefiningLocation,
+    name: &str,
+) -> Option<TopologyEntityId> {
+    let mut hash = CanonicalHasher::new(b"bifrost.topology.entity.v2");
+    hash.field("system", system.tag().as_bytes());
+    hash.field("kind", kind.label().as_bytes());
+    match location {
+        TopologyDefiningLocation::Project { root, manifest } => {
+            if (matches!(
+                system,
+                TopologyBuildSystem::Cargo
+                    | TopologyBuildSystem::Composer
+                    | TopologyBuildSystem::RubyGems
+                    | TopologyBuildSystem::NuGet
+            ) && !name.is_empty())
+                || (system == TopologyBuildSystem::Go
+                    && kind == TopologyEntityKind::Workspace
+                    && !name.is_empty())
+                || manifest.is_some() != system.includes_manifest_in_identity()
+                || !root.is_valid()
+                || manifest.as_ref().is_some_and(|path| {
+                    !path.is_valid()
+                        || matches!(
+                            path,
+                            CanonicalRelPath::Missing | CanonicalRelPath::WorkspaceRoot
+                        )
+                })
+                || !matches!(
+                    kind,
+                    TopologyEntityKind::Workspace | TopologyEntityKind::BuildProject
+                )
+            {
+                return None;
+            }
+            hash.field("location", b"project");
+            root.hash_into(&mut hash);
+            if let Some(manifest) = manifest {
+                hash.field("manifest", b"present");
+                manifest.hash_into(&mut hash);
+            } else {
+                hash.field("manifest", b"absent");
+            }
+        }
+        TopologyDefiningLocation::Target {
+            project_id,
+            target_kind,
+        } => {
+            if kind != TopologyEntityKind::Target
+                || matches!(target_kind, TargetKindTag::Default) && !name.is_empty()
+            {
+                return None;
+            }
+            hash.field("location", b"target");
+            hash.field("project", project_id.as_str().as_bytes());
+            hash.field(
+                "target-kind",
+                match target_kind {
+                    TargetKindTag::Default => b"default",
+                },
+            );
+        }
+        TopologyDefiningLocation::SourceSet {
+            target_id,
+            source_root,
+        } => {
+            if kind != TopologyEntityKind::SourceSet || !source_root.is_valid() {
+                return None;
+            }
+            hash.field("location", b"source-set");
+            hash.field("target", target_id.as_str().as_bytes());
+            source_root.hash_into(&mut hash);
+        }
+    }
+    hash.field("name", name.as_bytes());
+    Some(TopologyEntityId(lower_hex_string(&hash.finish())))
+}
 
 /// What kind of build-model object one topology entity is.
 ///
@@ -188,15 +411,14 @@ impl TopologyCompleteness {
 /// One object the build declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopologyEntity {
+    id: TopologyEntityId,
     pub kind: TopologyEntityKind,
-    /// The name the build declares, unique within its kind: a Maven
-    /// `artifactId`, a Gradle project path, a source set qualified by the
-    /// target that owns it.
+    /// The display name the build declares; names can repeat across projects.
     pub name: String,
     /// The entity that owns this one, where the build model gives it one: the
     /// target a source set compiles into, the build project a target belongs
     /// to.
-    pub owner: Option<String>,
+    pub owner_id: Option<TopologyEntityId>,
     /// Workspace-relative root directory, where the build model gives the
     /// entity one.
     pub root: Option<PathBuf>,
@@ -204,16 +426,82 @@ pub struct TopologyEntity {
     pub completeness: TopologyCompleteness,
 }
 
+/// Public attributes supplied to the checked entity constructor.
+#[derive(Debug, Clone)]
+pub struct TopologyEntityAttributes {
+    pub kind: TopologyEntityKind,
+    pub name: String,
+    pub owner_id: Option<TopologyEntityId>,
+    pub root: Option<PathBuf>,
+    pub provenance: Vec<TopologyProvenance>,
+    pub completeness: TopologyCompleteness,
+}
+
 impl TopologyEntity {
-    /// The stable identity of this entity: a digest over the coordinates that
-    /// define it, never over its provenance, so re-reading the same build with
-    /// one extra justifying file does not rename it.
-    pub fn id(&self) -> String {
-        let mut hasher = CanonicalHasher::new(TOPOLOGY_ENTITY_DOMAIN);
-        hasher.field("kind", self.kind.label().as_bytes());
-        hasher.field("name", self.name.as_bytes());
-        hasher.field("owner", self.owner.as_deref().unwrap_or("").as_bytes());
-        lower_hex_string(&hasher.finish())
+    /// Construct the identity and its links together; reject a mismatched owner.
+    pub fn new(
+        system: TopologyBuildSystem,
+        location: &TopologyDefiningLocation,
+        identity_name: &str,
+        attributes: TopologyEntityAttributes,
+    ) -> Option<Self> {
+        if matches!(location, TopologyDefiningLocation::Project { .. })
+            && matches!(
+                system,
+                TopologyBuildSystem::Maven | TopologyBuildSystem::Gradle | TopologyBuildSystem::Sbt
+            )
+            && identity_name != attributes.name
+        {
+            return None;
+        }
+        let id = topology_entity_id(system, attributes.kind, location, identity_name)?;
+        let root = CanonicalRelPath::new(attributes.root.as_deref())?;
+        match location {
+            TopologyDefiningLocation::Project { root: expected, .. }
+            | TopologyDefiningLocation::SourceSet {
+                source_root: expected,
+                ..
+            } if &root != expected => return None,
+            _ => {}
+        }
+        let expected_owner = match location {
+            TopologyDefiningLocation::Target { project_id, .. } => Some(project_id),
+            TopologyDefiningLocation::SourceSet { target_id, .. } => Some(target_id),
+            TopologyDefiningLocation::Project { .. } => attributes.owner_id.as_ref(),
+        };
+        if attributes.owner_id.as_ref() != expected_owner {
+            return None;
+        }
+        Some(Self {
+            id,
+            kind: attributes.kind,
+            name: attributes.name,
+            owner_id: attributes.owner_id,
+            root: attributes.root,
+            provenance: attributes.provenance,
+            completeness: attributes.completeness,
+        })
+    }
+
+    pub fn id(&self) -> &TopologyEntityId {
+        &self.id
+    }
+
+    /// Construct a project or workspace from its project-relative location.
+    pub fn project(
+        system: TopologyBuildSystem,
+        manifest: Option<&Path>,
+        identity_name: &str,
+        attributes: TopologyEntityAttributes,
+    ) -> Option<Self> {
+        let location = TopologyDefiningLocation::Project {
+            root: CanonicalRelPath::new(attributes.root.as_deref())?,
+            manifest: match manifest {
+                Some(path) => Some(CanonicalRelPath::new(Some(path))?),
+                None => None,
+            },
+        };
+        Self::new(system, &location, identity_name, attributes)
     }
 }
 
@@ -222,6 +510,8 @@ pub use crate::analyzer::semantic::topology::DependencyScope;
 /// One declared dependency between two entities of the same workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopologyEdge {
+    pub from_id: TopologyEntityId,
+    pub to_id: TopologyEntityId,
     /// Name of the depending entity.
     pub from: String,
     /// Name of the depended-on entity.
@@ -237,8 +527,8 @@ impl TopologyEdge {
     /// pieces of evidence, and a finding anchors on one of them.
     pub fn id(&self) -> String {
         let mut hasher = CanonicalHasher::new(TOPOLOGY_EDGE_DOMAIN);
-        hasher.field("from", self.from.as_bytes());
-        hasher.field("to", self.to.as_bytes());
+        hasher.field("from", self.from_id.as_str().as_bytes());
+        hasher.field("to", self.to_id.as_str().as_bytes());
         hasher.field("kind", self.kind.label().as_bytes());
         hasher.sequence("provenance", &self.provenance, |hasher, entry| {
             hasher.field("build_file", entry.build_file.to_string_lossy().as_bytes());
@@ -293,7 +583,37 @@ pub struct FileOwnership {
     pub file: PathBuf,
     pub source_set: Option<String>,
     pub target: Option<String>,
+    pub source_set_id: Option<TopologyEntityId>,
+    pub target_id: Option<TopologyEntityId>,
     pub state: FileOwnershipState,
+}
+
+/// The build-model provider responsible for a topology contribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TopologyProvider {
+    Composer,
+    Cargo,
+    Jvm,
+}
+
+impl TopologyProvider {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Composer => "Composer",
+            Self::Cargo => "Cargo",
+            Self::Jvm => "JVM",
+        }
+    }
+}
+
+/// A provider's original claims and the completeness of their evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopologyProviderContribution {
+    pub provider: TopologyProvider,
+    pub support: TopologySupport,
+    pub completeness: TopologyCompleteness,
+    pub provider_failed: bool,
+    pub has_identity_collision: bool,
 }
 
 impl FileOwnership {
@@ -310,6 +630,8 @@ impl FileOwnership {
             file: file.into(),
             source_set: None,
             target: None,
+            source_set_id: None,
+            target_id: None,
             state,
         }
     }
@@ -421,6 +743,22 @@ impl TopologySupport {
     }
 }
 
+/// A reason topology rows were withheld instead of choosing a conflicting identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopologyDiagnostic {
+    CollidingIdentity(TopologyEntityId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProviderOwnershipStorage {
+    Unattributed,
+    SingleProvider(usize),
+    MultiProvider {
+        row_owners: Vec<Option<usize>>,
+        overlaps: Vec<(usize, FileOwnership)>,
+    },
+}
+
 /// The build structure of one workspace, as one build ecosystem's build files
 /// declare it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -432,6 +770,10 @@ pub struct WorkspaceTopology {
     support: TopologySupport,
     completeness: TopologyCompleteness,
     provider_failed: bool,
+    identity_collisions: Vec<TopologyEntityId>,
+    diagnostics: Vec<TopologyDiagnostic>,
+    provider_contributions: Vec<TopologyProviderContribution>,
+    provider_ownership: ProviderOwnershipStorage,
 }
 
 impl WorkspaceTopology {
@@ -442,7 +784,7 @@ impl WorkspaceTopology {
         support: TopologySupport,
         completeness: TopologyCompleteness,
     ) -> Self {
-        Self {
+        let mut topology = Self {
             entity_support: vec![support.clone(); entities.len()],
             entities,
             edges,
@@ -450,7 +792,13 @@ impl WorkspaceTopology {
             support,
             completeness,
             provider_failed: false,
-        }
+            identity_collisions: Vec::new(),
+            diagnostics: Vec::new(),
+            provider_contributions: Vec::new(),
+            provider_ownership: ProviderOwnershipStorage::Unattributed,
+        };
+        topology.enforce_identity_collisions(&[]);
+        topology
     }
 
     pub fn mark_provider_failed(&mut self) {
@@ -475,6 +823,10 @@ impl WorkspaceTopology {
             support,
             completeness: TopologyCompleteness::Incomplete,
             provider_failed: false,
+            identity_collisions: Vec::new(),
+            diagnostics: Vec::new(),
+            provider_contributions: Vec::new(),
+            provider_ownership: ProviderOwnershipStorage::Unattributed,
         }
     }
 
@@ -497,19 +849,87 @@ impl WorkspaceTopology {
     pub fn fold<'a>(
         applied: impl IntoIterator<Item = (&'a TopologySupport, WorkspaceTopology)>,
     ) -> Self {
+        Self::fold_inner(
+            applied
+                .into_iter()
+                .map(|(support, topology)| (None, support, topology)),
+        )
+    }
+
+    pub fn fold_providers<'a>(
+        applied: impl IntoIterator<Item = (TopologyProvider, &'a TopologySupport, WorkspaceTopology)>,
+    ) -> Self {
+        Self::fold_inner(
+            applied
+                .into_iter()
+                .map(|(provider, support, topology)| (Some(provider), support, topology)),
+        )
+    }
+
+    fn fold_inner<'a>(
+        applied: impl IntoIterator<
+            Item = (
+                Option<TopologyProvider>,
+                &'a TopologySupport,
+                WorkspaceTopology,
+            ),
+        >,
+    ) -> Self {
+        let mut iter = applied.into_iter();
+        let Some(first) = iter.next() else {
+            return Self::incomplete(TopologySupport::NONE);
+        };
+        let second = iter.next();
+        if second.is_none() {
+            let (provider, support, mut topology) = first;
+            topology.entity_support = vec![support.clone(); topology.entities.len()];
+            topology.support = support.clone();
+            topology.provider_contributions.clear();
+            topology.provider_ownership = if let Some(provider) = provider {
+                topology
+                    .provider_contributions
+                    .push(TopologyProviderContribution {
+                        provider,
+                        support: support.clone(),
+                        completeness: topology.completeness,
+                        provider_failed: topology.provider_failed,
+                        has_identity_collision: !topology.identity_collisions.is_empty(),
+                    });
+                ProviderOwnershipStorage::SingleProvider(0)
+            } else {
+                ProviderOwnershipStorage::Unattributed
+            };
+            let entity_provider = vec![provider.map(|_| 0); topology.entities.len()];
+            topology.enforce_identity_collisions(&entity_provider);
+            return topology;
+        }
         let mut entities = Vec::new();
         let mut entity_support = Vec::new();
         let mut edges = Vec::new();
-        let mut ownership_groups: Vec<Vec<(usize, FileOwnership)>> = Vec::new();
+        let mut ownership_groups: Vec<Vec<(usize, Option<usize>, FileOwnership)>> = Vec::new();
         let mut ownership_index = HashMap::default();
         let mut support = TopologySupport::NONE;
         let mut completeness = TopologyCompleteness::Complete;
         let mut provider_failed = false;
-        let mut any_applied = false;
-        for (provider_index, (provider_support, topology)) in applied.into_iter().enumerate() {
-            any_applied = true;
+        let mut identity_collisions = Vec::new();
+        let mut provider_contributions = Vec::new();
+        let mut entity_provider = Vec::new();
+        for (provider_index, (provider, provider_support, topology)) in
+            std::iter::once(first).chain(second).chain(iter).enumerate()
+        {
+            let contribution_index = provider.map(|_| provider_contributions.len());
+            if let Some(provider) = provider {
+                provider_contributions.push(TopologyProviderContribution {
+                    provider,
+                    support: provider_support.clone(),
+                    completeness: topology.completeness,
+                    provider_failed: topology.provider_failed,
+                    has_identity_collision: !topology.identity_collisions.is_empty(),
+                });
+            }
             completeness = completeness.meet(topology.completeness);
             provider_failed |= topology.provider_failed;
+            identity_collisions.extend(topology.identity_collisions);
             for (axis, axis_support) in provider_support.iter() {
                 if axis_support.is_supported() {
                     support = support.supported(axis);
@@ -519,6 +939,10 @@ impl WorkspaceTopology {
                 provider_support.clone(),
                 topology.entities.len(),
             ));
+            entity_provider.extend(std::iter::repeat_n(
+                contribution_index,
+                topology.entities.len(),
+            ));
             entities.extend(topology.entities);
             edges.extend(topology.edges);
             for row in topology.ownership {
@@ -526,59 +950,61 @@ impl WorkspaceTopology {
                     ownership_groups.push(Vec::new());
                     ownership_groups.len() - 1
                 });
-                ownership_groups[index].push((provider_index, row));
+                ownership_groups[index].push((provider_index, contribution_index, row));
             }
         }
         let mut ownership = Vec::new();
-        for group in ownership_groups {
-            if group.iter().all(|(provider, _)| *provider == group[0].0) {
-                ownership.extend(group.into_iter().map(|(_, row)| row));
+        let mut row_owners = Vec::new();
+        let mut overlaps = Vec::new();
+        for mut group in ownership_groups {
+            if group.iter().all(|(provider, _, _)| *provider == group[0].0) {
+                for (_, contribution, row) in group {
+                    ownership.push(row);
+                    row_owners.push(contribution);
+                }
                 continue;
             }
             let has_claim = group
                 .iter()
-                .any(|(_, row)| row.state != FileOwnershipState::Unknown);
-            let group: Vec<_> = group
-                .into_iter()
-                .filter(|(_, row)| !has_claim || row.state != FileOwnershipState::Unknown)
-                .collect();
-            if group.iter().all(|(provider, _)| *provider == group[0].0) {
-                ownership.extend(group.into_iter().map(|(_, row)| row));
+                .any(|(_, _, row)| row.state != FileOwnershipState::Unknown);
+            if has_claim {
+                group.retain(|(_, _, row)| row.state != FileOwnershipState::Unknown);
+            }
+            if group.iter().all(|(provider, _, _)| *provider == group[0].0) {
+                for (_, contribution, row) in group {
+                    ownership.push(row);
+                    row_owners.push(contribution);
+                }
                 continue;
             }
-            if has_claim
-                && group.iter().all(|(_, row)| {
-                    matches!(
-                        row.state,
-                        FileOwnershipState::Unknown | FileOwnershipState::Unresolved
-                    )
-                })
-            {
-                ownership.push(FileOwnership::unowned(
-                    group[0].1.file.clone(),
-                    FileOwnershipState::Unresolved,
-                ));
+            if !has_claim {
+                ownership.push(FileOwnership::unknown(group[0].2.file.clone()));
+                row_owners.push(None);
                 continue;
             }
-            let mut rows = Vec::new();
-            for (_, row) in group {
-                if !rows.contains(&row) {
-                    rows.push(row);
+            // Only a reconciled row identical to a claim needs a clone.
+            let first_row = &group[0].2;
+            let reconciled = if group.iter().all(|(_, _, row)| {
+                matches!(
+                    row.state,
+                    FileOwnershipState::Unknown | FileOwnershipState::Unresolved
+                )
+            }) {
+                FileOwnership::unowned(first_row.file.clone(), FileOwnershipState::Unresolved)
+            } else if group.iter().all(|(_, _, row)| row == first_row) {
+                first_row.clone()
+            } else {
+                FileOwnership::unowned(first_row.file.clone(), FileOwnershipState::Ambiguous)
+            };
+            ownership.push(reconciled);
+            for (_, contribution, row) in group {
+                if let Some(contribution) = contribution {
+                    overlaps.push((contribution, row));
                 }
             }
-            if rows.len() > 1 {
-                ownership.push(FileOwnership::unowned(
-                    rows[0].file.clone(),
-                    FileOwnershipState::Ambiguous,
-                ));
-            } else {
-                ownership.extend(rows);
-            }
+            row_owners.push(None);
         }
-        if !any_applied {
-            completeness = TopologyCompleteness::Incomplete;
-        }
-        Self {
+        let mut topology = Self {
             entities,
             entity_support,
             edges,
@@ -586,7 +1012,153 @@ impl WorkspaceTopology {
             support,
             completeness,
             provider_failed,
+            identity_collisions,
+            diagnostics: Vec::new(),
+            provider_contributions,
+            provider_ownership: ProviderOwnershipStorage::MultiProvider {
+                row_owners,
+                overlaps,
+            },
+        };
+        topology.enforce_identity_collisions(&entity_provider);
+        topology
+    }
+
+    /// Remove conflicting identities and relations that depend on them.
+    fn enforce_identity_collisions(&mut self, entity_provider: &[Option<usize>]) {
+        use std::collections::HashSet;
+        let mut first: HashMap<TopologyEntityId, usize> = HashMap::default();
+        let mut rejected: HashSet<TopologyEntityId> =
+            self.identity_collisions.iter().cloned().collect();
+        let mut duplicates = HashSet::new();
+        for (index, entity) in self.entities.iter().enumerate() {
+            if let Some(&previous) = first.get(entity.id()) {
+                if self.entities[previous] == *entity {
+                    duplicates.insert(index);
+                } else {
+                    rejected.insert(entity.id().clone());
+                }
+            } else {
+                first.insert(entity.id().clone(), index);
+            }
         }
+        let collisions = rejected.clone();
+        if !rejected.is_empty() {
+            self.completeness = TopologyCompleteness::Incomplete;
+            // An entity whose owner was withheld cannot establish an exact claim.
+            loop {
+                let before = rejected.len();
+                for entity in &self.entities {
+                    if entity
+                        .owner_id
+                        .as_ref()
+                        .is_some_and(|owner| rejected.contains(owner))
+                    {
+                        rejected.insert(entity.id().clone());
+                    }
+                }
+                if rejected.len() == before {
+                    break;
+                }
+            }
+        }
+        let keep: Vec<bool> = self
+            .entities
+            .iter()
+            .enumerate()
+            .map(|(index, entity)| !duplicates.contains(&index) && !rejected.contains(entity.id()))
+            .collect();
+        for (entity, provider) in self.entities.iter().zip(entity_provider) {
+            if rejected.contains(entity.id())
+                && let Some(provider) = provider
+            {
+                self.provider_contributions[*provider].has_identity_collision = true;
+                self.provider_contributions[*provider].completeness =
+                    TopologyCompleteness::Incomplete;
+            }
+        }
+        let mut index = 0usize;
+        self.entities.retain(|_| {
+            let keep = keep[index];
+            index += 1;
+            keep
+        });
+        let mut index = 0usize;
+        self.entity_support.retain(|_| {
+            let keep = keep[index];
+            index += 1;
+            keep
+        });
+        self.edges
+            .retain(|edge| !rejected.contains(&edge.from_id) && !rejected.contains(&edge.to_id));
+        let row_is_kept = |row: &FileOwnership| {
+            !row.target_id
+                .as_ref()
+                .is_some_and(|id| rejected.contains(id))
+                && !row
+                    .source_set_id
+                    .as_ref()
+                    .is_some_and(|id| rejected.contains(id))
+        };
+        let mut mark = |provider: usize| {
+            self.provider_contributions[provider].completeness = TopologyCompleteness::Incomplete;
+            self.provider_contributions[provider].has_identity_collision = true;
+        };
+        match &mut self.provider_ownership {
+            ProviderOwnershipStorage::Unattributed => self.ownership.retain(row_is_kept),
+            ProviderOwnershipStorage::SingleProvider(provider) => self.ownership.retain(|row| {
+                let keep = row_is_kept(row);
+                if !keep {
+                    mark(*provider);
+                }
+                keep
+            }),
+            ProviderOwnershipStorage::MultiProvider {
+                row_owners,
+                overlaps,
+            } => {
+                let keep_rows: Vec<bool> = self.ownership.iter().map(&row_is_kept).collect();
+                let mut i = 0;
+                self.ownership.retain(|row| {
+                    let keep = row_is_kept(row);
+                    if !keep && let Some(provider) = row_owners[i] {
+                        mark(provider);
+                    }
+                    i += 1;
+                    keep
+                });
+                let mut i = 0;
+                row_owners.retain(|_| {
+                    let keep = keep_rows[i];
+                    i += 1;
+                    keep
+                });
+                overlaps.retain(|(provider, row)| {
+                    let keep = row_is_kept(row);
+                    if !keep {
+                        mark(*provider);
+                    }
+                    keep
+                });
+            }
+        }
+        self.identity_collisions = collisions.into_iter().collect();
+        self.identity_collisions.sort_unstable();
+        self.diagnostics = self
+            .identity_collisions
+            .iter()
+            .cloned()
+            .map(TopologyDiagnostic::CollidingIdentity)
+            .collect();
+    }
+
+    /// Identities withheld because the evidence for them conflicts.
+    pub fn identity_collisions(&self) -> &[TopologyEntityId] {
+        &self.identity_collisions
+    }
+
+    pub fn diagnostics(&self) -> &[TopologyDiagnostic] {
+        &self.diagnostics
     }
 
     pub fn entities(&self) -> &[TopologyEntity] {
@@ -607,6 +1179,65 @@ impl WorkspaceTopology {
         &self.ownership
     }
 
+    pub fn provider_ownership_claim_count(&self) -> usize {
+        match &self.provider_ownership {
+            ProviderOwnershipStorage::Unattributed => 0,
+            ProviderOwnershipStorage::SingleProvider(_) => self.ownership.len(),
+            ProviderOwnershipStorage::MultiProvider {
+                row_owners,
+                overlaps,
+            } => row_owners.iter().filter(|p| p.is_some()).count() + overlaps.len(),
+        }
+    }
+
+    pub fn push_provider_ownership_claim_indices(&self, out: &mut Vec<usize>) {
+        match &self.provider_ownership {
+            ProviderOwnershipStorage::Unattributed => {}
+            ProviderOwnershipStorage::SingleProvider(_) => out.extend(0..self.ownership.len()),
+            ProviderOwnershipStorage::MultiProvider {
+                row_owners,
+                overlaps,
+            } => {
+                out.extend(
+                    row_owners
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, p)| p.map(|_| i)),
+                );
+                out.extend(self.ownership.len()..self.ownership.len() + overlaps.len());
+            }
+        }
+    }
+
+    pub fn provider_ownership_claim(&self, index: usize) -> Option<(usize, &FileOwnership)> {
+        match &self.provider_ownership {
+            ProviderOwnershipStorage::Unattributed => None,
+            ProviderOwnershipStorage::SingleProvider(provider) => {
+                self.ownership.get(index).map(|row| (*provider, row))
+            }
+            ProviderOwnershipStorage::MultiProvider {
+                row_owners,
+                overlaps,
+            } => {
+                if index < self.ownership.len() {
+                    row_owners
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .map(|p| (p, &self.ownership[index]))
+                } else {
+                    overlaps
+                        .get(index - self.ownership.len())
+                        .map(|(p, row)| (*p, row))
+                }
+            }
+        }
+    }
+
+    pub fn provider_contributions(&self) -> &[TopologyProviderContribution] {
+        &self.provider_contributions
+    }
+
     pub fn support(&self) -> &TopologySupport {
         &self.support
     }
@@ -624,10 +1255,8 @@ impl WorkspaceTopology {
             .filter(move |entity| entity.kind == kind)
     }
 
-    pub fn entity(&self, kind: TopologyEntityKind, name: &str) -> Option<&TopologyEntity> {
-        self.entities
-            .iter()
-            .find(|entity| entity.kind == kind && entity.name == name)
+    pub fn entity_by_id(&self, id: &TopologyEntityId) -> Option<&TopologyEntity> {
+        self.entities.iter().find(|entity| entity.id() == id)
     }
 
     /// What the build says about `file`. A file no read build file claims gets
@@ -643,11 +1272,15 @@ impl WorkspaceTopology {
 
     /// Whether this workspace declares any edge from `from` to `to`, and the
     /// completeness of the evidence that answer rests on.
-    pub fn declares_dependency(&self, from: &str, to: &str) -> (bool, TopologyCompleteness) {
+    pub fn declares_dependency(
+        &self,
+        from: &TopologyEntityId,
+        to: &TopologyEntityId,
+    ) -> (bool, TopologyCompleteness) {
         let matched: Vec<_> = self
             .edges
             .iter()
-            .filter(|edge| edge.from == from && edge.to == to)
+            .filter(|edge| &edge.from_id == from && &edge.to_id == to)
             .collect();
         let completeness = matched
             .iter()
@@ -663,11 +1296,417 @@ mod tests {
     use super::*;
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21011: provider incompleteness must not erase another provider's claims"
+    )]
+    fn provider_contributions_keep_ownership_and_completeness_separate() {
+        let support = TopologySupport::NONE.supported(TopologyAxis::FileOwnership);
+        let claim = FileOwnership {
+            file: "src/a.php".into(),
+            source_set: None,
+            target: Some("app".into()),
+            source_set_id: None,
+            target_id: None,
+            state: FileOwnershipState::Owned,
+        };
+        let composer = WorkspaceTopology::new(
+            vec![],
+            vec![],
+            vec![claim.clone()],
+            support.clone(),
+            TopologyCompleteness::Complete,
+        );
+        let jvm = WorkspaceTopology::incomplete(support.clone());
+        let topology = WorkspaceTopology::fold_providers([
+            (TopologyProvider::Composer, &support, composer),
+            (TopologyProvider::Jvm, &support, jvm),
+        ]);
+        assert_eq!(topology.ownership_of(Path::new("src/a.php")), claim);
+        assert_eq!(topology.provider_ownership_claim_count(), 1);
+        assert_eq!(topology.provider_ownership_claim(0), Some((0, &claim)));
+        assert!(
+            topology.provider_contributions()[0]
+                .completeness
+                .is_complete()
+        );
+        assert!(
+            !topology.provider_contributions()[1]
+                .completeness
+                .is_complete()
+        );
+        assert!(!topology.completeness().is_complete());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21011: single provider retains its ownership allocation and all claims"
+    )]
+    fn single_provider_reuses_ownership_allocation() {
+        let support = TopologySupport::NONE.supported(TopologyAxis::FileOwnership);
+        let mut second = FileOwnership::unknown("src/a.php");
+        second.state = FileOwnershipState::Unresolved;
+        let source = WorkspaceTopology::new(
+            vec![],
+            vec![],
+            vec![FileOwnership::unknown("src/a.php"), second],
+            support.clone(),
+            TopologyCompleteness::Complete,
+        );
+        let pointer = source.ownership.as_ptr();
+        let folded =
+            WorkspaceTopology::fold_providers([(TopologyProvider::Composer, &support, source)]);
+        assert_eq!(folded.ownership.as_ptr(), pointer);
+        assert_eq!(folded.provider_ownership_claim_count(), 2);
+        assert!(matches!(
+            folded.provider_ownership,
+            ProviderOwnershipStorage::SingleProvider(0)
+        ));
+    }
+
+    fn test_entity(name: &str) -> TopologyEntity {
+        TopologyEntity::project(
+            TopologyBuildSystem::Maven,
+            None,
+            name,
+            TopologyEntityAttributes {
+                kind: TopologyEntityKind::BuildProject,
+                name: name.to_owned(),
+                owner_id: None,
+                root: Some(PathBuf::from(name)),
+                provenance: vec![],
+                completeness: TopologyCompleteness::Complete,
+            },
+        )
+        .unwrap()
+    }
+
+    fn test_id(name: &str) -> TopologyEntityId {
+        test_entity(name).id().clone()
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21267: colliding entity identities must never select the first row"
+    )]
+    fn colliding_identities_are_withheld_with_their_relations() {
+        let make_project = |parent: &str| {
+            TopologyEntity::project(
+                TopologyBuildSystem::Maven,
+                None,
+                "common",
+                TopologyEntityAttributes {
+                    kind: TopologyEntityKind::BuildProject,
+                    name: "common".into(),
+                    owner_id: Some(test_id(parent)),
+                    root: Some(PathBuf::from("common")),
+                    provenance: vec![],
+                    completeness: TopologyCompleteness::Complete,
+                },
+            )
+            .unwrap()
+        };
+        let first = make_project("parent-a");
+        let conflicting = make_project("parent-b");
+        let id = first.id().clone();
+        let location = TopologyDefiningLocation::Target {
+            project_id: id.clone(),
+            target_kind: TargetKindTag::Default,
+        };
+        let target = TopologyEntity::new(
+            TopologyBuildSystem::Maven,
+            &location,
+            "",
+            TopologyEntityAttributes {
+                kind: TopologyEntityKind::Target,
+                name: "common".into(),
+                owner_id: Some(id.clone()),
+                root: Some(PathBuf::from("common")),
+                provenance: vec![],
+                completeness: TopologyCompleteness::Complete,
+            },
+        )
+        .unwrap();
+        let target_id = target.id().clone();
+        let ownership = FileOwnership {
+            file: "a.java".into(),
+            source_set: None,
+            target: Some("common".into()),
+            source_set_id: None,
+            target_id: Some(target_id.clone()),
+            state: FileOwnershipState::Owned,
+        };
+        let edge = TopologyEdge {
+            from_id: target_id,
+            to_id: test_id("elsewhere"),
+            from: "common".into(),
+            to: "elsewhere".into(),
+            kind: DependencyScope::Compile,
+            provenance: vec![],
+            completeness: TopologyCompleteness::Complete,
+        };
+        let make = |entities, edges, ownership| {
+            WorkspaceTopology::new(
+                entities,
+                edges,
+                ownership,
+                TopologySupport::NONE,
+                TopologyCompleteness::Complete,
+            )
+        };
+        let intra = make(
+            vec![first.clone(), conflicting.clone(), target.clone()],
+            vec![edge.clone()],
+            vec![ownership.clone()],
+        );
+        assert!(intra.entities().is_empty());
+        assert!(intra.ownership().is_empty());
+        assert!(intra.edges().is_empty());
+        assert_eq!(intra.identity_collisions(), std::slice::from_ref(&id));
+        assert_eq!(intra.completeness(), TopologyCompleteness::Incomplete);
+        let equal = make(vec![first.clone(), first.clone()], vec![], vec![]);
+        assert_eq!(equal.entities().len(), 1);
+        assert!(equal.diagnostics().is_empty());
+        let first_provider = make(vec![first, target], vec![edge], vec![ownership]);
+        let second_provider = make(vec![conflicting], vec![], vec![]);
+        let folded = WorkspaceTopology::fold([
+            (&TopologySupport::NONE, first_provider),
+            (&TopologySupport::NONE, second_provider),
+        ]);
+        assert!(folded.entities().is_empty());
+        assert!(folded.ownership().is_empty());
+        assert!(folded.edges().is_empty());
+        assert_eq!(folded.identity_collisions(), &[id]);
+        assert_eq!(folded.completeness(), TopologyCompleteness::Incomplete);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21267: build-system and path coordinates must distinguish same-name projects"
+    )]
+    fn topology_identity_coordinates_distinguish_system_and_root() {
+        let systems = [
+            TopologyBuildSystem::Maven,
+            TopologyBuildSystem::Gradle,
+            TopologyBuildSystem::Sbt,
+            TopologyBuildSystem::Cargo,
+            TopologyBuildSystem::Composer,
+            TopologyBuildSystem::NuGet,
+            TopologyBuildSystem::Go,
+            TopologyBuildSystem::Npm,
+            TopologyBuildSystem::Python,
+            TopologyBuildSystem::RubyGems,
+        ];
+        let mut ids = std::collections::BTreeSet::new();
+        for system in systems {
+            let location = TopologyDefiningLocation::Project {
+                root: CanonicalRelPath::WorkspaceRoot,
+                manifest: system
+                    .includes_manifest_in_identity()
+                    .then(|| CanonicalRelPath::new(Some(Path::new("a.csproj"))).unwrap()),
+            };
+            assert!(
+                ids.insert(
+                    topology_entity_id(
+                        system,
+                        TopologyEntityKind::BuildProject,
+                        &location,
+                        if matches!(
+                            system,
+                            TopologyBuildSystem::Cargo
+                                | TopologyBuildSystem::Composer
+                                | TopologyBuildSystem::RubyGems
+                                | TopologyBuildSystem::NuGet
+                        ) {
+                            ""
+                        } else {
+                            "app"
+                        }
+                    )
+                    .unwrap()
+                )
+            );
+        }
+        assert_eq!(ids.len(), 10);
+        assert_eq!(
+            systems
+                .into_iter()
+                .filter(|system| system.includes_manifest_in_identity())
+                .collect::<Vec<_>>(),
+            vec![TopologyBuildSystem::NuGet]
+        );
+        let csharp = |manifest: &str| {
+            topology_entity_id(
+                TopologyBuildSystem::NuGet,
+                TopologyEntityKind::BuildProject,
+                &TopologyDefiningLocation::Project {
+                    root: CanonicalRelPath::WorkspaceRoot,
+                    manifest: CanonicalRelPath::new(Some(Path::new(manifest))),
+                },
+                "",
+            )
+            .unwrap()
+        };
+        assert_ne!(csharp("first.csproj"), csharp("second.csproj"));
+        let sbt_project = |name| {
+            topology_entity_id(
+                TopologyBuildSystem::Sbt,
+                TopologyEntityKind::BuildProject,
+                &TopologyDefiningLocation::Project {
+                    root: CanonicalRelPath::WorkspaceRoot,
+                    manifest: None,
+                },
+                name,
+            )
+            .unwrap()
+        };
+        assert_ne!(sbt_project("first"), sbt_project("second"));
+        let cargo_project = TopologyDefiningLocation::Project {
+            root: CanonicalRelPath::WorkspaceRoot,
+            manifest: None,
+        };
+        assert!(
+            topology_entity_id(
+                TopologyBuildSystem::Cargo,
+                TopologyEntityKind::BuildProject,
+                &cargo_project,
+                "Cargo.toml"
+            )
+            .is_none()
+        );
+
+        let invalid_manifest = TopologyDefiningLocation::Project {
+            root: CanonicalRelPath::WorkspaceRoot,
+            manifest: None,
+        };
+        assert!(
+            topology_entity_id(
+                TopologyBuildSystem::NuGet,
+                TopologyEntityKind::BuildProject,
+                &invalid_manifest,
+                "app"
+            )
+            .is_none()
+        );
+        let invalid_path = TopologyDefiningLocation::Project {
+            root: CanonicalRelPath::Components(vec!["../outside".to_owned()]),
+            manifest: None,
+        };
+        assert!(
+            topology_entity_id(
+                TopologyBuildSystem::Maven,
+                TopologyEntityKind::BuildProject,
+                &invalid_path,
+                "app"
+            )
+            .is_none()
+        );
+        assert_eq!(CanonicalRelPath::new(None), Some(CanonicalRelPath::Missing));
+        assert_eq!(
+            CanonicalRelPath::new(Some(Path::new(""))),
+            Some(CanonicalRelPath::WorkspaceRoot)
+        );
+        assert!(CanonicalRelPath::new(Some(Path::new("../outside"))).is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert_ne!(
+                CanonicalRelPath::new(Some(Path::new(r"a\b"))),
+                CanonicalRelPath::new(Some(Path::new("a/b")))
+            );
+            assert!(
+                CanonicalRelPath::new(Some(Path::new(std::ffi::OsStr::from_bytes(b"\xff"))))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21267: source roots shared by distinct targets cannot merge and missing roots must collide loudly"
+    )]
+    fn source_set_owner_and_missing_root_are_identity_coordinates() {
+        let first = test_id("first");
+        let second = test_id("second");
+        let target = |project_id| {
+            topology_entity_id(
+                TopologyBuildSystem::Maven,
+                TopologyEntityKind::Target,
+                &TopologyDefiningLocation::Target {
+                    project_id,
+                    target_kind: TargetKindTag::Default,
+                },
+                "",
+            )
+            .unwrap()
+        };
+        let first_target = target(first);
+        let second_target = target(second);
+        let source = |target_id, role| {
+            topology_entity_id(
+                TopologyBuildSystem::Maven,
+                TopologyEntityKind::SourceSet,
+                &TopologyDefiningLocation::SourceSet {
+                    target_id,
+                    source_root: CanonicalRelPath::new(Some(Path::new("shared/src"))).unwrap(),
+                },
+                role,
+            )
+            .unwrap()
+        };
+        assert_ne!(
+            source(first_target.clone(), "main"),
+            source(second_target, "main")
+        );
+        assert_ne!(
+            source(first_target.clone(), "main"),
+            source(first_target, "test")
+        );
+        let missing = |root| {
+            TopologyEntity::project(
+                TopologyBuildSystem::Maven,
+                None,
+                "same",
+                TopologyEntityAttributes {
+                    kind: TopologyEntityKind::BuildProject,
+                    name: "same".to_owned(),
+                    owner_id: None,
+                    root,
+                    provenance: Vec::new(),
+                    completeness: TopologyCompleteness::Complete,
+                },
+            )
+            .unwrap()
+        };
+        let first = missing(None);
+        assert_ne!(first.id(), missing(Some(PathBuf::new())).id());
+        let mut second = first.clone();
+        second.provenance.push(TopologyProvenance::new(
+            "synthetic",
+            TopologyProvenanceKind::ProjectDeclaration,
+        ));
+        let topology = WorkspaceTopology::new(
+            vec![first, second],
+            vec![],
+            vec![],
+            TopologySupport::NONE,
+            TopologyCompleteness::Complete,
+        );
+        assert!(topology.entities().is_empty());
+        assert!(matches!(
+            topology.diagnostics(),
+            [TopologyDiagnostic::CollidingIdentity(_)]
+        ));
+        assert_eq!(topology.completeness(), TopologyCompleteness::Incomplete);
+    }
+
+    #[test]
     fn topology_fold_reconciles_provider_claims_per_file() {
         let owned = |file: &str, target: &str| FileOwnership {
             file: file.into(),
             source_set: None,
             target: Some(target.into()),
+            target_id: None,
+            source_set_id: None,
             state: FileOwnershipState::Owned,
         };
         let first = WorkspaceTopology::new(
@@ -745,25 +1784,20 @@ mod tests {
         let ownership = topology.ownership_of(Path::new("domain/src/main/java/App.java"));
         assert_eq!(ownership.state, FileOwnershipState::Unknown);
         assert_eq!(ownership.target, None);
-        let (declared, completeness) = topology.declares_dependency("domain", "persistence");
+        let (declared, completeness) =
+            topology.declares_dependency(&test_id("domain"), &test_id("persistence"));
         assert!(!declared);
         assert_eq!(completeness, TopologyCompleteness::Incomplete);
     }
 
     #[test]
     fn topology_coordinates_and_queries_are_exact() {
-        let base = TopologyEntity {
-            kind: TopologyEntityKind::Target,
-            name: "app".to_owned(),
-            owner: Some("root".to_owned()),
-            root: Some(PathBuf::from("src")),
-            provenance: vec![],
-            completeness: TopologyCompleteness::Complete,
-        };
-        let mut other_owner = base.clone();
-        other_owner.owner = Some("other".to_owned());
-        assert_ne!(base.id(), other_owner.id());
+        let base = test_entity("app");
+        let other = test_entity("other");
+        assert_ne!(base.id(), other.id());
         let edge = |from: &str, to: &str| TopologyEdge {
+            from_id: test_id(from),
+            to_id: test_id(to),
             from: from.to_owned(),
             to: to.to_owned(),
             kind: DependencyScope::Compile,
@@ -782,6 +1816,8 @@ mod tests {
                 file: PathBuf::from("src/main/A.java"),
                 source_set: Some("main".into()),
                 target: Some("app".into()),
+                target_id: Some(test_id("app")),
+                source_set_id: None,
                 state: FileOwnershipState::Owned,
             }],
             TopologySupport::NONE,
@@ -797,7 +1833,7 @@ mod tests {
             topology.ownership_of(Path::new("src/main/A.java")).state,
             FileOwnershipState::Owned
         );
-        assert!(!topology.declares_dependency("a", "b").0);
+        assert!(!topology.declares_dependency(&test_id("a"), &test_id("b")).0);
     }
 
     /// Entity identity is a function of the entity's coordinates only, so the
@@ -805,17 +1841,11 @@ mod tests {
     /// while an edge's identity includes the build file that declares it.
     #[test]
     fn entity_identity_ignores_provenance_and_edge_identity_does_not() {
-        let entity = TopologyEntity {
-            kind: TopologyEntityKind::Target,
-            name: "domain".to_owned(),
-            owner: None,
-            root: Some(PathBuf::from("domain")),
-            provenance: vec![TopologyProvenance::new(
-                PathBuf::from("domain/pom.xml"),
-                TopologyProvenanceKind::ProjectDeclaration,
-            )],
-            completeness: TopologyCompleteness::Complete,
-        };
+        let mut entity = test_entity("domain");
+        entity.provenance = vec![TopologyProvenance::new(
+            PathBuf::from("domain/pom.xml"),
+            TopologyProvenanceKind::ProjectDeclaration,
+        )];
         let mut restated = entity.clone();
         restated.provenance.push(TopologyProvenance::new(
             PathBuf::from("pom.xml"),
@@ -824,6 +1854,8 @@ mod tests {
         assert_eq!(entity.id(), restated.id());
 
         let edge = TopologyEdge {
+            from_id: test_id("domain"),
+            to_id: test_id("persistence"),
             from: "domain".to_owned(),
             to: "persistence".to_owned(),
             kind: DependencyScope::Compile,

@@ -2546,6 +2546,10 @@ pub struct AuthoredProcedureFormal {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(extend("default" = false))]
     pub optional: bool,
+    /// The formal receives a callable value that the procedure may invoke.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("default" = false))]
+    pub callable: bool,
     #[serde(default)]
     pub passing_mode: AuthoredProcedureFormalPassingMode,
     /// Which direct actual domain this repeating formal absorbs. Omission
@@ -3071,6 +3075,42 @@ pub enum AuthoredConcurrencyEffect {
         callable: AuthoredSummaryInput,
         group: AuthoredSummaryInput,
     },
+}
+
+/// Whether summary effects declare execution that is not yet composed.
+/// Calls are conservative because their callee summaries are not composed.
+/// Escape is an ownership fact, not execution; its treatment is tracked by #21626.
+pub fn declares_unknown_execution(effects: &[AuthoredSummaryEffect]) -> bool {
+    effects.iter().any(|effect| match effect {
+        AuthoredSummaryEffect::UnknownCall { .. }
+        | AuthoredSummaryEffect::UnknownCallBoundary { .. }
+        | AuthoredSummaryEffect::AmbiguousCall { .. }
+        | AuthoredSummaryEffect::Call { .. } => true,
+        AuthoredSummaryEffect::Escape { .. }
+        | AuthoredSummaryEffect::Allocation { .. }
+        | AuthoredSummaryEffect::Sanitize { .. } => false,
+    })
+}
+
+/// Whether a callable formal has no declared invocation role for the whole formal.
+/// A role selecting a projected component cannot cover the formal itself.
+/// SyncMap Range covers no marked formal: its visitor identity is not encoded,
+/// so a marked visitor requires a partial summary or a future visitor input.
+pub fn has_uncovered_callable_formal(
+    formals: &[AuthoredProcedureFormal],
+    effects: &[AuthoredConcurrencyEffect],
+) -> bool {
+    formals.iter().enumerate().any(|(index, formal)| {
+        formal.callable && !effects.iter().any(|effect| match effect {
+            AuthoredConcurrencyEffect::TaskSpawn { callable, .. }
+            | AuthoredConcurrencyEffect::OnceDo { callable, .. }
+            | AuthoredConcurrencyEffect::SubtestRun { callable, .. }
+            | AuthoredConcurrencyEffect::SubtestCleanup { callable, .. } => {
+                matches!(callable, AuthoredSummaryInput::Parameter { ordinal, path } if *ordinal as usize == index && path.as_ref().is_none_or(|path| path.is_empty()))
+            }
+            _ => false,
+        })
+    })
 }
 
 /// The documented entry-level classification of one `sync.Map` operation

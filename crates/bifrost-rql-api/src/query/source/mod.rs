@@ -46,7 +46,6 @@ use brokk_bifrost_core::analyzer::structural::kinds::{
 use brokk_bifrost_core::analyzer::structural::resolution::{
     ALL_DECLARED_VISIBILITIES, DeclaredVisibility,
 };
-use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;

@@ -1081,6 +1081,7 @@ mod jvm_extraction_tests {
             cpp_template_metadata: parsed.cpp_template_metadata,
             ruby_method_dispatch_modes: parsed.ruby_method_dispatch_modes,
             ranges: parsed.ranges,
+            body_normalized_token_counts: parsed.body_normalized_token_counts,
             children: parsed.children.into(),
             scala_traits: parsed.scala_traits,
             type_aliases: parsed.type_aliases,

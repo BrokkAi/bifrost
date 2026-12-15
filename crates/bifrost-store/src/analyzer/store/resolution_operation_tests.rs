@@ -1393,3 +1393,556 @@ mod jvm_model_services_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod rust_activity_equivalence {
+    const OLD: &str = r###"-- The one definition of whether a Rust file, or one placement of it, is
+-- compiled (#11639). It has two grains and one rule. A reader appends this text
+-- after a CTE it defines itself, and reads the CTE of the grain it asks about:
+--   `probe(summary_id, rel_path)`                       -> `file_activity`
+--   `placement_probe(summary_id, rel_path, module_path)` -> `placement_activity`
+-- Only the CTE a reader reads needs its probe; SQLite never resolves an unused CTE.
+--
+-- activation, per unit summary and file (or file and module path), from the
+-- stored rows of that summary:
+--   1   some placement of the file is active and not on or under the subject
+--       of an `unknown_activation` gap (a module another file may also place,
+--       or one whose cfg is undecided);
+--   0   the file has no active placement, every inactive placement row of it
+--       has activation 0, and no gap of the summary names it as undecided,
+--       unplaced or duplicated: no configuration compiles it, so it is inactive
+--       through every route (`#[cfg(any())] mod caller;` and every module it
+--       declares);
+--   -1  any other mix, and a file only such a gap names: nothing is proved.
+-- No row is produced for a pair the summary stores no placement or gap of.
+--
+-- At placement grain the same rule reads the rows at one module path. A module
+-- path with both an active and an inactive row is -1: two declarations create
+-- that placement and the rows do not say which is which, so neither the active
+-- nor the inactive verdict is attributable to a declaration.
+--
+-- The rows are the persisted ones. A selection that overlays a file of the unit
+-- can make an inactive row stale (the overlay may re-activate the module). The
+-- reverse-reference gate (BLOB_PLACEMENT_ACTIVITY) therefore downgrades 0 to -1
+-- for such a unit. The route index stays on persisted rows: for a file placed
+-- only inactively it already fails closed (the file is routed incompletely,
+-- `file_is_test_only` is an error and `package_contains` is incomplete).
+--
+-- Active placements are `resolution_unit_summary_placements`. Inactive ones
+-- are `rust_resolution_unit_summary_inactive_placements`, which holds a row for
+-- every module the walk reached through a non-active route, including the
+-- descendants of an inactive or undecided module and every duplicate
+-- placement. The `inactive_placement` gaps hold only the first inactive route
+-- of each chain, so they cannot say that such a descendant is inactive. A gap
+-- names its file in `$.path` and its module path in `subject`.
+file_activity(summary_id, rel_path, activation) AS MATERIALIZED (
+ SELECT summary_id, rel_path, activation FROM (
+  SELECT probe.summary_id, probe.rel_path,
+   CASE
+    WHEN EXISTS (
+     SELECT 1 FROM main.resolution_unit_summary_members AS member
+     CROSS JOIN main.resolution_unit_summary_placements AS placement
+      ON placement.summary_id=member.summary_id AND placement.member_ordinal=member.member_ordinal
+     WHERE member.summary_id=probe.summary_id AND member.rel_path=probe.rel_path
+      AND NOT EXISTS (
+       SELECT 1 FROM main.rust_resolution_unit_summary_gaps AS gap
+       WHERE gap.summary_id=placement.summary_id AND gap.gap_kind='unknown_activation'
+        AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(gap.detail,'$.evidence') IS 'array' AND json_array_length(gap.detail,'$.evidence')>0
+          THEN json_extract(gap.detail,'$.evidence') ELSE json_array(json(gap.detail)) END) evidence
+         WHERE CASE WHEN evidence.type IS 'object' THEN json_extract(evidence.value,'$.binder_scope') IS NULL ELSE 1 END)
+        AND (gap.subject=placement.container_path
+         OR substr(placement.container_path,1,length(gap.subject)+2)=gap.subject || '::')
+      )
+    ) THEN 1
+    WHEN NOT EXISTS (
+     SELECT 1 FROM main.resolution_unit_summary_members AS member
+     CROSS JOIN main.resolution_unit_summary_placements AS placement
+      ON placement.summary_id=member.summary_id AND placement.member_ordinal=member.member_ordinal
+     WHERE member.summary_id=probe.summary_id AND member.rel_path=probe.rel_path
+    ) AND EXISTS (
+     SELECT 1 FROM main.resolution_unit_summary_input_files AS input
+     CROSS JOIN main.rust_resolution_unit_summary_inactive_placements AS inactive
+      ON inactive.summary_id=input.summary_id AND inactive.input_file_ordinal=input.input_ordinal
+     WHERE input.summary_id=probe.summary_id AND input.rel_path=probe.rel_path
+    ) AND NOT EXISTS (
+     SELECT 1 FROM main.resolution_unit_summary_input_files AS input
+     CROSS JOIN main.rust_resolution_unit_summary_inactive_placements AS inactive
+      ON inactive.summary_id=input.summary_id AND inactive.input_file_ordinal=input.input_ordinal
+     WHERE input.summary_id=probe.summary_id AND input.rel_path=probe.rel_path
+      AND inactive.activation<>0
+    ) AND NOT EXISTS (
+     SELECT 1 FROM main.rust_resolution_unit_summary_gaps AS gap
+     WHERE gap.summary_id=probe.summary_id
+      AND gap.gap_kind IN ('unknown_activation','unplaced_module','duplicate_placement')
+      AND json_extract(gap.detail, '$.path')=probe.rel_path
+    ) THEN 0
+    WHEN EXISTS (
+     SELECT 1 FROM main.resolution_unit_summary_members AS member
+     CROSS JOIN main.resolution_unit_summary_placements AS placement
+      ON placement.summary_id=member.summary_id AND placement.member_ordinal=member.member_ordinal
+     WHERE member.summary_id=probe.summary_id AND member.rel_path=probe.rel_path
+    ) OR EXISTS (
+     SELECT 1 FROM main.resolution_unit_summary_input_files AS input
+     CROSS JOIN main.rust_resolution_unit_summary_inactive_placements AS inactive
+      ON inactive.summary_id=input.summary_id AND inactive.input_file_ordinal=input.input_ordinal
+     WHERE input.summary_id=probe.summary_id AND input.rel_path=probe.rel_path
+    ) OR EXISTS (
+     SELECT 1 FROM main.rust_resolution_unit_summary_gaps AS gap
+     WHERE gap.summary_id=probe.summary_id
+      AND gap.gap_kind IN ('unknown_activation','unplaced_module','duplicate_placement')
+      AND json_extract(gap.detail, '$.path')=probe.rel_path
+    ) THEN -1
+   END AS activation
+  FROM probe
+ ) WHERE activation IS NOT NULL
+),
+placement_activity(summary_id, rel_path, module_path, activation) AS MATERIALIZED (
+ SELECT summary_id, rel_path, module_path, activation FROM (
+  SELECT probe.summary_id, probe.rel_path, probe.module_path,
+   CASE
+    WHEN EXISTS (
+     SELECT 1 FROM main.resolution_unit_summary_members AS member
+     CROSS JOIN main.resolution_unit_summary_placements AS placement
+      ON placement.summary_id=member.summary_id AND placement.member_ordinal=member.member_ordinal
+     WHERE member.summary_id=probe.summary_id AND member.rel_path=probe.rel_path
+      AND CASE placement.container_path WHEN '' THEN 'crate' ELSE placement.container_path END=probe.module_path
+      AND NOT EXISTS (
+       SELECT 1 FROM main.rust_resolution_unit_summary_gaps AS gap
+       WHERE gap.summary_id=placement.summary_id AND gap.gap_kind='unknown_activation'
+        AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(gap.detail,'$.evidence') IS 'array' AND json_array_length(gap.detail,'$.evidence')>0
+          THEN json_extract(gap.detail,'$.evidence') ELSE json_array(json(gap.detail)) END) evidence
+         WHERE CASE WHEN evidence.type IS 'object' THEN json_extract(evidence.value,'$.binder_scope') IS NULL ELSE 1 END)
+        AND (gap.subject=probe.module_path
+         OR substr(probe.module_path,1,length(gap.subject)+2)=gap.subject || '::')
+      )
+    ) AND NOT EXISTS (
+     SELECT 1 FROM main.resolution_unit_summary_input_files AS input
+     CROSS JOIN main.rust_resolution_unit_summary_inactive_placements AS inactive
+      ON inactive.summary_id=input.summary_id AND inactive.input_file_ordinal=input.input_ordinal
+     WHERE input.summary_id=probe.summary_id AND input.rel_path=probe.rel_path
+      AND inactive.module_path=probe.module_path
+    ) THEN 1
+    WHEN NOT EXISTS (
+     SELECT 1 FROM main.resolution_unit_summary_members AS member
+     CROSS JOIN main.resolution_unit_summary_placements AS placement
+      ON placement.summary_id=member.summary_id AND placement.member_ordinal=member.member_ordinal
+     WHERE member.summary_id=probe.summary_id AND member.rel_path=probe.rel_path
+      AND CASE placement.container_path WHEN '' THEN 'crate' ELSE placement.container_path END=probe.module_path
+    ) AND EXISTS (
+     SELECT 1 FROM main.resolution_unit_summary_input_files AS input
+     CROSS JOIN main.rust_resolution_unit_summary_inactive_placements AS inactive
+      ON inactive.summary_id=input.summary_id AND inactive.input_file_ordinal=input.input_ordinal
+     WHERE input.summary_id=probe.summary_id AND input.rel_path=probe.rel_path
+      AND inactive.module_path=probe.module_path
+    ) AND NOT EXISTS (
+     SELECT 1 FROM main.resolution_unit_summary_input_files AS input
+     CROSS JOIN main.rust_resolution_unit_summary_inactive_placements AS inactive
+      ON inactive.summary_id=input.summary_id AND inactive.input_file_ordinal=input.input_ordinal
+     WHERE input.summary_id=probe.summary_id AND input.rel_path=probe.rel_path
+      AND inactive.module_path=probe.module_path AND inactive.activation<>0
+    ) AND NOT EXISTS (
+     SELECT 1 FROM main.rust_resolution_unit_summary_gaps AS gap
+     WHERE gap.summary_id=probe.summary_id
+      AND gap.gap_kind IN ('unknown_activation','unplaced_module','duplicate_placement')
+      AND gap.subject=probe.module_path
+      AND json_extract(gap.detail, '$.path')=probe.rel_path
+    ) THEN 0
+    ELSE -1
+   END AS activation
+  FROM placement_probe AS probe
+ )
+)
+"###;
+    use crate::analyzer::store::AnalyzerStore;
+    use crate::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
+    use crate::analyzer::store::resolution_operation::rust_crate_access::BLOB_PLACEMENT_ACTIVITY;
+    use rusqlite::{Connection, types::Value};
+
+    const NEW: &str = include_str!("resolution_operation/rust_file_activity.sql");
+
+    fn rows(
+        conn: &Connection,
+        sql: &str,
+        args: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<Vec<Value>>, String> {
+        let mut statement = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
+        let count = statement.column_count();
+        let rows = statement
+            .query_map(args, |row| (0..count).map(|i| row.get(i)).collect())
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn placement_activity_api_matches_old_fragment_with_selected_units() {
+        use crate::analyzer::store::resolution_operation::rust_crate_access::RustBlobActivity;
+        use crate::analyzer::store::rust_unit_summaries::route_questions::rust_unit_placement_activity_sql;
+        use crate::analyzer::store::rust_unit_summaries::{
+            rust_unit_placement_activity, rust_unit_summary_derivation_identity,
+        };
+        use crate::analyzer::store::{GenerationId, WorkspaceId, WorkspaceSnapshotId};
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        prepare_pin_context(&conn);
+        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+        crate::analyzer::store::selected_summary_write(
+            crate::analyzer::store::SelectedSummaryWriteTarget::Now(&conn),
+            crate::analyzer::store::SelectedSummaryWrite::InsertPlacementFixture,
+            None,
+            false,
+        )
+        .unwrap();
+        let workspace = "0".repeat(64);
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId(workspace.clone()),
+            lang: "rust".into(),
+            generation: GenerationId(0),
+            revision: 1,
+        };
+        let identity = rust_unit_summary_derivation_identity();
+        let unit = [0u8; 32];
+        let unselected = [1u8; 32];
+        conn.execute_batch("PRAGMA foreign_keys=OFF;
+            INSERT INTO analysis_epochs(lang,epoch,generation) VALUES('rust','epoch',0);
+            INSERT INTO resolution_producer_epochs(lang,producer_epoch) VALUES('rust','epoch');
+            INSERT INTO temp.selected_workspace_revisions VALUES(printf('%064d',0),'rust',0,1);
+            INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,rel_path,source_role) VALUES
+              (1,0,'src/lib.rs','declared'),(1,1,'src/child.rs','declared'),(2,0,'src/unselected.rs','declared');
+            INSERT INTO resolution_unit_summary_containers(summary_id,container_path,parent_container_path) VALUES
+              (1,'',NULL),(1,'crate::child',''),(2,'',NULL);
+            INSERT INTO resolution_unit_summary_placements(summary_id,container_path,member_ordinal) VALUES
+              (1,'',0),(1,'crate::child',1),(2,'',0);
+            INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(summary_id,container_path,member_ordinal,placement,source_kind) VALUES
+              (1,'',0,'root','declared'),(1,'crate::child',1,'mod_declaration','declared'),(2,'',0,'root','declared');
+            INSERT INTO resolution_unit_summary_input_files(summary_id,input_ordinal,rel_path,source_role) VALUES(1,0,'src/inactive.rs','declared');
+            INSERT INTO rust_resolution_unit_summary_inactive_placements(summary_id,placement_ordinal,module_path,input_file_ordinal,placement,activation) VALUES(1,0,'crate::inactive',0,'p',0);
+            INSERT INTO temp.selected_resolution_mounts(mount_ordinal,blob_id,workspace_id,generation,storage_language,persisted_relative_path) VALUES
+              (1,1,printf('%064d',0),0,'rust','src/lib.rs'),(2,2,printf('%064d',0),0,'rust','src/child.rs');
+            INSERT INTO temp.selected_rust_unplaced_placements(summary_id,container_path,member_ordinal,module_path,rel_path) VALUES(1,'crate::child',1,'crate::child','src/child.rs');").unwrap();
+        for (summary, key) in [(1, &unit), (2, &unselected)] {
+            conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES(?1,'rust','rust_crate',?2,?2,'epoch',?3,1,zeroblob(32),'complete')", rusqlite::params![summary,key.as_slice(),identity.as_slice()]).unwrap();
+            for table in [
+                "resolution_unit_summary_versions",
+                "rust_resolution_unit_summary_versions",
+            ] {
+                conn.execute(&format!("INSERT INTO {table}(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES(?1,'rust',0,?2,1,?3)"), rusqlite::params![workspace,key.as_slice(),summary]).unwrap();
+            }
+        }
+        let current = rust_unit_placement_activity_sql();
+        assert!(current.contains(NEW));
+        let old = current.replacen(NEW, OLD, 1);
+        let expected = conn
+            .prepare(&old)
+            .unwrap()
+            .query_map(
+                rusqlite::params![identity.as_slice(), unit.as_slice()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        RustBlobActivity::from_activation(r.get(2)?),
+                        r.get::<_, bool>(3)?,
+                        r.get::<_, bool>(4)?,
+                    ))
+                },
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let actual = rust_unit_placement_activity(&conn, &snapshot, &unit).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual,
+            vec![
+                (
+                    "src/child.rs".into(),
+                    "crate::child".into(),
+                    RustBlobActivity::Active,
+                    false,
+                    false
+                ),
+                (
+                    "src/inactive.rs".into(),
+                    "crate::inactive".into(),
+                    RustBlobActivity::Inactive,
+                    false,
+                    false
+                ),
+                (
+                    "src/lib.rs".into(),
+                    "crate".into(),
+                    RustBlobActivity::Active,
+                    true,
+                    true
+                ),
+            ]
+        );
+        let old_unselected =
+            rows(&conn, &old, &[&identity.as_slice(), &unselected.as_slice()]).unwrap();
+        assert!(old_unselected.is_empty());
+        assert!(
+            rust_unit_placement_activity(&conn, &snapshot, &unselected)
+                .unwrap()
+                .is_empty()
+        );
+        crate::analyzer::store::insert_selected_rust_copy_fixture(&conn, 2).unwrap();
+        let admitted = rust_unit_placement_activity(&conn, &snapshot, &unselected).unwrap();
+        let admitted_old =
+            rows(&conn, &old, &[&identity.as_slice(), &unselected.as_slice()]).unwrap();
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(
+            admitted_old,
+            vec![vec![
+                Value::Text("src/unselected.rs".into()),
+                Value::Text("crate".into()),
+                Value::Integer(1),
+                Value::Integer(0),
+                Value::Integer(1)
+            ]]
+        );
+        assert_eq!(
+            admitted[0],
+            (
+                "src/unselected.rs".into(),
+                "crate".into(),
+                RustBlobActivity::Active,
+                false,
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn activity_matches_old_predicate_on_stored_paths() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        prepare_pin_context(&conn);
+        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+        crate::analyzer::store::selected_summary_write(
+            crate::analyzer::store::SelectedSummaryWriteTarget::Now(&conn),
+            crate::analyzer::store::SelectedSummaryWrite::InsertPlacementFixture,
+            None,
+            false,
+        )
+        .unwrap();
+        crate::analyzer::store::selected_summary_write(
+            crate::analyzer::store::SelectedSummaryWriteTarget::Now(&conn),
+            crate::analyzer::store::SelectedSummaryWrite::InsertGapFixture,
+            None,
+            false,
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF;
+          INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,rel_path,source_role) VALUES(1,0,'src/a.rs','declared'),(999999,0,'src/a.rs','declared');
+          INSERT INTO resolution_unit_summary_placements(summary_id,container_path,member_ordinal) VALUES(1,'',0),(999999,'',0);
+          INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable) VALUES(1,'lib','a','2021','std',jsonb('[]'),1,0),(999999,'lib','b','2021','std',jsonb('[]'),1,0);
+          INSERT INTO temp.selected_resolution_mounts(mount_ordinal,blob_id,workspace_id,generation,storage_language,persisted_relative_path) VALUES(1,7,printf('%064d',0),0,'rust','src/a.rs'),(2,8,'fixture',1,'other','src/a.rs');").unwrap();
+        let file_prefix = "WITH probe(summary_id,rel_path) AS MATERIALIZED (SELECT summary_id,rel_path FROM resolution_unit_summary_members), ";
+        let place_prefix = "WITH placement_probe(summary_id,rel_path,module_path) AS MATERIALIZED (SELECT m.summary_id,m.rel_path,CASE p.container_path WHEN '' THEN 'crate' ELSE p.container_path END FROM resolution_unit_summary_members m JOIN resolution_unit_summary_placements p USING(summary_id,member_ordinal)), ";
+        let file = |fragment: &str| {
+            format!("{file_prefix}{fragment} SELECT * FROM file_activity ORDER BY 1,2,3")
+        };
+        let place = |fragment: &str| {
+            format!("{place_prefix}{fragment} SELECT * FROM placement_activity ORDER BY 1,2,3,4")
+        };
+        let gate_old = BLOB_PLACEMENT_ACTIVITY.replace(NEW, OLD);
+        assert!(BLOB_PLACEMENT_ACTIVITY.contains(NEW));
+        let (file_old, file_new, place_old, place_new) =
+            (file(OLD), file(NEW), place(OLD), place(NEW));
+        let mut strings = vec![String::new()];
+        for _ in 0..3 {
+            let extend: Vec<_> = strings
+                .iter()
+                .flat_map(|s| ['a', 'b', ':'].map(|c| format!("{s}{c}")))
+                .collect();
+            strings.extend(extend);
+            strings.sort();
+            strings.dedup();
+        }
+        strings.extend(["crate", "crate::", "é::β", "a\0::", "a::\0b"].map(str::to_owned));
+        for path in &strings {
+            conn.execute("UPDATE resolution_unit_summary_placements SET container_path=?1 WHERE summary_id=1", [path]).unwrap();
+            for subject in &strings {
+                conn.execute("DELETE FROM rust_resolution_unit_summary_gaps", [])
+                    .unwrap();
+                conn.execute("INSERT INTO rust_resolution_unit_summary_gaps VALUES(1,'unknown_activation',?1,jsonb('{}'))", [subject]).unwrap();
+                for extra_count in [0, 3, 4] {
+                    for extra in 0..extra_count {
+                        conn.execute("INSERT INTO rust_resolution_unit_summary_gaps VALUES(1,'unknown_activation',?1,jsonb('{}'))", [format!("__extra{extra}")]).unwrap();
+                    }
+                    let file_rows = rows(&conn, &file_old, &[]).expect("file activity executes");
+                    let expected_gate = file_rows
+                        .iter()
+                        .find(|row| row[0] == Value::Integer(1))
+                        .expect("affected file")[2]
+                        .clone();
+                    for (grain, (before, after, args)) in [
+                        (&file_old, &file_new, &[][..]),
+                        (&place_old, &place_new, &[][..]),
+                        (
+                            &gate_old,
+                            &BLOB_PLACEMENT_ACTIVITY.to_owned(),
+                            &[&"[7,8]" as &dyn rusqlite::ToSql][..],
+                        ),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let original = rows(&conn, before, args);
+                        let rewritten = rows(&conn, after, args);
+                        assert_eq!(original, rewritten, "path={path:?} subject={subject:?}");
+                        let affected = if grain == 2 { 7 } else { 1 };
+                        for result in [original, rewritten] {
+                            let result = result.expect("valid stored rows must execute");
+                            assert_eq!(
+                                result
+                                    .iter()
+                                    .filter(|row| row[0] == Value::Integer(affected))
+                                    .count(),
+                                1,
+                                "grain={grain} path={path:?} subject={subject:?}"
+                            );
+                            if grain == 2 {
+                                assert_eq!(
+                                    result
+                                        .iter()
+                                        .find(|row| row[0] == Value::Integer(7))
+                                        .unwrap()[1],
+                                    expected_gate,
+                                    "path={path:?} subject={subject:?}"
+                                );
+                            }
+                        }
+                    }
+                    conn.execute("DELETE FROM rust_resolution_unit_summary_gaps WHERE summary_id=1 AND subject GLOB '__extra*'", []).unwrap();
+                }
+            }
+        }
+        conn.execute_batch("DELETE FROM resolution_unit_summary_placements; INSERT INTO resolution_unit_summary_input_files(summary_id,input_ordinal,rel_path,source_role) VALUES(1,0,'src/a.rs','declared'); INSERT INTO rust_resolution_unit_summary_inactive_placements(summary_id,placement_ordinal,module_path,input_file_ordinal,placement,activation) VALUES(1,0,'crate',0,'p',0);").unwrap();
+        let fixed_file = |fragment: &str| {
+            format!(
+                "WITH probe(summary_id,rel_path) AS MATERIALIZED (VALUES(1,'src/a.rs'),(999999,'src/a.rs'),(3,'absent.rs')), {fragment} SELECT * FROM file_activity ORDER BY 1,2,3"
+            )
+        };
+        let fixed_place = |fragment: &str| {
+            format!(
+                "WITH placement_probe(summary_id,rel_path,module_path) AS MATERIALIZED (VALUES(1,'src/a.rs','crate'),(999999,'src/a.rs','crate'),(3,'absent.rs','crate')), {fragment} SELECT * FROM placement_activity ORDER BY 1,2,3,4"
+            )
+        };
+        let (fo, fn_, po, pn) = (
+            fixed_file(OLD),
+            fixed_file(NEW),
+            fixed_place(OLD),
+            fixed_place(NEW),
+        );
+        assert!(conn.execute("INSERT INTO rust_resolution_unit_summary_gaps VALUES(1,'unknown_activation','invalid',x'ff')", []).is_err());
+        let mut seen_activations = std::collections::HashSet::new();
+        for kind in [
+            "unknown_activation",
+            "unplaced_module",
+            "duplicate_placement",
+        ] {
+            for detail in [
+                r#"{}"#,
+                r#"{"path":null}"#,
+                r#"{"path":"src/a.rs"}"#,
+                r#"{"path":1}"#,
+                r#"{"path":true}"#,
+                r#"{"path":[]}"#,
+                r#"{"evidence":[]}"#,
+                r#"{"evidence":[{"binder_scope":"local"}]}"#,
+                r#"{"evidence":[{"binder_scope":"local"},{}]}"#,
+            ] {
+                for active in [false, true] {
+                    for overlay in [false, true] {
+                        conn.execute_batch("DELETE FROM rust_resolution_unit_summary_gaps; DELETE FROM resolution_unit_summary_placements; DELETE FROM temp.selected_resolution_overlay_masks;").unwrap();
+                        conn.execute("INSERT INTO rust_resolution_unit_summary_gaps VALUES(1,?1,'crate',jsonb(?2))", rusqlite::params![kind,detail]).unwrap();
+                        if active {
+                            conn.execute("INSERT INTO resolution_unit_summary_placements(summary_id,container_path,member_ordinal) VALUES(1,'crate',0)",[]).unwrap();
+                        }
+                        if overlay {
+                            conn.execute("INSERT INTO temp.selected_resolution_overlay_masks(storage_language,persisted_relative_path,intent) VALUES('rust','src/a.rs','replacement')",[]).unwrap();
+                        }
+                        let observed = rows(&conn, &fn_, &[]).expect("file activity executes");
+                        assert!(
+                            observed.iter().all(|row| row[0] != Value::Integer(3)),
+                            "absent file must stay absent"
+                        );
+                        let file_activation = observed
+                            .iter()
+                            .find(|row| row[0] == Value::Integer(1))
+                            .expect("affected file")[2]
+                            .clone();
+                        let expected_gate = if overlay && file_activation == Value::Integer(0) {
+                            Value::Integer(-1)
+                        } else {
+                            file_activation
+                        };
+                        seen_activations.extend(observed.iter().filter_map(|row| match &row[2] {
+                            Value::Integer(value) => Some(*value),
+                            _ => None,
+                        }));
+                        for (grain, (before, after, args)) in [
+                            (&fo, &fn_, &[][..]),
+                            (&po, &pn, &[][..]),
+                            (
+                                &gate_old,
+                                &BLOB_PLACEMENT_ACTIVITY.to_owned(),
+                                &[&"[7,8]" as &dyn rusqlite::ToSql][..],
+                            ),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let original = rows(&conn, before, args);
+                            let rewritten = rows(&conn, after, args);
+                            assert_eq!(
+                                original, rewritten,
+                                "kind={kind} detail={detail} active={active} overlay={overlay}"
+                            );
+                            let affected = if grain == 2 { 7 } else { 1 };
+                            for result in [original, rewritten] {
+                                let result = result.expect("valid stored rows must execute");
+                                assert_eq!(
+                                    result
+                                        .iter()
+                                        .filter(|row| row[0] == Value::Integer(affected))
+                                        .count(),
+                                    1,
+                                    "grain={grain} kind={kind} detail={detail} active={active} overlay={overlay}"
+                                );
+                                if grain == 2 {
+                                    assert_eq!(
+                                        result
+                                            .iter()
+                                            .find(|row| row[0] == Value::Integer(7))
+                                            .unwrap()[1],
+                                        expected_gate,
+                                        "kind={kind} detail={detail} active={active} overlay={overlay}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(seen_activations, [-1, 0, 1].into_iter().collect());
+        conn.execute_batch("DELETE FROM rust_resolution_unit_summary_gaps; DELETE FROM resolution_unit_summary_placements; DELETE FROM temp.selected_resolution_overlay_masks; INSERT INTO resolution_unit_summary_placements(summary_id,container_path,member_ordinal) VALUES(1,'crate::a',0),(1,'crate::a::b::c::d',0); INSERT INTO rust_resolution_unit_summary_gaps VALUES(1,'unknown_activation','crate::a::b',jsonb('{}')),(1,'unknown_activation','other0',jsonb('{}')),(1,'unknown_activation','other1',jsonb('{}')),(1,'unknown_activation','other2',jsonb('{}')),(1,'unknown_activation','other3',jsonb('{}'));").unwrap();
+        for (old, new, args) in [
+            (&file_old, &file_new, &[][..]),
+            (&place_old, &place_new, &[][..]),
+            (
+                &gate_old,
+                &BLOB_PLACEMENT_ACTIVITY.to_owned(),
+                &[&"[7,8]" as &dyn rusqlite::ToSql][..],
+            ),
+        ] {
+            let expected = rows(&conn, old, args).expect("old mixed activity executes");
+            let actual = rows(&conn, new, args).expect("new mixed activity executes");
+            assert_eq!(expected, actual);
+            assert!(!actual.is_empty());
+        }
+    }
+}

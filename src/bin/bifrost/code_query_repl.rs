@@ -2856,6 +2856,18 @@ fn render_code_query_repl_output(output: &CodeQueryResult, use_color: bool) -> S
                         value.completeness,
                     ));
                 }
+                CodeQueryResultValue::FileTargetOwnership { value } => {
+                    out.push_str(&format!(
+                        "{}\n  {} {}\n",
+                        paint(
+                            Style::new().fg(Color::Cyan).bold(),
+                            &sanitize_terminal_text(&value.path),
+                            use_color
+                        ),
+                        paint(Style::new().fg(Color::Blue), "file target:", use_color),
+                        sanitize_terminal_text(&value.target_id),
+                    ));
+                }
                 CodeQueryResultValue::BuildConfiguration { value } => {
                     let path = sanitize_terminal_text(&value.path);
                     let constraint = value

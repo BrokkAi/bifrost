@@ -7,6 +7,67 @@ projection and its commit history does not contain every source commit.
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-15
+
+### Compatibility
+
+- Extension semantic relations (`brokk-bifrost-runtime`) now return
+  `Unsupported`, naming the missing capability, for the `bounded_calls` and
+  `file` scopes and for the `incoming` and `outgoing` directions. Previously
+  these silently received the single-procedure answer in every language.
+  Only `procedure` scope with `both` direction is served, and
+  `SemanticRelationRequest::from_source` now defaults to `both` instead of
+  `outgoing`. The `control_flow` capability reports `partial` (#21597).
+  Bounded calls, file scope and directional traversal are tracked in #21604.
+- Dependency-evidence policy findings may receive new identities once on
+  upgrade. Re-record existing baselines and suppressions for those policies
+  (#21267).
+- Semantic pack schema 52 adds an optional `callable` marker on
+  procedure-summary formals. The pack compiler rejects a complete summary whose
+  callable formal has no declared callable role, and procedure effects open
+  coverage for one (#21592).
+
+### Added
+
+- Policies can select the build targets that own a file with the new
+  `file-target-ownership-of` operator, which returns one row per owning target
+  with its build project and build file. Policies that use it declare policy
+  schema 7; existing schema 6 policies are unchanged (#21011).
+- Row assertions can declare violations inconclusive with an authored reason,
+  retaining each group as an obligation (#21549).
+
+### Changed
+
+- Dependency-evidence queries scope completeness to the selected ecosystem
+  language domains (#21506).
+- Extension outcome equality now ignores execution-dependent
+  `work.source_bytes` and `tiers`, which can vary with cache warmth (#21620).
+
+### Fixed
+
+- Procedure-effect coverage stays open when a selected summary declares
+  execution that is not composed, or when a model executes a callback whose
+  effects have not been followed (#21588).
+- Java native and Kotlin external declarations no longer claim exhaustive
+  procedure effects when their implementations are unavailable (#21601).
+- PHP closures using `$this` no longer prevent semantic analysis of sibling
+  procedures (#21606).
+- Java, Kotlin and Scala usage answers no longer report a member as complete
+  when a language convention can call it without a spelled reference, for
+  example try-with-resources `close`, Kotlin `a + b` or destructuring, Scala
+  `x(...)`, for-comprehensions and `a += b`, or `toString` in string
+  concatenation. Those answers are now incomplete, name the convention family,
+  and keep every call site found. Conventions that depend on another language
+  apply only when that language's files are present. Gradle `.gradle` files
+  count as Groovy, so Kotlin projects with Groovy-DSL builds also report
+  `iterator`, `hasNext` and `next` members incomplete (#20443).
+- Mixed Java, Kotlin and Scala member usage queries now report Incomplete
+  (`jvm_cross_language_member_unresolved`) instead of complete-empty or
+  `verified_absent` when the workspace contains another JVM language whose
+  member calls the legacy usage graph cannot scan, including non-static,
+  non-private Java members in projects with Scala subclasses. Found call sites
+  are kept (#21468, #21517).
+
 ## [0.17.0] - 2026-12-14
 
 ### Added

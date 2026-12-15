@@ -48,7 +48,7 @@ pub fn zip_directory_declared_entries(bytes: &[u8]) -> Option<usize> {
 
 fn zip_directory_metadata(bytes: &[u8]) -> Option<(u64, u64)> {
     zip_directory_metadata_seekable(&mut std::io::Cursor::new(bytes), || false)
-        .map(|(entries, size, _)| (entries, size))
+        .map(|(entries, size, _, _, _)| (entries, size))
 }
 
 fn zip64_record_metadata(
@@ -58,7 +58,7 @@ fn zip64_record_metadata(
     classic_entries: u16,
     classic_size: u32,
     classic_offset: u32,
-) -> Option<(u64, u64)> {
+) -> Option<(u64, u64, u64)> {
     if record.get(..4) != Some(b"PK\x06\x06") {
         return None;
     }
@@ -79,7 +79,7 @@ fn zip64_record_metadata(
     {
         return None;
     }
-    Some((entries, size))
+    Some((entries, size, little_u64(record, 48)?))
 }
 
 // Refuse multiple plausible end records: the ZIP decoder can retry an
@@ -115,7 +115,7 @@ fn unique_zip_eocd(bytes: &[u8]) -> Option<usize> {
 fn zip_directory_metadata_seekable<R: Read + Seek>(
     reader: &mut R,
     mut cancelled: impl FnMut() -> bool,
-) -> Option<(u64, u64, u64)> {
+) -> Option<(u64, u64, u64, u64, Option<u64>)> {
     let original_position = reader.stream_position().ok()?;
     let metadata = (|| {
         if cancelled() {
@@ -141,7 +141,13 @@ fn zip_directory_metadata_seekable<R: Read + Seek>(
         let directory_offset = little_u32(&tail, eocd + 16)?;
         let required =
             entries == u16::MAX || directory_bytes == u32::MAX || directory_offset == u32::MAX;
-        let classic = Some((u64::from(entries), u64::from(directory_bytes), eocd_offset));
+        let classic = Some((
+            u64::from(entries),
+            u64::from(directory_bytes),
+            eocd_offset,
+            u64::from(directory_offset),
+            None,
+        ));
         // Optional ZIP64 footers are emitted by common writers even when the
         // legacy fields fit. A signature in a normal central-directory tail
         // is not a locator unless it points to a ZIP64 end record.
@@ -190,7 +196,7 @@ fn zip_directory_metadata_seekable<R: Read + Seek>(
             if little_u32(&locator, 4)? != 0 || little_u32(&locator, 16)? != 1 {
                 return None;
             }
-            let (count, size) = zip64_record_metadata(
+            let (count, size, advertised_offset) = zip64_record_metadata(
                 &record,
                 offset,
                 locator_offset,
@@ -201,7 +207,7 @@ fn zip_directory_metadata_seekable<R: Read + Seek>(
             if found.is_some() {
                 return None;
             }
-            found = Some((count, size, offset));
+            found = Some((count, size, offset, advertised_offset, Some(shift)));
         }
         if found.is_none() && !required {
             return classic;
@@ -223,7 +229,8 @@ pub fn zip_directory_status_seekable<R: Read + Seek>(
     max_directory_bytes: u64,
     cancelled: impl FnMut() -> bool,
 ) -> ZipDirectoryStatus {
-    let Some((entries, directory_bytes, _)) = zip_directory_metadata_seekable(reader, cancelled)
+    let Some((entries, directory_bytes, _, _, _)) =
+        zip_directory_metadata_seekable(reader, cancelled)
     else {
         return ZipDirectoryStatus::Invalid;
     };
@@ -243,7 +250,7 @@ pub fn zip_raw_directory_matches_seekable<R: Read + Seek>(
     max_directory_bytes: u64,
     mut cancelled: impl FnMut() -> bool,
 ) -> bool {
-    let Some((declared, size, end)) = zip_directory_metadata_seekable(reader, &mut cancelled)
+    let Some((declared, size, end, _, _)) = zip_directory_metadata_seekable(reader, &mut cancelled)
     else {
         return false;
     };
@@ -260,6 +267,22 @@ pub fn zip_raw_directory_matches_seekable<R: Read + Seek>(
     )
 }
 
+struct CentralHeader {
+    name: u16,
+    extra: u16,
+    comment: u16,
+}
+fn central_header(header: &[u8]) -> Option<CentralHeader> {
+    if header.get(..4)? != b"PK\x01\x02" {
+        return None;
+    }
+    Some(CentralHeader {
+        name: little_u16(header, 28)?,
+        extra: little_u16(header, 30)?,
+        comment: little_u16(header, 32)?,
+    })
+}
+
 /// Verify the whole bounded central-directory span, not just the entry count
 /// accepted by the decoder. The start must come from that same ZipArchive.
 pub fn zip_directory_matches_seekable<R: Read + Seek>(
@@ -270,7 +293,7 @@ pub fn zip_directory_matches_seekable<R: Read + Seek>(
     max_directory_bytes: u64,
     mut cancelled: impl FnMut() -> bool,
 ) -> bool {
-    let Some((declared, size, directory_end)) =
+    let Some((declared, size, directory_end, _, _)) =
         zip_directory_metadata_seekable(reader, &mut cancelled)
     else {
         return false;
@@ -301,22 +324,13 @@ pub fn zip_directory_matches_seekable<R: Read + Seek>(
                 return false;
             }
             let mut header = [0u8; 46];
-            if buffered.read_exact(&mut header).is_err()
-                || cancelled()
-                || &header[..4] != b"PK\x01\x02"
-            {
+            if buffered.read_exact(&mut header).is_err() || cancelled() {
                 return false;
             }
-            let Some(name) = little_u16(&header, 28) else {
+            let Some(h) = central_header(&header) else {
                 return false;
             };
-            let Some(extra) = little_u16(&header, 30) else {
-                return false;
-            };
-            let Some(comment) = little_u16(&header, 32) else {
-                return false;
-            };
-            let length = 46u64 + u64::from(name) + u64::from(extra) + u64::from(comment);
+            let length = 46u64 + u64::from(h.name) + u64::from(h.extra) + u64::from(h.comment);
             let Some(next) = offset.checked_add(length) else {
                 return false;
             };
@@ -337,6 +351,333 @@ pub fn zip_directory_matches_seekable<R: Read + Seek>(
         offset == directory_end && count == declared && !cancelled()
     })();
     reader.seek(SeekFrom::Start(original_position)).is_ok() && valid
+}
+
+/// Limits for the independent raw central-directory census.
+#[derive(Debug, Clone, Copy)]
+pub struct ZipCensusLimits {
+    pub entries: usize,
+    pub directory_bytes: u64,
+}
+impl Default for ZipCensusLimits {
+    fn default() -> Self {
+        Self {
+            entries: 100_000,
+            directory_bytes: MAX_CENTRAL_DIRECTORY_BYTES,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZipCensusUnknown {
+    Invalid,
+    Limit,
+    Cancelled,
+    Encoding,
+    UnsupportedExtra,
+    Duplicate,
+}
+#[derive(Debug, Clone)]
+pub struct ZipCensusEntry<'a> {
+    pub name: &'a [u8],
+    pub name_offset: usize,
+    pub flags: u16,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub local_header_offset: u64,
+}
+struct RawZipCensus<'a> {
+    pub directory_start: u64,
+    pub archive_offset: u64,
+    pub entries: Vec<ZipCensusEntry<'a>>,
+}
+fn raw_zip_census<'a>(
+    bytes: &'a [u8],
+    limits: ZipCensusLimits,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<RawZipCensus<'a>, ZipCensusUnknown> {
+    use ZipCensusUnknown as U;
+    let mut was_cancelled = false;
+    let metadata = zip_directory_metadata_seekable(&mut std::io::Cursor::new(bytes), || {
+        let stop = cancelled();
+        was_cancelled |= stop;
+        stop
+    });
+    if was_cancelled {
+        return Err(U::Cancelled);
+    }
+    let (count, size, end, advertised_offset, locator_origin) = metadata.ok_or(U::Invalid)?;
+    if count > limits.entries as u64 || size > limits.directory_bytes {
+        return Err(U::Limit);
+    }
+    let end = usize::try_from(end).map_err(|_| U::Invalid)?;
+    let size = usize::try_from(size).map_err(|_| U::Invalid)?;
+    let start = end.checked_sub(size).ok_or(U::Invalid)?;
+    let archive_offset = (start as u64)
+        .checked_sub(advertised_offset)
+        .ok_or(U::Invalid)?;
+    // ZIP64 supplies a second relative offset: both must identify the same origin.
+    if locator_origin.is_some_and(|origin| origin != archive_offset) {
+        return Err(U::Invalid);
+    }
+    // zip's default discovery can scan from the advertised offset even when
+    // an optional ZIP64 footer is present. Refuse any earlier candidate.
+    if archive_offset != 0 && count != 0 {
+        // The directory byte cap also bounds the prefix inspected by this scan.
+        if archive_offset > limits.directory_bytes {
+            return Err(U::Limit);
+        }
+        let first = usize::try_from(advertised_offset).map_err(|_| U::Invalid)?;
+        for i in first..start {
+            if i % 8192 == 0 && cancelled() {
+                return Err(U::Cancelled);
+            }
+            if bytes.get(i..i.saturating_add(4)) == Some(b"PK\x01\x02") {
+                return Err(U::Invalid);
+            }
+        }
+    }
+    // Do not interpret ZIP64 extensible records: rejecting even well-formed
+    // ones is conservative, and rules out malformed variable-length data.
+    if bytes.get(end..end.saturating_add(4)) == Some(b"PK\x06\x06")
+        && little_u64(bytes, end + 4) != Some(44)
+    {
+        return Err(U::UnsupportedExtra);
+    }
+    let count = usize::try_from(count).map_err(|_| U::Limit)?;
+    if count > size / 46 {
+        return Err(U::Invalid);
+    }
+    count
+        .checked_mul(std::mem::size_of::<ZipCensusEntry<'_>>())
+        .ok_or(U::Limit)?;
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(count).map_err(|_| U::Limit)?;
+    let mut offset = start;
+    while offset < end {
+        if cancelled() {
+            return Err(U::Cancelled);
+        }
+        if entries.len() >= count {
+            return Err(U::Invalid);
+        }
+        let header = bytes
+            .get(offset..offset.checked_add(46).ok_or(U::Invalid)?)
+            .ok_or(U::Invalid)?;
+        let h = central_header(header).ok_or(U::Invalid)?;
+        let name_offset = offset.checked_add(46).ok_or(U::Invalid)?;
+        let extra_offset = name_offset.checked_add(h.name as usize).ok_or(U::Invalid)?;
+        let comment_offset = extra_offset
+            .checked_add(h.extra as usize)
+            .ok_or(U::Invalid)?;
+        let next = comment_offset
+            .checked_add(h.comment as usize)
+            .ok_or(U::Invalid)?;
+        if next > end {
+            return Err(U::Invalid);
+        }
+        let name = &bytes[name_offset..extra_offset];
+        let flags = little_u16(header, 8).ok_or(U::Invalid)?;
+        if flags & (1 << 11) != 0 {
+            if std::str::from_utf8(name).is_err() {
+                return Err(U::Encoding);
+            }
+        } else if !name.is_ascii() {
+            return Err(U::Encoding);
+        }
+        let mut uncompressed = u64::from(little_u32(header, 24).ok_or(U::Invalid)?);
+        let mut compressed = u64::from(little_u32(header, 20).ok_or(U::Invalid)?);
+        let mut local = u64::from(little_u32(header, 42).ok_or(U::Invalid)?);
+        let disk = little_u16(header, 34).ok_or(U::Invalid)?;
+        let mut pos = extra_offset;
+        let mut zip64 = false;
+        while pos < comment_offset {
+            let id = little_u16(bytes, pos).ok_or(U::Invalid)?;
+            let len = usize::from(
+                little_u16(bytes, pos.checked_add(2).ok_or(U::Invalid)?).ok_or(U::Invalid)?,
+            );
+            pos = pos.checked_add(4).ok_or(U::Invalid)?;
+            let field_end = pos
+                .checked_add(len)
+                .filter(|&v| v <= comment_offset)
+                .ok_or(U::Invalid)?;
+            match id {
+                0x0001 => {
+                    if zip64 {
+                        return Err(U::Invalid);
+                    }
+                    zip64 = true;
+                    let field = &bytes[pos..field_end];
+                    let mut at = 0usize;
+                    for value in [&mut uncompressed, &mut compressed, &mut local] {
+                        if *value == u32::MAX as u64 {
+                            *value = little_u64(field, at).ok_or(U::Invalid)?;
+                            at += 8;
+                        }
+                    }
+                    if disk == u16::MAX {
+                        if little_u32(field, at) != Some(0) {
+                            return Err(U::Invalid);
+                        }
+                        at += 4;
+                    } else if disk != 0 {
+                        return Err(U::Invalid);
+                    }
+                    if at == 0 || at != field.len() {
+                        return Err(U::Invalid);
+                    }
+                }
+                // Accept either central mtime-only data or the complete
+                // local-form payload, with flags matching the chosen length.
+                0x5455 => {
+                    let flags = *bytes.get(pos).filter(|_| len != 0).ok_or(U::Invalid)?;
+                    let central_len = 1 + 4 * usize::from(flags & 1);
+                    let full_len = 1 + 4 * (flags & 7).count_ones() as usize;
+                    if flags & !7 != 0 || (len != central_len && len != full_len) {
+                        return Err(U::Invalid);
+                    }
+                }
+                // zip's NTFS parser requires the fixed tag and 24-byte value.
+                0x000a => {
+                    let field = &bytes[pos..field_end];
+                    if len != 32
+                        || little_u16(field, 4) != Some(1)
+                        || little_u16(field, 6) != Some(24)
+                    {
+                        return Err(U::Invalid);
+                    }
+                }
+                // zip retains JAR magic as an opaque custom field.
+                0xcafe => {}
+                _ => return Err(U::UnsupportedExtra),
+            }
+            pos = field_end;
+        }
+        if (uncompressed == u32::MAX as u64
+            || compressed == u32::MAX as u64
+            || local == u32::MAX as u64
+            || disk == u16::MAX)
+            && !zip64
+        {
+            return Err(U::Invalid);
+        }
+        if disk != 0 && disk != u16::MAX {
+            return Err(U::Invalid);
+        }
+        if local
+            .checked_add(archive_offset)
+            .is_none_or(|absolute| absolute >= start as u64)
+        {
+            return Err(U::Invalid);
+        }
+        entries.push(ZipCensusEntry {
+            name,
+            name_offset,
+            flags,
+            compressed_size: compressed,
+            uncompressed_size: uncompressed,
+            local_header_offset: local,
+        });
+        offset = next;
+    }
+    if entries.len() != count {
+        return Err(U::Invalid);
+    }
+    // All accepted spellings decode injectively (ASCII or valid UTF-8), and
+    // Unicode rewriting extras are refused, so raw equality catches zip's
+    // decoded-name collisions too. Sort in place to avoid an extra index.
+    entries.sort_unstable_by(|a, b| a.name.cmp(b.name));
+    if entries.windows(2).any(|pair| pair[0].name == pair[1].name) {
+        return Err(U::Duplicate);
+    }
+    entries.sort_unstable_by_key(|entry| entry.name_offset);
+    if cancelled() {
+        return Err(U::Cancelled);
+    }
+    Ok(RawZipCensus {
+        directory_start: start as u64,
+        archive_offset,
+        entries,
+    })
+}
+
+/// A complete raw census paired with the decoder that agreed with it.
+pub struct ZipCensus<'a> {
+    pub archive_offset: u64,
+    pub entries: Vec<ZipCensusEntry<'a>>,
+    pub archive: zip::ZipArchive<std::io::Cursor<&'a [u8]>>,
+}
+
+/// Bytes before EOF that zip 9.0.5 may search for end records: 64 KiB plus
+/// the signature plus an upper bound on its in-memory EOCD structure.
+const ZIP_EOCD_RETRY_WINDOW: usize = (1 << 16) + 4 + 1024;
+
+/// Prepare an archive only after raw validation and per-entry decoder agreement.
+pub fn zip_strict_census<'a>(
+    bytes: &'a [u8],
+    limits: ZipCensusLimits,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<ZipCensus<'a>, ZipCensusUnknown> {
+    use ZipCensusUnknown as U;
+    let raw = raw_zip_census(bytes, limits, &mut cancelled)?;
+    if cancelled() {
+        return Err(U::Cancelled);
+    }
+    // zip 9.0.5 read/zip_archive.rs:191-196 bounds its backwards EOCD
+    // finder by the in-memory EOCD structure, signature and 64 KiB. Its
+    // retry loop may consider every signature in that window, even one that
+    // cannot terminate at EOF. Scan a window at least that large without
+    // depending on zip's unstable layout: a wider scan only adds Unknowns.
+    let window = ZIP_EOCD_RETRY_WINDOW;
+    let selected = unique_zip_eocd(bytes).ok_or(U::Invalid)?;
+    let first = bytes.len().saturating_sub(window);
+    for (i, candidate) in bytes[first..].windows(4).enumerate() {
+        if i % 8192 == 0 && cancelled() {
+            return Err(U::Cancelled);
+        }
+        if candidate == b"PK\x05\x06" && first + i != selected {
+            return Err(U::Invalid);
+        }
+    }
+    // Known avoids zip's unbounded CDFH/EOCD64 signature-position caches;
+    // neither known-offset branch falls back to those scans.
+    let config = zip::read::Config {
+        archive_offset: zip::read::ArchiveOffset::Known(raw.archive_offset),
+    };
+    let archive = zip::ZipArchive::with_config(config, std::io::Cursor::new(bytes))
+        .map_err(|_| U::Invalid)?;
+    if cancelled() {
+        return Err(U::Cancelled);
+    }
+    if archive.len() != raw.entries.len() || archive.offset() != raw.archive_offset {
+        return Err(U::Invalid);
+    }
+    if archive.central_directory_start() != raw.directory_start {
+        return Err(U::Invalid);
+    }
+    for (i, entry) in raw.entries.iter().enumerate() {
+        if cancelled() {
+            return Err(U::Cancelled);
+        }
+        let file = archive.by_index_data(i).map_err(|_| U::Invalid)?;
+        if file.name_raw() != entry.name
+            || file.name().map_err(|_| U::Invalid)?.as_bytes() != entry.name
+            || file.compressed_size() != entry.compressed_size
+            || file.size() != entry.uncompressed_size
+            || file.central_header_start() != (entry.name_offset - 46) as u64
+            || Some(file.header_start())
+                != raw.archive_offset.checked_add(entry.local_header_offset)
+        {
+            return Err(U::Invalid);
+        }
+    }
+    if cancelled() {
+        return Err(U::Cancelled);
+    }
+    Ok(ZipCensus {
+        archive_offset: raw.archive_offset,
+        entries: raw.entries,
+        archive,
+    })
 }
 
 pub fn zip_directory_matches(
@@ -404,6 +745,56 @@ impl TypeRef {
         }
     }
 }
+
+/// An erased JVM internal name and the dollar separators introduced by generic
+/// signature `.` suffixes. Literal `$` bytes copied from class-name segments
+/// are never included in `generic_inner_dollars`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawClassName {
+    erased: String,
+    generic_inner_dollars: Vec<usize>,
+}
+
+impl RawClassName {
+    fn new(erased: String, generic_inner_dollars: Vec<usize>) -> Self {
+        let mut previous = None;
+        for &offset in &generic_inner_dollars {
+            assert_eq!(erased.as_bytes().get(offset), Some(&b'$'));
+            if let Some(previous) = previous {
+                assert!(previous < offset);
+            }
+            previous = Some(offset);
+        }
+        Self {
+            erased,
+            generic_inner_dollars,
+        }
+    }
+
+    pub fn erased_name(&self) -> &str {
+        &self.erased
+    }
+
+    pub fn generic_inner_dollar_offsets(&self) -> &[usize] {
+        &self.generic_inner_dollars
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawSignatureType {
+    Class {
+        name: RawClassName,
+        arguments: Vec<RawSignatureType>,
+    },
+    Array {
+        element: Box<RawSignatureType>,
+    },
+    Wildcard {
+        bound: Option<Box<RawSignatureType>>,
+    },
+    Other,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WildcardVariance {
     Any,
@@ -422,12 +813,191 @@ pub(crate) enum HierarchyKind {
     Implements,
 }
 
-pub(crate) type ParsedMethodSignature = (
-    Vec<String>,
-    Vec<Vec<TypeRef>>,
-    Vec<TypeRef>,
-    Option<TypeRef>,
-);
+type ParsedClassSignature<H> = (Vec<String>, Vec<H>, Vec<String>);
+type ParsedRawClassSignature = (Vec<String>, Vec<(HierarchyFact, RawSignatureType)>);
+type ParsedTypeParameters<T> = (Vec<String>, Vec<Vec<T>>);
+type ParsedMethodDescriptor<T> = (Vec<T>, Option<T>);
+type ParsedMethodSignatureFor<T> = (Vec<String>, Vec<Vec<T>>, Vec<T>, Option<T>);
+pub(crate) type ParsedMethodSignature = ParsedMethodSignatureFor<TypeRef>;
+type ParsedRawType = (TypeRef, RawSignatureType);
+type ParsedRawMethodSignature = ParsedMethodSignatureFor<ParsedRawType>;
+
+trait SignatureSink {
+    type Type;
+    type Class;
+    type Hierarchy;
+    type GenericInnerDollars;
+
+    fn new_generic_inner_dollars() -> Self::GenericInnerDollars;
+    fn record_generic_inner_dollar(offsets: &mut Self::GenericInnerDollars, offset: usize);
+    fn primitive(name: &'static str) -> Self::Type;
+    fn type_parameter(name: String) -> Self::Type;
+    fn array(element: Self::Type) -> Self::Type;
+    fn wildcard(variance: WildcardVariance, bound: Option<Self::Type>) -> Self::Type;
+    fn named_class(
+        name: String,
+        binary_name: String,
+        generic_inner_dollars: Self::GenericInnerDollars,
+        arguments: Vec<Self::Type>,
+    ) -> Self::Class;
+    fn into_type(class: Self::Class) -> Self::Type;
+    fn into_class_signature_type(class: Self::Class) -> (Self::Type, Option<String>);
+    fn hierarchy(kind: HierarchyKind, target: Self::Type) -> Self::Hierarchy;
+}
+
+struct RenderedSignatureSink;
+
+impl SignatureSink for RenderedSignatureSink {
+    type Type = TypeRef;
+    type Class = (TypeRef, String);
+    type Hierarchy = HierarchyFact;
+    type GenericInnerDollars = ();
+
+    fn new_generic_inner_dollars() -> Self::GenericInnerDollars {}
+
+    fn record_generic_inner_dollar(_offsets: &mut Self::GenericInnerDollars, _offset: usize) {}
+
+    fn primitive(name: &'static str) -> Self::Type {
+        TypeRef::named(name.to_owned())
+    }
+
+    fn type_parameter(name: String) -> Self::Type {
+        TypeRef::TypeParameter { name }
+    }
+
+    fn array(element: Self::Type) -> Self::Type {
+        TypeRef::Array {
+            element: Box::new(element),
+        }
+    }
+
+    fn wildcard(variance: WildcardVariance, bound: Option<Self::Type>) -> Self::Type {
+        TypeRef::Wildcard {
+            variance,
+            bound: bound.map(Box::new),
+        }
+    }
+
+    fn named_class(
+        name: String,
+        binary_name: String,
+        (): Self::GenericInnerDollars,
+        arguments: Vec<Self::Type>,
+    ) -> Self::Class {
+        (
+            TypeRef::Named {
+                name,
+                arguments,
+                nullable: false,
+            },
+            binary_name,
+        )
+    }
+
+    fn into_type(class: Self::Class) -> Self::Type {
+        class.0
+    }
+
+    fn into_class_signature_type(class: Self::Class) -> (Self::Type, Option<String>) {
+        (class.0, Some(class.1))
+    }
+
+    fn hierarchy(kind: HierarchyKind, target: Self::Type) -> Self::Hierarchy {
+        HierarchyFact {
+            hierarchy_kind: kind,
+            target,
+            declaration_ordinal: None,
+        }
+    }
+}
+
+struct PairedSignatureSink;
+
+impl SignatureSink for PairedSignatureSink {
+    type Type = ParsedRawType;
+    type Class = ParsedRawType;
+    type Hierarchy = (HierarchyFact, RawSignatureType);
+    type GenericInnerDollars = Vec<usize>;
+
+    fn new_generic_inner_dollars() -> Self::GenericInnerDollars {
+        Vec::new()
+    }
+
+    fn record_generic_inner_dollar(offsets: &mut Self::GenericInnerDollars, offset: usize) {
+        offsets.push(offset);
+    }
+
+    fn primitive(name: &'static str) -> Self::Type {
+        (
+            RenderedSignatureSink::primitive(name),
+            RawSignatureType::Other,
+        )
+    }
+
+    fn type_parameter(name: String) -> Self::Type {
+        (
+            RenderedSignatureSink::type_parameter(name),
+            RawSignatureType::Other,
+        )
+    }
+
+    fn array(element: Self::Type) -> Self::Type {
+        let (rendered, raw) = element;
+        (
+            RenderedSignatureSink::array(rendered),
+            RawSignatureType::Array {
+                element: Box::new(raw),
+            },
+        )
+    }
+
+    fn wildcard(variance: WildcardVariance, bound: Option<Self::Type>) -> Self::Type {
+        let (rendered_bound, raw_bound) = match bound {
+            Some((rendered, raw)) => (Some(Box::new(rendered)), Some(Box::new(raw))),
+            None => (None, None),
+        };
+        (
+            TypeRef::Wildcard {
+                variance,
+                bound: rendered_bound,
+            },
+            RawSignatureType::Wildcard { bound: raw_bound },
+        )
+    }
+
+    fn named_class(
+        name: String,
+        binary_name: String,
+        generic_inner_dollars: Self::GenericInnerDollars,
+        arguments: Vec<Self::Type>,
+    ) -> Self::Class {
+        let (rendered_arguments, raw_arguments) = arguments.into_iter().unzip();
+        (
+            TypeRef::Named {
+                name,
+                arguments: rendered_arguments,
+                nullable: false,
+            },
+            RawSignatureType::Class {
+                name: RawClassName::new(binary_name, generic_inner_dollars),
+                arguments: raw_arguments,
+            },
+        )
+    }
+
+    fn into_type(class: Self::Class) -> Self::Type {
+        class
+    }
+
+    fn into_class_signature_type(class: Self::Class) -> (Self::Type, Option<String>) {
+        (class, None)
+    }
+
+    fn hierarchy(kind: HierarchyKind, target: Self::Type) -> Self::Hierarchy {
+        let (rendered, raw) = target;
+        (RenderedSignatureSink::hierarchy(kind, rendered), raw)
+    }
+}
 
 pub(crate) struct SignatureCursor<'a> {
     bytes: &'a [u8],
@@ -479,24 +1049,38 @@ impl<'a> SignatureCursor<'a> {
     pub(crate) fn parse_class_signature_with_binary_names(
         &mut self,
     ) -> Option<(Vec<String>, Vec<HierarchyFact>, Vec<String>)> {
-        let (parameters, _) = self.parse_type_parameters(0)?;
+        self.parse_class_signature_with_sink::<RenderedSignatureSink>()
+    }
+
+    pub(crate) fn parse_class_signature_with_raw(&mut self) -> Option<ParsedRawClassSignature> {
+        let (parameters, hierarchy, _) =
+            self.parse_class_signature_with_sink::<PairedSignatureSink>()?;
+        Some((parameters, hierarchy))
+    }
+
+    fn parse_class_signature_with_sink<S: SignatureSink>(
+        &mut self,
+    ) -> Option<ParsedClassSignature<S::Hierarchy>> {
+        let (parameters, _) = self.parse_type_parameters_with::<S>(0)?;
         let mut hierarchy = Vec::new();
         let mut binary_names = Vec::new();
         loop {
             if !self.consume(b'L') {
                 return None;
             }
-            let (target, binary_name) = self.parse_class_type_with_binary_name(1)?;
-            hierarchy.push(HierarchyFact {
-                hierarchy_kind: if hierarchy.is_empty() {
+            let class = self.parse_class_type_with::<S>(1)?;
+            let (target, binary_name) = S::into_class_signature_type(class);
+            hierarchy.push(S::hierarchy(
+                if hierarchy.is_empty() {
                     HierarchyKind::Extends
                 } else {
                     HierarchyKind::Implements
                 },
                 target,
-                declaration_ordinal: None,
-            });
-            binary_names.push(binary_name);
+            ));
+            if let Some(binary_name) = binary_name {
+                binary_names.push(binary_name);
+            }
             if self.at_end() {
                 break;
             }
@@ -505,27 +1089,49 @@ impl<'a> SignatureCursor<'a> {
     }
 
     pub(crate) fn parse_method_signature(&mut self) -> Option<ParsedMethodSignature> {
-        let (type_parameters, bounds) = self.parse_type_parameters(0)?;
-        let (parameters, returns) = self.parse_method_descriptor()?;
+        self.parse_method_signature_with_sink::<RenderedSignatureSink>()
+    }
+
+    pub(crate) fn parse_method_signature_with_raw(&mut self) -> Option<ParsedRawMethodSignature> {
+        self.parse_method_signature_with_sink::<PairedSignatureSink>()
+    }
+
+    fn parse_method_signature_with_sink<S: SignatureSink>(
+        &mut self,
+    ) -> Option<ParsedMethodSignatureFor<S::Type>> {
+        let (type_parameters, bounds) = self.parse_type_parameters_with::<S>(0)?;
+        let (parameters, returns) = self.parse_method_descriptor_with::<S>()?;
         while self.consume(b'^') {
-            self.parse_type(0)?;
+            self.parse_type_with::<S>(0)?;
         }
         Some((type_parameters, bounds, parameters, returns))
     }
 
     pub(crate) fn parse_method_descriptor(&mut self) -> Option<(Vec<TypeRef>, Option<TypeRef>)> {
+        self.parse_method_descriptor_with::<RenderedSignatureSink>()
+    }
+
+    pub(crate) fn parse_method_descriptor_with_raw(
+        &mut self,
+    ) -> Option<ParsedMethodDescriptor<ParsedRawType>> {
+        self.parse_method_descriptor_with::<PairedSignatureSink>()
+    }
+
+    fn parse_method_descriptor_with<S: SignatureSink>(
+        &mut self,
+    ) -> Option<ParsedMethodDescriptor<S::Type>> {
         if !self.consume(b'(') {
             return None;
         }
         let mut parameters = Vec::new();
         while self.peek()? != b')' {
-            parameters.push(self.parse_type(0)?);
+            parameters.push(self.parse_type_with::<S>(0)?);
         }
         self.take();
         let returns = if self.consume(b'V') {
             None
         } else {
-            Some(self.parse_type(0)?)
+            Some(self.parse_type_with::<S>(0)?)
         };
         Some((parameters, returns))
     }
@@ -538,7 +1144,10 @@ impl<'a> SignatureCursor<'a> {
     /// is redundant belongs to the shared `drop_sole_object_bound` helper, so
     /// that a leading `Object` in `Object & I` survives and stays distinct
     /// from `I` alone (#19009).
-    fn parse_type_parameters(&mut self, depth: usize) -> Option<(Vec<String>, Vec<Vec<TypeRef>>)> {
+    fn parse_type_parameters_with<S: SignatureSink>(
+        &mut self,
+        depth: usize,
+    ) -> Option<ParsedTypeParameters<S::Type>> {
         if !self.consume(b'<') {
             return Some((Vec::new(), Vec::new()));
         }
@@ -562,10 +1171,10 @@ impl<'a> SignatureCursor<'a> {
             self.take();
             let mut parameter_bounds = Vec::new();
             if self.peek()? != b':' {
-                parameter_bounds.push(self.parse_type(depth + 1)?);
+                parameter_bounds.push(self.parse_type_with::<S>(depth + 1)?);
             }
             while self.consume(b':') {
-                parameter_bounds.push(self.parse_type(depth + 1)?);
+                parameter_bounds.push(self.parse_type_with::<S>(depth + 1)?);
             }
             bounds.push(parameter_bounds);
         }
@@ -574,41 +1183,43 @@ impl<'a> SignatureCursor<'a> {
     }
 
     pub(crate) fn parse_type(&mut self, depth: usize) -> Option<TypeRef> {
+        self.parse_type_with::<RenderedSignatureSink>(depth)
+    }
+
+    pub(crate) fn parse_type_with_raw(&mut self, depth: usize) -> Option<ParsedRawType> {
+        self.parse_type_with::<PairedSignatureSink>(depth)
+    }
+
+    fn parse_type_with<S: SignatureSink>(&mut self, depth: usize) -> Option<S::Type> {
         if depth >= self.max_depth {
             return None;
         }
         match self.take()? {
-            b'B' => Some(TypeRef::named("byte".to_owned())),
-            b'C' => Some(TypeRef::named("char".to_owned())),
-            b'D' => Some(TypeRef::named("double".to_owned())),
-            b'F' => Some(TypeRef::named("float".to_owned())),
-            b'I' => Some(TypeRef::named("int".to_owned())),
-            b'J' => Some(TypeRef::named("long".to_owned())),
-            b'S' => Some(TypeRef::named("short".to_owned())),
-            b'Z' => Some(TypeRef::named("boolean".to_owned())),
-            b'[' => Some(TypeRef::Array {
-                element: Box::new(self.parse_type(depth + 1)?),
-            }),
+            b'B' => Some(S::primitive("byte")),
+            b'C' => Some(S::primitive("char")),
+            b'D' => Some(S::primitive("double")),
+            b'F' => Some(S::primitive("float")),
+            b'I' => Some(S::primitive("int")),
+            b'J' => Some(S::primitive("long")),
+            b'S' => Some(S::primitive("short")),
+            b'Z' => Some(S::primitive("boolean")),
+            b'[' => Some(S::array(self.parse_type_with::<S>(depth + 1)?)),
             b'T' => {
                 let name = self.parse_identifier_until(b';')?;
-                Some(TypeRef::TypeParameter { name })
+                Some(S::type_parameter(name))
             }
-            b'L' => self.parse_class_type(depth + 1),
+            b'L' => self.parse_class_type_with::<S>(depth + 1).map(S::into_type),
             _ => None,
         }
     }
 
-    fn parse_class_type(&mut self, depth: usize) -> Option<TypeRef> {
-        self.parse_class_type_with_binary_name(depth)
-            .map(|(ty, _)| ty)
-    }
-
-    fn parse_class_type_with_binary_name(&mut self, depth: usize) -> Option<(TypeRef, String)> {
+    fn parse_class_type_with<S: SignatureSink>(&mut self, depth: usize) -> Option<S::Class> {
         if depth >= self.max_depth {
             return None;
         }
         let mut name = String::new();
         let mut binary_name = String::new();
+        let mut generic_inner_dollars = S::new_generic_inner_dollars();
         let mut arguments = Vec::new();
         loop {
             match self.peek()? {
@@ -622,26 +1233,23 @@ impl<'a> SignatureCursor<'a> {
                         match self.peek()? {
                             b'*' => {
                                 self.take();
-                                arguments.push(TypeRef::Wildcard {
-                                    variance: WildcardVariance::Any,
-                                    bound: None,
-                                });
+                                arguments.push(S::wildcard(WildcardVariance::Any, None));
                             }
                             b'+' => {
                                 self.take();
-                                arguments.push(TypeRef::Wildcard {
-                                    variance: WildcardVariance::Extends,
-                                    bound: Some(Box::new(self.parse_type(depth + 1)?)),
-                                });
+                                arguments.push(S::wildcard(
+                                    WildcardVariance::Extends,
+                                    Some(self.parse_type_with::<S>(depth + 1)?),
+                                ));
                             }
                             b'-' => {
                                 self.take();
-                                arguments.push(TypeRef::Wildcard {
-                                    variance: WildcardVariance::Super,
-                                    bound: Some(Box::new(self.parse_type(depth + 1)?)),
-                                });
+                                arguments.push(S::wildcard(
+                                    WildcardVariance::Super,
+                                    Some(self.parse_type_with::<S>(depth + 1)?),
+                                ));
                             }
-                            _ => arguments.push(self.parse_type(depth + 1)?),
+                            _ => arguments.push(self.parse_type_with::<S>(depth + 1)?),
                         }
                     }
                     self.take();
@@ -649,7 +1257,11 @@ impl<'a> SignatureCursor<'a> {
                 b'/' | b'.' => {
                     let separator = self.take()?;
                     name.push('.');
+                    let offset = binary_name.len();
                     binary_name.push(if separator == b'/' { '/' } else { '$' });
+                    if separator == b'.' {
+                        S::record_generic_inner_dollar(&mut generic_inner_dollars, offset);
+                    }
                 }
                 b'$' => {
                     self.take();
@@ -664,13 +1276,11 @@ impl<'a> SignatureCursor<'a> {
                 _ => return None,
             }
         }
-        (!name.is_empty()).then_some((
-            TypeRef::Named {
-                name,
-                arguments,
-                nullable: false,
-            },
+        (!name.is_empty()).then_some(S::named_class(
+            name,
             binary_name,
+            generic_inner_dollars,
+            arguments,
         ))
     }
 
@@ -1061,10 +1671,14 @@ pub fn utf8_at(class_file: &ClassFile, index: u16) -> Option<&str> {
 }
 
 pub fn class_name_at(class_file: &ClassFile, index: u16) -> Option<String> {
+    class_name_at_ref(class_file, index).map(str::to_owned)
+}
+
+pub fn class_name_at_ref(class_file: &ClassFile, index: u16) -> Option<&str> {
     let ConstantPool::Class { name_index } = class_file.constant_pool().get(index as usize)? else {
         return None;
     };
-    utf8_at(class_file, *name_index).map(str::to_owned)
+    utf8_at(class_file, *name_index)
 }
 
 pub fn class_entry_matches_binary(entry: &str, bytes: &[u8], jmod: bool) -> bool {
@@ -1091,6 +1705,248 @@ pub(crate) fn class_entry_matches_decoded(entry: &str, class: &ClassFile, jmod: 
         return false;
     };
     entry.strip_suffix(".class") == Some(binary.as_str())
+}
+
+#[cfg(test)]
+mod raw_signature_tests {
+    use super::{RawSignatureType, SignatureCursor, TypeRef};
+
+    const MAX_DEPTH: usize = 64;
+
+    fn parse_raw(bytes: &[u8]) -> (TypeRef, RawSignatureType) {
+        let mut cursor = SignatureCursor::new(bytes, MAX_DEPTH);
+        let parsed = cursor.parse_type_with_raw(0).unwrap();
+        assert!(cursor.at_end());
+        parsed
+    }
+
+    fn assert_class<'a>(
+        raw: &'a RawSignatureType,
+        erased: &str,
+        generic_inner_dollars: &[usize],
+    ) -> &'a [RawSignatureType] {
+        let RawSignatureType::Class { name, arguments } = raw else {
+            panic!("expected class, got {raw:?}");
+        };
+        assert_eq!(name.erased_name(), erased);
+        assert_eq!(name.generic_inner_dollar_offsets(), generic_inner_dollars);
+        arguments
+    }
+
+    fn assert_rendered_class<'a>(rendered: &'a TypeRef, name: &str) -> &'a [TypeRef] {
+        let TypeRef::Named {
+            name: actual,
+            arguments,
+            nullable,
+        } = rendered
+        else {
+            panic!("expected rendered class, got {rendered:?}");
+        };
+        assert_eq!(actual, name);
+        assert!(!nullable);
+        arguments
+    }
+
+    #[test]
+    fn raw_signature_name_preserves_package_literal_dollar_and_generic_inner_boundaries() {
+        let generic = parse_raw(b"Lp/Outer<TT;>.Inner;");
+        assert_eq!(
+            assert_rendered_class(&generic.0, "p.Outer.Inner"),
+            &[TypeRef::TypeParameter {
+                name: "T".to_owned()
+            }]
+        );
+        assert_eq!(
+            assert_class(&generic.1, "p/Outer$Inner", &[7]),
+            &[RawSignatureType::Other]
+        );
+
+        let literal = parse_raw(b"Lp/Outer$Inner;");
+        assert_rendered_class(&literal.0, "p.Outer$Inner");
+        assert_class(&literal.1, "p/Outer$Inner", &[]);
+
+        let package = parse_raw(b"Lp/Outer/Inner;");
+        assert_rendered_class(&package.0, "p.Outer.Inner");
+        assert_class(&package.1, "p/Outer/Inner", &[]);
+
+        assert_ne!(generic.1, literal.1);
+        assert_ne!(generic.1, package.1);
+        assert_ne!(literal.1, package.1);
+
+        let mixed = parse_raw(b"Lp/Outer$A<TT;>.B$C;");
+        assert_rendered_class(&mixed.0, "p.Outer$A.B$C");
+        assert_class(&mixed.1, "p/Outer$A$B$C", &[9]);
+
+        let all_literal = parse_raw(b"Lp/Outer$A$B$C;");
+        assert_rendered_class(&all_literal.0, "p.Outer$A$B$C");
+        assert_class(&all_literal.1, "p/Outer$A$B$C", &[]);
+
+        let multiple_generic = parse_raw(b"Lp/Outer<TT;>.A$B.C;");
+        assert_rendered_class(&multiple_generic.0, "p.Outer.A$B.C");
+        assert_class(&multiple_generic.1, "p/Outer$A$B$C", &[7, 11]);
+        assert_ne!(mixed.1, all_literal.1);
+        assert_ne!(mixed.1, multiple_generic.1);
+        assert_ne!(all_literal.1, multiple_generic.1);
+    }
+
+    #[test]
+    fn raw_signature_arrays_and_wildcards_keep_nested_binary_identity() {
+        let (rendered, raw) = parse_raw(b"[[Lp/Outer<TT;>.Inner;");
+        let TypeRef::Array { element } = &rendered else {
+            panic!("expected rendered array, got {rendered:?}");
+        };
+        assert!(matches!(element.as_ref(), TypeRef::Array { .. }));
+        let RawSignatureType::Array { element } = &raw else {
+            panic!("expected raw array, got {raw:?}");
+        };
+        let RawSignatureType::Array { element } = element.as_ref() else {
+            panic!("expected nested raw array, got {element:?}");
+        };
+        assert_class(element, "p/Outer$Inner", &[7]);
+
+        let (rendered, raw) = parse_raw(b"Lp/List<+Lp/Outer<TT;>.Inner;>;");
+        assert_rendered_class(&rendered, "p.List");
+        let arguments = assert_class(&raw, "p/List", &[]);
+        let [RawSignatureType::Wildcard { bound: Some(bound) }] = arguments else {
+            panic!("expected bounded wildcard, got {arguments:?}");
+        };
+        assert_class(bound, "p/Outer$Inner", &[7]);
+    }
+
+    #[test]
+    fn raw_signature_arguments_parameters_bounds_and_returns_keep_binary_identity() {
+        let bytes = b"<T:Lp/Outer<TT;>.Inner;>(Lp/Outer$Inner;[Lp/Outer/Inner;)Lp/Outer$A<TT;>.B$C;^Lp/List<-Lp/Outer<TT;>.Inner;>;";
+        let mut cursor = SignatureCursor::new(bytes, MAX_DEPTH);
+        let (parameters, bounds, arguments, returns) =
+            cursor.parse_method_signature_with_raw().unwrap();
+        assert!(cursor.at_end());
+        assert_eq!(parameters, ["T"]);
+        assert_eq!(bounds.len(), 1);
+        assert_eq!(bounds[0].len(), 1);
+        assert_class(&bounds[0][0].1, "p/Outer$Inner", &[7]);
+        assert_eq!(arguments.len(), 2);
+        assert_class(&arguments[0].1, "p/Outer$Inner", &[]);
+        let RawSignatureType::Array { element } = &arguments[1].1 else {
+            panic!("expected raw array, got {:?}", arguments[1].1);
+        };
+        assert_class(element, "p/Outer/Inner", &[]);
+        let returns = returns.unwrap();
+        assert_rendered_class(&returns.0, "p.Outer$A.B$C");
+        assert_class(&returns.1, "p/Outer$A$B$C", &[9]);
+
+        let mut cursor = SignatureCursor::new(
+            b"(Lp/Outer$Inner;[Lp/Outer/Inner;)Lp/Outer$Inner;",
+            MAX_DEPTH,
+        );
+        let (arguments, returns) = cursor.parse_method_descriptor_with_raw().unwrap();
+        assert!(cursor.at_end());
+        assert_class(&arguments[0].1, "p/Outer$Inner", &[]);
+        let RawSignatureType::Array { element } = &arguments[1].1 else {
+            panic!("expected raw array, got {:?}", arguments[1].1);
+        };
+        assert_class(element, "p/Outer/Inner", &[]);
+        assert_class(&returns.unwrap().1, "p/Outer$Inner", &[]);
+    }
+
+    #[test]
+    fn raw_signature_projection_leaves_legacy_rendered_results_unchanged() {
+        for bytes in [
+            &b"I"[..],
+            &b"TT;"[..],
+            &b"[[Lp/Outer<TT;>.Inner;"[..],
+            &b"Lp/List<+Lp/Outer$Inner;-Lp/Outer/Inner;>;"[..],
+        ] {
+            let mut rendered = SignatureCursor::new(bytes, MAX_DEPTH);
+            let old = rendered.parse_type(0);
+            let mut paired = SignatureCursor::new(bytes, MAX_DEPTH);
+            let new = paired.parse_type_with_raw(0).map(|value| value.0);
+            assert_eq!(old, new);
+            assert_eq!(rendered.at_end(), paired.at_end());
+        }
+
+        let bytes =
+            b"<T:Lp/Outer<TT;>.Inner;>Ljava/lang/Object;Lp/Outer<TT;>.Inner;Lp/Outer$Inner;";
+        let mut rendered = SignatureCursor::new(bytes, MAX_DEPTH);
+        let (old_parameters, old_hierarchy, old_names) =
+            rendered.parse_class_signature_with_binary_names().unwrap();
+        assert!(rendered.at_end());
+        let mut paired = SignatureCursor::new(bytes, MAX_DEPTH);
+        let (new_parameters, new_hierarchy) = paired.parse_class_signature_with_raw().unwrap();
+        assert!(paired.at_end());
+        assert_eq!(old_parameters, new_parameters);
+        assert_eq!(
+            old_hierarchy,
+            new_hierarchy
+                .iter()
+                .map(|(hierarchy, _)| hierarchy.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            old_names,
+            new_hierarchy
+                .iter()
+                .map(|(_, raw)| {
+                    let RawSignatureType::Class { name, .. } = raw else {
+                        panic!("expected raw parent class, got {raw:?}");
+                    };
+                    name.erased_name().to_owned()
+                })
+                .collect::<Vec<_>>()
+        );
+
+        let bytes = b"<T:Lp/Outer<TT;>.Inner;>(Lp/Outer$Inner;[Lp/Outer/Inner;)Lp/Outer<TT;>.Inner;^Lp/Outer$Inner;";
+        let mut rendered = SignatureCursor::new(bytes, MAX_DEPTH);
+        let old = rendered.parse_method_signature().unwrap();
+        assert!(rendered.at_end());
+        let mut paired = SignatureCursor::new(bytes, MAX_DEPTH);
+        let (parameters, bounds, arguments, returns) =
+            paired.parse_method_signature_with_raw().unwrap();
+        assert!(paired.at_end());
+        assert_eq!(old.0, parameters);
+        assert_eq!(
+            old.1,
+            bounds
+                .iter()
+                .map(|bounds| {
+                    bounds
+                        .iter()
+                        .map(|value| value.0.clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            old.2,
+            arguments
+                .iter()
+                .map(|value| value.0.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(old.3, returns.map(|value| value.0));
+
+        for bytes in [
+            &b"L;"[..],
+            &b"Lp/Outer"[..],
+            &b"["[..],
+            &b"T;"[..],
+            &b"Lp/Outer<>;"[..],
+        ] {
+            let mut rendered = SignatureCursor::new(bytes, MAX_DEPTH);
+            let old = rendered.parse_type(0);
+            let mut paired = SignatureCursor::new(bytes, MAX_DEPTH);
+            let new = paired.parse_type_with_raw(0);
+            assert_eq!(old.is_none(), new.is_none());
+            assert_eq!(rendered.at_end(), paired.at_end());
+        }
+
+        let mut rendered = SignatureCursor::new(b"[[I", 2);
+        let old = rendered.parse_type(0);
+        let mut paired = SignatureCursor::new(b"[[I", 2);
+        let new = paired.parse_type_with_raw(0);
+        assert!(old.is_none());
+        assert!(new.is_none());
+        assert_eq!(rendered.at_end(), paired.at_end());
+    }
 }
 
 #[cfg(test)]
@@ -1127,5 +1983,506 @@ mod archive_budget_tests {
             read_bounded_archive_entry(Cursor::new(b"x"), 2, 8, 8, &mut total),
             Err(ArchiveEntryFailure::ReadFailed)
         );
+    }
+}
+
+#[cfg(test)]
+mod raw_walker_tests {
+    use super::*;
+
+    fn archive(rows: &[(&[u8], u16, &[u8])]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for &(name, flags, extra) in rows {
+            let mut header = [0u8; 46];
+            header[..4].copy_from_slice(b"PK\x01\x02");
+            header[8..10].copy_from_slice(&flags.to_le_bytes());
+            header[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            header[30..32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+            bytes.extend(header);
+            bytes.extend(name);
+            bytes.extend(extra);
+        }
+        let size = bytes.len() as u32;
+        let mut end = [0u8; 22];
+        end[..4].copy_from_slice(b"PK\x05\x06");
+        end[8..10].copy_from_slice(&(rows.len() as u16).to_le_bytes());
+        end[10..12].copy_from_slice(&(rows.len() as u16).to_le_bytes());
+        end[12..16].copy_from_slice(&size.to_le_bytes());
+        bytes.extend(end);
+        bytes
+    }
+
+    #[test]
+    fn existing_walker_accepts_uninterpreted_names_and_extras() {
+        for bytes in [
+            archive(&[(b"\x80", 0, &[])]),
+            archive(&[(b"a", 0, &[0x75, 0x70, 0, 0])]),
+            archive(&[(b"a", 0, &[]), (b"a", 0, &[])]),
+            archive(&[(b"\xff", 0x800, &[])]),
+            archive(&[(b"a", 0, &[0x34, 0x12, 0, 0])]),
+            archive(&[(b"a", 0, &[1, 0, 0, 0])]),
+        ] {
+            let count = zip_directory_declared_entries(&bytes).unwrap();
+            assert!(zip_directory_matches(
+                &bytes,
+                0,
+                count,
+                10_000,
+                MAX_CENTRAL_DIRECTORY_BYTES
+            ));
+            assert!(!zip_directory_matches(
+                &bytes,
+                0,
+                count + 1,
+                10_000,
+                MAX_CENTRAL_DIRECTORY_BYTES
+            ));
+        }
+    }
+    fn large_archive() -> (Vec<u8>, usize) {
+        let names: Vec<_> = (0..10_297).map(|i| format!("{i}.class")).collect();
+        let mut bytes = Vec::new();
+        let mut offsets = Vec::new();
+        for name in &names {
+            offsets.push(bytes.len() as u32);
+            let mut local = [0u8; 30];
+            local[..4].copy_from_slice(b"PK\x03\x04");
+            local[4..6].copy_from_slice(&20u16.to_le_bytes());
+            local[26..28].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            bytes.extend(local);
+            bytes.extend(name.as_bytes());
+        }
+        let directory_start = bytes.len();
+        for (name, offset) in names.iter().zip(offsets) {
+            let mut header = [0u8; 46];
+            header[..4].copy_from_slice(b"PK\x01\x02");
+            header[4..6].copy_from_slice(&20u16.to_le_bytes());
+            header[6..8].copy_from_slice(&20u16.to_le_bytes());
+            header[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            header[42..46].copy_from_slice(&offset.to_le_bytes());
+            bytes.extend(header);
+            bytes.extend(name.as_bytes());
+        }
+        let size = (bytes.len() - directory_start) as u32;
+        let mut end = [0u8; 22];
+        end[..4].copy_from_slice(b"PK\x05\x06");
+        end[8..10].copy_from_slice(&10_297u16.to_le_bytes());
+        end[10..12].copy_from_slice(&10_297u16.to_le_bytes());
+        end[12..16].copy_from_slice(&size.to_le_bytes());
+        end[16..20].copy_from_slice(&(directory_start as u32).to_le_bytes());
+        bytes.extend(end);
+        (bytes, directory_start)
+    }
+    fn zip64_extensible_archive() -> Vec<u8> {
+        let mut bytes = archive(&[(b"a", 0, &[])]);
+        bytes.truncate(bytes.len() - 22);
+        let directory_size = bytes.len() as u64;
+        let record_offset = bytes.len() as u64;
+        bytes.extend(b"PK\x06\x06");
+        bytes.extend(45u64.to_le_bytes());
+        bytes.extend([0u8; 12]);
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(directory_size.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        bytes.push(0xff); // incomplete extensible field
+        bytes.extend(b"PK\x06\x07");
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(record_offset.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        let mut end = [0u8; 22];
+        end[..4].copy_from_slice(b"PK\x05\x06");
+        end[8..10].copy_from_slice(&1u16.to_le_bytes());
+        end[10..12].copy_from_slice(&1u16.to_le_bytes());
+        end[12..16].copy_from_slice(&(directory_size as u32).to_le_bytes());
+        bytes.extend(end);
+        bytes
+    }
+    #[test]
+    fn existing_walker_zip64_and_large_fixtures() {
+        let bytes = zip64_extensible_archive();
+        assert!(zip_directory_matches(
+            &bytes,
+            0,
+            1,
+            MAX_ARCHIVE_ENTRIES,
+            MAX_CENTRAL_DIRECTORY_BYTES
+        ));
+        let (bytes, start) = large_archive();
+        assert_eq!(zip_directory_status(&bytes), ZipDirectoryStatus::Exceeded);
+        assert!(!zip_directory_matches(
+            &bytes,
+            start as u64,
+            10_297,
+            MAX_ARCHIVE_ENTRIES,
+            MAX_CENTRAL_DIRECTORY_BYTES
+        ));
+        assert!(zip_directory_matches(
+            &bytes,
+            start as u64,
+            10_297,
+            10_297,
+            MAX_CENTRAL_DIRECTORY_BYTES
+        ));
+    }
+}
+
+#[cfg(test)]
+mod strict_zip_census_tests {
+    use super::*;
+
+    #[test]
+    fn eocd_retry_window_covers_zip_search() {
+        // zip read/zip_archive.rs:191-196 searches its in-memory EOCD size
+        // plus the signature plus 64 KiB; re-audit if a zip upgrade grows it.
+        assert!(
+            (1 << 16)
+                + 4
+                + std::mem::size_of::<zip::unstable::format::blocks::Zip32CentralDirectoryEnd>()
+                <= ZIP_EOCD_RETRY_WINDOW
+        );
+    }
+
+    fn archive(rows: &[(&[u8], u16, &[u8])]) -> (Vec<u8>, usize) {
+        let mut bytes = Vec::new();
+        let mut offsets = Vec::new();
+        for &(name, flags, _) in rows {
+            offsets.push(bytes.len() as u32);
+            let mut local = [0; 30];
+            local[..4].copy_from_slice(b"PK\x03\x04");
+            local[4..6].copy_from_slice(&20u16.to_le_bytes());
+            local[6..8].copy_from_slice(&flags.to_le_bytes());
+            local[26..28].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            bytes.extend(local);
+            bytes.extend(name);
+        }
+        let start = bytes.len();
+        for (&(name, flags, extra), local) in rows.iter().zip(offsets) {
+            let mut h = [0; 46];
+            h[..4].copy_from_slice(b"PK\x01\x02");
+            h[4..6].copy_from_slice(&20u16.to_le_bytes());
+            h[6..8].copy_from_slice(&20u16.to_le_bytes());
+            h[8..10].copy_from_slice(&flags.to_le_bytes());
+            h[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            h[30..32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+            h[42..46].copy_from_slice(&local.to_le_bytes());
+            bytes.extend(h);
+            bytes.extend(name);
+            bytes.extend(extra);
+        }
+        let size = (bytes.len() - start) as u32;
+        let mut eocd = [0; 22];
+        eocd[..4].copy_from_slice(b"PK\x05\x06");
+        eocd[8..10].copy_from_slice(&(rows.len() as u16).to_le_bytes());
+        eocd[10..12].copy_from_slice(&(rows.len() as u16).to_le_bytes());
+        eocd[12..16].copy_from_slice(&size.to_le_bytes());
+        eocd[16..20].copy_from_slice(&(start as u32).to_le_bytes());
+        bytes.extend(eocd);
+        (bytes, start)
+    }
+    fn extra(id: u16, payload: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(id.to_le_bytes());
+        b.extend((payload.len() as u16).to_le_bytes());
+        b.extend(payload);
+        b
+    }
+    #[test]
+    fn census_encoding_extras_duplicates_and_limits() {
+        let good = archive(&[(b"a", 0, &[]), (b"b", 0, &[])]).0;
+        assert_eq!(
+            zip_strict_census(&good, ZipCensusLimits::default(), || false)
+                .unwrap()
+                .entries
+                .len(),
+            2
+        );
+        for (bytes, reason) in [
+            (
+                archive(&[(b"a", 0, &[]), (b"\xff", 0x800, &[])]).0,
+                ZipCensusUnknown::Encoding,
+            ),
+            (archive(&[(b"\x80", 0, &[])]).0, ZipCensusUnknown::Encoding),
+            (
+                archive(&[(b"a", 0, &extra(0x7075, &[]))]).0,
+                ZipCensusUnknown::UnsupportedExtra,
+            ),
+            (
+                archive(&[(b"a", 0, &extra(0x1234, &[]))]).0,
+                ZipCensusUnknown::UnsupportedExtra,
+            ),
+            (
+                archive(&[(b"a", 0, &[]), (b"a", 0, &[])]).0,
+                ZipCensusUnknown::Duplicate,
+            ),
+            (
+                archive(&[(b"a", 0, &extra(1, &[]))]).0,
+                ZipCensusUnknown::Invalid,
+            ),
+        ] {
+            assert!(
+                matches!(zip_strict_census(&bytes, ZipCensusLimits::default(), || false), Err(e) if e == reason)
+            );
+        }
+        for limits in [
+            ZipCensusLimits {
+                entries: 1,
+                directory_bytes: u64::MAX,
+            },
+            ZipCensusLimits {
+                entries: 10,
+                directory_bytes: 1,
+            },
+        ] {
+            assert!(matches!(
+                zip_strict_census(&good, limits, || false),
+                Err(ZipCensusUnknown::Limit)
+            ));
+        }
+        let mut calls = 0;
+        assert!(matches!(
+            zip_strict_census(&good, ZipCensusLimits::default(), || {
+                calls += 1;
+                calls == 7
+            }),
+            Err(ZipCensusUnknown::Cancelled)
+        ));
+        let mut raw_calls = 0;
+        raw_zip_census(&good, ZipCensusLimits::default(), || {
+            raw_calls += 1;
+            false
+        })
+        .unwrap();
+        let mut calls = 0;
+        assert!(matches!(
+            zip_strict_census(&good, ZipCensusLimits::default(), || {
+                calls += 1;
+                calls == raw_calls + 4
+            }),
+            Err(ZipCensusUnknown::Cancelled)
+        ));
+    }
+    #[test]
+    fn census_timestamp_and_jar_extras() {
+        let mut ntfs = [0; 32];
+        ntfs[4..6].copy_from_slice(&1u16.to_le_bytes());
+        ntfs[6..8].copy_from_slice(&24u16.to_le_bytes());
+        for field in [
+            extra(0x5455, &[1, 0, 0, 0, 0]),
+            extra(0x5455, &[0]),
+            extra(0x5455, &[7, 0, 0, 0, 0]),
+            extra(0x5455, &[7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            extra(0x000a, &ntfs),
+            extra(0xcafe, &[]),
+        ] {
+            let bytes = archive(&[(b"a", 0, &field)]).0;
+            assert!(zip_strict_census(&bytes, ZipCensusLimits::default(), || false).is_ok());
+        }
+        for field in [
+            extra(0x5455, &[]),
+            extra(0x5455, &[1]),
+            extra(0x5455, &[1, 0, 0, 0, 0, 0, 0, 0, 0]),
+            extra(0x5455, &[8]),
+            extra(0x5455, &[0, 0]),
+            extra(0x000a, &[]),
+            extra(0x000a, &[0; 31]),
+            extra(0x000a, &[0; 32]),
+        ] {
+            let bytes = archive(&[(b"a", 0, &field)]).0;
+            assert!(matches!(
+                zip_strict_census(&bytes, ZipCensusLimits::default(), || false),
+                Err(ZipCensusUnknown::Invalid)
+            ));
+        }
+    }
+    #[test]
+    fn census_large_archive_keeps_admission_limit() {
+        let names: Vec<_> = (0..10_297).map(|i| format!("{i}.class")).collect();
+        let rows: Vec<_> = names.iter().map(|s| (s.as_bytes(), 0, &[][..])).collect();
+        let (bytes, _) = archive(&rows);
+        let census = zip_strict_census(&bytes, ZipCensusLimits::default(), || false).unwrap();
+        assert_eq!(census.entries.len(), 10_297);
+        assert_eq!(census.archive.len(), 10_297);
+        assert_eq!(zip_directory_status(&bytes), ZipDirectoryStatus::Exceeded);
+    }
+    #[test]
+    fn census_rejects_ambiguous_directory_and_validates_prefix() {
+        let (bytes, start) = archive(&[(b"a", 0, &[])]);
+        let mut prefix = b"JM\x01\x00".to_vec();
+        prefix.extend(&bytes);
+        assert_eq!(
+            zip_strict_census(&prefix, ZipCensusLimits::default(), || false)
+                .unwrap()
+                .archive_offset,
+            4
+        );
+        let mut bad = bytes.clone();
+        let eocd = bad.len() - 22;
+        bad[eocd + 16..eocd + 20].copy_from_slice(&u32::MAX.wrapping_sub(1).to_le_bytes());
+        assert!(matches!(
+            zip_strict_census(&bad, ZipCensusLimits::default(), || false),
+            Err(ZipCensusUnknown::Invalid)
+        ));
+        let mut ambiguous = bytes[..start].to_vec();
+        ambiguous.extend(&bytes[start..bytes.len() - 22]);
+        ambiguous.extend(&bytes);
+        let selected = zip::ZipArchive::new(std::io::Cursor::new(&ambiguous)).unwrap();
+        assert_eq!(selected.central_directory_start(), start as u64);
+        assert!(matches!(
+            zip_strict_census(&ambiguous, ZipCensusLimits::default(), || false),
+            Err(ZipCensusUnknown::Invalid)
+        ));
+    }
+    #[test]
+    fn census_bounds_prefixed_signature_scan() {
+        let (bytes, _) = archive(&[(b"a", 0, &[])]);
+        let limits = ZipCensusLimits {
+            entries: 1,
+            directory_bytes: 4096,
+        };
+        let mut at_limit = vec![0; 4096];
+        at_limit.extend(&bytes);
+        let census = zip_strict_census(&at_limit, limits, || false).unwrap();
+        assert_eq!(census.archive_offset, 4096);
+        assert_eq!(census.entries.len(), 1);
+
+        let mut over_limit = vec![0; 4097];
+        // If the scan runs, this candidate produces Invalid instead of Limit.
+        over_limit[4093..4097].copy_from_slice(b"PK\x01\x02");
+        over_limit.extend(&bytes);
+        assert!(matches!(
+            zip_strict_census(&over_limit, limits, || false),
+            Err(ZipCensusUnknown::Limit)
+        ));
+    }
+    #[test]
+    fn census_zip64_origins_and_decoder_failures() {
+        let (mut bytes, start) = archive(&[(b"a", 0, &[])]);
+        bytes.truncate(bytes.len() - 22);
+        let record_offset = bytes.len() as u64;
+        bytes.extend(b"PK\x06\x06");
+        bytes.extend(44u64.to_le_bytes());
+        bytes.extend([0u8; 12]);
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(47u64.to_le_bytes());
+        bytes.extend((start as u64).to_le_bytes());
+        bytes.extend(b"PK\x06\x07");
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(record_offset.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        let mut end = [0u8; 22];
+        end[..4].copy_from_slice(b"PK\x05\x06");
+        end[8..10].copy_from_slice(&1u16.to_le_bytes());
+        end[10..12].copy_from_slice(&1u16.to_le_bytes());
+        end[12..16].copy_from_slice(&47u32.to_le_bytes());
+        end[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend(end);
+        assert!(zip_strict_census(&bytes, ZipCensusLimits::default(), || false).is_ok());
+        let mut prefixed = b"JM\x01\x00".to_vec();
+        prefixed.extend(&bytes);
+        assert_eq!(
+            zip_strict_census(&prefixed, ZipCensusLimits::default(), || false)
+                .unwrap()
+                .archive_offset,
+            4
+        );
+        let mut conflicting = bytes.clone();
+        let pos = record_offset as usize + 48;
+        conflicting[pos..pos + 8].copy_from_slice(&((start - 1) as u64).to_le_bytes());
+        assert!(matches!(
+            zip_strict_census(&conflicting, ZipCensusLimits::default(), || false),
+            Err(ZipCensusUnknown::Invalid)
+        ));
+        let mut malformed = bytes;
+        malformed[record_offset as usize + 4..record_offset as usize + 12]
+            .copy_from_slice(&43u64.to_le_bytes());
+        assert!(matches!(
+            zip_strict_census(&malformed, ZipCensusLimits::default(), || false),
+            Err(ZipCensusUnknown::Invalid)
+        ));
+        let corrupt = b"not a zip";
+        assert!(zip::ZipArchive::new(std::io::Cursor::new(corrupt)).is_err());
+        assert!(matches!(
+            zip_strict_census(corrupt, ZipCensusLimits::default(), || false),
+            Err(ZipCensusUnknown::Invalid)
+        ));
+    }
+    #[test]
+    fn census_uses_known_origin_with_many_member_signatures() {
+        let (mut bytes, start) = archive(&[(b"member", 0, &[])]);
+        let payload = b"PK\x01\x02".repeat(100_000);
+        let size = payload.len() as u32;
+        // CRC-32 of 100,000 repetitions of the central-header signature.
+        let crc = 0x0e99_68bbu32;
+        bytes[14..18].copy_from_slice(&crc.to_le_bytes());
+        bytes[18..22].copy_from_slice(&size.to_le_bytes());
+        bytes[22..26].copy_from_slice(&size.to_le_bytes());
+        bytes.splice(start..start, payload);
+        let directory = start + size as usize;
+        bytes[directory + 16..directory + 20].copy_from_slice(&crc.to_le_bytes());
+        bytes[directory + 20..directory + 24].copy_from_slice(&size.to_le_bytes());
+        bytes[directory + 24..directory + 28].copy_from_slice(&size.to_le_bytes());
+        let eocd = bytes.len() - 22;
+        bytes[eocd + 16..eocd + 20].copy_from_slice(&(directory as u32).to_le_bytes());
+        let mut census = zip_strict_census(&bytes, ZipCensusLimits::default(), || false).unwrap();
+        assert_eq!(census.archive_offset, 0);
+        assert_eq!(census.entries[0].uncompressed_size, u64::from(size));
+        assert_eq!(census.archive.central_directory_start(), directory as u64);
+        let mut member = census.archive.by_index(0).unwrap();
+        let mut decoded = Vec::new();
+        member.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded.len(), size as usize);
+    }
+    #[test]
+    fn census_rejects_eocd_in_extended_zip_search_window() {
+        let (mut bytes, start) = archive(&[(b"a", 0, &[])]);
+        bytes[start + 32..start + 34].copy_from_slice(&4u16.to_le_bytes());
+        let old_end = bytes.len() - 22;
+        bytes.splice(old_end..old_end, b"PK\x05\x06".iter().copied());
+        let eocd = old_end + 4;
+        let size = (eocd - start) as u32;
+        bytes[eocd + 12..eocd + 16].copy_from_slice(&size.to_le_bytes());
+        bytes[eocd + 20..eocd + 22].copy_from_slice(&u16::MAX.to_le_bytes());
+        bytes.extend(vec![0; u16::MAX as usize]);
+        assert_eq!(unique_zip_eocd(&bytes), Some(eocd));
+        assert!(raw_zip_census(&bytes, ZipCensusLimits::default(), || false).is_ok());
+        assert!(matches!(
+            zip_strict_census(&bytes, ZipCensusLimits::default(), || false),
+            Err(ZipCensusUnknown::Invalid)
+        ));
+    }
+    #[test]
+    fn census_rejects_earlier_signature_with_optional_zip64() {
+        let (mut bytes, start) = archive(&[(b"a", 0, &[])]);
+        bytes.truncate(bytes.len() - 22);
+        let record_offset = bytes.len() as u64;
+        bytes.extend(b"PK\x06\x06");
+        bytes.extend(44u64.to_le_bytes());
+        bytes.extend([0u8; 12]);
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(47u64.to_le_bytes());
+        bytes.extend((start as u64).to_le_bytes());
+        bytes.extend(b"PK\x06\x07");
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(record_offset.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        let mut end = [0u8; 22];
+        end[..4].copy_from_slice(b"PK\x05\x06");
+        end[8..10].copy_from_slice(&1u16.to_le_bytes());
+        end[10..12].copy_from_slice(&1u16.to_le_bytes());
+        end[12..16].copy_from_slice(&47u32.to_le_bytes());
+        end[16..20].copy_from_slice(&(start as u32).to_le_bytes());
+        bytes.extend(end);
+        let mut prefixed = b"JM\x01\x00".to_vec();
+        prefixed.extend(&bytes);
+        let census = zip_strict_census(&prefixed, ZipCensusLimits::default(), || false).unwrap();
+        assert_eq!(census.archive_offset, 4);
+        prefixed[start..start + 4].copy_from_slice(b"PK\x01\x02");
+        assert!(matches!(
+            zip_strict_census(&prefixed, ZipCensusLimits::default(), || false),
+            Err(ZipCensusUnknown::Invalid)
+        ));
     }
 }

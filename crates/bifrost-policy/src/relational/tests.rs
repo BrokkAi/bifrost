@@ -536,6 +536,7 @@ fn assertion(
     cardinality: AssertCardinality,
 ) -> IrAssertion {
     IrAssertion {
+        declared_inconclusive: None,
         id: PolicyAssertId::from_str(id).expect("valid assert id"),
         relation: relation.id,
         group: FromStr::from_str(&relation.name).expect("valid group name"),
@@ -6429,4 +6430,852 @@ fn publish_possible_join_fanout_budgets_owned_violation_reason_copies() {
     assert!(full_budget.local_live_bytes() > 0);
     drop(full);
     assert_eq!(full_budget.local_live_bytes(), 0);
+}
+
+#[test]
+fn declared_violation_preserves_certainty_and_replay_mixed_may() {
+    use brokk_bifrost_policy_api::PolicyObligationCertainty;
+    let mut rows = two_rows_at_one_site();
+    let mut may = argument("site", "third", 2, None, false);
+    may.fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    may.fields.push(UnitRowField {
+        name: "reason".into(),
+        value: UnitRowScalar::String("alternative".into()),
+    });
+    rows.push(may);
+    let mut plan = counting_plan(AssertCardinality::AtMost(1));
+    plan.assertions[0].declared_inconclusive = Some("cannot check module".to_owned());
+    let result = evaluate(&plan, &[("arg", &rows, RelationCoverage::exhaustive())]);
+    assert!(result.violations.is_empty());
+    assert_eq!(result.unmet_obligations.len(), 1);
+    assert_eq!(
+        result.unmet_obligations[0].kind,
+        RelationalObligationKind::DeclaredInconclusive
+    );
+    assert_eq!(
+        result.unmet_obligations[0].declared_certainty,
+        Some(PolicyObligationCertainty::Definite)
+    );
+    let replay = replay_candidate_ir(
+        &plan,
+        ReplayInput {
+            rows: rows.clone(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |_, _| {
+            Ok(ReplayInput {
+                rows: rows.clone(),
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(replay.outcome, crate::explain::ExplanationOutcome::Unknown);
+    assert!(replay.observations.iter().any(|obs| {
+        obs.reasons
+            .contains(&PolicyIncompleteReason::DeclaredInconclusive)
+            && obs.actual.contains("cannot check module")
+    }));
+    assert!(replay.observations.iter().all(|obs| {
+        !obs.reasons
+            .contains(&PolicyIncompleteReason::CapabilityIncomplete)
+    }));
+
+    let may_only = &rows[2..];
+    plan.assertions[0].cardinality = AssertCardinality::AtMost(0);
+    let possible = evaluate_with_may_evidence(
+        &plan,
+        &[("arg", may_only, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert!(possible.violations.is_empty());
+    assert_eq!(
+        possible.unmet_obligations[0].declared_certainty,
+        Some(PolicyObligationCertainty::Possible)
+    );
+    let withheld = evaluate_with_may_evidence(
+        &plan,
+        &[("arg", may_only, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::WithholdAsObligation,
+    );
+    assert_eq!(
+        withheld.unmet_obligations[0].kind,
+        RelationalObligationKind::VerdictRequiresWitnessedRows
+    );
+}
+
+#[test]
+#[hardwon("#21535: file coverage gaps must share global payloads and account their lifetimes")]
+fn witness_gap_memo_matches_file_coverage_and_releases_reservations() {
+    use super::eval::WitnessGapMemo;
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use std::sync::Arc;
+
+    let mut files = FilePartitionedCoverage::from_query(
+        &[],
+        &[],
+        &CodeQueryCompletion::Complete,
+        false,
+        &GapReceipt::NoGap,
+        &[],
+    );
+    files.restrict(
+        None,
+        RelationCoverage::incomplete(vec![PolicyIncompleteReason::PartialDiscovery]),
+    );
+    files.restrict(Some(Arc::from("local.py")), RelationCoverage::row_budget());
+    for index in 0..100 {
+        files.restrict(
+            Some(Arc::from(format!("local-{index}.py"))),
+            RelationCoverage::row_budget(),
+        );
+    }
+    let budget = ExecutionMemoryBudget::new(1 << 20, None);
+    let mut memo = WitnessGapMemo::new(&budget);
+    let shared = memo.effective(&files, Some("missing.py"), None).unwrap();
+    for index in 0..1000 {
+        let path = format!("missing-{index}.py");
+        let gap = memo.effective(&files, Some(&path), None).unwrap();
+        assert!(Arc::ptr_eq(&shared, &gap));
+        assert_eq!(&**gap, &files.effective_for_file(Some(&path)));
+    }
+    assert_eq!(memo.locals.len(), 0);
+    let local_shared = memo.effective(&files, Some("local.py"), None).unwrap();
+    for index in 0..100 {
+        let path = format!("local-{index}.py");
+        let same = memo.effective(&files, Some(&path), None).unwrap();
+        assert!(Arc::ptr_eq(&local_shared, &same));
+        assert_eq!(&**same, &files.effective_for_file(Some(&path)));
+    }
+    assert_eq!(memo.locals.len(), 1);
+    assert_eq!(memo.pairs.len(), 0);
+    for file in [Some("local.py"), Some("missing.py"), None] {
+        let gap = memo.effective(&files, file, None).unwrap();
+        assert_eq!(&**gap, &files.effective_for_file(file));
+    }
+    assert_eq!(memo.pairs.len(), 0);
+    let first = memo.effective(&files, Some("local.py"), None).unwrap();
+    let second = memo.effective(&files, Some("local.py"), None).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    let merged = memo
+        .meet(Some(shared.clone()), Some(first.clone()))
+        .unwrap()
+        .unwrap();
+    let repeated = memo
+        .meet(Some(first.clone()), Some(shared.clone()))
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&merged, &repeated));
+    drop(memo);
+    assert!(budget.local_live_bytes() > 0);
+    drop((shared, local_shared, first, second, merged, repeated));
+    assert_eq!(budget.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon("#21535: dominated witness gap meets allocated copies and memo entries")]
+fn witness_gap_memo_reuses_dominating_operand_without_pair_entry() {
+    use super::coverage::{CoveragePartition, CoverageRoot};
+    use super::eval::WitnessGapMemo;
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use std::sync::Arc;
+
+    let budget = ExecutionMemoryBudget::new(4096, None);
+    let mut memo = WitnessGapMemo::new(&budget);
+    let unsupported = memo
+        .allocate(RelationCoverage::unsupported_row_set())
+        .unwrap();
+    for reverse in [false, true] {
+        for index in 0..32 {
+            let partition = CoveragePartition::of_root(CoverageRoot {
+                family: DetailedCodeQueryDomain::CallBinding,
+                root: format!("owner-{index}").into_boxed_str(),
+            });
+            let incomplete = memo
+                .allocate(
+                    RelationCoverage::incomplete(vec![PolicyIncompleteReason::Cancelled])
+                        .in_partition(partition),
+                )
+                .unwrap();
+            let gap = if reverse {
+                memo.meet(Some(incomplete), Some(Arc::clone(&unsupported)))
+            } else {
+                memo.meet(Some(Arc::clone(&unsupported)), Some(incomplete))
+            }
+            .unwrap()
+            .unwrap();
+            assert!(Arc::ptr_eq(&gap, &unsupported));
+        }
+    }
+    assert!(memo.pairs.is_empty());
+    assert!(budget.local_peak_bytes() <= 4096);
+    drop(memo);
+    drop(unsupported);
+    assert_eq!(budget.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon("#21535: dominating file coverages allocated redundant effective gaps")]
+fn witness_gap_memo_effective_reuses_dominating_global_without_local_entry() {
+    use super::coverage::{CoveragePartition, CoverageRoot};
+    use super::eval::WitnessGapMemo;
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use std::sync::Arc;
+
+    let mut files = FilePartitionedCoverage::from_query(
+        &[],
+        &[],
+        &CodeQueryCompletion::Complete,
+        false,
+        &GapReceipt::NoGap,
+        &[],
+    );
+    files.restrict(None, RelationCoverage::unsupported_row_set());
+    for index in 0..32 {
+        let partition = CoveragePartition::of_root(CoverageRoot {
+            family: DetailedCodeQueryDomain::CallBinding,
+            root: format!("owner-{index}").into_boxed_str(),
+        });
+        files.restrict(
+            Some(Arc::from(format!("{index}.py"))),
+            RelationCoverage::row_budget().in_partition(partition),
+        );
+    }
+    let budget = ExecutionMemoryBudget::new(64 * 1024, None);
+    let mut memo = WitnessGapMemo::new(&budget);
+    let global = memo.effective(&files, Some("missing.py"), None).unwrap();
+    for index in 0..32 {
+        let gap = memo
+            .effective(&files, Some(&format!("{index}.py")), None)
+            .unwrap();
+        assert!(Arc::ptr_eq(&gap, &global));
+    }
+    assert!(memo.locals.is_empty());
+    assert!(memo.pairs.is_empty());
+
+    let mut local_files = FilePartitionedCoverage::from_query(
+        &[],
+        &[],
+        &CodeQueryCompletion::Complete,
+        false,
+        &GapReceipt::NoGap,
+        &[],
+    );
+    local_files.restrict(None, RelationCoverage::row_budget());
+    local_files.restrict(
+        Some(Arc::from("local.py")),
+        RelationCoverage::unsupported_row_set(),
+    );
+    let mut local_memo = WitnessGapMemo::new(&budget);
+    let local = local_memo
+        .effective(&local_files, Some("local.py"), None)
+        .unwrap();
+    let repeated = local_memo
+        .effective(&local_files, Some("local.py"), None)
+        .unwrap();
+    assert!(Arc::ptr_eq(&local, &repeated));
+    assert_eq!(&**local, &local_files.effective_for_file(Some("local.py")));
+    assert_eq!(local_memo.locals.len(), 1);
+    assert!(local_memo.pairs.is_empty());
+    drop((memo, local_memo, global, local, repeated));
+    assert_eq!(budget.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon("#21535: a late dominating witness gap did not release fold intermediates")]
+fn witness_gap_fold_reuses_dominating_arc_in_reverse_order() {
+    use super::coverage::{CoveragePartition, CoverageRoot};
+    use super::eval::{GapInput, WitnessGapMemo};
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use std::sync::Arc;
+
+    let budget = ExecutionMemoryBudget::new(4096, None);
+    let memo = WitnessGapMemo::new(&budget);
+    let unsupported = memo
+        .allocate(RelationCoverage::unsupported_row_set())
+        .unwrap();
+    let unsupported_bytes = budget.local_live_bytes();
+    let make = |name: &str, reason| {
+        memo.allocate(RelationCoverage::incomplete(vec![reason]).in_partition(
+            CoveragePartition::of_root(CoverageRoot {
+                family: DetailedCodeQueryDomain::CallBinding,
+                root: name.into(),
+            }),
+        ))
+        .unwrap()
+    };
+    let first = make("first", PolicyIncompleteReason::Cancelled);
+    let second = make("second", PolicyIncompleteReason::PipelineRowBudget);
+    let folded = memo
+        .fold_uncached(
+            None,
+            [
+                Some(GapInput::Shared(&first)),
+                Some(GapInput::Shared(&second)),
+                Some(GapInput::Shared(&unsupported)),
+            ],
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&folded, &unsupported));
+    drop((first, second, memo));
+    assert_eq!(budget.local_live_bytes(), unsupported_bytes);
+    drop((folded, unsupported));
+    assert_eq!(budget.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon("#21535: unsound groups allocated identical extra gaps independently")]
+fn evaluate_group_shares_extra_gap_across_unsound_groups() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use std::sync::Arc;
+
+    let mut plan = counting_plan(AssertCardinality::Exactly(0));
+    plan.limits.max_values_per_group = 1;
+    validate_plan_ir(&plan).unwrap();
+    let rows = (0..96)
+        .flat_map(|index| {
+            (0..2).map(move |duplicate| {
+                argument(
+                    &format!("site-{index}"),
+                    &format!("arg-{duplicate}"),
+                    duplicate,
+                    None,
+                    false,
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    let name = binding("arg");
+    let inputs = [RelationalInput {
+        binding: &name,
+        rows: &rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    let baseline_budget = ExecutionMemoryBudget::unlimited();
+    let baseline =
+        super::evaluate_plan_ir_with_budget(&plan, &inputs, None, Arc::clone(&baseline_budget))
+            .unwrap();
+    assert_eq!(baseline.work.produced_groups, 96);
+    assert_eq!(baseline.unmet_obligations.len(), 64);
+    let baseline_peak = baseline_budget.local_peak_bytes();
+    drop(baseline);
+    assert_eq!(baseline_budget.local_live_bytes(), 0);
+
+    let evidence = rows.iter().map(file_row_evidence).collect::<Vec<_>>();
+    let file_coverage = FilePartitionedCoverage::from_query(
+        &rows,
+        &evidence,
+        &CodeQueryCompletion::Complete,
+        false,
+        &GapReceipt::NoGap,
+        &[],
+    );
+    let file_inputs = std::collections::HashMap::from([(
+        name.as_str(),
+        FilePartitionedInput {
+            evidence: &evidence,
+            owner_gaps: None,
+            coverage: Some(file_coverage),
+        },
+    )]);
+    let tight = ExecutionMemoryBudget::new(baseline_peak + 2048, None);
+    let result = super::eval::evaluate_plan_ir_with_budget_and_file_inputs(
+        &plan,
+        &inputs,
+        None,
+        Arc::clone(&tight),
+        Some(&file_inputs),
+    )
+    .unwrap();
+    assert_eq!(result.work.produced_groups, 96);
+    assert_eq!(result.unmet_obligations.len(), 64);
+    assert!(!result.memory_budget_refused, "{result:?}");
+    assert!(tight.local_peak_bytes() <= baseline_peak + 2048);
+    drop(result);
+    assert_eq!(tight.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon("#21535: distinct witness gaps must be refused when their retained bytes exceed budget")]
+fn witness_gap_payload_budget_refusal_releases_every_reservation() {
+    use super::coverage::{CoveragePartition, CoverageRoot};
+    use super::eval::WitnessGapMemo;
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+
+    let budget = ExecutionMemoryBudget::new(512, None);
+    let memo = WitnessGapMemo::new(&budget);
+    let mut gaps = Vec::new();
+    for index in 0..100 {
+        let partition = CoveragePartition::of_root(CoverageRoot {
+            family: DetailedCodeQueryDomain::CallBinding,
+            root: format!("file-{index}-{}", "x".repeat(100)).into_boxed_str(),
+        });
+        let coverage = RelationCoverage::row_budget().in_partition(partition);
+        match memo.allocate(coverage) {
+            Ok(gap) => gaps.push(gap),
+            Err(_) => break,
+        }
+    }
+    assert!(!gaps.is_empty());
+    assert!(gaps.len() < 100);
+    assert!(budget.local_live_bytes() > 0);
+    drop(memo);
+    drop(gaps);
+    assert_eq!(budget.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon(
+    "#21535: unknown-file witness gap folding must honor cancellation and release its reservations"
+)]
+fn witness_gap_unknown_file_fold_is_cancellable() {
+    use super::eval::{WitnessGapError, WitnessGapMemo};
+    use brokk_bifrost_analysis::CancellationToken;
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use std::sync::Arc;
+
+    let mut files = FilePartitionedCoverage::from_query(
+        &[],
+        &[],
+        &CodeQueryCompletion::Complete,
+        false,
+        &GapReceipt::NoGap,
+        &[],
+    );
+    for index in 0..30 {
+        files.restrict(
+            Some(Arc::from(format!("{index}.py"))),
+            RelationCoverage::row_budget(),
+        );
+    }
+    let budget = ExecutionMemoryBudget::new(1 << 20, None);
+    let mut memo = WitnessGapMemo::new(&budget);
+    let cancellation = CancellationToken::cancel_after_checks_for_test(5);
+    assert!(matches!(
+        memo.effective(&files, None, Some(&cancellation)),
+        Err(WitnessGapError::Cancelled)
+    ));
+    drop(memo);
+    assert_eq!(budget.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon("#21535: distinct joined witness gaps must stop at the execution memory budget")]
+fn joined_distinct_witness_gaps_refuse_tight_budget() {
+    use super::coverage::{CoveragePartition, CoverageRoot};
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use std::sync::Arc;
+    let left = source(0, "left");
+    let right = source(1, "right");
+    let joined = join(
+        2,
+        &left,
+        &right,
+        IrJoinKind::Anti,
+        vec![IrEquiKey {
+            left: column("left", "site_id"),
+            right: column("right", "site_id"),
+        }],
+    );
+    let grouped = group(
+        3,
+        "by-site",
+        &joined,
+        vec![column("left", "site_id")],
+        vec![fold("by-site", "calls", IrAggregateOp::Count, None)],
+    );
+    let claim = assertion("no-calls", &grouped, "calls", AssertCardinality::Exactly(0));
+    let plan = plan(vec![left, right, joined, grouped], vec![claim]);
+    let rows = (0..40)
+        .map(|index| {
+            let mut row = argument(
+                &format!("site-{index}"),
+                &format!("arg-{index}"),
+                0,
+                None,
+                false,
+            );
+            row.path = format!("file-{index}.py").into();
+            row
+        })
+        .collect::<Vec<_>>();
+    let evidence = rows.iter().map(file_row_evidence).collect::<Vec<_>>();
+    let names = [binding("left"), binding("right")];
+    let inputs = [
+        RelationalInput {
+            binding: &names[0],
+            rows: &rows,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &names[1],
+            rows: &[],
+            coverage: RelationCoverage::exhaustive(),
+        },
+    ];
+    let mut right_coverage = FilePartitionedCoverage::from_query(
+        &[],
+        &[],
+        &CodeQueryCompletion::Complete,
+        false,
+        &GapReceipt::NoGap,
+        &[],
+    );
+    for (index, row) in rows.iter().enumerate() {
+        let partition = CoveragePartition::of_root(CoverageRoot {
+            family: DetailedCodeQueryDomain::CallBinding,
+            root: format!("owner-{index}-{}", "x".repeat(512)).into_boxed_str(),
+        });
+        right_coverage.restrict(
+            Some(Arc::from(row.path.as_ref())),
+            RelationCoverage::row_budget().in_partition(partition),
+        );
+    }
+    let file_inputs = std::collections::HashMap::from([
+        (
+            names[0].as_str(),
+            FilePartitionedInput {
+                evidence: &evidence,
+                owner_gaps: None,
+                coverage: Some(FilePartitionedCoverage::from_query(
+                    &rows,
+                    &evidence,
+                    &CodeQueryCompletion::Complete,
+                    false,
+                    &GapReceipt::NoGap,
+                    &[],
+                )),
+            },
+        ),
+        (
+            names[1].as_str(),
+            FilePartitionedInput {
+                evidence: &[],
+                owner_gaps: None,
+                coverage: Some(right_coverage),
+            },
+        ),
+    ]);
+    let open = ExecutionMemoryBudget::unlimited();
+    let result = super::eval::evaluate_plan_ir_with_budget_and_file_inputs(
+        &plan,
+        &inputs,
+        None,
+        Arc::clone(&open),
+        Some(&file_inputs),
+    )
+    .unwrap();
+    assert!(!result.memory_budget_refused);
+    assert!(result.work.join_key_probes > 0);
+    let peak = open.local_peak_bytes();
+    drop(result);
+    assert_eq!(open.local_live_bytes(), 0);
+    let mut found_join_refusal = false;
+    for percent in 1..100 {
+        let tight = ExecutionMemoryBudget::new(peak.saturating_mul(percent) / 100, None);
+        let result = super::eval::evaluate_plan_ir_with_budget_and_file_inputs(
+            &plan,
+            &inputs,
+            None,
+            Arc::clone(&tight),
+            Some(&file_inputs),
+        )
+        .unwrap();
+        if result.memory_budget_refused
+            && result.work.join_key_probes > 1
+            && result.work.join_key_probes < 40
+        {
+            assert!(
+                result
+                    .incomplete_reasons
+                    .contains(&PolicyIncompleteReason::ExecutionMemoryBudget)
+            );
+            found_join_refusal = true;
+        }
+        drop(result);
+        assert_eq!(tight.local_live_bytes(), 0);
+        if found_join_refusal {
+            break;
+        }
+    }
+    assert!(
+        found_join_refusal,
+        "expected a budget refusal while joining distinct gaps"
+    );
+}
+
+#[test]
+#[hardwon("#21535: exhaustive local coverage can still carry a distinct partition")]
+fn witness_gap_exhaustive_local_partition_is_preserved() {
+    use super::coverage::{CoveragePartition, CoverageRoot};
+    use super::eval::WitnessGapMemo;
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use std::sync::Arc;
+    let mut files = FilePartitionedCoverage::from_query(
+        &[],
+        &[],
+        &CodeQueryCompletion::Complete,
+        false,
+        &GapReceipt::NoGap,
+        &[],
+    );
+    let partition = CoveragePartition::of_root(CoverageRoot {
+        family: DetailedCodeQueryDomain::CallBinding,
+        root: "partition".into(),
+    });
+    files.restrict(
+        Some(Arc::from("local.py")),
+        RelationCoverage::exhaustive().in_partition(partition),
+    );
+    let budget = ExecutionMemoryBudget::new(65536, None);
+    let mut memo = WitnessGapMemo::new(&budget);
+    for file in [Some("local.py"), None] {
+        let got = memo.effective(&files, file, None).unwrap();
+        assert_eq!(&**got, &files.effective_for_file(file));
+    }
+    assert_eq!(memo.pairs.len(), 0);
+    drop(memo);
+    assert_eq!(budget.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon("#21535: a large group must release intermediate witness gaps before budget exhaustion")]
+fn large_group_distinct_gaps_fit_tight_budget() {
+    use super::coverage::{CoveragePartition, CoverageRoot};
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use std::sync::Arc;
+    let left = source(0, "left");
+    let right = source(1, "right");
+    let joined = join(
+        2,
+        &left,
+        &right,
+        IrJoinKind::Anti,
+        vec![IrEquiKey {
+            left: column("left", "site_id"),
+            right: column("right", "site_id"),
+        }],
+    );
+    let grouped = group(
+        3,
+        "by-site",
+        &joined,
+        vec![column("left", "argument_index")],
+        vec![fold("by-site", "calls", IrAggregateOp::Count, None)],
+    );
+    let claim = assertion("no-calls", &grouped, "calls", AssertCardinality::Exactly(0));
+    let plan = plan(vec![left, right, joined, grouped], vec![claim]);
+    let rows = (0..40)
+        .map(|index| {
+            let mut row = argument("same-site", &format!("arg-{index}"), 0, None, false);
+            row.path = format!("file-{index}.py").into();
+            row
+        })
+        .collect::<Vec<_>>();
+    let evidence = rows.iter().map(file_row_evidence).collect::<Vec<_>>();
+    let names = [binding("left"), binding("right")];
+    let inputs = [
+        RelationalInput {
+            binding: &names[0],
+            rows: &rows,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &names[1],
+            rows: &[],
+            coverage: RelationCoverage::exhaustive(),
+        },
+    ];
+    let mut right_coverage = FilePartitionedCoverage::from_query(
+        &[],
+        &[],
+        &CodeQueryCompletion::Complete,
+        false,
+        &GapReceipt::NoGap,
+        &[],
+    );
+    for (index, row) in rows.iter().enumerate() {
+        let partition = CoveragePartition::of_root(CoverageRoot {
+            family: DetailedCodeQueryDomain::CallBinding,
+            root: format!("owner-{index}-{}", "x".repeat(512)).into_boxed_str(),
+        });
+        right_coverage.restrict(
+            Some(Arc::from(row.path.as_ref())),
+            RelationCoverage::row_budget().in_partition(partition),
+        );
+    }
+    let file_inputs = std::collections::HashMap::from([
+        (
+            names[0].as_str(),
+            FilePartitionedInput {
+                evidence: &evidence,
+                owner_gaps: None,
+                coverage: Some(FilePartitionedCoverage::from_query(
+                    &rows,
+                    &evidence,
+                    &CodeQueryCompletion::Complete,
+                    false,
+                    &GapReceipt::NoGap,
+                    &[],
+                )),
+            },
+        ),
+        (
+            names[1].as_str(),
+            FilePartitionedInput {
+                evidence: &[],
+                owner_gaps: None,
+                coverage: Some(right_coverage),
+            },
+        ),
+    ]);
+    let open = ExecutionMemoryBudget::unlimited();
+    let result = super::eval::evaluate_plan_ir_with_budget_and_file_inputs(
+        &plan,
+        &inputs,
+        None,
+        Arc::clone(&open),
+        Some(&file_inputs),
+    )
+    .unwrap();
+    assert!(!result.memory_budget_refused);
+    assert!(result.work.join_key_probes > 0);
+    let peak = open.local_peak_bytes();
+    drop(result);
+    assert_eq!(open.local_live_bytes(), 0);
+    let tight = ExecutionMemoryBudget::new(peak, None);
+    let result = super::eval::evaluate_plan_ir_with_budget_and_file_inputs(
+        &plan,
+        &inputs,
+        None,
+        Arc::clone(&tight),
+        Some(&file_inputs),
+    )
+    .unwrap();
+    assert!(!result.memory_budget_refused, "{result:?}");
+    assert_eq!(result.work.produced_groups, 1);
+    let obligation = result.unmet_obligations.first().expect("group has a gap");
+    assert!(obligation.partition.truncated());
+    assert_eq!(obligation.partition.roots().len(), 8);
+    drop(result);
+    assert_eq!(tight.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon("#21535: coverage meet must reserve both root buffers during union")]
+fn witness_gap_meet_bound_covers_simultaneous_partition_buffers() {
+    use super::coverage::{CoveragePartition, CoverageRoot};
+    let make = |prefix: &str| {
+        let partition = (0..8)
+            .map(|i| {
+                CoveragePartition::of_root(CoverageRoot {
+                    family: DetailedCodeQueryDomain::CallBinding,
+                    root: format!("{prefix}-{i}-{}", "x".repeat(64)).into_boxed_str(),
+                })
+            })
+            .reduce(CoveragePartition::union)
+            .unwrap();
+        RelationCoverage::row_budget().in_partition(partition)
+    };
+    let left = make("a");
+    let right = make("b");
+    let strings = left
+        .partition()
+        .roots()
+        .iter()
+        .chain(right.partition().roots())
+        .map(|root| root.root.len())
+        .sum::<usize>();
+    let expected = left.retained_heap_bytes()
+        + right.retained_heap_bytes()
+        + (16 + 16) * std::mem::size_of::<CoverageRoot>()
+        + strings;
+    assert!(left.meet_heap_bound(&right) >= expected);
+}
+
+#[test]
+#[hardwon("#21535: witness gap memo growth must reserve both hash tables during reallocation")]
+fn witness_gap_memo_table_growth_is_budgeted() {
+    use super::coverage::{CoveragePartition, CoverageRoot};
+    use super::eval::WitnessGapMemo;
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use std::sync::Arc;
+
+    let make = |index| {
+        RelationCoverage::row_budget().in_partition(CoveragePartition::of_root(CoverageRoot {
+            family: DetailedCodeQueryDomain::CallBinding,
+            root: format!("owner-{index:02}").into_boxed_str(),
+        }))
+    };
+    let mut files = FilePartitionedCoverage::from_query(
+        &[],
+        &[],
+        &CodeQueryCompletion::Complete,
+        false,
+        &GapReceipt::NoGap,
+        &[],
+    );
+    for index in 0..29 {
+        files.restrict(Some(Arc::from(format!("{index:02}.py"))), make(index));
+    }
+    for local in [false, true] {
+        let run = |cap: usize| {
+            let budget = ExecutionMemoryBudget::new(cap, None);
+            let mut memo = WitnessGapMemo::new(&budget);
+            let first = memo.allocate(make(100)).unwrap();
+            let mut reached = 0;
+            let mut before = 0;
+            let mut after = 0;
+            for index in 0..29 {
+                if index == 28 {
+                    before = budget.local_live_bytes();
+                }
+                let result = if local {
+                    memo.effective(&files, Some(&format!("{index:02}.py")), None)
+                        .map(|_| ())
+                } else {
+                    match memo.allocate(make(index)) {
+                        Ok(other) => memo
+                            .meet(Some(first.clone()), Some(other))
+                            .map(|_| ())
+                            .map_err(|_| super::eval::WitnessGapError::Memory),
+                        Err(_) => Err(super::eval::WitnessGapError::Memory),
+                    }
+                };
+                if result.is_err() {
+                    break;
+                }
+                reached += 1;
+                if index == 28 {
+                    after = budget.local_live_bytes();
+                }
+            }
+            let peak = budget.local_peak_bytes();
+            let capacity = if local {
+                memo.locals.capacity()
+            } else {
+                memo.pairs.capacity()
+            };
+            drop(memo);
+            drop(first);
+            assert_eq!(budget.local_live_bytes(), 0);
+            (reached, before, after, peak, capacity)
+        };
+        let (reached, before, after, peak, capacity) = run(1 << 20);
+        assert_eq!(reached, 29);
+        assert_eq!(capacity, 56);
+        assert!(peak > after, "growth peak must exceed steady live bytes");
+        assert!(after > before);
+        let (reached, _, _, tight_peak, capacity) = run(peak - 1);
+        assert_eq!(reached, 28, "the 29th growth must refuse");
+        assert_eq!(capacity, 28);
+        assert!(tight_peak < peak);
+    }
 }

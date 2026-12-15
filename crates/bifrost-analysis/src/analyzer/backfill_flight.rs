@@ -4,9 +4,43 @@ use crate::analyzer::store::{AnalyzerStore, PersistBatchTargets, StoreError};
 use std::time::Duration;
 const WAIT_POLL: Duration = Duration::from_millis(20);
 use crate::cancellation::CancellationWakeRegistration;
+use std::cell::RefCell;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+
+thread_local! {
+    static SCANNING_FLIGHTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+struct FlightScanGuard(usize);
+
+impl FlightScanGuard {
+    fn try_enter<T>(flight: &Flight<T>) -> Option<Self> {
+        let key = flight as *const Flight<T> as usize;
+        SCANNING_FLIGHTS.with(|active| {
+            let mut active = active.borrow_mut();
+            if active.contains(&key) {
+                return None;
+            }
+            active.push(key);
+            Some(Self(key))
+        })
+    }
+}
+
+impl Drop for FlightScanGuard {
+    fn drop(&mut self) {
+        SCANNING_FLIGHTS.with(|active| {
+            let mut active = active.borrow_mut();
+            let position = active
+                .iter()
+                .rposition(|entry| *entry == self.0)
+                .expect("flight scan guard must belong to this thread");
+            active.remove(position);
+        });
+    }
+}
 
 pub(super) trait FlightOutcome: Clone + Send + 'static {
     fn cancelled() -> Self;
@@ -23,6 +57,8 @@ pub(super) struct FlightProgress<T> {
     pub(super) total: usize,
     pub(super) finished: Option<Result<T, StoreError>>,
     pub(super) flight_cancellation: CancellationToken,
+    flight_cancelled: bool,
+    cancelled_prefix: usize,
     pub(super) caller_build_tokens: Vec<CallerToken>,
 }
 pub(super) type Flight<T> = (Mutex<FlightProgress<T>>, Condvar);
@@ -33,25 +69,105 @@ pub(super) fn new_flight<T>(total: usize) -> Arc<Flight<T>> {
             total,
             finished: None,
             flight_cancellation: CancellationToken::new(),
+            flight_cancelled: false,
+            cancelled_prefix: 0,
             caller_build_tokens: Vec::new(),
         }),
         Condvar::new(),
     ))
 }
-pub(super) fn sync<T: FlightOutcome>(flight: &Flight<T>) {
-    let state = flight.0.lock().expect("backfill flight poisoned");
-    if state.finished.is_none()
-        && !state.flight_cancellation.is_cancelled()
-        && !state.caller_build_tokens.is_empty()
-        && state
-            .caller_build_tokens
-            .iter()
-            .all(|caller| caller.build.is_cancelled())
-    {
-        state.flight_cancellation.cancel();
-        T::on_cancel();
+
+enum FlightScanOutcome {
+    Finished,
+    Empty,
+    Live,
+    ExternallyCancelled,
+    AlreadyCancelled(CancellationToken),
+    ClaimedCancel(CancellationToken),
+}
+
+fn finish_cancel_outcome<T: FlightOutcome>(outcome: FlightScanOutcome) {
+    match outcome {
+        FlightScanOutcome::ClaimedCancel(token) => {
+            token.cancel();
+            T::on_cancel();
+        }
+        FlightScanOutcome::AlreadyCancelled(token) => {
+            token.cancel();
+        }
+        FlightScanOutcome::Finished
+        | FlightScanOutcome::Empty
+        | FlightScanOutcome::Live
+        | FlightScanOutcome::ExternallyCancelled => {}
     }
-    drop(state);
+}
+
+/// Advance `state.cancelled_prefix` across any cancelled owners without
+/// holding `flight.0` across `CancellationToken::is_cancelled()`.
+///
+/// Because `caller_build_tokens` is append-only and cancellation is monotonic,
+/// each owner is advanced at most once over the flight's lifetime, and a live
+/// owner at `cancelled_prefix` short-circuits in O(1) with no owner-list
+/// allocation per scan. Same-thread re-entrant scans return `None` while an
+/// outer scan on the same flight is already running.
+fn advance_cancelled_prefix<T: FlightOutcome>(flight: &Flight<T>) -> Option<FlightScanOutcome> {
+    let _scan_guard = FlightScanGuard::try_enter(flight)?;
+    loop {
+        let (flight_cancellation, next_owner) = {
+            let state = flight.0.lock().expect("backfill flight poisoned");
+            if state.finished.is_some() {
+                return Some(FlightScanOutcome::Finished);
+            }
+            if state.flight_cancelled {
+                return Some(FlightScanOutcome::AlreadyCancelled(
+                    state.flight_cancellation.clone(),
+                ));
+            }
+            let next_owner = if state.caller_build_tokens.is_empty() {
+                None
+            } else {
+                let index = state.cancelled_prefix;
+                assert!(
+                    index < state.caller_build_tokens.len(),
+                    "active non-empty backfill flight must have an unchecked owner"
+                );
+                Some((index, state.caller_build_tokens[index].build.clone()))
+            };
+            (state.flight_cancellation.clone(), next_owner)
+        };
+        if flight_cancellation.is_cancelled() {
+            return Some(FlightScanOutcome::ExternallyCancelled);
+        }
+        let Some((index, owner)) = next_owner else {
+            return Some(FlightScanOutcome::Empty);
+        };
+        if !owner.is_cancelled() {
+            return Some(FlightScanOutcome::Live);
+        }
+        let mut state = flight.0.lock().expect("backfill flight poisoned");
+        if state.cancelled_prefix == index {
+            state.cancelled_prefix = index + 1;
+        }
+        if state.finished.is_some() {
+            return Some(FlightScanOutcome::Finished);
+        }
+        if state.flight_cancelled {
+            return Some(FlightScanOutcome::AlreadyCancelled(
+                state.flight_cancellation.clone(),
+            ));
+        }
+        if state.cancelled_prefix == state.caller_build_tokens.len() {
+            state.flight_cancelled = true;
+            return Some(FlightScanOutcome::ClaimedCancel(flight_cancellation));
+        }
+    }
+}
+
+pub(super) fn sync<T: FlightOutcome>(flight: &Flight<T>) {
+    let Some(outcome) = advance_cancelled_prefix(flight) else {
+        return;
+    };
+    finish_cancel_outcome::<T>(outcome);
     flight.1.notify_all();
 }
 pub(super) fn join<T: FlightOutcome>(flight: &Arc<Flight<T>>, build: &CancellationToken) -> bool {
@@ -61,24 +177,43 @@ pub(super) fn join<T: FlightOutcome>(flight: &Arc<Flight<T>>, build: &Cancellati
             sync(&flight);
         }
     });
-    let mut state = flight.0.lock().expect("backfill flight poisoned");
-    if state.finished.is_some()
-        || state.flight_cancellation.is_cancelled()
-        || (!state.caller_build_tokens.is_empty()
-            && state
-                .caller_build_tokens
-                .iter()
-                .all(|caller| caller.build.is_cancelled()))
-    {
-        drop(state);
-        sync(flight);
-        return false;
+    loop {
+        let Some(outcome) = advance_cancelled_prefix(flight) else {
+            return false;
+        };
+        let was_empty = match outcome {
+            FlightScanOutcome::Empty => true,
+            FlightScanOutcome::Live => false,
+            other => {
+                drop(wake);
+                finish_cancel_outcome::<T>(other);
+                flight.1.notify_all();
+                return false;
+            }
+        };
+        let mut state = flight.0.lock().expect("backfill flight poisoned");
+        if state.finished.is_some() || state.flight_cancelled {
+            let cancel_token = state
+                .flight_cancelled
+                .then(|| state.flight_cancellation.clone());
+            drop(state);
+            drop(wake);
+            if let Some(token) = cancel_token {
+                token.cancel();
+            }
+            flight.1.notify_all();
+            return false;
+        }
+        if was_empty && !state.caller_build_tokens.is_empty() {
+            continue;
+        }
+        debug_assert!(was_empty || state.cancelled_prefix < state.caller_build_tokens.len());
+        state.caller_build_tokens.push(CallerToken {
+            build: build.clone(),
+            wake: Some(wake),
+        });
+        return true;
     }
-    state.caller_build_tokens.push(CallerToken {
-        build: build.clone(),
-        wake: Some(wake),
-    });
-    true
 }
 pub(super) fn finish<T: FlightOutcome>(flight: &Flight<T>, result: Result<T, StoreError>) {
     let wakes = {
@@ -99,25 +234,35 @@ pub(super) fn wait<T: FlightOutcome>(
     build: &CancellationToken,
     wait: &CancellationToken,
 ) -> Result<T, StoreError> {
-    let mut state = flight.0.lock().expect("backfill flight poisoned");
     loop {
-        drop(state);
         sync(flight);
         if build.is_cancelled() {
             return Ok(T::cancelled());
         }
-        state = flight.0.lock().expect("backfill flight poisoned");
+        {
+            let state = flight.0.lock().expect("backfill flight poisoned");
+            if let Some(result) = &state.finished {
+                return result.clone();
+            }
+        }
+        let wait_cancelled = wait.is_cancelled();
+        if wait_cancelled && build.is_cancelled() {
+            return Ok(T::cancelled());
+        }
+        let state = flight.0.lock().expect("backfill flight poisoned");
+        if wait_cancelled {
+            return Ok(T::preparing(state.completed, state.total));
+        }
         if let Some(result) = &state.finished {
             return result.clone();
         }
-        if wait.is_cancelled() {
-            return Ok(T::preparing(state.completed, state.total));
-        }
-        state = flight
-            .1
-            .wait_timeout(state, std::time::Duration::from_millis(20))
-            .expect("backfill flight poisoned")
-            .0;
+        drop(
+            flight
+                .1
+                .wait_timeout(state, WAIT_POLL)
+                .expect("backfill flight poisoned")
+                .0,
+        );
     }
 }
 
@@ -157,13 +302,7 @@ pub(super) fn wait_out_active_candidate_build<T: FlightOutcome>(
     CANDIDATE_BUILD_WAITS.fetch_add(1, Ordering::Relaxed);
     let cleared = store.wait_for_active_candidate_fence(&cancellation);
     sync(flight);
-    cleared
-        && !flight
-            .0
-            .lock()
-            .expect("backfill flight poisoned")
-            .flight_cancellation
-            .is_cancelled()
+    cleared && !cancellation.is_cancelled()
 }
 
 /// The retried language ensure starts a fresh pipeline; the old progress must
@@ -238,14 +377,14 @@ impl PendingBytesGate {
         bytes: usize,
         stop: &CancellationToken,
     ) -> Option<PendingPreparedBytesGuard> {
-        let mut current = self
-            .current
-            .lock()
-            .expect("pending prepared bytes mutex poisoned");
         loop {
             if stop.is_cancelled() {
                 return None;
             }
+            let mut current = self
+                .current
+                .lock()
+                .expect("pending prepared bytes mutex poisoned");
             if *current == 0 || (*current).saturating_add(bytes) <= self.limit {
                 *current = (*current).saturating_add(bytes);
                 return Some(PendingPreparedBytesGuard {
@@ -255,11 +394,12 @@ impl PendingBytesGate {
                     tracker: None,
                 });
             }
-            let (next, _) = self
-                .cvar
-                .wait_timeout(current, WAIT_POLL)
-                .expect("pending prepared bytes mutex poisoned");
-            current = next;
+            drop(
+                self.cvar
+                    .wait_timeout(current, WAIT_POLL)
+                    .expect("pending prepared bytes mutex poisoned")
+                    .0,
+            );
         }
     }
 }
@@ -819,5 +959,368 @@ mod pipeline_tests {
             "ready row must flush before the slow worker finishes"
         );
         assert!(worker.join().unwrap().is_ok());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21436: backfill_flight::sync held flight mutex across is_cancelled() on an expired deadline, re-entering sync via cancel wake"
+    )]
+    fn sync_does_not_deadlock_on_expired_caller_deadline_and_preserves_live_owner() {
+        static CANCELS: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum TestOutcome {
+            Cancelled,
+            Preparing(usize, usize),
+        }
+        impl FlightOutcome for TestOutcome {
+            fn cancelled() -> Self {
+                Self::Cancelled
+            }
+            fn preparing(completed: usize, total: usize) -> Self {
+                Self::Preparing(completed, total)
+            }
+            fn on_cancel() {
+                CANCELS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // Case 1: sole owner with an expired hard deadline (unobserved until sync).
+        // Also register a wake on flight_cancellation that locks flight.0 to prove
+        // sync drops flight.0 before calling flight_cancellation.cancel().
+        let flight = new_flight::<TestOutcome>(1);
+        let expired = CancellationToken::default().with_timeout(Duration::ZERO);
+        assert!(join(&flight, &expired));
+        let flight_cancel = flight.0.lock().unwrap().flight_cancellation.clone();
+        let wake_flight = Arc::clone(&flight);
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let _flight_wake = flight_cancel.register_cancel_wake(move || {
+            let _guard = wake_flight.0.lock().unwrap();
+            wake_tx.send(()).unwrap();
+        });
+        let before = CANCELS.load(Ordering::SeqCst);
+        let worker_flight = Arc::clone(&flight);
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            sync(&worker_flight);
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "sync deadlocked observing an expired caller deadline"
+        );
+        assert!(
+            wake_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "flight_cancellation wake did not run without deadlocking on flight mutex"
+        );
+        assert!(flight_cancel.is_cancelled());
+        assert_eq!(CANCELS.load(Ordering::SeqCst) - before, 1);
+
+        // Case 2: first caller expires while a second caller remains live.
+        // sync must neither deadlock nor cancel the flight.
+        let shared = new_flight::<TestOutcome>(1);
+        let expiring = CancellationToken::timeout_after_checks_for_test(2);
+        let live = CancellationToken::new();
+        assert!(join(&shared, &expiring));
+        assert!(join(&shared, &live));
+        let shared_cancel = shared.0.lock().unwrap().flight_cancellation.clone();
+        let before_shared = CANCELS.load(Ordering::SeqCst);
+        let worker_shared = Arc::clone(&shared);
+        let (shared_tx, shared_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            sync(&worker_shared);
+            let _ = shared_tx.send(());
+        });
+        assert!(
+            shared_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "sync deadlocked with one expired owner and one live owner"
+        );
+        assert!(
+            !shared_cancel.is_cancelled(),
+            "live second owner must preserve the flight"
+        );
+        assert_eq!(CANCELS.load(Ordering::SeqCst), before_shared);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21436: backfill_flight::join held flight mutex across existing caller is_cancelled() on an expired deadline, re-entering sync via cancel wake"
+    )]
+    fn join_does_not_deadlock_on_expired_existing_caller_deadline() {
+        static CANCELS: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum TestOutcome {
+            Cancelled,
+            Preparing(usize, usize),
+        }
+        impl FlightOutcome for TestOutcome {
+            fn cancelled() -> Self {
+                Self::Cancelled
+            }
+            fn preparing(completed: usize, total: usize) -> Self {
+                Self::Preparing(completed, total)
+            }
+            fn on_cancel() {
+                CANCELS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let flight = new_flight::<TestOutcome>(1);
+        let expired = CancellationToken::default().with_timeout(Duration::ZERO);
+        assert!(join(&flight, &expired));
+        let flight_cancel = flight.0.lock().unwrap().flight_cancellation.clone();
+        let before = CANCELS.load(Ordering::SeqCst);
+        let worker_flight = Arc::clone(&flight);
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let joined = join(&worker_flight, &CancellationToken::new());
+            let _ = done_tx.send(joined);
+        });
+        let joined = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("join deadlocked observing an expired existing caller deadline");
+        assert!(
+            !joined,
+            "new caller must not coalesce onto a flight whose owners all expired"
+        );
+        assert!(flight_cancel.is_cancelled());
+        assert_eq!(CANCELS.load(Ordering::SeqCst) - before, 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21436: backfill_flight::wait held flight mutex across wait.is_cancelled(), deadlocking when wait shares an expiring build token"
+    )]
+    fn wait_does_not_deadlock_when_shared_wait_token_expires() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum TestOutcome {
+            Cancelled,
+            Preparing(usize, usize),
+        }
+        impl FlightOutcome for TestOutcome {
+            fn cancelled() -> Self {
+                Self::Cancelled
+            }
+            fn preparing(completed: usize, total: usize) -> Self {
+                Self::Preparing(completed, total)
+            }
+        }
+
+        let flight = new_flight::<TestOutcome>(1);
+        // Check 1: sync() -> false; Check 2: build.is_cancelled() -> false;
+        // Check 3: wait.is_cancelled() -> fires timeout -> cancel() -> sync().
+        let token = CancellationToken::timeout_after_checks_for_test(3);
+        assert!(join(&flight, &token));
+        let worker_flight = Arc::clone(&flight);
+        let worker_token = token.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = wait(&worker_flight, &worker_token, &worker_token);
+            let _ = done_tx.send(outcome);
+        });
+        let outcome = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wait deadlocked observing an expired shared wait/build token")
+            .expect("wait must not error");
+        assert_eq!(outcome, TestOutcome::Cancelled);
+        assert!(flight.0.lock().unwrap().flight_cancellation.is_cancelled());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21436: scanning many unobserved expired owners recursively re-entered sync via each wake, growing stack depth O(N) and allocations O(N^2)"
+    )]
+    fn sync_and_join_scan_many_expired_owners_without_recursion() {
+        static SYNC_CANCELS: AtomicUsize = AtomicUsize::new(0);
+        static JOIN_CANCELS: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct SyncOutcome;
+        impl FlightOutcome for SyncOutcome {
+            fn cancelled() -> Self {
+                Self
+            }
+            fn preparing(_: usize, _: usize) -> Self {
+                Self
+            }
+            fn on_cancel() {
+                SYNC_CANCELS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct JoinOutcome;
+        impl FlightOutcome for JoinOutcome {
+            fn cancelled() -> Self {
+                Self
+            }
+            fn preparing(_: usize, _: usize) -> Self {
+                Self
+            }
+            fn on_cancel() {
+                JOIN_CANCELS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        const EXPIRED_OWNERS: usize = 2_000;
+
+        // 1. Live head owner hides 2,000 expired owners behind it; once the
+        // head owner cancels, sync runs on a small 512 KiB stack (2,000 nested
+        // sync frames would overflow the stack) and must cancel once.
+        let flight = new_flight::<SyncOutcome>(1);
+        let head = CancellationToken::new();
+        assert!(join(&flight, &head));
+        let tail_wakes = Arc::new(AtomicUsize::new(0));
+        let mut tail_wake_guard = None;
+        for index in 0..EXPIRED_OWNERS {
+            let expired = CancellationToken::default().with_timeout(Duration::ZERO);
+            if index == 0 {
+                let wakes = Arc::clone(&tail_wakes);
+                tail_wake_guard = Some(expired.register_cancel_wake(move || {
+                    wakes.fetch_add(1, Ordering::SeqCst);
+                }));
+            }
+            assert!(join(&flight, &expired));
+        }
+        assert_eq!(
+            tail_wakes.load(Ordering::SeqCst),
+            0,
+            "joining behind a live head owner must short-circuit without polling later owners"
+        );
+        assert_eq!(flight.0.lock().unwrap().cancelled_prefix, 0);
+        let flight_cancel = flight.0.lock().unwrap().flight_cancellation.clone();
+        let before_sync = SYNC_CANCELS.load(Ordering::SeqCst);
+        let (sync_tx, sync_rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("backfill-sync-small-stack".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                head.cancel();
+                let _ = sync_tx.send(());
+            })
+            .unwrap();
+        assert!(
+            sync_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "sync across 2,000 expired owners timed out or deadlocked"
+        );
+        assert_eq!(tail_wakes.load(Ordering::SeqCst), 1);
+        drop(tail_wake_guard);
+        assert!(flight_cancel.is_cancelled());
+        assert_eq!(SYNC_CANCELS.load(Ordering::SeqCst) - before_sync, 1);
+
+        // 2. Same setup triggered via join() after the head owner's deadline
+        // expires unobserved (with 2,000 expired owners queued behind it).
+        let join_flight = new_flight::<JoinOutcome>(1);
+        let join_head = CancellationToken::timeout_after_checks_for_test(EXPIRED_OWNERS + 1);
+        assert!(join(&join_flight, &join_head));
+        for _ in 0..EXPIRED_OWNERS {
+            let expired = CancellationToken::default().with_timeout(Duration::ZERO);
+            assert!(join(&join_flight, &expired));
+        }
+        let join_cancel = join_flight.0.lock().unwrap().flight_cancellation.clone();
+        let before_join = JOIN_CANCELS.load(Ordering::SeqCst);
+        let worker_flight = Arc::clone(&join_flight);
+        let (join_tx, join_rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("backfill-join-small-stack".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let joined = join(&worker_flight, &CancellationToken::new());
+                let _ = join_tx.send(joined);
+            })
+            .unwrap();
+        let joined = join_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("join across 2,000 expired owners timed out or deadlocked");
+        assert!(!joined);
+        assert!(join_cancel.is_cancelled());
+        assert_eq!(JOIN_CANCELS.load(Ordering::SeqCst) - before_join, 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21436: backfill_flight::wait polled wait.is_cancelled() before returning a finished flight, recording a timeout on a completed result"
+    )]
+    fn wait_returns_finished_flight_without_polling_expired_wait_deadline() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum TestOutcome {
+            Ready,
+            Cancelled,
+            Preparing(usize, usize),
+        }
+        impl FlightOutcome for TestOutcome {
+            fn cancelled() -> Self {
+                Self::Cancelled
+            }
+            fn preparing(completed: usize, total: usize) -> Self {
+                Self::Preparing(completed, total)
+            }
+        }
+
+        let flight = new_flight::<TestOutcome>(1);
+        let build = CancellationToken::new();
+        assert!(join(&flight, &build));
+        finish(&flight, Ok(TestOutcome::Ready));
+
+        let expired_wait = CancellationToken::default().with_timeout(Duration::ZERO);
+        let outcome = wait(&flight, &build, &expired_wait).unwrap();
+        assert_eq!(outcome, TestOutcome::Ready);
+        assert!(
+            !expired_wait.cancellation_acknowledged(),
+            "finished flight must not poll or acknowledge an expired wait deadline"
+        );
+        assert!(
+            !expired_wait.is_timed_out(),
+            "finished flight must not record a timeout on the wait token"
+        );
+
+        // A cancelled build token still takes precedence over a stored result.
+        let cancelled_build = CancellationToken::new();
+        cancelled_build.cancel();
+        let cancelled_outcome = wait(&flight, &cancelled_build, &CancellationToken::new()).unwrap();
+        assert_eq!(cancelled_outcome, TestOutcome::Cancelled);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21436: backfill_flight::wait returned a finished result after observing a wait timeout during the unlocked poll"
+    )]
+    fn wait_returns_preparing_when_flight_finishes_during_observed_wait_timeout() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum TestOutcome {
+            Ready,
+            Cancelled,
+            Preparing(usize, usize),
+        }
+        impl FlightOutcome for TestOutcome {
+            fn cancelled() -> Self {
+                Self::Cancelled
+            }
+            fn preparing(completed: usize, total: usize) -> Self {
+                Self::Preparing(completed, total)
+            }
+        }
+
+        let flight = new_flight::<TestOutcome>(2);
+        let build = CancellationToken::new();
+        assert!(join(&flight, &build));
+
+        // Deterministic interleaving: flight is unfinished at the first check,
+        // then completes synchronously during the unlocked wait.is_cancelled()
+        // timeout observation before the second lock acquisition.
+        let expired_wait = CancellationToken::default().with_timeout(Duration::ZERO);
+        let wake_flight = Arc::clone(&flight);
+        let _wake_guard = expired_wait.register_cancel_wake(move || {
+            finish(&wake_flight, Ok(TestOutcome::Ready));
+        });
+
+        let outcome = wait(&flight, &build, &expired_wait).unwrap();
+        assert_eq!(outcome, TestOutcome::Preparing(0, 2));
+        assert!(expired_wait.is_timed_out());
+        assert!(expired_wait.cancellation_acknowledged());
+        assert!(
+            matches!(
+                flight.0.lock().unwrap().finished,
+                Some(Ok(TestOutcome::Ready))
+            ),
+            "flight must have finished during the unlocked wait poll"
+        );
     }
 }

@@ -2848,7 +2848,8 @@ fn retain_incomplete_summary_diagnostic(
                 | EndpointDominanceUndecidable
                 | StableAnchorUnavailable
                 | WithoutFlowUnknown
-                | StaleWorkspaceMembership => None,
+                | StaleWorkspaceMembership
+                | DeclaredInconclusive => None,
             };
             Some((*reason, PolicyDiagnosticExecutionCause::Known(cause)))
         })
@@ -4855,6 +4856,7 @@ fn executable_match_query(
             | QueryValueKind::LockHeld
             | QueryValueKind::SourceSet
             | QueryValueKind::BuildTarget
+            | QueryValueKind::FileTargetOwnership
             | QueryValueKind::TopologyEdge
             | QueryValueKind::BuildConfiguration
             | QueryValueKind::RewritePath
@@ -8465,6 +8467,7 @@ fn match_domain(domain: DetailedCodeQueryDomain) -> Option<MatchResultDomain> {
         | DetailedCodeQueryDomain::LockHeld
         | DetailedCodeQueryDomain::SourceSet
         | DetailedCodeQueryDomain::BuildTarget
+        | DetailedCodeQueryDomain::FileTargetOwnership
         | DetailedCodeQueryDomain::TopologyEdge
         | DetailedCodeQueryDomain::BuildConfiguration
         | DetailedCodeQueryDomain::RewritePath
@@ -8884,6 +8887,10 @@ fn weak_finding_digest(
         | DetailedCodeQueryKey::BuildTarget { id, name } => {
             update_hash(&mut hasher, id.as_bytes());
             update_hash(&mut hasher, name.as_bytes());
+        }
+        DetailedCodeQueryKey::FileTargetOwnership { path, target_id } => {
+            update_hash(&mut hasher, path.as_bytes());
+            update_hash(&mut hasher, target_id.as_bytes());
         }
         DetailedCodeQueryKey::TopologyEdge {
             id,

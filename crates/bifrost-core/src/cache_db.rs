@@ -304,6 +304,16 @@ const POST_BASELINE_MIGRATIONS: &[CacheMigration] = &[
         sql: include_str!("../migrations/cache/0601-rust-selection-epoch-triggers.sql"),
         foreign_key_precheck: None,
     },
+    CacheMigration {
+        version: 602,
+        sql: include_str!("../migrations/cache/0602-21453-exceeded-partial-flow-procedures.sql"),
+        foreign_key_precheck: None,
+    },
+    CacheMigration {
+        version: 603,
+        sql: include_str!("../migrations/cache/0603-unit-range-body-normalized-token-count.sql"),
+        foreign_key_precheck: None,
+    },
 ];
 
 static CACHE_DB_FILE_NAME: Lazy<String> =
@@ -329,8 +339,8 @@ static CURRENT_SCHEMA_OBJECTS: Lazy<Vec<(String, String, String)>> = Lazy::new(|
 // in-memory database on every process start. The regression test below derives
 // the value through SQLite and forces this constant to move with a migration.
 pub(crate) const CURRENT_SCHEMA_OBJECTS_SHA256: [u8; 32] = [
-    249, 205, 234, 109, 181, 4, 8, 116, 100, 55, 189, 246, 236, 231, 197, 143, 54, 214, 38, 76, 85,
-    120, 134, 140, 23, 226, 186, 230, 176, 54, 129, 19,
+    106, 6, 159, 157, 41, 5, 6, 48, 8, 131, 198, 102, 104, 148, 154, 143, 27, 139, 102, 50, 41,
+    178, 251, 78, 183, 2, 255, 24, 149, 126, 218, 174,
 ];
 pub const SQLITE_MIN_VERSION: (u32, u32, u32) = (3, 43, 0);
 // One primary-repository cache is intentionally shared by every linked worktree.
@@ -7397,6 +7407,14 @@ mod tests {
                 migrate(&mut conn).unwrap();
                 verify_upgraded_store(&conn, Path::new("semantic-upgrade")).unwrap();
             }
+            let summary: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT exceeded_partial_flow_procedures FROM semantic_ir_publications WHERE blob_id=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(summary, None);
             for column in ["construction_peak", "decoded_reservation_bytes"] {
                 let value: Option<i64> = conn
                     .query_row(

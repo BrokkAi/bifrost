@@ -267,6 +267,7 @@ mod tests {
                 source_range: None,
             }],
             assertions: vec![RowAssertion {
+                declared_inconclusive: None,
                 id: name::<PolicyAssertId>("one-candidate"),
                 group,
                 aggregate: count,
@@ -540,6 +541,7 @@ mod tests {
                 source_range: None,
             }],
             assertions: vec![RowAssertion {
+                declared_inconclusive: None,
                 id: name::<PolicyAssertId>("argument-order"),
                 group,
                 aggregate: parity,

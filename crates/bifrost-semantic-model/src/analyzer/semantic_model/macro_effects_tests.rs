@@ -684,3 +684,52 @@ fn root_type_namespace_facts_are_vacant_and_single_segment() {
         json!({"kind":"verified_source","sha256":"b".repeat(64)});
     assert_code(v, "macro_effects.source_version");
 }
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21592: a complete modeled summary with an undeclared callable formal closed procedure effects"
+)]
+fn callable_formal_requires_schema_and_role() {
+    let mut pack = source();
+    pack["completeness"] = json!("complete");
+    pack["schema_version"] = json!(52);
+    pack["shards"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("macro_effects");
+    pack["shards"][0]["payload"] = json!({"kind":"procedure_summaries","summaries":[{
+        "id":"summary.fixture", "target":{"path":"src/lib.rs","symbol":"fixture",
+          "parameter_count":1,"formals":[{"name":"callback","callable":true}]},
+        "completeness":"complete","transfers":[]
+    }]});
+    assert_code(pack.clone(), "summary.uncovered_callable_formal");
+    pack["shards"][0]["payload"]["summaries"][0]["completeness"] = json!("partial");
+    pack["shards"][0]["payload"]["summaries"][0]["concurrency_effects"] =
+        json!([{"kind":"unsupported", "protocol":"callback"}]);
+    compile(pack.clone()).unwrap();
+    pack["schema_version"] = json!(51);
+    assert_code(pack.clone(), "summary.callable_formals_schema_version");
+    pack["schema_version"] = json!(52);
+    pack["shards"][0]["payload"]["summaries"][0]["completeness"] = json!("complete");
+    let summary = &mut pack["shards"][0]["payload"]["summaries"][0];
+    summary["target"]["parameter_count"] = json!(2);
+    summary["target"]["has_receiver"] = json!(true);
+    summary["target"]["formals"] = json!([
+        {"name":"visitor","callable":true}, {"name":"other","callable":true}
+    ]);
+    summary["concurrency_effects"] = json!([
+        {"kind":"sync_map","map":{"kind":"receiver"},"operation":"range"}
+    ]);
+    assert_code(pack.clone(), "summary.uncovered_callable_formal");
+    let summary = &mut pack["shards"][0]["payload"]["summaries"][0];
+    summary["target"]["parameter_count"] = json!(1);
+    summary["target"]["has_receiver"] = json!(false);
+    summary["target"]["formals"] = json!([{"name":"callback","callable":true}]);
+    summary["concurrency_effects"] = json!([
+        {"kind":"task_spawn","callable":{"kind":"parameter","ordinal":0,"path":[{"tuple":0}]}}
+    ]);
+    assert_code(pack.clone(), "summary.uncovered_callable_formal");
+    pack["shards"][0]["payload"]["summaries"][0]["concurrency_effects"][0]["callable"] =
+        json!({"kind":"parameter","ordinal":0});
+    compile(pack).unwrap();
+}

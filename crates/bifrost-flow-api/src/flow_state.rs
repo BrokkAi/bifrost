@@ -539,6 +539,62 @@ impl FlowStateAxisSet {
         self.0 & (1 << (axis as u8)) != 0
     }
 
+    /// The axes selected by a flow-state row producer. `None` selects events;
+    /// an empty subject or relation list means all values in that selector.
+    pub fn for_selectors(subjects: &[FlowSubjectKind], relations: Option<&[FlowRelation]>) -> Self {
+        let binding = subjects.is_empty() || subjects.contains(&FlowSubjectKind::Binding);
+        let property = subjects.is_empty() || subjects.contains(&FlowSubjectKind::Property);
+        let mut axes = Vec::new();
+        if binding {
+            axes.push(FlowStateAxis::BindingEvents);
+        }
+        if property {
+            // Property subjects present as the bindings they are read from
+            // (flow-lib `BindingBases::build`), so a binding-side gap can
+            // change property events. Keep BindingEvents until that
+            // independence is proven.
+            axes.push(FlowStateAxis::BindingEvents);
+            axes.push(FlowStateAxis::PropertyEvents);
+        }
+        if let Some(relations) = relations {
+            let has = |relation| relations.is_empty() || relations.contains(&relation);
+            if has(FlowRelation::Reaching) {
+                if binding {
+                    axes.push(FlowStateAxis::ReachingRelation);
+                }
+                if property {
+                    axes.push(FlowStateAxis::PropertyReachingRelation);
+                }
+            }
+            if has(FlowRelation::Dominates) {
+                if binding {
+                    axes.push(FlowStateAxis::DominanceRelation);
+                }
+                if property {
+                    // ForwardedReaching::origins uses property reaching pairs to construct dominance rows.
+                    axes.push(FlowStateAxis::PropertyReachingRelation);
+                    axes.push(FlowStateAxis::PropertyDominanceRelation);
+                }
+            }
+            if has(FlowRelation::SameEvaluation) {
+                axes.extend([
+                    FlowStateAxis::BindingEvents,
+                    FlowStateAxis::PropertyEvents,
+                    FlowStateAxis::SameEvaluationRelation,
+                ]);
+            }
+        }
+        Self::of(&axes)
+    }
+
+    /// Enumerate selected axes for coverage reporting.
+    pub fn iter(self) -> impl Iterator<Item = FlowStateAxis> {
+        FLOW_STATE_AXES
+            .iter()
+            .copied()
+            .filter(move |axis| self.contains(*axis))
+    }
+
     /// Whether any property axis is requested, so property reaching must run.
     pub const fn needs_property_reaching(self) -> bool {
         self.0 & Self::of(property_axes()).0 != 0
@@ -770,4 +826,67 @@ pub enum LoopRepeatAnswer {
     Open {
         reasons: Vec<LoopRepeatIncompleteReason>,
     },
+}
+
+#[cfg(test)]
+mod selector_axes_21567_tests {
+    use super::*;
+    #[test]
+    fn selectors_publish_required_axis_unions() {
+        use FlowRelation::{Dominates, Reaching, SameEvaluation};
+        use FlowStateAxis::*;
+        use FlowSubjectKind::{Binding, Property};
+        type Case = (
+            &'static [FlowSubjectKind],
+            Option<&'static [FlowRelation]>,
+            &'static [FlowStateAxis],
+        );
+        let cases: &[Case] = &[
+            (&[Binding], None, &[BindingEvents]),
+            (&[Property], None, &[BindingEvents, PropertyEvents]),
+            (&[], None, &[BindingEvents, PropertyEvents]),
+            (
+                &[Binding],
+                Some(&[Reaching]),
+                &[BindingEvents, ReachingRelation],
+            ),
+            (
+                &[Property],
+                Some(&[Reaching]),
+                &[BindingEvents, PropertyEvents, PropertyReachingRelation],
+            ),
+            (
+                &[Binding],
+                Some(&[Dominates]),
+                &[BindingEvents, DominanceRelation],
+            ),
+            (
+                &[Property],
+                Some(&[Dominates]),
+                &[
+                    BindingEvents,
+                    PropertyEvents,
+                    PropertyReachingRelation,
+                    PropertyDominanceRelation,
+                ],
+            ),
+            (
+                &[Binding],
+                Some(&[SameEvaluation]),
+                &[BindingEvents, PropertyEvents, SameEvaluationRelation],
+            ),
+            (
+                &[Property],
+                Some(&[SameEvaluation]),
+                &[BindingEvents, PropertyEvents, SameEvaluationRelation],
+            ),
+            (&[], Some(&[]), FLOW_STATE_AXES),
+        ];
+        for (subjects, relations, expected) in cases {
+            assert_eq!(
+                FlowStateAxisSet::for_selectors(subjects, *relations),
+                FlowStateAxisSet::of(expected)
+            );
+        }
+    }
 }

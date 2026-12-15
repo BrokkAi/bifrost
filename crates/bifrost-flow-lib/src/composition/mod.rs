@@ -37,6 +37,7 @@ use brokk_bifrost_analysis::analyzer::semantic::partial_flow::{
     partial_flows_from_projection_in_mode_with_call_masks,
     ports::{call_port_values, written_heap_ports},
 };
+use brokk_bifrost_analysis::analyzer::semantic::service::PartialFlowOrigin;
 use brokk_bifrost_analysis::analyzer::semantic::type_flow::file_for_locator;
 use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::{
     GapOpenness, ProcedureOpenness, abort_paths_run_user_code, classify_gap_openness,
@@ -450,6 +451,34 @@ pub trait LocalTransferDiscovery: ValueFlowProvider {
         false
     }
 
+    /// Whether the stored base producer stopped before recording flows.
+    fn stored_producer_exceeded_budget(&self, procedure: &ProcedureHandle) -> bool {
+        !self.skip_stored_partial_flows_for_test()
+            && procedure.interpretation()
+                == brokk_bifrost_analysis::analyzer::semantic::ProcedureInterpretation::Base
+            && procedure.artifact().key().mount()
+                == brokk_bifrost_analysis::analyzer::semantic::WorkspaceMountId::from_root(
+                    self.workspace().analyzer().project().root(),
+                )
+            && procedure.artifact().base_exceeded_partial_flow_procedure(
+                u32::try_from(procedure.id().index()).expect("procedure index fits u32"),
+            )
+    }
+
+    /// Check the stored stop only after observing whether the workspace changes this projection.
+    fn stored_producer_exceeded_without_bypass(
+        &self,
+        handle: &ProcedureHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<bool, Self::Error> {
+        if !self.stored_producer_exceeded_budget(handle) {
+            return Ok(false);
+        }
+        let bypass = self.bypasses_stored_flows(handle, request)?;
+        self.require_outcome(&bypass, "stored producer projection bypass")?;
+        Ok(!bypass.available_value().copied().unwrap_or(false))
+    }
+
     fn refuse_locator(
         &self,
         refusal: brokk_bifrost_analysis::analyzer::semantic::CandidateLocatorRefusal,
@@ -567,10 +596,11 @@ pub trait LocalTransferDiscovery: ValueFlowProvider {
                             let procedure = selected.handle.clone();
                             let bypass = self.bypasses_stored_flows(&procedure, request)?;
                             self.require_outcome(&bypass, "selected payload projection")?;
+                            let bypass_stored = bypass.available_value().copied().unwrap_or(false);
                             let flows = if self.skip_stored_partial_flows_for_test()
                                 || procedure.interpretation()
                                     == ProcedureInterpretation::ExecutableAlternate
-                                || bypass.available_value().copied().unwrap_or(false)
+                                || bypass_stored
                             {
                                 None
                             } else {
@@ -593,9 +623,20 @@ pub trait LocalTransferDiscovery: ValueFlowProvider {
                                 value
                             };
                             let (flows, origin) = match flows {
-                                Some(flows) => {
+                                Some(flows)
+                                    if flows.outcome != PartialFlowOutcome::ExceededBudget
+                                        || procedure.interpretation()
+                                            != ProcedureInterpretation::Base
+                                        || self.stored_producer_exceeded_budget(&procedure) =>
+                                {
                                     self.selected_flow_origin(&procedure, true);
                                     (flows, brokk_bifrost_analysis::analyzer::semantic::service::PartialFlowOrigin::FileLocal)
+                                }
+                                _ if !bypass_stored
+                                    && self.stored_producer_exceeded_budget(&procedure) =>
+                                {
+                                    self.selected_flow_origin(&procedure, true);
+                                    (ProcedurePartialFlows::without_flows(PartialFlowOutcome::ExceededBudget), brokk_bifrost_analysis::analyzer::semantic::service::PartialFlowOrigin::FileLocal)
                                 }
                                 _ => {
                                     let snapshot = self.procedure_snapshot(
@@ -798,6 +839,11 @@ pub trait InteriorProjectionClient {
         _request: &mut SemanticRequest<'_>,
     ) {
     }
+    fn stored_producer_exceeded_budget(
+        &self,
+        handle: &ProcedureHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<bool, Self::Error>;
     fn implicit_heap_reads(&self) -> bool;
     #[allow(clippy::too_many_arguments)]
     fn run_interior_fixpoint(
@@ -1442,6 +1488,7 @@ impl<'a> UnitCompositionProvider<'a> {
             &client,
             handle,
             snapshot,
+            origin,
             seeds,
             observations,
             witnesses,
@@ -1522,6 +1569,18 @@ struct UnitMaskedInterior<'p, 'w, 'm> {
 
 impl InteriorProjectionClient for UnitMaskedInterior<'_, '_, '_> {
     type Error = SemanticProviderError;
+    fn stored_producer_exceeded_budget(
+        &self,
+        handle: &ProcedureHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<bool, Self::Error> {
+        if self.masks.ordinary.is_some_and(|calls| !calls.is_empty()) {
+            return Ok(false);
+        }
+        self.provider
+            .discovery
+            .stored_producer_exceeded_without_bypass(handle, request)
+    }
     fn selected_entry_workspace(&self) -> &WorkspaceAnalyzer {
         self.provider.discovery.workspace
     }
@@ -2318,6 +2377,7 @@ pub fn interior_source_root_products<C: InteriorProjectionClient>(
     client: &C,
     handle: ProcedureHandle,
     snapshot: &ValueFlowSnapshot,
+    snapshot_origin: PartialFlowOrigin,
     seeds: &[InteriorSeed],
     observations: &[InteriorObservation],
     witnesses: bool,
@@ -2337,7 +2397,7 @@ pub fn interior_source_root_products<C: InteriorProjectionClient>(
             .iter()
             .map(|&index| seeds[index].clone())
             .collect::<Vec<_>>();
-        let (root, snapshot) = match &partition.entry {
+        let (root, snapshot, origin) = match &partition.entry {
             Some(entry) => {
                 let [
                     InteriorSeed::Source {
@@ -2363,14 +2423,19 @@ pub fn interior_source_root_products<C: InteriorProjectionClient>(
                     continue;
                 }
                 entry.replay_reads(client.selected_entry_workspace());
-                (root.clone(), entry.selected_snapshot())
+                (
+                    root.clone(),
+                    entry.selected_snapshot(),
+                    PartialFlowOrigin::Workspace,
+                )
             }
-            None => (handle.clone(), snapshot),
+            None => (handle.clone(), snapshot, snapshot_origin),
         };
         let mut product = interior_from_snapshot(
             client,
             root,
             snapshot,
+            origin,
             &selected_seeds,
             observations,
             witnesses,
@@ -2507,6 +2572,7 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
     client: &C,
     handle: ProcedureHandle,
     snapshot: &ValueFlowSnapshot,
+    snapshot_origin: PartialFlowOrigin,
     seeds: &[InteriorSeed],
     observations: &[InteriorObservation],
     witnesses: bool,
@@ -2969,16 +3035,26 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
         client.record_value_obligation_accounting(&handle, &keys, request);
     }
     let mut fixpoint_request = request.staged_with_execution_budget(execution_budget);
-    let ExtendedPartialFlows { partial, flows } = client.run_interior_fixpoint(
-        &handle,
-        snapshot,
-        &extra_seeds,
-        &extra_observations,
-        witnesses,
-        &implicit_reads,
-        edge_kills,
-        &mut fixpoint_request,
-    )?;
+    let ExtendedPartialFlows { partial, flows } = if snapshot_origin == PartialFlowOrigin::FileLocal
+        && edge_kills.is_empty()
+        && client.stored_producer_exceeded_budget(&handle, &mut fixpoint_request)?
+    {
+        ExtendedPartialFlows {
+            partial: ProcedurePartialFlows::without_flows(PartialFlowOutcome::ExceededBudget),
+            flows: Vec::new(),
+        }
+    } else {
+        client.run_interior_fixpoint(
+            &handle,
+            snapshot,
+            &extra_seeds,
+            &extra_observations,
+            witnesses,
+            &implicit_reads,
+            edge_kills,
+            &mut fixpoint_request,
+        )?
+    };
     if partial.outcome != PartialFlowOutcome::Complete {
         let reason = format!("the procedure's relations are {:?}", partial.outcome);
         completeness = match partial.outcome {
@@ -5509,6 +5585,640 @@ mod memo_receipt_tests {
     use brokk_bifrost_analysis::analyzer::{
         AnalyzerConfig, Language, ReadKey, capture_query_reads,
     };
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21453: a touched source lost the stored producer stop and reran the fixpoint"
+    )]
+    fn stored_stop_stays_on_hydrated_base_after_mtime_change() {
+        use crate::value_flow::{
+            ValueFlowCache, ValueFlowEventKey, ValueFlowEventKind, ValueFlowInput,
+            ValueFlowSinkSpec, ValueFlowSourceSpec,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::fixpoint::with_fixpoint_test_metrics;
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            CancellationToken, SemanticBudget, ValueFlowOracle,
+        };
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname=\"stored-stop-touch\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+            )
+            .file("src/lib.rs", "pub fn stopped(x: u8) -> u8 { x }")
+            .build();
+        let setup =
+            WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
+                .unwrap();
+        crate::test_support::ensure_test_semantic_ir(&setup);
+        let make_workspace = || {
+            let project_ref = project.project_dyn();
+            let mut context = brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store(project_ref.as_ref(), Arc::clone(setup.store().unwrap()), false);
+            context.live_paths = Arc::new(brokk_bifrost_analysis::analyzer::store::liveness::LivePathMap::revalidate_delegates_for_test());
+            WorkspaceAnalyzer::build_with_store_context_for_test(
+                project_ref,
+                AnalyzerConfig::default(),
+                context,
+            )
+            .unwrap()
+        };
+        let workspace = make_workspace();
+        let fresh_workspace = make_workspace();
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        brokk_bifrost_analysis::analyzer::store::semantic_ir::mark_procedure_exceeded_partial_flow_at_path_for_test(&workspace.persisted_store_path().unwrap(), 0, true).unwrap();
+        let cancellation = CancellationToken::new();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let file = project.file("src/lib.rs");
+        let (cold, cold_reads) = capture_query_reads(workspace.analyzer(), || {
+            workspace
+                .materialize_program_semantics(&file, &mut request)
+                .unwrap()
+        });
+        let artifact = cold.available_value().cloned().unwrap();
+        use brokk_bifrost_analysis::analyzer::read_ledger::LookupKind;
+        use brokk_bifrost_analysis::analyzer::read_verification::{
+            LookupReplayLimits, NoSummaryAnswers, replay_lookup,
+        };
+        let publication_receipts = |reads: &brokk_bifrost_analysis::analyzer::ReadLedger| {
+            reads
+                .keys()
+                .into_iter()
+                .filter(|key| {
+                    matches!(
+                        key,
+                        ReadKey::Lookup {
+                            kind: LookupKind::StoredSemanticIrPublication,
+                            ..
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let receipts = publication_receipts(&cold_reads);
+        assert_eq!(receipts.len(), 1);
+        let ReadKey::Lookup {
+            question, digest, ..
+        } = &receipts[0]
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            replay_lookup(
+                &workspace,
+                LookupKind::StoredSemanticIrPublication,
+                question,
+                LookupReplayLimits::default(),
+                &NoSummaryAnswers
+            ),
+            Some(*digest)
+        );
+        let (warm, warm_reads) = capture_query_reads(workspace.analyzer(), || {
+            workspace
+                .materialize_program_semantics(&file, &mut request)
+                .unwrap()
+        });
+        assert!(Arc::ptr_eq(&artifact, warm.available_value().unwrap()));
+        assert_eq!(publication_receipts(&warm_reads), receipts);
+        let procedure = artifact
+            .procedure_handle(artifact.procedures()[0].id())
+            .unwrap();
+        assert!(artifact.base_exceeded_partial_flow_procedure(0));
+        let discovery = WorkspaceCompositionDiscovery::new(
+            &workspace,
+            WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default()),
+        );
+        assert!(discovery.stored_producer_exceeded_budget(&procedure));
+        struct ForcedBypassDiscovery<'a>(WorkspaceCompositionDiscovery<'a>, bool);
+        impl ValueFlowProvider for ForcedBypassDiscovery<'_> {
+            type Error = SemanticProviderError;
+            fn payload_projection_identity(
+                &self,
+                _procedure: &ProcedureHandle,
+                _request: &mut SemanticRequest<'_>,
+            ) -> Result<SemanticOutcome<Option<StableDigest>>, Self::Error> {
+                Ok(SemanticOutcome::Complete {
+                    value: Some(StableDigest::sha256(b"forced-bypass")),
+                    work: brokk_bifrost_analysis::analyzer::semantic::SemanticWork::default(),
+                })
+            }
+            fn payload_constructor_output(
+                &self,
+                call: &CallSiteHandle,
+                request: &mut SemanticRequest<'_>,
+            ) -> Result<
+                SemanticOutcome<
+                    Option<brokk_bifrost_analysis::analyzer::semantic::PayloadConstructorOutput>,
+                >,
+                Self::Error,
+            > {
+                self.0.payload_constructor_output(call, request)
+            }
+            fn selected_executable_procedure(
+                &self,
+                procedure: &ProcedureHandle,
+                request: &mut SemanticRequest<'_>,
+            ) -> Result<SemanticOutcome<ProcedureHandle>, Self::Error> {
+                self.0.selected_executable_procedure(procedure, request)
+            }
+            fn procedure_snapshot(
+                &self,
+                procedure: &ProcedureHandle,
+                context: &OracleCallContext,
+                request: &mut SemanticRequest<'_>,
+            ) -> Result<SemanticOutcome<ValueFlowSnapshot>, Self::Error> {
+                self.0.procedure_snapshot(procedure, context, request)
+            }
+            fn resolve_call(
+                &self,
+                call: &CallSiteHandle,
+                request: &mut SemanticRequest<'_>,
+            ) -> Result<SemanticOutcome<DispatchResult>, Self::Error> {
+                self.0.resolve_call(call, request)
+            }
+            fn call_bindings(
+                &self,
+                call: &CallSiteHandle,
+                candidate: &brokk_bifrost_analysis::analyzer::semantic::DispatchCandidate,
+                context: &OracleCallContext,
+                request: &mut SemanticRequest<'_>,
+            ) -> Result<SemanticOutcome<CallBindings>, Self::Error> {
+                self.0.call_bindings(call, candidate, context, request)
+            }
+        }
+        impl LocalTransferDiscovery for ForcedBypassDiscovery<'_> {
+            fn skip_stored_partial_flows_for_test(&self) -> bool {
+                self.1
+            }
+            fn call_conversion_may_run_user_code(
+                &self,
+                call: &CallSiteHandle,
+                dispatch: &SemanticOutcome<DispatchResult>,
+                request: &mut SemanticRequest<'_>,
+            ) -> Result<SemanticOutcome<bool>, Self::Error> {
+                self.0
+                    .call_conversion_may_run_user_code(call, dispatch, request)
+            }
+            fn workspace(&self) -> &WorkspaceAnalyzer {
+                self.0.workspace()
+            }
+            fn refuse_locator(
+                &self,
+                refusal: brokk_bifrost_analysis::analyzer::semantic::CandidateLocatorRefusal,
+            ) -> Self::Error {
+                self.0.refuse_locator(refusal)
+            }
+            fn locator_refusal(
+                &self,
+                error: &Self::Error,
+            ) -> Option<brokk_bifrost_analysis::analyzer::semantic::CandidateLocatorRefusal>
+            {
+                self.0.locator_refusal(error)
+            }
+            fn procedure(
+                &self,
+                key: &DurableProcedureKey,
+                request: &mut SemanticRequest<'_>,
+            ) -> Result<ProcedureHandle, Self::Error> {
+                self.0.procedure(key, request)
+            }
+            fn require_outcome<T>(
+                &self,
+                outcome: &SemanticOutcome<T>,
+                operation: &str,
+            ) -> Result<(), Self::Error> {
+                self.0.require_outcome(outcome, operation)
+            }
+            fn prefetch_callers(
+                &self,
+                sites: &[CallSite],
+                request: &SemanticRequest<'_>,
+            ) -> Result<(), Self::Error> {
+                self.0.prefetch_callers(sites, request)
+            }
+            fn expect_calls(&self, calls: &[CallSiteHandle]) {
+                self.0.expect_calls(calls)
+            }
+            fn provider_error(&self, message: String) -> Self::Error {
+                self.0.provider_error(message)
+            }
+            fn unavailable(&self, message: String) -> Self::Error {
+                self.0.unavailable(message)
+            }
+        }
+        let bypass = ForcedBypassDiscovery(
+            WorkspaceCompositionDiscovery::new(
+                &workspace,
+                WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default()),
+            ),
+            false,
+        );
+        let (selected_bypass, bypass_metrics) = with_fixpoint_test_metrics(|| {
+            bypass
+                .selected_procedure_and_flows_handle(&procedure, &mut request)
+                .unwrap()
+        });
+        assert_eq!(selected_bypass.flows.outcome, PartialFlowOutcome::Complete);
+        assert_eq!(
+            selected_bypass.origin,
+            brokk_bifrost_analysis::analyzer::semantic::service::PartialFlowOrigin::Workspace
+        );
+        assert!(bypass_metrics.fact_visits > 0);
+        assert!(
+            !bypass
+                .stored_producer_exceeded_without_bypass(&procedure, &mut request)
+                .unwrap()
+        );
+        let outcome = workspace
+            .semantic_oracle_provider()
+            .procedure_relations(&procedure, &OracleCallContext::empty(), &mut request)
+            .unwrap();
+        let status = SemanticInputStatus::from_outcome(&outcome);
+        let snapshot = outcome.available_value().cloned().unwrap();
+        let relation = snapshot.relations().last().unwrap();
+        let point = relation.point.clone();
+        let source = ValueFlowSourceSpec::new(
+            ValueFlowEventKey::at_point(&point, 0, ValueFlowEventKind::Source).unwrap(),
+            point.clone(),
+            ValueFlowObservationPhase::BeforeEffects,
+            ValueFlowCarrier::from(&relation.source),
+            ProofStatus::Proven,
+            EvidenceCompleteness::Complete,
+        );
+        let sink = ValueFlowSinkSpec::new(
+            ValueFlowEventKey::at_point(&point, 0, ValueFlowEventKind::Sink).unwrap(),
+            point,
+            ValueFlowObservationPhase::AfterEffects,
+            ValueFlowCarrier::from(&relation.target),
+            ProofStatus::Proven,
+            EvidenceCompleteness::Complete,
+        );
+        let plan = ValueFlowPlan::try_new(
+            procedure.clone(),
+            vec![ValueFlowInput::new(snapshot, status)],
+            Vec::new(),
+            vec![source],
+            vec![sink],
+        )
+        .unwrap();
+        let unit = UnitCompositionProvider::new(
+            &workspace,
+            WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default()),
+            &plan,
+            SemanticExecutionBudget::new(64),
+            128,
+            usize::MAX,
+        );
+        let unmasked = UnitMaskedInterior {
+            provider: &unit,
+            masks: CallProjectionMasks::default(),
+        };
+        assert!(
+            unmasked
+                .stored_producer_exceeded_budget(&procedure, &mut request)
+                .unwrap()
+        );
+        let ordinary = HashSet::from([CallSiteId::new(0)]);
+        let masked = UnitMaskedInterior {
+            provider: &unit,
+            masks: CallProjectionMasks {
+                ordinary: Some(&ordinary),
+            },
+        };
+        assert!(
+            !masked
+                .stored_producer_exceeded_budget(&procedure, &mut request)
+                .unwrap()
+        );
+        let path = file.abs_path();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(modified + std::time::Duration::from_secs(10)),
+            )
+            .unwrap();
+        assert!(discovery.stored_producer_exceeded_budget(&procedure));
+        let subject = *artifact.key().revision().content().as_bytes();
+        assert!(matches!(
+            fresh_workspace
+                .stored_semantic_ir_publication_read(&file, subject, None, &cancellation)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::semantic::StoredSemanticIrRead::Refused
+        ));
+        let (fresh, reads) = capture_query_reads(fresh_workspace.analyzer(), || {
+            fresh_workspace
+                .materialize_program_semantics(&file, &mut request)
+                .unwrap()
+        });
+        assert!(reads.reuse_refused());
+        assert!(publication_receipts(&reads).is_empty());
+        let fresh = fresh.available_value().cloned().unwrap();
+        assert!(!Arc::ptr_eq(&artifact, &fresh));
+        assert!(fresh.base_publication().is_some());
+        assert!(fresh.base_exceeded_partial_flow_procedure(0));
+        let fresh_handle = fresh.procedure_handle(fresh.procedures()[0].id()).unwrap();
+        let fresh_discovery = WorkspaceCompositionDiscovery::new(
+            &fresh_workspace,
+            WorkspaceValueFlowProvider::new(&fresh_workspace, ValueFlowCache::default()),
+        );
+        let (fresh_selected, fresh_metrics) = with_fixpoint_test_metrics(|| {
+            fresh_discovery
+                .selected_procedure_and_flows_handle(&fresh_handle, &mut request)
+                .unwrap()
+        });
+        assert_eq!(
+            fresh_selected.flows.outcome,
+            PartialFlowOutcome::ExceededBudget
+        );
+        assert_eq!(fresh_metrics.fact_visits, 0);
+        let alternate = artifact.candidate_alternate_handle(procedure.id()).unwrap();
+        assert!(!discovery.stored_producer_exceeded_budget(&alternate));
+        let (selected, metrics) = with_fixpoint_test_metrics(|| {
+            discovery
+                .selected_procedure_and_flows_handle(&procedure, &mut request)
+                .unwrap()
+        });
+        assert_eq!(selected.flows.outcome, PartialFlowOutcome::ExceededBudget);
+        assert_eq!(metrics.fact_visits, 0);
+        std::fs::write(&path, "pub fn stopped(x: u8) -> u8 { x + 1 }").unwrap();
+        let lowered = fresh_workspace
+            .materialize_program_semantics(&file, &mut request)
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        assert!(lowered.base_publication().is_none());
+        assert!(!lowered.base_exceeded_partial_flow_procedure(0));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21453: an unlisted producer refusal must be solved under the current query budget"
+    )]
+    fn unlisted_stored_stop_is_recomputed_before_and_after_mtime_change() {
+        use crate::value_flow::ValueFlowCache;
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::fixpoint::with_fixpoint_test_metrics;
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            CancellationToken, SemanticBudget, SemanticWork,
+        };
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname=\"unlisted-stop\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub async fn stopped(x: u8) -> u8 { std::future::ready(()).await; x }",
+            )
+            .build();
+        let setup =
+            WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
+                .unwrap();
+        crate::test_support::ensure_test_semantic_ir(&setup);
+        let make_workspace = || {
+            let project_ref = project.project_dyn();
+            let mut context = brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store(project_ref.as_ref(), Arc::clone(setup.store().unwrap()), false);
+            context.live_paths = Arc::new(brokk_bifrost_analysis::analyzer::store::liveness::LivePathMap::revalidate_delegates_for_test());
+            WorkspaceAnalyzer::build_with_store_context_for_test(
+                project_ref,
+                AnalyzerConfig::default(),
+                context,
+            )
+            .unwrap()
+        };
+        let live = make_workspace();
+        let touched = make_workspace();
+        brokk_bifrost_analysis::analyzer::store::semantic_ir::mark_procedure_exceeded_partial_flow_at_path_for_test(&live.persisted_store_path().unwrap(), 0, false).unwrap();
+        let cancellation = CancellationToken::new();
+        let file = project.file("src/lib.rs");
+        let check = |workspace: &WorkspaceAnalyzer| {
+            let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+            let artifact = workspace
+                .materialize_program_semantics(
+                    &file,
+                    &mut SemanticRequest::new(&mut SemanticBudget::producer(), &cancellation),
+                )
+                .unwrap()
+                .available_value()
+                .cloned()
+                .unwrap();
+            assert!(artifact.base_publication().is_some());
+            assert!(!artifact.base_exceeded_partial_flow_procedure(0));
+            let source = std::fs::read_to_string(file.abs_path()).unwrap();
+            let tree =
+                brokk_bifrost_analysis::analyzer::usages::get_definition::parse_tree_for_language(
+                    &file,
+                    Language::Rust,
+                    &source,
+                )
+                .unwrap();
+            let syntax = brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree::new(
+                brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxSource::Exact(
+                    Arc::from(source.as_str()),
+                ),
+                tree,
+                brokk_bifrost_core::text_utils::compute_line_starts(&source),
+                brokk_bifrost_core::analyzer::model::LanguageDialect::Standard(Language::Rust),
+                brokk_bifrost_core::analyzer::prepared_syntax::PreparedSourceOrigin::Disk,
+            );
+            let produced = brokk_bifrost_analysis::analyzer::semantic::partial_flow::fixpoint::with_fixed_limit_for_test(1, || {
+                brokk_bifrost_analysis::analyzer::semantic::partial_flow::fixpoint::produce_parse_time_partial_flows(&artifact, &syntax, &cancellation).unwrap()
+            });
+            assert_eq!(
+                produced.flows[0].outcome,
+                PartialFlowOutcome::ExceededBudget
+            );
+            assert!(produced.fixed_limit_exceeded.binary_search(&0).is_ok());
+            let procedure = artifact
+                .procedure_handle(artifact.procedures()[0].id())
+                .unwrap();
+            let discovery = WorkspaceCompositionDiscovery::new(
+                workspace,
+                WorkspaceValueFlowProvider::new(workspace, ValueFlowCache::default()),
+            );
+            let mut high = SemanticBudget::producer();
+            let (selected, metrics) = with_fixpoint_test_metrics(|| {
+                discovery
+                    .selected_procedure_and_flows_handle(
+                        &procedure,
+                        &mut SemanticRequest::new(&mut high, &cancellation),
+                    )
+                    .unwrap()
+            });
+            assert_eq!(selected.flows.outcome, PartialFlowOutcome::Complete);
+            assert!(metrics.fact_visits > 0);
+            let mut limits = SemanticWork::default_limits();
+            limits.events = 27;
+            let mut low = SemanticBudget::new(limits).unwrap();
+            let selected = discovery
+                .selected_procedure_and_flows_handle(
+                    &procedure,
+                    &mut SemanticRequest::new(&mut low, &cancellation),
+                )
+                .unwrap();
+            assert_eq!(selected.flows.outcome, PartialFlowOutcome::ExceededBudget);
+            assert!(low.refusal_count() > 0);
+        };
+        check(&live);
+        let path = file.abs_path();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(modified + std::time::Duration::from_secs(10)),
+            )
+            .unwrap();
+        check(&touched);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21453: a callee refusal must not be persisted as a fixed producer stop"
+    )]
+    fn callee_budget_stop_prevents_fixed_limit_attribution() {
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::file_local_procedure_relations;
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::fixpoint::{
+            project_partial_flows_with_stop_cause_for_test, with_fixed_limit_for_test,
+            with_fixpoint_test_metrics,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            CancellationToken, SemanticBudget, SemanticWork,
+        };
+        let body = "*x += 1; ".repeat(120);
+        let source = format!(
+            "fn callee(x: &mut u64) {{ {body} }}\npub fn caller(x: &mut u64) -> u64 {{ callee(x); *x }}\n"
+        );
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname=\"callee-stop\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+            )
+            .file("src/lib.rs", &source)
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
+                .unwrap();
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let cancellation = CancellationToken::new();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("src/lib.rs"),
+                &mut SemanticRequest::new(&mut SemanticBudget::producer(), &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let callee_id = artifact
+            .procedures()
+            .iter()
+            .find(|p| {
+                p.locator()
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|s| s.name())
+                    == Some("callee")
+            })
+            .unwrap()
+            .id();
+        let caller_id = artifact
+            .procedures()
+            .iter()
+            .find(|p| {
+                p.locator()
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|s| s.name())
+                    == Some("caller")
+            })
+            .unwrap()
+            .id();
+        let file = project.file("src/lib.rs");
+        let oid = brokk_bifrost_core::gitblob::working_tree_file_oid(&file.abs_path())
+            .unwrap()
+            .unwrap();
+        let blob = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust");
+        let fields = brokk_bifrost_analysis::analyzer::store::semantic_ir::SemanticIrMountFields {
+            mount: artifact.key().mount(),
+            path: artifact.key().path().clone(),
+            language: artifact.key().language(),
+        };
+        let (_, rows) = workspace
+            .store()
+            .unwrap()
+            .read_semantic_ir_with_peak_admitted(&blob, &fields, &mut |_| Ok(()))
+            .unwrap();
+        let (mut parts, _, _) = rows.unwrap().unwrap();
+        parts[caller_id.index()].call_sites[0].declared_targets =
+            brokk_bifrost_analysis::analyzer::semantic::CallableTargetResolution::Proven(
+                brokk_bifrost_analysis::analyzer::semantic::CallableTarget::Local(callee_id),
+            );
+        for gap in &mut parts[caller_id.index()].gaps {
+            if gap.capability
+                == brokk_bifrost_analysis::analyzer::semantic::SemanticCapability::Calls
+                && matches!(
+                    gap.subject,
+                    brokk_bifrost_analysis::analyzer::semantic::SemanticGapSubject::CallSite(_)
+                )
+            {
+                gap.capability =
+                    brokk_bifrost_analysis::analyzer::semantic::SemanticCapability::Values;
+                gap.dispatch =
+                    brokk_bifrost_analysis::analyzer::semantic::CallTargetDispatch::Unspecified;
+            }
+        }
+        let artifact = Arc::new(
+            brokk_bifrost_analysis::analyzer::semantic::ir::SemanticArtifact::try_new(
+                artifact.key().clone(),
+                artifact.capabilities().clone(),
+                parts,
+            )
+            .unwrap(),
+        );
+        let caller = artifact
+            .procedures()
+            .iter()
+            .find(|p| {
+                p.locator()
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|s| s.name())
+                    == Some("caller")
+            })
+            .and_then(|p| artifact.procedure_handle(p.id()))
+            .unwrap();
+        let projected = file_local_procedure_relations(
+            &caller,
+            &OracleCallContext::empty(),
+            &mut SemanticRequest::new(&mut SemanticBudget::producer(), &cancellation),
+        )
+        .unwrap();
+        assert!(projected.available_value().is_some());
+        let mut budget = SemanticBudget::new(SemanticWork::uniform(10)).unwrap();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let ((flows, fixed), metrics) = with_fixed_limit_for_test(40, || {
+            with_fixpoint_test_metrics(|| {
+                project_partial_flows_with_stop_cause_for_test(&caller, Ok(projected), &mut request)
+                    .unwrap()
+            })
+        });
+        assert!(metrics.callee_budget_stops > 0);
+        assert_eq!(metrics.fixed_limit_after_callee_stop, 1);
+        assert_eq!(flows.outcome, PartialFlowOutcome::ExceededBudget);
+        assert!(!fixed);
+        assert!(budget.refusal_count() > 0);
+    }
 
     #[test]
     fn direct_await_withheld_output_clears_absent_variant_witness() {

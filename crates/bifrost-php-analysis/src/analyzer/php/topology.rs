@@ -12,7 +12,8 @@ use brokk_bifrost_analysis::analyzer::languages::{BuildModelProvider, omission_h
 use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
 use brokk_bifrost_analysis::analyzer::read_verification::WorkspaceFactIndex;
 use brokk_bifrost_analysis::analyzer::topology::{
-    FileOwnership, FileOwnershipState, TopologyAxis, TopologyCompleteness, TopologyEntity,
+    FileOwnership, FileOwnershipState, TargetKindTag, TopologyAxis, TopologyBuildSystem,
+    TopologyCompleteness, TopologyDefiningLocation, TopologyEntity, TopologyEntityAttributes,
     TopologyEntityKind, TopologyProvenance, TopologyProvenanceKind, TopologySupport,
     WorkspaceTopology,
 };
@@ -34,6 +35,9 @@ pub(crate) struct ComposerBuildModel;
 pub(crate) static COMPOSER_BUILD_MODEL: ComposerBuildModel = ComposerBuildModel;
 
 impl BuildModelProvider for ComposerBuildModel {
+    fn provider(&self) -> brokk_bifrost_analysis::analyzer::topology::TopologyProvider {
+        brokk_bifrost_analysis::analyzer::topology::TopologyProvider::Composer
+    }
     fn support(&self) -> &'static TopologySupport {
         &SUPPORT
     }
@@ -190,23 +194,45 @@ impl BuildModelProvider for ComposerBuildModel {
             })
             .collect();
         let mut entities = Vec::new();
+        let mut target_ids = HashMap::default();
+        let mut completeness = TopologyCompleteness::Complete;
         let mut directories: Vec<_> = projects.iter().collect();
         directories.sort();
         for directory in directories {
             let manifest = directory.join("composer.json");
-            let mut project = composer_project(directory, &manifest);
+            let Some(mut project) = composer_project(directory, &manifest) else {
+                completeness = TopologyCompleteness::Incomplete;
+                continue;
+            };
             project.provenance.push(TopologyProvenance::new(
                 &manifest,
                 TopologyProvenanceKind::BuildModelLayout,
             ));
-            entities.push(TopologyEntity {
-                kind: TopologyEntityKind::Target,
-                name: project.name.clone(),
-                owner: Some(project.name.clone()),
-                root: project.root.clone(),
-                provenance: project.provenance.clone(),
-                completeness: TopologyCompleteness::Complete,
-            });
+            let location = TopologyDefiningLocation::Target {
+                project_id: project.id().clone(),
+                target_kind: TargetKindTag::Default,
+            };
+            let Some(target) = TopologyEntity::new(
+                TopologyBuildSystem::Composer,
+                &location,
+                "",
+                TopologyEntityAttributes {
+                    kind: TopologyEntityKind::Target,
+                    name: project.name.clone(),
+                    owner_id: Some(project.id().clone()),
+                    root: project.root.clone(),
+                    provenance: project.provenance.clone(),
+                    completeness: TopologyCompleteness::Complete,
+                },
+            ) else {
+                completeness = TopologyCompleteness::Incomplete;
+                continue;
+            };
+            target_ids.insert(
+                directory.clone(),
+                (target.id().clone(), target.name.clone()),
+            );
+            entities.push(target);
             entities.push(project);
         }
         let ownership = php_files
@@ -232,13 +258,16 @@ impl BuildModelProvider for ComposerBuildModel {
                     }
                 }
                 match owner {
-                    Some(directory) => FileOwnership {
-                        file: path.to_path_buf(),
-                        source_set: None,
-                        target: Some(
-                            composer_project(directory, &directory.join("composer.json")).name,
-                        ),
-                        state: FileOwnershipState::Owned,
+                    Some(directory) => match target_ids.get(directory) {
+                        Some((id, name)) => FileOwnership {
+                            file: path.to_path_buf(),
+                            source_set: None,
+                            target: Some(name.clone()),
+                            source_set_id: None,
+                            target_id: Some(id.clone()),
+                            state: FileOwnershipState::Owned,
+                        },
+                        None => FileOwnership::unowned(path, FileOwnershipState::Unresolved),
                     },
                     None => FileOwnership::unowned(path, FileOwnershipState::Unresolved),
                 }
@@ -252,7 +281,7 @@ impl BuildModelProvider for ComposerBuildModel {
             Vec::new(),
             ownership,
             SUPPORT.clone(),
-            TopologyCompleteness::Complete,
+            completeness,
         ))
     }
 }

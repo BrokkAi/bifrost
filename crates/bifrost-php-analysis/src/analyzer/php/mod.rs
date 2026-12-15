@@ -851,6 +851,16 @@ impl brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse
     }
 }
 
+const PHP_FILE_INITIALIZER_BARRIERS:
+    brokk_bifrost_analysis::analyzer::languages::FileInitializerCallBarriers =
+    brokk_bifrost_analysis::analyzer::languages::FileInitializerCallBarriers {
+        kinds: &["attribute", "attribute_group", "attribute_list"],
+        additional_boundary: Some(semantic::is_nested_php_declaration_boundary_kind),
+        allow_anonymous_class_arguments: true,
+        reject_first_class_callable: true,
+        reject_defined_operands: false,
+    };
+
 impl LanguageSupport for PhpSupport {
     // Keep directory-link coverage fail-closed: PHP include target lookup must consult listing omissions (#20912).
 
@@ -1072,6 +1082,28 @@ impl LanguageSupport for PhpSupport {
             operation,
             cancellation,
             go_session,
+        )
+    }
+
+    fn allows_file_scope_caller_enclosing(&self, file: &ProjectFile, enclosing: &CodeUnit) -> bool {
+        enclosing.source() == file
+            && (enclosing.is_file_scope() || enclosing.is_module() || enclosing.is_field())
+    }
+
+    fn call_node_is_file_initializer_owned(
+        &self,
+        tree: &tree_sitter::Tree,
+        call_range: Range,
+        callee_range: Range,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    ) -> bool {
+        brokk_bifrost_analysis::analyzer::languages::file_initializer_call_node_is_owned(
+            Language::Php,
+            tree,
+            call_range,
+            callee_range,
+            PHP_FILE_INITIALIZER_BARRIERS,
+            cancellation,
         )
     }
 

@@ -94,7 +94,15 @@ impl Reader<'_> {
         if let Some((raw, range)) = literal("name") {
             match PackageName::from_str(raw) {
                 Ok(name) => {
-                    self.owner = Some(python_project_entity(self.path, name.as_ref()).id());
+                    let Some(entity) = python_project_entity(self.path, name.as_ref()) else {
+                        self.gap(
+                            0..0,
+                            Gap::Unresolved,
+                            "project identity path is not a valid workspace-relative UTF-8 path",
+                        );
+                        return;
+                    };
+                    self.owner = Some(entity.id().to_string());
                     let mut row = self.row(
                         name.to_string(),
                         Kind::Declared,
@@ -197,7 +205,15 @@ impl Reader<'_> {
             .and_then(|metadata| metadata.get("name"))
             .and_then(|name| name.as_deref());
         if let Some(name) = name.and_then(|name| PackageName::from_str(name).ok()) {
-            self.owner = Some(python_project_entity(self.path, name.as_ref()).id());
+            let Some(entity) = python_project_entity(self.path, name.as_ref()) else {
+                self.gap(
+                    0..0,
+                    Gap::Unresolved,
+                    "project identity path is not a valid workspace-relative UTF-8 path",
+                );
+                return;
+            };
+            self.owner = Some(entity.id().to_string());
             let mut row = self.row(
                 name.to_string(),
                 Kind::Declared,
@@ -301,7 +317,15 @@ impl Reader<'_> {
                 .and_then(Item::as_str)
                 .and_then(|name| PackageName::from_str(name).ok())
             {
-                self.owner = Some(python_project_entity(self.path, name.as_ref()).id());
+                let Some(entity) = python_project_entity(self.path, name.as_ref()) else {
+                    self.gap(
+                        0..0,
+                        Gap::Unresolved,
+                        "project identity path is not a valid workspace-relative UTF-8 path",
+                    );
+                    return;
+                };
+                self.owner = Some(entity.id().to_string());
                 let mut row = self.row(
                     name.to_string(),
                     Kind::Declared,

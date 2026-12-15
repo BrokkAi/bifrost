@@ -474,7 +474,17 @@ SELECT DISTINCT json_object('evidence',json_array(json_object(
 FROM targets
 CROSS JOIN selected_rust_unit_summaries AS unit ON unit.summary_id=targets.summary_id
 CROSS JOIN main.rust_resolution_unit_summary_contexts AS context ON context.summary_id=unit.summary_id
-CROSS JOIN selected_rust_container_placements AS placement ON placement.summary_id=unit.summary_id
+-- Both unchanged placement arms require member.blob_id=mount.blob_id, so
+-- the differing blobs below can only come from transient placements. The view
+-- normalizes an empty transient container path to crate.
+CROSS JOIN temp.selected_resolution_transient_placements AS transient
+ ON transient.summary_id=unit.summary_id
+CROSS JOIN selected_rust_container_placements AS placement
+ ON placement.mount_ordinal=transient.mount_ordinal
+ AND placement.summary_id=transient.summary_id
+ AND placement.member_ordinal=transient.member_ordinal
+ AND placement.scope_ordinal=transient.scope_ordinal
+ AND placement.container_path=CASE transient.container_path WHEN '' THEN 'crate' ELSE transient.container_path END
 CROSS JOIN rust_body_local_macro_exports AS candidate ON candidate.blob_id=placement.blob_id
  AND candidate.module_scope_ordinal=placement.scope_ordinal
 WHERE ?3 IN ('','macro') AND targets.module_path='crate'

@@ -8251,13 +8251,16 @@ mod tests {
 /// when persisted in a policy unit's JSONB product.
 ///
 /// The work counters (`cumulative`, `performed`, `root_work_peak`) are
-/// execution-dependent telemetry (#10893). A same-ledger repeat of an
-/// already-paid fill adds no work, while a hit in a fresh ledger admits the
-/// cold fill's work, so a product filled after a sibling warmed a shared memo
-/// can record different work than the same product filled cold. They cannot
-/// change an answer: `charge_work` never refuses, and `replay_product` admits
-/// on `resident_peak` and `retained` only. Byte-equality tests of persisted
-/// products normalize these three counters.
+/// execution-dependent physical telemetry (#10893, #16321). So are the direct
+/// SourceBytes work fields and all SourceBytes physical-work metrics in every
+/// policy family: cumulative, root-work peak, performed and evaluation source
+/// bytes. Their values depend on schedule and cache state, including which unit
+/// hydrates shared stored semantic IR. Cross-run determinism comparisons
+/// normalize this telemetry. No semantic admission or replay cap reads the
+/// rendered values. `charge_work` never refuses, and `replay_product` admits on
+/// `resident_peak` and `retained` only.
+/// `budgeted_work.peak_tracked_bytes` is NOT telemetry; it feeds replay
+/// admission and must not be normalized or zeroed (#21670).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SemanticBudgetReplay {

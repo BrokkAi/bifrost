@@ -1357,6 +1357,7 @@ pub mod shared_support {
                 }),
         );
         files.push(root.join("rust_unit_summaries/currentness.rs"));
+        retain_production_files(&mut files, &root);
         files.sort();
         // Scans resolution_operation/, the root store files prefixed python_,
         // go_, jvm_, or rust_, and the extracted Rust summary checks. The C#
@@ -1480,6 +1481,161 @@ pub mod shared_support {
         crate::analyzer::store::planner_statistics::pinned_plans::prepare_staged_writer_replay(conn)
     }
 
+    /// Source files and directories Rust compiles only through a
+    /// `#[cfg(test)]` module declaration.
+    ///
+    /// The registry parses each source file on its own, so a test module file
+    /// carries no test attribute of its own; the attribute is on the `mod`
+    /// declaration in its parent. Fixture SQL in such a file, such as a
+    /// `CREATE TEMP ... AS SELECT` helper, must never enter the production
+    /// schema registry.
+    pub(crate) fn test_gated_sources(root: &std::path::Path) -> Vec<PathBuf> {
+        struct ModuleDeclarations {
+            path_dir: PathBuf,
+            module_dir: PathBuf,
+            inline: bool,
+            test: bool,
+            gated: Vec<PathBuf>,
+        }
+        impl ModuleDeclarations {
+            fn new(file: &std::path::Path) -> Self {
+                let path_dir = file.parent().unwrap().to_owned();
+                let stem = file.file_stem().unwrap().to_string_lossy();
+                let module_dir = if matches!(stem.as_ref(), "mod" | "lib" | "main") {
+                    path_dir.clone()
+                } else {
+                    path_dir.join(stem.as_ref())
+                };
+                Self {
+                    path_dir,
+                    module_dir,
+                    inline: false,
+                    test: false,
+                    gated: Vec::new(),
+                }
+            }
+        }
+        impl<'ast> Visit<'ast> for ModuleDeclarations {
+            fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+                let declared_test = item.attrs.iter().any(|attr| {
+                    attr.path().is_ident("cfg")
+                        && attr
+                            .parse_args::<syn::Path>()
+                            .is_ok_and(|path| path.is_ident("test"))
+                });
+                let gated = self.test || declared_test;
+                if let Some((_, items)) = &item.content {
+                    // A gated inline module owns every file below its module
+                    // directory. Declarations inside it still resolve `#[path]`
+                    // against that directory.
+                    let module_dir = self.module_dir.join(item.ident.to_string());
+                    if gated {
+                        self.gated.push(module_dir.clone());
+                    }
+                    let saved_module_dir = std::mem::replace(&mut self.module_dir, module_dir);
+                    let saved_inline = std::mem::replace(&mut self.inline, true);
+                    let saved_test = std::mem::replace(&mut self.test, gated);
+                    for item in items {
+                        self.visit_item(item);
+                    }
+                    self.test = saved_test;
+                    self.inline = saved_inline;
+                    self.module_dir = saved_module_dir;
+                    return;
+                }
+                if !gated {
+                    return;
+                }
+                let path = item.attrs.iter().find_map(|attr| {
+                    if !attr.path().is_ident("path") {
+                        return None;
+                    }
+                    match &attr.meta {
+                        syn::Meta::NameValue(syn::MetaNameValue {
+                            value:
+                                syn::Expr::Lit(syn::ExprLit {
+                                    lit: syn::Lit::Str(path),
+                                    ..
+                                }),
+                            ..
+                        }) => Some(path.value()),
+                        _ => None,
+                    }
+                });
+                let target = match path {
+                    // A `#[path]` outside an inline module is relative to the
+                    // declaring file; inside one it is relative to the inline
+                    // module's directory.
+                    Some(path) => {
+                        let base = if self.inline {
+                            &self.module_dir
+                        } else {
+                            &self.path_dir
+                        };
+                        base.join(path)
+                    }
+                    None => {
+                        let file = self.module_dir.join(format!("{}.rs", item.ident));
+                        if file.exists() {
+                            file
+                        } else {
+                            self.module_dir.join(item.ident.to_string()).join("mod.rs")
+                        }
+                    }
+                };
+                let module_dir = if target.file_name().is_some_and(|name| name == "mod.rs") {
+                    target.parent().unwrap().to_owned()
+                } else {
+                    target.with_extension("")
+                };
+                self.gated.push(target);
+                self.gated.push(module_dir);
+            }
+        }
+        let mut gated = Vec::new();
+        for entry in walkdir::WalkDir::new(root) {
+            let file = entry.unwrap().into_path();
+            if file.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let syntax = syn::parse_file(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            let mut declarations = ModuleDeclarations::new(&file);
+            declarations.visit_file(&syntax);
+            gated.extend(declarations.gated);
+        }
+        gated
+    }
+
+    /// Drop source files that are compiled only through a `#[cfg(test)]`
+    /// module declaration.
+    pub(crate) fn retain_production_files(files: &mut Vec<PathBuf>, root: &std::path::Path) {
+        let gated = test_gated_sources(root);
+        files.retain(|file| !gated.iter().any(|gate| file.starts_with(gate)));
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21474: the plan registry registered cfg(test)-only helper SQL as a production schema"
+    )]
+    fn plan_registry_skips_test_only_module_sql() {
+        let registry = registry();
+        assert!(
+            !registry
+                .schemas
+                .iter()
+                .any(|schema| schema.contains("test_old_gap_sites")),
+            "cfg(test)-only fixture SQL entered the production schema registry"
+        );
+        assert!(
+            registry
+                .schemas
+                .iter()
+                .any(|schema| schema.contains("selected_rust_reverse_gap_sites")),
+            "the production reverse-gap schema is still registered"
+        );
+    }
+
     #[doc(hidden)]
     pub fn registry() -> Registry {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/analyzer/store");
@@ -1512,6 +1668,7 @@ pub mod shared_support {
                     name.ends_with("_package_context.rs") || name.ends_with("_unit_summaries.rs")
                 }),
         );
+        retain_production_files(&mut files, &root);
         files.sort();
         let mut registry = Registry::default();
         for file in files {
@@ -1953,5 +2110,60 @@ pub mod shared_support {
             "production SQL constants missing from the plan registry: {missing:?}"
         );
         registry
+    }
+}
+
+#[test]
+fn rust_unit_placement_activity_plan_uses_both_placement_sources() {
+    use crate::analyzer::store::planner_statistics::pinned_plans::{
+        explain_pin, pinned, prepare_pin_context,
+    };
+    use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+    let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+    let conn = store.conn.lock().unwrap();
+    prepare_pin_context(&conn);
+    let name = "rust_unit_summaries::rust_unit_placement_activity";
+    let registry = shared_support::registry();
+    let entries: Vec<_> = registry
+        .statements
+        .iter()
+        .filter(|(n, _)| n == name)
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let query = pinned(name);
+    for state in PlannerStatisticsState::BOTH {
+        state.install(&conn);
+        let plan = explain_pin(&conn, &query);
+        let left = plan
+            .iter()
+            .position(|step| step == "LEFT")
+            .unwrap_or_else(|| panic!("{state:?}: missing active union branch: {plan:#?}"));
+        let right = plan
+            .iter()
+            .position(|step| step == "RIGHT")
+            .unwrap_or_else(|| panic!("{state:?}: missing inactive union branch: {plan:#?}"));
+        let probe_end = plan
+            .iter()
+            .position(|step| step == "SCAN probe")
+            .unwrap_or_else(|| panic!("{state:?}: missing placement probe consumer: {plan:#?}"));
+        assert!(left < right && right < probe_end, "{state:?}: {plan:#?}");
+        assert!(plan[left..right].iter().any(|step| step == "SEARCH placement USING COVERING INDEX resolution_unit_summary_placements_member (summary_id=?)"), "{state:?}: {plan:#?}");
+        assert!(
+            plan[right..probe_end]
+                .iter()
+                .any(|step| step == "SEARCH inactive USING PRIMARY KEY (summary_id=?)"),
+            "{state:?}: {plan:#?}"
+        );
+        assert!(plan[probe_end..].iter().any(|step| step == "SEARCH placement USING COVERING INDEX resolution_unit_summary_placements_surface_lookup (summary_id=? AND member_ordinal=?)"), "{state:?}: {plan:#?}");
+        assert!(plan[probe_end..].iter().any(|step| step == "SEARCH inactive USING COVERING INDEX sqlite_autoindex_rust_resolution_unit_summary_inactive_placements_2 (summary_id=? AND module_path=? AND input_file_ordinal=?)"), "{state:?}: {plan:#?}");
+        for alias in ["placement", "inactive", "root", "p", "unplaced"] {
+            let scan = format!("SCAN {alias}");
+            assert!(
+                !plan
+                    .iter()
+                    .any(|step| step == &scan || step.starts_with(&format!("{scan} "))),
+                "{state:?}: {plan:#?}"
+            );
+        }
     }
 }

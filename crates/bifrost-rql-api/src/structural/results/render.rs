@@ -98,6 +98,7 @@ impl CodeQueryResult {
                 | CodeQueryResultValue::LockHeld { .. }
                 | CodeQueryResultValue::SourceSet { .. }
                 | CodeQueryResultValue::BuildTarget { .. }
+                | CodeQueryResultValue::FileTargetOwnership { .. }
                 | CodeQueryResultValue::TopologyEdge { .. }
                 | CodeQueryResultValue::BuildConfiguration { .. }
                 | CodeQueryResultValue::RewritePath { .. }
@@ -1621,6 +1622,12 @@ impl CodeQueryResult {
                         if let Some(project) = &value.build_project_id {
                             out.push_str(&format!("  build project {project}\n"));
                         }
+                    }
+                    CodeQueryResultValue::FileTargetOwnership { value } => {
+                        out.push_str(&format!(
+                            "{} [file_target_ownership] target {} project {} build {}\n",
+                            value.path, value.target_id, value.build_project_id, value.build_file
+                        ));
                     }
                     CodeQueryResultValue::BuildConfiguration { value } => {
                         out.push_str(&format!(

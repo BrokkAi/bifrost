@@ -126,10 +126,47 @@ fn collect_top_level_package_syntaxes<'tree, 'source>(
     }
 }
 
+// Both source and native projections use the same scope rule for type access.
+pub(crate) fn java_type_visibility(
+    node: Node<'_>,
+    local: bool,
+    ordinary: DeclaredVisibility,
+) -> DeclaredVisibility {
+    let mut ancestor = node.parent();
+    let mut recovered = false;
+    while let Some(parent) = ancestor {
+        if parent.is_error()
+            || (parent.kind() == "block"
+                && (parent
+                    .child(0)
+                    .is_none_or(|child| child.kind() != "{" || child.is_missing())
+                    || parent
+                        .child(parent.child_count().saturating_sub(1))
+                        .is_none_or(|child| child.is_missing())))
+        {
+            recovered = true;
+            break;
+        }
+        ancestor = parent.parent();
+    }
+    if local || recovered {
+        DeclaredVisibility::Unknown
+    } else {
+        ordinary
+    }
+}
+
 fn package_name_from_syntax(syntax: Option<&JavaPackageSyntax<'_, '_>>) -> String {
-    let Some(segments) = syntax.and_then(|syntax| syntax.segments.as_ref()) else {
+    if crate::java::imports::classify_package_header(syntax)
+        != crate::java::imports::JavaPackageHeader::Valid
+    {
         return String::new();
-    };
+    }
+    let segments = syntax
+        .expect("valid package")
+        .segments
+        .as_ref()
+        .expect("valid path");
     segments
         .iter()
         .map(|(_, spelling)| *spelling)
@@ -629,6 +666,7 @@ fn visit_callable<'tree>(
                     .unwrap_or_default(),
             )
             .with_callable_native(modifiers.is_native)
+            .with_declaration_only(modifiers.is_native)
             .with_callable_override_modifier(override_modifier)
             .with_dispatch_extensibility(java_callable_dispatch_extensibility(
                 node, modifiers, properties,
@@ -1991,12 +2029,8 @@ impl<'tree, 'source, 'parsed> JavaPrimaryParseState<'tree, 'source, 'parsed> {
             .resolution
             .source_modifiers_for(node)
             .explicit_visibility;
-        if let Some(explicit) = explicit {
-            return explicit;
-        }
-
-        match node.kind() {
-            kind if is_class_like_declaration_kind(kind) => {
+        if is_class_like_declaration_kind(node.kind()) {
+            let ordinary = explicit.unwrap_or_else(|| {
                 if node
                     .parent()
                     .is_some_and(|parent| parent.id() == self.root_id)
@@ -2012,7 +2046,18 @@ impl<'tree, 'source, 'parsed> JavaPrimaryParseState<'tree, 'source, 'parsed> {
                 } else {
                     DeclaredVisibility::Unknown
                 }
-            }
+            });
+            let local = !node
+                .parent()
+                .is_some_and(|parent| parent.id() == self.root_id)
+                && !self.direct_member_of_current_type(node);
+            return java_type_visibility(node, local, ordinary);
+        }
+        if let Some(explicit) = explicit {
+            return explicit;
+        }
+
+        match node.kind() {
             "method_declaration"
             | "constructor_declaration"
             | "compact_constructor_declaration"

@@ -193,10 +193,31 @@ pub(super) fn gradle_rows(
             .parent()
             .and_then(Path::parent)
             .unwrap_or(Path::new(""));
-        let owner = gradle
+        let candidates = gradle
             .iter()
-            .find(|project| project.directory == root)
-            .map(|project| project.id.as_str());
+            .filter(|project| project.directory == root)
+            .collect::<Vec<_>>();
+        let owner = match candidates.as_slice() {
+            [project] => Some(project.id.as_str()),
+            [] => {
+                gaps.push(gap(
+                    DependencyEvidenceGapKind::Unresolved,
+                    input.path,
+                    0..0,
+                    "no Gradle project can be established as this catalog's owner",
+                ));
+                None
+            }
+            _ => {
+                gaps.push(gap(
+                    DependencyEvidenceGapKind::Unresolved,
+                    input.path,
+                    0..0,
+                    "multiple Gradle projects can own this catalog",
+                ));
+                None
+            }
+        };
         match catalog_libraries(input) {
             Ok(libraries) => {
                 for library in &libraries {
@@ -425,10 +446,18 @@ pub(super) fn sbt_rows(
         .iter()
         .filter(|project| project.system == BuildSystem::Sbt)
         .collect::<Vec<_>>();
-    let owner_at = |directory: &Path| {
-        sbt.iter()
-            .find(|project| project.directory == directory)
-            .map(|project| project.id.as_str())
+    let owner_at = |directory: &Path, name: &str| {
+        let candidates = sbt
+            .iter()
+            .filter(|project| {
+                project.directory == directory && (name.is_empty() || project.name == name)
+            })
+            .collect::<Vec<_>>();
+        match candidates.as_slice() {
+            [project] => Ok(Some(project.id.as_str())),
+            [] => Ok(None),
+            _ => Err(()),
+        }
     };
     let mut declaring = Vec::<PathBuf>::new();
     for input in inputs
@@ -457,18 +486,43 @@ pub(super) fn sbt_rows(
             .scala_version
             .as_ref()
             .and_then(|(version, _)| scala_binary_version(version));
-        let base = |relative: &str| {
-            normalize_relative_path_from(directory, Path::new(relative))
-                .unwrap_or_else(|| directory.to_path_buf())
-        };
+        let base = |relative: &str| normalize_relative_path_from(directory, Path::new(relative));
         // `scalaVersion` is one build-global setting, but the loop below
         // visits both an explicit root project in `.` and the top-level
         // settings pseudo-project for that same directory. Emit its row
         // once per owner; each project's own dependencies still emit.
         let mut scala_version_owners = BTreeSet::<&str>::new();
         for project in build.projects.iter().chain(std::iter::once(&build.root)) {
-            let project_directory = base(&project.directory);
-            let owner = owner_at(&project_directory);
+            let Some(project_directory) = base(&project.directory) else {
+                gaps.push(gap(
+                    DependencyEvidenceGapKind::Unresolved,
+                    input.path,
+                    0..0,
+                    "sbt project path escapes the workspace",
+                ));
+                continue;
+            };
+            let owner = match owner_at(&project_directory, &project.id) {
+                Ok(Some(owner)) => Some(owner),
+                Ok(None) => {
+                    gaps.push(gap(
+                        DependencyEvidenceGapKind::Unresolved,
+                        input.path,
+                        0..0,
+                        "no sbt project can be established as these settings' owner",
+                    ));
+                    None
+                }
+                Err(()) => {
+                    gaps.push(gap(
+                        DependencyEvidenceGapKind::Unresolved,
+                        input.path,
+                        0..0,
+                        "multiple sbt projects can own these settings",
+                    ));
+                    None
+                }
+            };
             if !project.dependencies.is_empty() {
                 declaring.push(project_directory.clone());
             }

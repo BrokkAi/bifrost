@@ -116,6 +116,67 @@ pub(crate) fn visit_directive_path_segments<'tree, 'source>(
 /// The structured interpretation of one Java package declaration shared by
 /// display identity and native resolution. A malformed path remains attached
 /// to its declaration so native admission can retain its existing gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JavaPackageHeader {
+    None,
+    Valid,
+    MalformedUnknown,
+}
+
+pub(crate) fn classify_package_header(
+    syntax: Option<&JavaPackageSyntax<'_, '_>>,
+) -> JavaPackageHeader {
+    match syntax {
+        None => JavaPackageHeader::None,
+        Some(syntax) => {
+            if syntax.segments.is_none() {
+                return JavaPackageHeader::MalformedUnknown;
+            }
+            // A missing terminator followed by a top-level block means
+            // recovery consumed more of the package header. Preserve a
+            // complete path across unrelated top-level errors.
+            let mut cursor = syntax.node.walk();
+            let missing_terminator = syntax
+                .node
+                .children(&mut cursor)
+                .any(|child| child.kind() == ";" && child.is_missing());
+            if missing_terminator
+                && syntax
+                    .node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "program")
+            {
+                let mut next = syntax.node.next_sibling();
+                while let Some(sibling) = next {
+                    if sibling.kind() == "block" {
+                        return JavaPackageHeader::MalformedUnknown;
+                    }
+                    if !sibling.is_extra() {
+                        break;
+                    }
+                    next = sibling.next_sibling();
+                }
+            }
+            let mut cursor = syntax.node.walk();
+            for child in syntax.node.children(&mut cursor) {
+                if (child.is_extra() && !child.is_error())
+                    || matches!(child.kind(), "annotation" | "marker_annotation")
+                {
+                    continue;
+                }
+                if matches!(child.kind(), "identifier" | "scoped_identifier") {
+                    // The collector has already checked the entire path.
+                    return JavaPackageHeader::Valid;
+                }
+                if child.is_error() || child.is_missing() || child.has_error() {
+                    return JavaPackageHeader::MalformedUnknown;
+                }
+            }
+            JavaPackageHeader::MalformedUnknown
+        }
+    }
+}
+
 pub(crate) struct JavaPackageSyntax<'tree, 'source> {
     pub(crate) node: Node<'tree>,
     pub(crate) segments: Option<Vec<(Node<'tree>, &'source str)>>,

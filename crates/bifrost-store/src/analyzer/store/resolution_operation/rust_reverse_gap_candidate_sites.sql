@@ -20,17 +20,28 @@ WITH RECURSIVE target_scope(summary_id,crate_key) AS (
     ON importer.summary_id=dependency.summary_id
 ),
 target_hosts(host,summary_id,blob_id) AS (
-  SELECT DISTINCT placement.mount_ordinal,placement.summary_id,placement.blob_id
+  SELECT DISTINCT mount.mount_ordinal,host_owner.summary_id,mount.blob_id
   FROM target_scope AS scope
-  -- Seek the selected publication before expanding its placements.
+  -- Seek the selected publication and its members before probing mounts;
+  -- joining the placement view by summary_id alone walks every Rust mount.
   CROSS JOIN selected_rust_unit_summaries AS host_owner
     INDEXED BY selected_rust_unit_summaries_summary
     ON host_owner.summary_id=scope.summary_id
-  CROSS JOIN temp.selected_rust_container_placements AS placement
-    ON placement.summary_id=host_owner.summary_id
+  CROSS JOIN main.resolution_unit_summary_members AS member
+    ON member.summary_id=host_owner.summary_id
+  CROSS JOIN temp.selected_resolution_mounts AS mount
+    ON mount.storage_language='rust'
+   AND mount.persisted_relative_path=member.rel_path
   CROSS JOIN temp.selected_resolution_scope_mounts AS selected
-    ON selected.mount_ordinal=placement.mount_ordinal
-  WHERE ?3=0 OR placement.mount_ordinal IN (SELECT value FROM json_each(?4))
+    ON selected.mount_ordinal=mount.mount_ordinal
+  WHERE (?3=0 OR mount.mount_ordinal IN (SELECT value FROM json_each(?4)))
+    AND EXISTS (
+      SELECT 1
+      FROM temp.selected_rust_container_placements AS placement
+      WHERE placement.mount_ordinal=mount.mount_ordinal
+        AND placement.summary_id=host_owner.summary_id
+        AND placement.member_ordinal=member.member_ordinal
+    )
   UNION
   SELECT DISTINCT mount.mount_ordinal,NULL,mount.blob_id
   FROM json_each(?4) AS fragment
@@ -239,18 +250,19 @@ target_name_closure(host,name,namespace) AS (
 target_self_scopes(host,blob_id,start_byte,end_byte) AS (
   SELECT DISTINCT names.host,impl.blob_id,impl.body_start_byte,impl.body_end_byte
   FROM target_name_closure AS names
-  JOIN target_hosts AS host ON host.host=names.host
-  JOIN main.source_rust_impl_items AS impl
-    ON impl.blob_id=host.blob_id
-  JOIN main.source_rust_types AS typ
-    ON typ.blob_id=impl.blob_id
-   AND typ.occurrence_id=impl.target_type_occurrence_id
-  JOIN main.source_rust_type_segments AS segment
-    ON segment.blob_id=typ.blob_id
-   AND segment.type_occurrence_id=typ.occurrence_id
+  CROSS JOIN target_hosts AS host ON host.host=names.host
+  CROSS JOIN main.source_rust_type_segments AS segment
+    INDEXED BY source_rust_type_segments_name
+    ON segment.name=names.name
+   AND segment.blob_id=host.blob_id
+  CROSS JOIN main.source_rust_types AS typ
+    ON typ.blob_id=segment.blob_id
+   AND typ.occurrence_id=segment.type_occurrence_id
+  CROSS JOIN main.source_rust_impl_items AS impl
+    ON impl.blob_id=typ.blob_id
+   AND impl.target_type_occurrence_id=typ.occurrence_id
   WHERE names.namespace='type'
     AND names.name<>'Self'
-    AND segment.name=names.name
     AND segment.ordinal=(
       SELECT max(terminal.ordinal)
       FROM main.source_rust_type_segments AS terminal

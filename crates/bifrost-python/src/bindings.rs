@@ -460,6 +460,252 @@ enum PythonLocalBindingKind {
     Other,
 }
 
+/// Canonical receiver spelling, including NFKC and class private mangling.
+pub fn python_receiver_canonical_name<'a>(
+    node: Node<'_>,
+    source: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    python_receiver_canonical_name_for(&source[node.byte_range()], node, source)
+}
+
+/// Canonicalize a receiver name in the lexical class context of `node`.
+pub fn python_receiver_canonical_name_for<'a>(
+    name: &'a str,
+    node: Node<'_>,
+    source: &str,
+) -> std::borrow::Cow<'a, str> {
+    use brokk_bifrost_core::text_utils::nfkc_normalize;
+    let normalized = nfkc_normalize(name);
+    if !normalized.starts_with("__") || normalized.ends_with("__") || normalized.contains('.') {
+        return normalized;
+    }
+    let class = brokk_bifrost_core::analyzer::tree_walk::find_ancestor(node, |class| {
+        class.kind() == "class_definition"
+            && class.child_by_field_name("body").is_some_and(|body| {
+                body.start_byte() <= node.start_byte() && node.end_byte() <= body.end_byte()
+            })
+    })
+    .and_then(|class| class.child_by_field_name("name"));
+    if let Some(class) = class {
+        let name = nfkc_normalize(node_text(class, source));
+        let stripped = name.trim_start_matches('_');
+        if !stripped.is_empty() {
+            return format!("_{stripped}{normalized}").into();
+        }
+    }
+    normalized
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PythonReceiverStability {
+    WholeCallable,
+    PrefixBeforeByte(usize),
+    Unstable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiverBindingKind {
+    SimpleBareAnnotation,
+    ParenthesizedBareAnnotation,
+    BindingWrite,
+}
+
+fn receiver_binding_kind_bounded(
+    node: Node<'_>,
+    step: &mut impl FnMut() -> bool,
+) -> Option<ReceiverBindingKind> {
+    let operation = python_binding_operation_bounded(node, &mut *step)?;
+    Some(match operation {
+        Some(op)
+            if op.kind() == "assignment"
+                && op.child_by_field_name("type").is_some()
+                && op.child_by_field_name("right").is_none() =>
+        {
+            if node.parent() == Some(op) {
+                ReceiverBindingKind::SimpleBareAnnotation
+            } else {
+                ReceiverBindingKind::ParenthesizedBareAnnotation
+            }
+        }
+        _ => ReceiverBindingKind::BindingWrite,
+    })
+}
+
+/// Prove the receiver's identity throughout the callable or its entry prefix.
+pub fn python_callable_receiver_stability_bounded(
+    callable: Node<'_>,
+    source: &str,
+    receiver: &str,
+    mut step: impl FnMut() -> bool,
+) -> PythonReceiverStability {
+    use PythonReceiverStability::{PrefixBeforeByte, Unstable, WholeCallable};
+    if callable.has_error() {
+        return Unstable;
+    }
+    let Some(body) = callable.child_by_field_name("body") else {
+        return Unstable;
+    };
+    let canonical = python_receiver_canonical_name_for(receiver, callable, source);
+    let Some(inventory) = PythonLexicalScopeInventory::collect_bounded(
+        callable,
+        source,
+        std::iter::empty(),
+        &mut step,
+    ) else {
+        return Unstable;
+    };
+    for name in inventory.global_names().chain(inventory.nonlocal_names()) {
+        if !step() || python_receiver_canonical_name_for(name, callable, source) == canonical {
+            return Unstable;
+        }
+    }
+    let mut hazard: Option<usize> = None;
+    for node in inventory.binding_nodes() {
+        if !step() {
+            return Unstable;
+        }
+        if python_receiver_canonical_name(node, source) != canonical {
+            continue;
+        }
+        let Some(kind) = receiver_binding_kind_bounded(node, &mut step) else {
+            return Unstable;
+        };
+        if kind == ReceiverBindingKind::BindingWrite {
+            hazard = Some(hazard.map_or(node.start_byte(), |old| old.min(node.start_byte())));
+        }
+    }
+    let mut pending = vec![body];
+    while let Some(node) = pending.pop() {
+        if !step() {
+            return Unstable;
+        }
+        if node.kind() == "function_definition" {
+            let Some(nested) = PythonLexicalScopeInventory::collect_bounded(
+                node,
+                source,
+                std::iter::empty(),
+                &mut step,
+            ) else {
+                return Unstable;
+            };
+            let mut nonlocal = false;
+            for name in nested.nonlocal_names() {
+                if !step() {
+                    return Unstable;
+                }
+                nonlocal |= python_receiver_canonical_name_for(name, node, source) == canonical;
+            }
+            if nonlocal {
+                hazard = Some(hazard.map_or(node.start_byte(), |old| old.min(node.start_byte())));
+                continue;
+            }
+            let mut global = false;
+            for name in nested.global_names() {
+                if !step() {
+                    return Unstable;
+                }
+                global |= python_receiver_canonical_name_for(name, node, source) == canonical;
+            }
+            let mut shadow = false;
+            if !global {
+                if let Some(parameters) = node.child_by_field_name("parameters") {
+                    let mut cursor = parameters.walk();
+                    for parameter in parameters.named_children(&mut cursor) {
+                        if !step() {
+                            return Unstable;
+                        }
+                        let Some(name) = crate::syntax::python_parameter_name_bounded(
+                            parameter, source, &mut step,
+                        ) else {
+                            return Unstable;
+                        };
+                        if let Some(name) = name {
+                            shadow |= python_receiver_canonical_name_for(&name, parameter, source)
+                                == canonical;
+                        }
+                    }
+                }
+                for binding in nested.binding_nodes() {
+                    if !step() {
+                        return Unstable;
+                    }
+                    if python_receiver_canonical_name(binding, source) == canonical {
+                        let Some(kind) = receiver_binding_kind_bounded(binding, &mut step) else {
+                            return Unstable;
+                        };
+                        shadow |= kind != ReceiverBindingKind::ParenthesizedBareAnnotation;
+                    }
+                }
+            }
+            if !shadow && let Some(body) = node.child_by_field_name("body") {
+                pending.push(body);
+            }
+            continue;
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if !step() {
+                return Unstable;
+            }
+            if node.kind() == "nonlocal_statement"
+                && child.kind() == "identifier"
+                && python_receiver_canonical_name(child, source) == canonical
+            {
+                hazard = Some(hazard.map_or(node.start_byte(), |old| old.min(node.start_byte())));
+            }
+            pending.push(child);
+        }
+    }
+    let Some(hazard) = hazard else {
+        return WholeCallable;
+    };
+    let mut cursor = body.walk();
+    for stmt in body.named_children(&mut cursor) {
+        if !step() {
+            return Unstable;
+        }
+        if stmt.kind() == "comment" {
+            continue;
+        }
+        if stmt.end_byte() > hazard {
+            return if stmt.start_byte() <= hazard && stmt.start_byte() > body.start_byte() {
+                PrefixBeforeByte(stmt.start_byte())
+            } else {
+                Unstable
+            };
+        }
+    }
+    Unstable
+}
+
+pub fn python_callable_receiver_stability(
+    callable: Node<'_>,
+    source: &str,
+    receiver: &str,
+) -> PythonReceiverStability {
+    python_callable_receiver_stability_bounded(callable, source, receiver, || true)
+}
+
+pub fn python_callable_receiver_binding_is_stable_bounded(
+    callable: Node<'_>,
+    source: &str,
+    receiver: &str,
+    step: impl FnMut() -> bool,
+) -> bool {
+    matches!(
+        python_callable_receiver_stability_bounded(callable, source, receiver, step),
+        PythonReceiverStability::WholeCallable
+    )
+}
+
+pub fn python_callable_receiver_binding_is_stable(
+    callable: Node<'_>,
+    source: &str,
+    receiver: &str,
+) -> bool {
+    python_callable_receiver_binding_is_stable_bounded(callable, source, receiver, || true)
+}
+
 #[derive(Clone, Debug)]
 struct PythonComprehensionBinding {
     parent: Option<usize>,

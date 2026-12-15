@@ -730,10 +730,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), KotlinLoweringError> {
         let result = self.expression_value(builder, node, expression_value_kind(node))?;
-        if matches!(
-            node.kind(),
-            "simple_identifier" | "this_expression" | "super_expression"
-        ) {
+        if is_identifier_read(node.kind())
+            || matches!(node.kind(), "this_expression" | "super_expression")
+        {
             self.emit_lexical_input_flow(builder, node, entry, result)?;
         }
         match node.kind() {
@@ -841,7 +840,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             "string_literal" => {
                 let interpolations = named_children(node)
                     .into_iter()
-                    .filter(|child| child.kind() == "interpolated_expression")
+                    .filter(|child| {
+                        matches!(
+                            child.kind(),
+                            "interpolated_expression" | "interpolated_identifier"
+                        )
+                    })
                     .collect::<Vec<_>>();
                 if interpolations.is_empty() {
                     return self.edge(builder, entry, next);

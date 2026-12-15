@@ -170,6 +170,7 @@ pub struct ProcedureCfgBuilder {
         ),
         Vec<usize>,
     >,
+    merged_gap_reasons: HashMap<crate::analyzer::semantic::SemanticGapId, Vec<std::sync::Arc<str>>>,
     lifetime_coverage: HashSet<(ProgramPointId, CleanupChainNodeId)>,
     cleanup_plans: HashMap<CleanupPlanKey, ProgramPointId>,
     /// Incoming-edge summary per target point: count and first source/kind.
@@ -191,6 +192,8 @@ pub struct ProcedureCfgBuilder {
     event_scratch_bytes: u64,
     /// Backing arrays of the per-key gap lookup lists.
     gap_index_bytes: u64,
+    /// Nested vectors and atom text in `merged_gap_reasons`.
+    gap_reason_bytes: u64,
     /// Heap backing for labels owned by the live scope frames.
     scope_label_bytes: u64,
     /// One file lowering's shared accumulator; `None` when the budget carries
@@ -279,6 +282,7 @@ impl ProcedureCfgBuilder {
             gap_exit_nodes: HashSet::default(),
             gap_exit_owners: HashSet::default(),
             gaps_by_point_capability: HashMap::default(),
+            merged_gap_reasons: HashMap::default(),
             lifetime_coverage: HashSet::default(),
             cleanup_plans: HashMap::default(),
             predecessors: Vec::new(),
@@ -294,6 +298,7 @@ impl ProcedureCfgBuilder {
             extra_scratch_bytes: 0,
             event_scratch_bytes: 0,
             gap_index_bytes: 0,
+            gap_reason_bytes: 0,
             scope_label_bytes: 0,
             lowering_memory: budget.lowering_memory().cloned(),
             prospective_work,
@@ -383,6 +388,12 @@ impl ProcedureCfgBuilder {
             )>(),
             self.gaps_by_point_capability.capacity(),
         ) + construction_memory::hash_capacity_bytes(
+            std::mem::size_of::<(
+                crate::analyzer::semantic::SemanticGapId,
+                Vec<std::sync::Arc<str>>,
+            )>(),
+            self.merged_gap_reasons.capacity(),
+        ) + construction_memory::hash_capacity_bytes(
             std::mem::size_of::<(CleanupPlanKey, ProgramPointId)>(),
             self.cleanup_plans.capacity(),
         );
@@ -390,6 +401,7 @@ impl ProcedureCfgBuilder {
             .saturating_add(self.extra_scratch_bytes)
             .saturating_add(self.event_scratch_bytes)
             .saturating_add(self.gap_index_bytes)
+            .saturating_add(self.gap_reason_bytes)
             .saturating_add(self.scope_label_bytes)
     }
 
@@ -975,18 +987,60 @@ impl ProcedureCfgBuilder {
         Ok(id)
     }
 
-    /// The gap already recorded for `gap`'s scoped fact, when it is the same
-    /// record: every field except the dense ID is equal.
-    ///
-    /// A gap states one outcome for one `(point, subject, capability)` fact.
-    /// Stating it again says nothing new, so the lowering session resolves a
-    /// repeated record to the first one. A record that differs in any field
-    /// is a second statement about the fact; it is not matched here, and IR
-    /// validation rejects it.
+    /// Capabilities whose Unknown and Unsupported gaps are interchangeable
+    /// downstream. Adding a member requires its own downstream-equivalence argument.
+    const MERGE_SAFE_GAP_CAPABILITIES: &[crate::analyzer::semantic::SemanticCapability] = &[
+        // StaticMemory has the same default Memory impacts for either kind
+        // (semantic-api ir/model.rs:2413-2417 and :2482-2486), and the
+        // value-flow aggregate already selects Unsupported over Unknown
+        // (semantic workspace_oracle/value_flow.rs:419-431).
+        crate::analyzer::semantic::SemanticCapability::StaticMemory,
+    ];
+
+    /// Whether two non-identical records can share one row without changing
+    /// any downstream answer. This predicate is deliberately language-free.
+    fn gaps_can_merge(recorded: &SemanticGap, incoming: &SemanticGap) -> bool {
+        use crate::analyzer::semantic::{
+            CallTargetDispatch, SemanticGapDischarge, SemanticGapImpacts, SemanticGapKind,
+            SemanticGapSubject,
+        };
+        recorded.point == incoming.point
+            && recorded.subject == SemanticGapSubject::Point
+            && incoming.subject == SemanticGapSubject::Point
+            && recorded.capability == incoming.capability
+            && Self::MERGE_SAFE_GAP_CAPABILITIES.contains(&recorded.capability)
+            && matches!(
+                (recorded.kind, incoming.kind),
+                (
+                    SemanticGapKind::Unknown | SemanticGapKind::Unsupported,
+                    SemanticGapKind::Unknown | SemanticGapKind::Unsupported,
+                )
+            )
+            && recorded.impacts
+                == SemanticGapImpacts::for_gap(recorded.capability, recorded.subject)
+            && incoming.impacts == recorded.impacts
+            && recorded.budget.is_none()
+            && incoming.budget.is_none()
+            && recorded.discharge == SemanticGapDischarge::None
+            && incoming.discharge == SemanticGapDischarge::None
+            && recorded.dispatch == CallTargetDispatch::Unspecified
+            && incoming.dispatch == CallTargetDispatch::Unspecified
+            && recorded.source == incoming.source
+            && recorded.evidence == incoming.evidence
+    }
+
+    fn reason_allocation_bytes(atoms: &[std::sync::Arc<str>], capacity: usize) -> u64 {
+        construction_memory::capacity_bytes(std::mem::size_of::<std::sync::Arc<str>>(), capacity)
+            .saturating_add(atoms.iter().map(|atom| atom.len() as u64).sum::<u64>())
+    }
+
+    /// Resolve an identical record to its first row, or merge a scoped,
+    /// downstream-equivalent second record into that row. Any other second
+    /// record is left for IR validation to reject as a duplicate scoped fact.
     pub(crate) fn recorded_gap(
-        &self,
+        &mut self,
         gap: &SemanticGap,
-    ) -> Option<crate::analyzer::semantic::SemanticGapId> {
+    ) -> Result<Option<crate::analyzer::semantic::SemanticGapId>, BuilderAdmissionError> {
         // Destructured so that a new field must be compared here.
         let SemanticGap {
             id: _,
@@ -1002,22 +1056,113 @@ impl ProcedureCfgBuilder {
             source,
             evidence,
         } = gap;
-        self.gaps_by_point_capability
-            .get(&(*point, *capability))?
-            .iter()
-            .map(|&index| &self.parts.gaps[index])
-            .find(|recorded| {
-                recorded.subject == *subject
-                    && recorded.impacts == *impacts
-                    && recorded.kind == *kind
-                    && recorded.budget == *budget
-                    && recorded.discharge == *discharge
-                    && recorded.dispatch == *dispatch
-                    && recorded.detail == *detail
-                    && recorded.source == *source
-                    && recorded.evidence == *evidence
+        let Some(index) = self
+            .gaps_by_point_capability
+            .get(&(*point, *capability))
+            .and_then(|rows| {
+                rows.iter()
+                    .copied()
+                    .find(|&index| self.parts.gaps[index].subject == *subject)
             })
-            .map(|recorded| recorded.id)
+        else {
+            return Ok(None);
+        };
+        let recorded = &self.parts.gaps[index];
+        if recorded.impacts == *impacts
+            && recorded.kind == *kind
+            && recorded.budget == *budget
+            && recorded.discharge == *discharge
+            && recorded.dispatch == *dispatch
+            && recorded.detail == *detail
+            && recorded.source == *source
+            && recorded.evidence == *evidence
+        {
+            return Ok(Some(recorded.id));
+        }
+        if !Self::gaps_can_merge(recorded, gap) {
+            return Ok(None);
+        }
+
+        let id = recorded.id;
+        let merged_kind = if recorded.kind
+            == crate::analyzer::semantic::SemanticGapKind::Unsupported
+            || gap.kind == crate::analyzer::semantic::SemanticGapKind::Unsupported
+        {
+            crate::analyzer::semantic::SemanticGapKind::Unsupported
+        } else {
+            crate::analyzer::semantic::SemanticGapKind::Unknown
+        };
+        // A reason this row already carries adds no text. Report it again
+        // without admitting or allocating anything, upgrading the kind in place.
+        let already_recorded = match self.merged_gap_reasons.get(&id) {
+            Some(atoms) => atoms.contains(&gap.detail),
+            None => recorded.detail == gap.detail,
+        };
+        if already_recorded {
+            self.parts.gaps[index].kind = merged_kind;
+            return Ok(Some(id));
+        }
+        let previous_atoms = self.merged_gap_reasons.get(&id);
+        let count = previous_atoms.map_or(1, Vec::len).saturating_add(1);
+        let atom_bytes = previous_atoms
+            .map_or(recorded.detail.len() as u64, |atoms| {
+                atoms
+                    .iter()
+                    .fold(0_u64, |sum, atom| sum.saturating_add(atom.len() as u64))
+            })
+            .saturating_add(gap.detail.len() as u64);
+        let joined_bytes =
+            atom_bytes.saturating_add((count.saturating_sub(1) as u64).saturating_mul(2));
+        let entry_is_new = previous_atoms.is_none();
+        // The old reasons remain live while the candidate vector, joined String,
+        // and its Arc copy coexist. Admit that peak before making any of them.
+        let target = self
+            .scratch_live_bytes()
+            .saturating_add(construction_memory::hash_growth_bytes(
+                std::mem::size_of::<(
+                    crate::analyzer::semantic::SemanticGapId,
+                    Vec<std::sync::Arc<str>>,
+                )>(),
+                self.merged_gap_reasons.len(),
+                self.merged_gap_reasons.capacity(),
+                usize::from(entry_is_new),
+            ))
+            .saturating_add(construction_memory::capacity_bytes(
+                std::mem::size_of::<std::sync::Arc<str>>(),
+                count,
+            ))
+            .saturating_add(atom_bytes)
+            .saturating_add(joined_bytes.saturating_mul(2));
+        self.reserve_scratch_target(target)?;
+        let recorded = &self.parts.gaps[index];
+        let mut atoms = Vec::with_capacity(count);
+        if let Some(previous) = self.merged_gap_reasons.get(&id) {
+            atoms.extend(previous.iter().cloned());
+        } else {
+            atoms.push(recorded.detail.clone());
+        }
+        atoms.push(gap.detail.clone());
+        atoms.sort_unstable();
+        atoms.dedup();
+        let merged_detail = atoms.join("; ");
+        let detail_growth = merged_detail.len().saturating_sub(recorded.detail.len());
+        let previous_reason_bytes = self.merged_gap_reasons.get(&id).map_or(0, |atoms| {
+            Self::reason_allocation_bytes(atoms, atoms.capacity())
+        });
+        let next_reason_bytes = Self::reason_allocation_bytes(&atoms, atoms.capacity());
+        self.reserve(SemanticWork {
+            owned_text_bytes: detail_growth,
+            ..SemanticWork::default()
+        })?;
+        self.merged_gap_reasons.insert(id, atoms);
+        self.gap_reason_bytes = self
+            .gap_reason_bytes
+            .saturating_sub(previous_reason_bytes)
+            .saturating_add(next_reason_bytes);
+        let recorded = &mut self.parts.gaps[index];
+        recorded.kind = merged_kind;
+        recorded.detail = std::sync::Arc::from(merged_detail);
+        Ok(Some(id))
     }
 
     pub(crate) fn add_gap(
@@ -3616,6 +3761,109 @@ mod tests {
         ));
         assert_eq!(builder.parts.gaps.len(), 2);
         assert_eq!(builder.gaps_by_point_capability.len(), 2);
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn merged_gap_detail_growth_is_charged_to_construction_memory() {
+        use crate::analyzer::semantic::{
+            CallTargetDispatch, SemanticCapability, SemanticGap, SemanticGapDischarge,
+            SemanticGapId, SemanticGapImpacts, SemanticGapKind, SemanticGapSubject,
+        };
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let gap = |index, kind, detail: &str| SemanticGap {
+            id: SemanticGapId::new(index),
+            point: ProgramPointId::new(0),
+            subject: SemanticGapSubject::Point,
+            capability: SemanticCapability::StaticMemory,
+            impacts: SemanticGapImpacts::for_gap(
+                SemanticCapability::StaticMemory,
+                SemanticGapSubject::Point,
+            ),
+            kind,
+            budget: None,
+            discharge: SemanticGapDischarge::None,
+            dispatch: CallTargetDispatch::Unspecified,
+            detail: std::sync::Arc::from(detail),
+            source: SourceMappingId::new(0),
+            evidence: EvidenceId::new(0),
+        };
+        let setup = |budget: &SemanticBudget| {
+            let mut builder = builder_with_budget(budget);
+            builder
+                .add_gap(gap(0, SemanticGapKind::Unknown, "first"))
+                .unwrap();
+            builder
+        };
+        let memory = ExecutionMemoryBudget::unlimited();
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let mut builder = setup(&budget);
+        let before = memory.local_live_bytes();
+        assert_eq!(
+            builder
+                .recorded_gap(&gap(1, SemanticGapKind::Unsupported, "second"))
+                .unwrap(),
+            Some(SemanticGapId::new(0))
+        );
+        let growth = memory.local_live_bytes() - before;
+        assert!(growth > 0);
+        assert_eq!(builder.parts.gaps.len(), 1);
+        assert_eq!(builder.parts.gaps[0].detail.as_ref(), "first; second");
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+
+        // The old retained-only admission fits, but the candidate and joined
+        // buffers cannot coexist under this limit.
+        let retained_growth =
+            construction_memory::hash_growth_bytes(
+                std::mem::size_of::<(SemanticGapId, Vec<std::sync::Arc<str>>)>(),
+                0,
+                0,
+                1,
+            ) + construction_memory::capacity_bytes(std::mem::size_of::<std::sync::Arc<str>>(), 2)
+                + 11
+                + "first; second".len() as u64
+                - "first".len() as u64;
+        let retained_growth = usize::try_from(retained_growth).unwrap();
+        assert!(retained_growth < growth);
+        let memory = ExecutionMemoryBudget::new(before + retained_growth, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let mut builder = setup(&budget);
+        assert!(matches!(
+            builder.recorded_gap(&gap(1, SemanticGapKind::Unsupported, "second")),
+            Err(BuilderAdmissionError::Memory(_))
+        ));
+        assert_eq!(builder.parts.gaps.len(), 1);
+        assert_eq!(builder.parts.gaps[0].detail.as_ref(), "first");
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+
+        // Repeating a reason the row already carries admits nothing, so it
+        // succeeds with no headroom left and only upgrades the kind in place.
+        let memory = ExecutionMemoryBudget::new(before + growth, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let mut builder = setup(&budget);
+        assert_eq!(
+            builder
+                .recorded_gap(&gap(1, SemanticGapKind::Unknown, "second"))
+                .unwrap(),
+            Some(SemanticGapId::new(0))
+        );
+        let merged = memory.local_live_bytes();
+        for repeat in [
+            gap(2, SemanticGapKind::Unsupported, "first"),
+            gap(3, SemanticGapKind::Unknown, "second"),
+        ] {
+            assert_eq!(
+                builder.recorded_gap(&repeat).unwrap(),
+                Some(SemanticGapId::new(0))
+            );
+        }
+        assert_eq!(memory.local_live_bytes(), merged);
+        assert_eq!(builder.parts.gaps.len(), 1);
+        assert_eq!(builder.parts.gaps[0].detail.as_ref(), "first; second");
+        assert_eq!(builder.parts.gaps[0].kind, SemanticGapKind::Unsupported);
         drop(builder);
         assert_eq!(memory.local_live_bytes(), 0);
     }

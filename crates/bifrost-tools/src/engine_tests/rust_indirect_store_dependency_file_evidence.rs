@@ -57,7 +57,11 @@ mod rust_indirect_table_tests {
         };
         let first_selection = WorkspaceSnapshots::from_iter([("rust".into(), first.clone())]);
         let old_locations = store
-            .dependency_file_locations(&first_selection, &QueryEvidenceReadRecorder)
+            .dependency_file_locations(
+                &first_selection,
+                brokk_bifrost_core::analyzer::Language::Rust,
+                &QueryEvidenceReadRecorder,
+            )
             .unwrap();
         let before = read(first.clone());
         let after = read(second);
@@ -83,7 +87,11 @@ mod rust_indirect_table_tests {
         assert_eq!(
             old_locations,
             store
-                .dependency_file_locations(&first_selection, &QueryEvidenceReadRecorder)
+                .dependency_file_locations(
+                    &first_selection,
+                    brokk_bifrost_core::analyzer::Language::Rust,
+                    &QueryEvidenceReadRecorder,
+                )
                 .unwrap()
         );
         assert!(

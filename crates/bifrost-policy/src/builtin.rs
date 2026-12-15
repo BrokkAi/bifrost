@@ -2243,10 +2243,19 @@ fn policy_uses_catalogs(document: &super::RqlpDocument) -> bool {
     }
 }
 
+// Admission is sequential. Each decode pass has its own cache so retention
+// ends with that pass; cross-pass reuse is deliberately given up.
+fn policy_decode_regex_scope() -> brokk_bifrost_rql_api::query::RegexCacheScope {
+    #[cfg(debug_assertions)]
+    brokk_bifrost_rql_api::query::debug_assert_regex_cache_inactive();
+    brokk_bifrost_rql_api::query::regex_cache_scope()
+}
+
 fn authored_semantic_hash(
     identity: &PolicySourceIdentity,
     source: &[u8],
 ) -> Result<PolicySemanticHash, PolicyRegistryError> {
+    let _regex_cache = policy_decode_regex_scope();
     let parsed = super::registry::validate_and_parse_policy_source(identity.clone(), source)?;
     if policy_uses_catalogs(parsed.document()) {
         return Ok(PolicySemanticHash::from_authored_catalog_policy(
@@ -2263,21 +2272,27 @@ fn resolved_semantic_hash(
     identity: &PolicySourceIdentity,
     source: &[u8],
 ) -> Result<PolicySemanticHash, PolicyRegistryError> {
-    let parsed = super::parse_rqlp_source(
-        std::str::from_utf8(source).map_err(|error| PolicyRegistryError::InvalidUtf8 {
-            source: identity.clone(),
-            valid_up_to: error.valid_up_to(),
-        })?,
-        identity.clone(),
-    )?;
-    if policy_uses_catalogs(parsed.document()) {
-        return Err(PolicyRegistryError::from(super::source::source_error(
-            "catalogs-require-policy-run",
-            0..source.len(),
-            "catalog policy identity requires the run's registered catalogs",
-        )));
+    {
+        let _regex_cache = policy_decode_regex_scope();
+        let parsed = super::parse_rqlp_source(
+            std::str::from_utf8(source).map_err(|error| PolicyRegistryError::InvalidUtf8 {
+                source: identity.clone(),
+                valid_up_to: error.valid_up_to(),
+            })?,
+            identity.clone(),
+        )?;
+        if policy_uses_catalogs(parsed.document()) {
+            return Err(PolicyRegistryError::from(super::source::source_error(
+                "catalogs-require-policy-run",
+                0..source.len(),
+                "catalog policy identity requires the run's registered catalogs",
+            )));
+        }
+        // Drop this decoded policy before the registry reparses the source.
+        drop(parsed);
     }
     let mut registry = builtin_policy_registry();
+    let _regex_cache = policy_decode_regex_scope();
     registry
         .register_policy_bytes(identity.clone(), source)
         .map(|loaded| loaded.semantic_hash())
@@ -2853,6 +2868,7 @@ fn register_pack_catalog(
     identity: &str,
     source: &str,
 ) -> Result<(), BuiltInPolicyError> {
+    let _regex_cache = policy_decode_regex_scope();
     validate_sha256_field(&entry.path, "semantic_hash", &entry.semantic_hash)?;
     let identity = super::catalog::CatalogSourceIdentity::new(identity)
         .map_err(|error| BuiltInPolicyError::new(error.to_string()))?;
@@ -3435,6 +3451,88 @@ mod tests {
         assert_eq!(rejected.id, "test.issue-3316.deferred");
         assert_eq!(rejected.reason, PolicyRejection::StalePolicyPin);
         assert!(rejected.message.contains("authored hash"), "{rejected:?}");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "regex decode pass must not nest")]
+    fn decode_pass_rejects_an_outer_regex_scope() {
+        let _outer = brokk_bifrost_rql_api::query::regex_cache_scope();
+        let _pass = policy_decode_regex_scope();
+    }
+
+    #[test]
+    #[hardwon("#21659: catalog loading recompiled identical regexes")]
+    fn catalog_compiles_each_regex_once_per_decode_pass() {
+        let sources = ["first", "second"].map(|name| {
+            let path = format!("policies/{name}.rqlp");
+            let id = format!("test.regex-cache.{name}");
+            let predicate = if name == "first" {
+                "(call :callee (name/regex \"^shared$\") :text/regex \"^other$\")"
+            } else {
+                "(call :callee (name/regex \"^shared$\"))"
+            };
+            let source = DEFERRED_QUALIFIED_POLICY
+                .replace("test.issue-3316.deferred", &id)
+                .replace("(call :callee (name \"run\"))", predicate);
+            assert!(source.contains("name/regex \"^shared$\""));
+            assert!(source.contains(":resolves-to \"subprocess.run\""));
+            (path, id, source)
+        });
+        let entries = sources
+            .iter()
+            .map(|(path, id, source)| {
+                let identity =
+                    PolicySourceIdentity::new(format!("builtin:test.regex-cache/{path}"));
+                let authored_hash = authored_identity(&identity, source).unwrap();
+                serde_json::json!({
+                    "path": path,
+                    "id": id,
+                    "authored_hash": authored_hash,
+                    "resolved_semantic_hash": null,
+                    "category": "correctness",
+                    "supported_languages": ["python"],
+                    "required_capabilities": ["exact-call-target"],
+                    "severity_rationale": "fixture",
+                    "remediation": "fixture"
+                })
+            })
+            .collect::<Vec<_>>();
+        let manifest = serde_json::to_string(&serde_json::json!({
+            "schema_version": 2,
+            "id": "test.regex-cache",
+            "version": "1.0.0",
+            "name": "Regex cache fixture",
+            "description": "Two deferred policies with repeated regexes and qualified locators.",
+            "policies": entries
+        }))
+        .unwrap();
+        let parsed_manifest: BuiltInPolicyPackManifest = serde_json::from_str(&manifest).unwrap();
+        for ((_, _, source), entry) in sources.iter().zip(&parsed_manifest.policies) {
+            let identity =
+                PolicySourceIdentity::new(format!("builtin:{}/{}", parsed_manifest.id, entry.path));
+            authored_identity(&identity, source).unwrap();
+            assert!(!brokk_bifrost_rql_api::query::regex_cache_active_for_tests());
+            let _resolved = resolved_identity(&identity, source);
+            assert!(!brokk_bifrost_rql_api::query::regex_cache_active_for_tests());
+            check_policy_source_identity(&parsed_manifest.id, entry, source).unwrap();
+            assert!(!brokk_bifrost_rql_api::query::regex_cache_active_for_tests());
+        }
+        let pack = sources.into_iter().fold(
+            EmbeddedPolicyPack::new(manifest),
+            |pack, (path, _, source)| pack.with_source(path, source),
+        );
+
+        brokk_bifrost_rql_api::query::reset_regex_compilation_count_for_tests();
+        let catalog = BuiltInPolicyCatalog::from_embedded_packs(vec![pack]);
+
+        assert_eq!(
+            brokk_bifrost_rql_api::query::regex_compilation_count_for_tests(),
+            9
+        );
+        assert!(catalog.document().rejected_packs.is_empty());
+        assert!(catalog.document().rejected_policies.is_empty());
+        assert_eq!(catalog.document().packs[0].policies.len(), 2);
     }
 
     fn selected_ids(selection: &BuiltInPolicySelection) -> Result<Vec<String>, String> {

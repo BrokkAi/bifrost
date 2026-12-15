@@ -10113,7 +10113,7 @@ impl WorkspaceAnalyzer {
             let (flows, admissions) = crate::analyzer::i_analyzer::QueryReadReceipt::capture(
                 self.analyzer(),
                 || {
-                    if let Some(flows) = self.stored_partial_flows(base)? {
+                    if let Some(flows) = self.stored_partial_flows(base)?.filter(|flows| flows.outcome != crate::analyzer::semantic::partial_flow::fixpoint::PartialFlowOutcome::ExceededBudget || base.interpretation() != crate::analyzer::semantic::ProcedureInterpretation::Base || base.artifact().stored_producer_exceeded_partial_flow(base.id())) {
                         return Ok(Some(flows));
                     }
                     let projected =

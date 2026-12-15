@@ -1,6 +1,16 @@
 use schemars::JsonSchema;
 use serde::Serialize;
 
+/// One source file's proven membership in a build target.
+#[cfg_attr(feature = "query-result-fixtures", derive(Default))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct CodeQueryFileTargetOwnership {
+    pub path: String,
+    pub target_id: String,
+    pub build_project_id: String,
+    pub build_file: String,
+}
+
 /// One compilation input set the build declares, as a query row (#2448).
 ///
 /// The row is reached from a file through `source_set_of`, so its existence is

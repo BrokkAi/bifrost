@@ -2073,10 +2073,11 @@ pub fn std_helper() { let _ = std::fs::read("startup-state"); }
         crate::query::PlanPartitioning::classify_for_prefix(&query.plan),
         crate::query::PlanPartitioning::Prefix { .. }
     ));
+    let mut refused_file_caller = false;
     let prefixes: Vec<_> = files
         .iter()
         .map(|seed| {
-            let prefix = crate::structural::search::execute_intersect_prefix(
+            let mut prefix = crate::structural::search::execute_intersect_prefix(
                 workspace.analyzer(),
                 &brokk_bifrost_flow::FlowWorkspaceState::default(),
                 Some(&workspace),
@@ -2088,6 +2089,66 @@ pub fn std_helper() { let _ = std::fs::read("startup-state"); }
             let product = prefix
                 .encode_product_json(&query.plan)
                 .expect("constructor typed product");
+            if !refused_file_caller {
+                let candidate =
+                    prefix
+                        .payload()
+                        .operands
+                        .iter()
+                        .enumerate()
+                        .find_map(|(operand, rows)| {
+                            rows.iter().enumerate().find_map(|(row, value)| {
+                                value.traces.iter().enumerate().find_map(|(trace, value)| {
+                                    value
+                                        .collect_steps()
+                                        .iter()
+                                        .any(|step| {
+                                            matches!(step.via, Some(PipelineVia::CallSite(_)))
+                                        })
+                                        .then_some((operand, row, trace))
+                                })
+                            })
+                        });
+                if let Some((operand, row, trace_index)) = candidate {
+                    let trace = &mut prefix
+                        .payload_mut(crate::engine_impl::test_backend_access())
+                        .operands[operand][row]
+                        .traces[trace_index];
+                    let original = trace.steps.clone();
+                    let mut steps = trace
+                        .collect_steps()
+                        .into_iter()
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let site = steps
+                        .iter_mut()
+                        .find_map(|step| match &mut step.via {
+                            Some(PipelineVia::CallSite(site)) => Some(site),
+                            _ => None,
+                        })
+                        .unwrap();
+                    site.0.caller = CodeUnit::file_scope(site.0.file.clone());
+                    let mut tail = None;
+                    for (index, step) in steps.into_iter().enumerate() {
+                        tail = Some(BudgetedArc::new_untracked(PipelineTraceStepNode {
+                            parent: tail,
+                            step: BudgetedArc::new_untracked(step),
+                            len: index + 1,
+                        }));
+                    }
+                    trace.steps = tail;
+                    assert!(
+                        prefix.encode_product_json(&query.plan).is_err(),
+                        "file-scope via must refuse publication"
+                    );
+                    prefix
+                        .payload_mut(crate::engine_impl::test_backend_access())
+                        .operands[operand][row]
+                        .traces[trace_index]
+                        .steps = original;
+                    refused_file_caller = true;
+                }
+            }
             crate::structural::search::IntersectPrefixProduct::decode_product_json_with_workspace(
                 workspace.analyzer(),
                 Some(&workspace),
@@ -2099,6 +2160,7 @@ pub fn std_helper() { let _ = std::fs::read("startup-state"); }
             .expect("constructor hydrated product")
         })
         .collect();
+    assert!(refused_file_caller, "fixture must exercise a call-site via");
     let steps = prefixes
         .iter()
         .flat_map(

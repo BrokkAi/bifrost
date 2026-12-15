@@ -752,6 +752,41 @@ mod row_path_schema_tests {
     use crate::source::parse_rqlp_source;
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon("#21011: referenced file ownership requires schema seven")]
+    fn referenced_file_target_ownership_checks_policy_pin() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            temp.path().join("query.rql"),
+            "(file-target-ownership-of (file-of (language python (call))))",
+        )
+        .unwrap();
+        let root = WorkspaceRoot::open(temp.path()).unwrap();
+        for version in 1..=7 {
+            let text = format!(
+                r#"(endpoint :schema-version {version} :id "source-a" :name "A" :display-name "A" :role source :categories [test] :selector (rql-file :path "query.rql") :binding matched-value :supersedes [])"#
+            );
+            let parsed =
+                parse_rqlp_source(&text, PolicySourceIdentity::new("endpoint.rqlp")).unwrap();
+            let result = load_endpoint_closure(
+                Some(&root),
+                parsed,
+                text.as_bytes(),
+                LocatorResolution::Deferred,
+            );
+            if version < 7 {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("file target ownership")
+                );
+            } else {
+                assert_eq!(result.unwrap().endpoint.schema_resolution().version, 7);
+            }
+        }
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon("#21011: referenced code row path requires schema six")]
     fn referenced_code_row_path_checks_policy_pin() {
         let temp = tempfile::TempDir::new().unwrap();

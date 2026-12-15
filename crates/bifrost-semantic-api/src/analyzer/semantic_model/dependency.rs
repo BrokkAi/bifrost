@@ -81,6 +81,8 @@ pub struct JvmDependencyGap {
     /// declaration that pack provides is exact for its own type lookups, so a
     /// reader tells the provider's own gap from another dependency's.
     pub partial_pack_id: Option<String>,
+    /// Manifest semantic digest of the partial pack, used for discharge identity.
+    pub partial_pack_digest: Option<String>,
 }
 
 impl JvmDependencyGap {
@@ -89,6 +91,7 @@ impl JvmDependencyGap {
             dependency_id: "revision build authority".into(),
             cause: JvmDependencyGapCause::MissingRevisionBuildAuthority,
             partial_pack_id: None,
+            partial_pack_digest: None,
         }
     }
 
@@ -97,6 +100,7 @@ impl JvmDependencyGap {
             dependency_id,
             cause: JvmDependencyGapCause::Unresolved(probes),
             partial_pack_id: None,
+            partial_pack_digest: None,
         }
     }
 
@@ -107,6 +111,7 @@ impl JvmDependencyGap {
             dependency_id: "workspace file listing".into(),
             cause: JvmDependencyGapCause::ListingOmitted(paths),
             partial_pack_id: None,
+            partial_pack_digest: None,
         }
     }
 
@@ -126,6 +131,7 @@ impl JvmDependencyGap {
             dependency_id: dependency_id.into(),
             cause,
             partial_pack_id: None,
+            partial_pack_digest: None,
         }
     }
 

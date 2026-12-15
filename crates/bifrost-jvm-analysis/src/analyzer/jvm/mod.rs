@@ -11,6 +11,7 @@ pub(crate) mod build_scripts;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod call_relation_hooks;
 pub mod catalog_reader;
+pub(crate) mod convention_calls;
 pub(crate) mod dead_code_vetoes;
 pub(crate) mod dependency_discovery;
 pub mod dependency_evidence;
@@ -143,7 +144,9 @@ pub(crate) fn java_array_dimension_count(dimensions: Node<'_>) -> usize {
 // #21134: certify external nested hierarchy names from InnerClasses chains.
 // #21138: preserve per-owner completeness through lowering and merges.
 // Version 22 is retired: local provisional #21134 and parked #21138 builds used it.
-const JVM_PACK_PRODUCER_VERSION: u32 = 23;
+// #21444 (31): source recovery confined to executable bodies no longer marks a
+// source archive's declaration inventory incomplete.
+const JVM_PACK_PRODUCER_VERSION: u32 = 31;
 
 pub(crate) fn jvm_pack_producer_version() -> &'static str {
     static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {

@@ -106,6 +106,8 @@ fn obligation_group_key_uses_full_byte_cap() {
         vec![],
         false,
         vec![PolicyIncompleteReason::Cancelled],
+        None,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -489,6 +491,8 @@ fn obligation_run(root: &str, group: &str, group_key: &str) -> PolicyRun {
         vec![PolicyCoveragePartition::new("family", root)],
         false,
         vec![PolicyIncompleteReason::Cancelled],
+        None,
+        None,
     )
     .unwrap();
     run.set_obligations(&[obligation], false, 0, &PolicyBudget::default())

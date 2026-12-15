@@ -415,7 +415,7 @@ fn project_rust_graph_in_operation(
     // Every impl header of the graph's files is read through this request's
     // own operation, before its final authority check: the graph opens no
     // second operation and a header read can never outlive the selection.
-    let Some(implicit_callers) = read_implicit_callers(
+    let Some((implicit_callers, implicit_incomplete)) = read_implicit_callers(
         rust,
         &mut *operation,
         declarations.iter().map(|(unit, _)| unit.source().clone()),
@@ -424,6 +424,12 @@ fn project_rust_graph_in_operation(
     else {
         return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
     };
+    if implicit_incomplete {
+        unresolved_names_complete = false;
+        if !reasons.contains(&EdgeIncompleteReason::ForwardResolutionIncomplete) {
+            reasons.push(EdgeIncompleteReason::ForwardResolutionIncomplete);
+        }
+    }
     let completion = summary
         .completion()
         .combine(summary.reference_enumeration_completion());
@@ -520,7 +526,7 @@ fn read_implicit_callers(
     operation: &mut dyn RustSelectedOperation<'_>,
     files: impl IntoIterator<Item = ProjectFile>,
     cancellation: &CancellationToken,
-) -> Result<Option<ImplicitCallersByFile>> {
+) -> Result<Option<(ImplicitCallersByFile, bool)>> {
     use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
     use brokk_bifrost_core::analyzer::query_token::QueryScope;
     use brokk_bifrost_rust::graph_support::{HierarchyReadContext, UnavailableHierarchyContext};
@@ -552,31 +558,43 @@ fn read_implicit_callers(
         None => Box::new(UnavailableHierarchyContext(&keep_going)),
     };
     let mut by_file = ImplicitCallersByFile::default();
+    let mut incomplete = false;
     for file in files {
         if cancellation.is_cancelled() {
             return Ok(None);
         }
-        let callers = match brokk_bifrost_rust::hierarchy::rust_implicit_impl_callers_for_file(
+        let read = AnalyzerQueryScope::capturing_read_incompleteness(rust);
+        let result = brokk_bifrost_rust::hierarchy::rust_implicit_impl_callers_for_file(
             rust,
             &mut *headers,
             scope.token(),
             &file,
-        ) {
+        );
+        if matches!(
+            result,
+            Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Cancelled)
+        ) || cancellation.is_cancelled()
+        {
+            return Ok(None);
+        }
+        if let Some(error) = read.store_error() {
+            return Err(error);
+        }
+        let callers = match result {
             Ok(callers) => callers,
             // A cancelled read is the graph's cancelled outcome, never a store
             // failure.
             Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Cancelled) => {
                 return Ok(None);
             }
-            Err(error) => {
-                return Err(brokk_bifrost_analysis::analyzer::store::StoreError::new(
-                    format!("reading implicit Rust callers for {file:?}: {error:?}"),
-                ));
+            Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Unavailable) => {
+                incomplete = true;
+                Vec::new()
             }
         };
         by_file.insert(file, callers);
     }
-    Ok(Some(by_file))
+    Ok(Some((by_file, incomplete)))
 }
 
 /// Attach query-local trait-impl metadata without changing forward resolution.
@@ -715,4 +733,41 @@ fn attach_implicit_callers(
             };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyzer::rust::test_support::project;
+
+    #[test]
+    fn implicit_callers_propagate_recorded_store_failure() {
+        let (_temp, rust) = project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"example\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub trait T { fn f(&self); } pub struct S; impl T for S { fn f(&self) {} }",
+            ),
+        ]);
+        let files = rust.get_analyzed_files().into_iter().collect::<Vec<_>>();
+        let cancellation = CancellationToken::default();
+        let result = with_rust_graph_operation(&rust, &cancellation, |mut operation| {
+            let _frame = rust.operation_read_frame(&*operation)?;
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                rust.analyzer_store().as_ref(),
+            );
+            store.fail_next_rust_file_placement_read_for_test();
+            read_implicit_callers(&rust, &mut *operation, files, &cancellation)
+        });
+        let error = result.err().expect("recorded store failure must propagate");
+        assert!(
+            error
+                .to_string()
+                .contains("injected transient Rust file placement read failure"),
+            "{error}"
+        );
+    }
 }

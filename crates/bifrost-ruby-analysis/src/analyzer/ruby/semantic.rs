@@ -6013,23 +6013,77 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut WorkStack<'_, 'tree>,
     ) -> Result<(), RubyLoweringError> {
-        let terminal = self.point(builder, node, Vec::new())?;
-        let result =
-            self.expression_value(builder, node, expression_value_kind(self.source, node))?;
-        self.command_dispatch_gaps(builder, terminal, result)?;
+        use brokk_bifrost_analysis::analyzer::semantic::lowering::{
+            ShellCommandGapDetails, ShellCommandHooks, lower_shell_command_expression,
+        };
+        struct Hooks<'a, 'stack, 'tree, 'targets> {
+            context: &'a mut LoweringContext<'tree, 'targets>,
+            node: Node<'tree>,
+            scope: ScopeFrameId,
+            stack: &'a mut WorkStack<'stack, 'tree>,
+        }
+        impl<'tree, 'targets> ShellCommandHooks<'targets> for Hooks<'_, '_, 'tree, 'targets> {
+            type Part = Node<'tree>;
+            type Error = RubyLoweringError;
+            fn session(&mut self) -> &mut ProcedureLoweringSession<'targets> {
+                &mut self.context.session
+            }
+            fn terminal_point(
+                &mut self,
+                builder: &mut ProcedureCfgBuilder,
+            ) -> Result<ProgramPointId, Self::Error> {
+                self.context.point(builder, self.node, Vec::new())
+            }
+            fn result_value(
+                &mut self,
+                builder: &mut ProcedureCfgBuilder,
+            ) -> Result<ValueId, Self::Error> {
+                self.context.expression_value(
+                    builder,
+                    self.node,
+                    expression_value_kind(self.context.source, self.node),
+                )
+            }
+            fn gap_details(&self) -> ShellCommandGapDetails {
+                LoweringContext::command_gap_details()
+            }
+            fn schedule_parts(
+                &mut self,
+                builder: &mut ProcedureCfgBuilder,
+                entry: ProgramPointId,
+                parts: &[Self::Part],
+                next: EdgeTarget,
+            ) -> Result<(), Self::Error> {
+                self.context
+                    .schedule_expressions(builder, entry, parts, next, self.scope, self.stack)
+            }
+        }
         let interpolations = named_children(node)
             .into_iter()
             .filter(|child| child.kind() == "interpolation")
             .collect::<Vec<_>>();
-        self.session.add_target_edge(builder, terminal, next)?;
-        self.schedule_expressions(
+        lower_shell_command_expression(
+            &mut Hooks {
+                context: self,
+                node,
+                scope,
+                stack,
+            },
             builder,
             entry,
+            next,
             &interpolations,
-            EdgeTarget::normal(terminal),
-            scope,
-            stack,
         )
+    }
+
+    fn command_gap_details()
+    -> brokk_bifrost_analysis::analyzer::semantic::lowering::ShellCommandGapDetails {
+        brokk_bifrost_analysis::analyzer::semantic::lowering::ShellCommandGapDetails {
+            call_kind: SemanticGapKind::Unsupported,
+            call_detail: "Ruby command literals dispatch through Kernel#` which is not emitted as a synthetic call site",
+            exception_detail: "a Ruby command literal may raise",
+            value_detail: "a Ruby command literal's result is the command output, which is not modeled",
+        }
     }
 
     fn command_dispatch_gaps(
@@ -6038,29 +6092,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         point: ProgramPointId,
         result: ValueId,
     ) -> Result<(), RubyLoweringError> {
-        self.session.record_gap(
+        brokk_bifrost_analysis::analyzer::semantic::lowering::record_shell_command_gaps(
+            &mut self.session,
             builder,
             point,
-            SemanticGapSubject::Point,
-            SemanticCapability::Calls,
-            SemanticGapKind::Unsupported,
-            "Ruby command literals dispatch through Kernel#` which is not emitted as a synthetic call site",
-        )?;
-        self.session.record_gap(
-            builder,
-            point,
-            SemanticGapSubject::Point,
-            SemanticCapability::ExceptionalControlFlow,
-            SemanticGapKind::Unknown,
-            "a Ruby command literal may raise",
-        )?;
-        self.session.record_gap(
-            builder,
-            point,
-            SemanticGapSubject::Value(result),
-            SemanticCapability::Values,
-            SemanticGapKind::Unknown,
-            "a Ruby command literal's result is the command output, which is not modeled",
+            result,
+            Self::command_gap_details(),
         )
     }
 

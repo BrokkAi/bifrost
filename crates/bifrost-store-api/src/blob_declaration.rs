@@ -270,15 +270,18 @@ pub struct PersistBatchTargets {
 }
 
 impl PersistBatchTargets {
-    // Issue #2326 writer-stage profile: with 32 KiB pages and a 512 MiB writer
-    // page cache, 256-blob/400 k-row batches cut commit cost ~3.5x versus the
-    // previous 64-blob/100 k-row batches. Keep these grouping targets without
-    // rejecting a prepared source whose complete publication exceeds them.
+    // Issue #21033 writer-stage profile (building on #2326): with 32 KiB pages,
+    // a 512 MiB writer page cache, and 2,000-page WAL auto-checkpointing,
+    // 1,024-blob / 1.6 M-row / 128 MiB grouping targets substantially cut
+    // cold-build write volume across initial build and backfill by coalescing
+    // repeated secondary-index page rewrites. Keep these grouping targets
+    // without rejecting a prepared source whose complete publication exceeds
+    // them.
     #[doc(hidden)]
     pub const PRODUCTION: Self = Self {
-        max_blobs: 256,
-        max_rows: 400_000,
-        max_payload_bytes: 32 * 1024 * 1024,
+        max_blobs: 1_024,
+        max_rows: 1_600_000,
+        max_payload_bytes: 128 * 1024 * 1024,
     };
 
     #[doc(hidden)]

@@ -1,5 +1,69 @@
 use tree_sitter::{Node, TreeCursor};
 
+/// The colon bounds and direct `where Self: ...` bounds of an item. The
+/// latter are also used on impls by resolution. Node order is source order.
+pub fn rust_declared_self_bounds<'tree>(
+    owner: Node<'tree>,
+    source: &str,
+) -> (Option<Node<'tree>>, Vec<Node<'tree>>) {
+    let colon = (owner.kind() == "trait_item")
+        .then(|| owner.child_by_field_name("bounds"))
+        .flatten();
+    let mut self_bounds = Vec::new();
+    let mut cursor = owner.walk();
+    for clause in owner.named_children(&mut cursor) {
+        if clause.kind() != "where_clause" {
+            continue;
+        }
+        let mut cursor = clause.walk();
+        for predicate in clause.named_children(&mut cursor) {
+            if predicate.kind() != "where_predicate" {
+                continue;
+            }
+            let Some(mut left) = predicate.child_by_field_name("left") else {
+                continue;
+            };
+            loop {
+                if left.kind() == "higher_ranked_trait_bound" {
+                    let Some(inner) = left.child_by_field_name("type") else {
+                        break;
+                    };
+                    left = inner;
+                } else if let Some(inner) = crate::type_syntax::rust_parenthesized_type_inner(left)
+                {
+                    left = inner;
+                } else {
+                    break;
+                }
+            }
+            if matches!(left.kind(), "type_identifier" | "identifier")
+                && brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+                    crate::declarations::rust_node_text(left, source).trim(),
+                ) == "Self"
+                && let Some(bounds) = predicate.child_by_field_name("bounds")
+            {
+                self_bounds.push(bounds);
+            }
+        }
+    }
+    (colon, self_bounds)
+}
+
+/// Entries that may contribute a supertrait edge, in source order. Unknown
+/// shapes remain candidates so callers cannot certify absence from them.
+pub fn rust_supertrait_bound_entries<'tree, 'cursor>(
+    bounds: Node<'tree>,
+    cursor: &'cursor mut TreeCursor<'tree>,
+) -> impl Iterator<Item = Node<'tree>> + 'cursor {
+    bounds.named_children(cursor).filter(|bound| {
+        !bound.is_extra()
+            && !matches!(
+                bound.kind(),
+                "lifetime" | "use_bounds" | "removed_trait_bound"
+            )
+    })
+}
+
 /// Direct tuple-field types and their optional preceding visibility modifiers.
 /// Other named children, including grouped attributes, are not fields.
 pub struct RustPositionalFields<'tree> {

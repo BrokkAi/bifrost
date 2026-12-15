@@ -3853,7 +3853,12 @@ fn relational_run_with_owner_proof(
                 .unmet_obligations
                 .iter()
                 .all(|obligation| obligation.withheld_may_evidence);
-        let summary_message = if only_withheld_may {
+        let declared = run_incomplete.contains(&PolicyIncompleteReason::DeclaredInconclusive);
+        let summary_message = if declared && run_incomplete.len() == 1 {
+            "relational assertion evaluation has violations declared inconclusive by the policy"
+        } else if declared {
+            "relational assertion evaluation has declared inconclusive violations and other incomplete evidence"
+        } else if only_withheld_may {
             "relational assertion evaluation withheld verdicts backed only by may evidence under the policy's on-unknown verdict"
         } else {
             "relational assertion evaluation could not observe a complete row set"
@@ -4373,7 +4378,7 @@ fn relational_run_with_owner_proof(
         budget,
         hint,
     )?;
-    attach_relational_obligations(&mut run, &evaluation, budget);
+    attach_relational_obligations(&mut run, &evaluation, plan, budget);
     Ok(run)
 }
 
@@ -4442,6 +4447,7 @@ fn row_number(item: &UnitRowItem, field: &str) -> Option<u64> {
 fn attach_relational_obligations(
     run: &mut PolicyRun,
     evaluation: &super::super::assertion_policy::RelationalAssertionEvaluation,
+    plan: &super::super::definition::RelationalAssertionPlan,
     budget: &PolicyBudget,
 ) {
     use super::super::finding::{PolicyCoveragePartition, PolicyObligation};
@@ -4459,11 +4465,16 @@ fn attach_relational_obligations(
             continue;
         }
         let key = render_relational_key(&obligation.key);
+        let declared_reason = plan
+            .assertions
+            .iter()
+            .find(|assertion| assertion.id == obligation.assertion)
+            .and_then(|assertion| assertion.declared_inconclusive.as_deref());
         let projected = PolicyObligation::try_new(
             obligation.assertion.as_str(),
             policy_obligation_kind(obligation.kind),
             obligation.group.as_str(),
-            (!key.is_empty()).then_some(key.as_str()),
+            (!obligation.key.is_empty()).then_some(key.as_str()),
             obligation
                 .partition
                 .roots()
@@ -4472,6 +4483,12 @@ fn attach_relational_obligations(
                 .collect(),
             obligation.partition.truncated(),
             obligation.reasons.clone(),
+            if obligation.declared_certainty.is_some() {
+                declared_reason
+            } else {
+                None
+            },
+            obligation.declared_certainty,
         );
         match projected {
             Ok(projected) => obligations.push(projected),
@@ -4514,6 +4531,9 @@ const fn policy_obligation_kind(
         }
         RelationalObligationKind::VerdictRequiresWitnessedRows => {
             PolicyObligationKind::VerdictRequiresWitnessedRows
+        }
+        RelationalObligationKind::DeclaredInconclusive => {
+            PolicyObligationKind::DeclaredInconclusive
         }
     }
 }
@@ -4587,7 +4607,7 @@ fn retain_relational_obligation_diagnostics(
             .collect::<Vec<_>>()
             .join(", ");
         let key = render_relational_key(&obligation.key);
-        let scope = if key.is_empty() {
+        let scope = if obligation.key.is_empty() {
             format!("group `{}`", obligation.group)
         } else {
             format!("group `{}` key `{key}`", obligation.group)
@@ -4675,24 +4695,45 @@ fn render_coverage_partition(partition: &super::super::relational::CoverageParti
 /// Render one group key as a human-readable correlation string for the
 /// finding's observed text. It is presentation only: a `StableId` component
 /// can be a lever-scoped semantic wire id, so the finding identity uses
-/// [`relational_anchor_subjects`] instead.
+/// [`relational_anchor_subjects`] instead. Component positions have stable
+/// types; distinguishing identical text across different types is out of scope.
 fn render_relational_key(key: &[Option<super::super::assertion_policy::RowScalar>]) -> String {
-    use super::super::assertion_policy::RowScalar;
     key.iter()
-        .map(|scalar| match scalar {
-            None => "<null>".to_string(),
-            Some(RowScalar::StableId(value))
-            | Some(RowScalar::String(value))
-            | Some(RowScalar::ConstrainedEnum(value))
-            | Some(RowScalar::DeclarationIdentity(value)) => value.clone(),
-            Some(RowScalar::Integer(value)) => value.to_string(),
-            Some(RowScalar::Boolean(value)) => value.to_string(),
-            Some(RowScalar::StringList(values)) => format!("{values:?}"),
-            Some(RowScalar::IntegerList(values)) => format!("{values:?}"),
-            Some(RowScalar::SiteValue(value)) => format!("{value:?}"),
+        .map(|scalar| {
+            let value = render_relational_scalar(scalar);
+            if scalar.is_none() {
+                return value;
+            }
+            if value == "<null>" {
+                return r"\<null>".to_string();
+            }
+            let mut escaped = String::with_capacity(value.len());
+            for character in value.chars() {
+                if matches!(character, '\\' | '|') {
+                    escaped.push('\\');
+                }
+                escaped.push(character);
+            }
+            escaped
         })
         .collect::<Vec<_>>()
         .join("|")
+}
+
+fn render_relational_scalar(scalar: &Option<super::super::assertion_policy::RowScalar>) -> String {
+    use super::super::assertion_policy::RowScalar;
+    match scalar {
+        None => "<null>".to_string(),
+        Some(RowScalar::StableId(value))
+        | Some(RowScalar::String(value))
+        | Some(RowScalar::ConstrainedEnum(value))
+        | Some(RowScalar::DeclarationIdentity(value)) => value.clone(),
+        Some(RowScalar::Integer(value)) => value.to_string(),
+        Some(RowScalar::Boolean(value)) => value.to_string(),
+        Some(RowScalar::StringList(values)) => format!("{values:?}"),
+        Some(RowScalar::IntegerList(values)) => format!("{values:?}"),
+        Some(RowScalar::SiteValue(value)) => format!("{value:?}"),
+    }
 }
 
 fn hash_anchor_owner_and_slice(
@@ -5071,10 +5112,7 @@ fn relational_anchor_subjects(
                         ) => b"site-null",
                     };
                     update_hash(&mut hasher, tag);
-                    update_hash(
-                        &mut hasher,
-                        render_relational_key(std::slice::from_ref(component)).as_bytes(),
-                    );
+                    update_hash(&mut hasher, render_relational_scalar(component).as_bytes());
                 }
             }
         }
@@ -9338,6 +9376,123 @@ mod cause_tests {
             incremental.published_units().is_empty(),
             "the evicted product leaves no complete list"
         );
+    }
+
+    #[test]
+    #[hardwon("#21535: a witness gap budget edge must agree after a persisted workspace reopens")]
+    fn witness_gap_budget_edge_agrees_after_workspace_reopen() {
+        use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language, WorkspaceAnalyzer};
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        use brokk_bifrost_rql_api::structural::results::GapAttribution;
+
+        let registry = crate::test_support::registry_with_policy(
+            "test:witness-gap-budget",
+            r#"(policy :schema-version 1 :id "test.witness-gap-budget" :name "Gap" :message "Gap"
+              :severity warning :analysis (analysis :type assertion
+                (bind :name read :query (rql (occurrences :role [value_reference])))
+                (bind :name other :query (rql (occurrences :role [value_reference])))
+                (join :left read :right other :kind anti :on ((ast_id ast_id)))
+                (group :name by-read :by (read.ast_id) (aggregate :name reads :op count))
+                (assert :group by-read :value reads :cardinality (at-most 0))))"#,
+            "gap budget policy",
+        );
+        let policy = registry.policies().next().unwrap();
+        let PolicyAnalysis::Assertion { spec } = &policy.definition().analysis else {
+            panic!("assertion policy");
+        };
+        let plan = spec.relational.as_ref().unwrap();
+        let indexes = plan
+            .bindings
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (&b.name, i))
+            .collect();
+        let prepared = prepare_relational_binding_queries(policy, plan).unwrap();
+        let budget = PolicyBudget::default();
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .with_git()
+            .file("app.py", "def f(x):\n    return x + x\n")
+            .build();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let build = || {
+            WorkspaceAnalyzer::build_persisted(
+                fixture.certified_project_dyn(),
+                AnalyzerConfig::default(),
+            )
+            .unwrap()
+        };
+        let sample = |workspace: &WorkspaceAnalyzer, cap: Option<usize>| {
+            let context = PolicyEvaluationContext {
+                acceptance_hint: None,
+                analyzer: workspace.analyzer(),
+                workspace: Some(workspace),
+                flow_state: &flow,
+                root_memo: None,
+                cancellation: None,
+                cvss_overlays: &[],
+                organizational_risk: &[],
+                incremental: None,
+                identifier_typos: None,
+            };
+            let mut rows =
+                whole_relational_bindings(&prepared.queries, None, &context, &budget, None);
+            assert!(!rows[0].items.is_empty(), "real workspace must supply rows");
+            rows[1].items.clear();
+            rows[1].evidence.clear();
+            rows[1].completion = CodeQueryCompletion::Incomplete {
+                codes: vec![CodeQueryDiagnosticCode::NoEnclosingProcedure],
+            };
+            rows[1].gap_receipt = GapReceipt::Gap(GapAttribution::Unknown);
+            let memory = cap.map_or_else(ExecutionMemoryBudget::unlimited, |cap| {
+                ExecutionMemoryBudget::new(cap, None)
+            });
+            let run = relational_run(
+                policy,
+                plan,
+                &indexes,
+                &rows,
+                &budget,
+                None,
+                Arc::clone(&memory),
+                None,
+                RelationalResidentMode::StrictlyValueLocal,
+                None,
+                &PolicySeedScope::Whole,
+            )
+            .unwrap();
+            if cap.is_none() {
+                assert!(
+                    !run.obligations().is_empty(),
+                    "the incomplete right side must reach settlement"
+                );
+            }
+            let peak = memory.local_peak_bytes();
+            let result = serde_json::to_value((
+                run.completion(),
+                run.findings(),
+                run.obligations(),
+                run.budget_refusals(),
+            ))
+            .unwrap();
+            let refused = !run.budget_refusals().is_empty();
+            drop(run);
+            assert_eq!(memory.local_live_bytes(), 0);
+            (peak, result, refused)
+        };
+        let cold = build();
+        let (peak, open, open_refused) = sample(&cold, None);
+        assert!(!open_refused);
+        assert!(peak > 1);
+        let (_, edge, edge_refused) = sample(&cold, Some(peak - 1));
+        assert!(edge_refused);
+        let (_, repeat, _) = sample(&cold, Some(peak - 1));
+        assert_eq!(edge, repeat);
+        drop(cold);
+        let reopened = build();
+        let (_, reopened_open, _) = sample(&reopened, None);
+        let (_, reopened_edge, _) = sample(&reopened, Some(peak - 1));
+        assert_eq!(open, reopened_open);
+        assert_eq!(edge, reopened_edge);
     }
 
     #[test]

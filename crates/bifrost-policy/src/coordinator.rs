@@ -5814,7 +5814,7 @@ fn approximate_dependency_advisories(
 /// installs one closure here and reads the ambient cancellation each site
 /// observes, which is the same hook analyzer reads consult (#14874).
 #[cfg(any(test, feature = "test-support"))]
-type PolicyProbe = Arc<dyn Fn() + Send + Sync>;
+type PolicyProbe = Arc<dyn Fn(&str) + Send + Sync>;
 #[cfg(any(test, feature = "test-support"))]
 static POLICY_EVALUATION_PROBES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<usize, PolicyProbe>>,
@@ -5837,7 +5837,7 @@ impl Drop for PolicyEvaluationProbeGuard {
 #[doc(hidden)]
 pub fn install_policy_evaluation_probe(
     token: &CancellationToken,
-    probe: Arc<dyn Fn() + Send + Sync>,
+    probe: Arc<dyn Fn(&str) + Send + Sync>,
 ) -> PolicyEvaluationProbeGuard {
     let id = token.identity();
     assert!(
@@ -5850,7 +5850,10 @@ pub fn install_policy_evaluation_probe(
     PolicyEvaluationProbeGuard(token.clone())
 }
 #[cfg(any(test, feature = "test-support"))]
-fn observe_policy_evaluation_cancellation(cancellation: Option<&CancellationToken>) {
+fn observe_policy_evaluation_cancellation(
+    cancellation: Option<&CancellationToken>,
+    policy_id: &str,
+) {
     let probe = cancellation.and_then(|token| {
         POLICY_EVALUATION_PROBES
             .lock()
@@ -5859,7 +5862,7 @@ fn observe_policy_evaluation_cancellation(cancellation: Option<&CancellationToke
             .cloned()
     });
     if let Some(probe) = probe {
-        probe();
+        probe(policy_id);
     }
 }
 
@@ -8461,7 +8464,7 @@ fn evaluate_prepared_policy_inputs(
                 progress.started(position, policy_id);
             }
             #[cfg(any(test, feature = "test-support"))]
-            observe_policy_evaluation_cancellation(cancellation);
+            observe_policy_evaluation_cancellation(cancellation, policy_id.as_str());
             let evaluated = attribute_policy_panic(policy_id.as_str(), || {
                 evaluate_policy_once(
                     policy,
@@ -8522,9 +8525,9 @@ fn evaluate_prepared_policy_inputs(
                                 cancellation,
                             )
                         });
-                #[cfg(any(test, feature = "test-support"))]
-                observe_policy_evaluation_cancellation(cancellation);
                 let policy_id = &policy.definition().metadata.id;
+                #[cfg(any(test, feature = "test-support"))]
+                observe_policy_evaluation_cancellation(cancellation, policy_id.as_str());
                 if let Some(progress) = &policy_progress {
                     progress.started(index, policy_id);
                 }
@@ -12788,6 +12791,11 @@ mod policy_source_identity_tests;
 #[path = "coordinator_input_tests.rs"]
 mod coordinator_input_tests;
 #[cfg(test)]
+use crate::finding::is_physical_source_work_metric;
+#[cfg(test)]
+#[path = "../../../test-support/physical_work_telemetry.rs"]
+mod physical_work_telemetry;
+#[cfg(test)]
 #[path = "coordinator/procedure_summary_fallback_tests.rs"]
 mod procedure_summary_fallback_tests;
 
@@ -14171,7 +14179,7 @@ mod tests {
         let sink = Arc::clone(&rendezvous);
         let _probe = super::install_policy_evaluation_probe(
             &token,
-            Arc::new(move || {
+            Arc::new(move |_| {
                 let ambient =
                     brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation();
                 observed
@@ -17798,7 +17806,9 @@ pub fn run() {
             outcome.max_serialized_report_bytes(),
         )
         .expect("bounded canonical policy report");
-        output
+        let mut document = serde_json::from_slice(&output).expect("canonical report JSON");
+        super::physical_work_telemetry::normalize_physical_work_telemetry(&mut document);
+        serde_json::to_vec(&document).expect("normalized canonical policy report")
     }
 
     /// One accepted record. `path` is the optional file the decision was made
@@ -23602,6 +23612,9 @@ mod pack_catalog_tests {
           (catalog :any-registered true :categories (any [sql-injection]))])))"#;
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21659: run catalog registration recompiled repeated regexes"
+    )]
     fn installed_pack_catalogs_select_categories_and_record_provenance_per_run() {
         // The built-in catalog is process-global and may already have been
         // initialized by another test before this fixture installs its pack.
@@ -23632,6 +23645,17 @@ mod pack_catalog_tests {
         fs::create_dir_all(pack.join("catalogs")).unwrap();
         let mut fixture =
             TaintCatalogRegistry::new_without_workspace(CatalogRegistryLimits::default());
+        let regex_selector = || {
+            let mut selector = crate::test_support::inline_match_selector("sink");
+            let PolicySelector::Inline { query, .. } = &mut selector else {
+                panic!("fixture has an inline selector");
+            };
+            *query = brokk_bifrost_rql_api::query::CodeQuery::from_sexp(
+                r#"(call :callee (name/regex "^sink$"))"#,
+            )
+            .unwrap();
+            selector
+        };
         let hash = fixture
             .register(TaintCatalogDefinition {
                 schema_version: crate::definition::POLICY_DOCUMENT_SCHEMA_VERSION,
@@ -23647,7 +23671,7 @@ mod pack_catalog_tests {
                         id: TaintEntryId::new("sql-execute").unwrap(),
                         display_name: "SQL execute".into(),
                         categories: vec![PolicyCategoryId::new("sql-injection").unwrap()],
-                        selector: crate::test_support::inline_match_selector("sink"),
+                        selector: regex_selector(),
                         dangerous_operand: PolicyPort::ArgumentIndex { index: 0 },
                         accepts: vec![TaintLabel::new("untrusted").unwrap()],
                         tags: Vec::new(),
@@ -23657,7 +23681,7 @@ mod pack_catalog_tests {
                         id: TaintEntryId::new("path-use").unwrap(),
                         display_name: "Path use".into(),
                         categories: vec![PolicyCategoryId::new("path-injection").unwrap()],
-                        selector: crate::test_support::inline_match_selector("sink"),
+                        selector: regex_selector(),
                         dangerous_operand: PolicyPort::ArgumentIndex { index: 0 },
                         accepts: vec![TaintLabel::new("untrusted").unwrap()],
                         tags: Vec::new(),
@@ -23756,6 +23780,15 @@ mod pack_catalog_tests {
             .unwrap()
         };
         let inventory = crate::builtin::built_in_policy_catalog().unwrap();
+        let mut run_catalogs =
+            TaintCatalogRegistry::new_without_workspace(CatalogRegistryLimits::default());
+        brokk_bifrost_rql_api::query::reset_regex_compilation_count_for_tests();
+        crate::builtin::register_run_catalogs(&mut run_catalogs).unwrap();
+        assert_eq!(run_catalogs.iter().count(), 1);
+        assert_eq!(
+            brokk_bifrost_rql_api::query::regex_compilation_count_for_tests(),
+            1
+        );
         let selected = inventory
             .select(&crate::builtin::BuiltInPolicySelection {
                 policy_ids: vec!["test.catalog-flow".into()],

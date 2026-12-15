@@ -7,6 +7,7 @@ use brokk_bifrost_core::analyzer::identifier::validate_identifier;
 use crate::analyzer::semantic_model::DeferredYieldsPayload;
 
 use brokk_bifrost_semantic_api::analyzer::semantic::workspace_document::has_portable_windows_path_prefix;
+use brokk_bifrost_semantic_api::analyzer::semantic_model::model::has_uncovered_callable_formal;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -5369,6 +5370,31 @@ impl Validator {
                 format!("{path}.target.parameter_count"),
                 "a variadic target must declare its variadic final formal parameter",
             );
+        }
+        if summary.target.formals.iter().any(|formal| formal.callable) {
+            if self.predates_schema(PROCEDURE_CALLABLE_FORMALS_MIN_SCHEMA_VERSION) {
+                self.error(
+                    "summary.callable_formals_schema_version",
+                    format!("{path}.target.formals"),
+                    format!(
+                        "callable formals require schema version {PROCEDURE_CALLABLE_FORMALS_MIN_SCHEMA_VERSION}"
+                    ),
+                );
+            }
+            // A complete summary claims every effect is declared, which it cannot
+            // do for a callback whose invocation no role names (#21592).
+            if summary.completeness == Completeness::Complete
+                && has_uncovered_callable_formal(
+                    &summary.target.formals,
+                    &summary.concurrency_effects,
+                )
+            {
+                self.error(
+                    "summary.uncovered_callable_formal",
+                    format!("{path}.target.formals"),
+                    "complete summary has a callable formal without a declared callable role",
+                );
+            }
         }
         if !summary.target.formals.is_empty() {
             if self.predates_schema(PROCEDURE_FORMALS_MIN_SCHEMA_VERSION) {

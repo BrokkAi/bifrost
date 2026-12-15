@@ -34,7 +34,9 @@ use brokk_bifrost_analysis::analyzer::topology::DependencyScope;
 
 use brokk_bifrost_analysis::analyzer::topology::TopologyCompleteness;
 
-use brokk_bifrost_analysis::analyzer::topology::TopologyEntity;
+use brokk_bifrost_analysis::analyzer::topology::{
+    TopologyBuildSystem, TopologyEntity, TopologyEntityAttributes,
+};
 
 use brokk_bifrost_analysis::analyzer::topology::TopologyEntityKind;
 
@@ -533,8 +535,15 @@ impl Reader<'_> {
                 return;
             }
         };
-        let entity = python_project_entity(self.path, &name);
-        self.owner = Some(entity.id());
+        let Some(entity) = python_project_entity(self.path, &name) else {
+            self.gap(
+                0..0,
+                Gap::Unresolved,
+                "project identity path is not a valid workspace-relative UTF-8 path",
+            );
+            return;
+        };
+        self.owner = Some(entity.id().to_string());
         let mut row = self.row(
             name,
             Kind::Declared,
@@ -745,24 +754,30 @@ fn dynamic_field(project: &Item, field: &str) -> bool {
 /// Build ownership identity for a proven normalized distribution declaration.
 /// Source/target configuration support remains incomplete until supplied by
 /// the shared build topology provider.
-pub fn python_project_entity(path: &Path, name: &str) -> TopologyEntity {
-    TopologyEntity {
-        kind: TopologyEntityKind::BuildProject,
-        name: format!(
-            "python:{}:{name}",
-            path.parent()
-                .unwrap_or(Path::new(""))
-                .to_string_lossy()
-                .replace('\\', "/")
-        ),
-        owner: None,
-        root: path.parent().map(Path::to_owned),
-        provenance: vec![TopologyProvenance::new(
-            path,
-            TopologyProvenanceKind::ProjectDeclaration,
-        )],
-        completeness: TopologyCompleteness::Incomplete,
-    }
+pub fn python_project_entity(path: &Path, name: &str) -> Option<TopologyEntity> {
+    let name = PackageName::from_str(name).ok()?.to_string();
+    TopologyEntity::project(
+        TopologyBuildSystem::Python,
+        None,
+        &name,
+        TopologyEntityAttributes {
+            kind: TopologyEntityKind::BuildProject,
+            name: format!(
+                "python:{}:{name}",
+                path.parent()
+                    .unwrap_or(Path::new(""))
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            ),
+            owner_id: None,
+            root: path.parent().map(Path::to_owned),
+            provenance: vec![TopologyProvenance::new(
+                path,
+                TopologyProvenanceKind::ProjectDeclaration,
+            )],
+            completeness: TopologyCompleteness::Incomplete,
+        },
+    )
 }
 
 #[cfg(test)]

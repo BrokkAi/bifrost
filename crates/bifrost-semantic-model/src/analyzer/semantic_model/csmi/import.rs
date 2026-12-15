@@ -2702,6 +2702,7 @@ fn summary_from_csmi(
                     .clone()
                     .unwrap_or_else(|| format!("__csmi_formal_{}", parameter.position)),
                 optional: !parameter.required,
+                callable: false,
                 passing_mode: match parameter.binding {
                     CsmiParameterBinding::PositionalOnly
                     | CsmiParameterBinding::VariadicPositional => {

@@ -793,6 +793,7 @@ macro_rules! query_step_ops {
                         | Self::Generates
                         | Self::GeneratedBy
                         | Self::TargetOf
+                        | Self::FileTargetOwnershipOf
                         | Self::SourceSetOf
                         | Self::TopologyEdgesOf
                 )
@@ -1097,6 +1098,7 @@ query_step_ops! {
     FieldWritesOf { shape: RowLocal, label: "field_writes_of", signature: "declaration -> field_write", description: "Return each write to a field declaration that the production semantic IR models as a field store, with the write site and the stored value. Candidates are the procedures enclosing every usage of the field. The result is Complete only when the usage scan is complete and proven, every candidate procedure lowered with field-memory support, and no relevant gap, address-of, pointer escape, unresolved dereference store or macro expansion could hide a write. A non-field declaration returns no rows.", semantic: [Procedures, ProgramPoints, ControlEdges, ValueFlow] }
     FieldReadsOf { shape: RowLocal, label: "field_reads_of", signature: "declaration -> field_read", description: "Return each read of a field declaration that the production semantic IR models as a field load, with the read site and, for a constant load, its value. Completeness follows field_writes_of, with read-side gaps and dereference loads. A non-field declaration returns no rows.", semantic: [Procedures, ProgramPoints, ControlEdges, ValueFlow] }
     ProgramPointById { shape: RowLocal, label: "program_point_by_id", signature: "procedure -> program_point", description: "Select one physical point by an observed content/environment-scoped public ID in the supplied current procedure. This does not claim exhaustive AST/read discovery or semantic-overlay freshness. Missing, stale, wrong-procedure, ambiguous or incomplete point selection remains incomplete; downstream proofs acquire current evidence.", semantic: [Procedures, ProgramPoints] }
+    FileTargetOwnershipOf { shape: DerivedValue, label: "file_target_ownership_of", signature: "file -> file_target_ownership", description: "Return proven target ownership anchored at the source file." }
 }
 
 /// The generated step reference: one line per registry step, in
@@ -1453,6 +1455,7 @@ macro_rules! rql_forms {
                     | Self::StatementReachability
                     | Self::PendingCleanupFlows
                     | Self::TargetOf
+                    | Self::FileTargetOwnershipOf
                     | Self::SourceSetOf
                     | Self::TopologyEdgesOf
                     | Self::BuildConfigurationOf
@@ -3508,6 +3511,14 @@ rql_forms! {
         signature: "(program-point-by-id :id \"public-program-point-id\" procedure-query)",
         description: (QueryStepOp::ProgramPointById),
         step: ProgramPointById,
+    }
+    FileTargetOwnershipOf {
+        labels: ["file-target-ownership-of", "file_target_ownership_of"],
+        class: Wrapper,
+        shape: Query,
+        signature: "(file-target-ownership-of query)",
+        description: (QueryStepOp::FileTargetOwnershipOf),
+        step: FileTargetOwnershipOf,
     }
 }
 

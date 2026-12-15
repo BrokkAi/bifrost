@@ -16004,6 +16004,9 @@ pub use brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead;
 
 pub use brokk_bifrost_store_api::csharp_compilation::CSharpUndecidedScan;
 
+#[doc(hidden)]
+pub type PreparedRangeRow = (i64, i64, i64, i64, i64, i64, Option<i64>);
+
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct PreparedParsedBlobRows {
@@ -16056,7 +16059,7 @@ pub struct PreparedParsedBlobRows {
     #[doc(hidden)]
     pub python_source_version: Option<i64>,
     #[doc(hidden)]
-    pub ranges: Vec<(i64, i64, i64, i64, i64, i64)>,
+    pub ranges: Vec<PreparedRangeRow>,
     #[doc(hidden)]
     pub signatures: Vec<(i64, i64, String)>,
     #[doc(hidden)]
@@ -16404,7 +16407,7 @@ impl PreparedParsedBlobRows {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn inject_invalid_range_for_test(&mut self) {
-        self.ranges.push((i64::MAX, 0, 0, 0, 0, 0));
+        self.ranges.push((i64::MAX, 0, 0, 0, 0, 0, None));
         self.logical_rows = self.logical_rows.saturating_add(1);
     }
 }
@@ -17508,10 +17511,16 @@ pub fn prepare_parse_time_semantic_ir(
         return Ok(None);
     };
     let _encode = crate::profiling::scope("semantic_ir.encode");
-    let rows = staged.finish(&artifact, &flows, &producer_epoch, prepared.source().len());
+    let rows = staged.finish(
+        &artifact,
+        &flows.flows,
+        &flows.fixed_limit_exceeded,
+        &producer_epoch,
+        prepared.source().len(),
+    );
     Ok(Some(ParseTimeSemanticIr {
         rows,
-        lowered: Some((artifact, flows)),
+        lowered: Some((artifact, flows.flows)),
     }))
 }
 
@@ -18650,7 +18659,7 @@ type SignatureMetadataSignatureOrdinalRows =
     HashMap<String, Vec<SignatureMetadataSignatureOrdinalRow>>;
 type ScalaExportRows = HashMap<String, Vec<(i64, Vec<u8>)>>;
 type MaterializationRecordRows = HashMap<String, Vec<(Option<i64>, Vec<u8>)>>;
-type RangeRow = (i64, i64, i64, i64, i64);
+type RangeRow = (i64, i64, i64, i64, i64, Option<i64>);
 type RangeRows = HashMap<String, Vec<RangeRow>>;
 type RubyDispatchRows = HashMap<String, Vec<(i64, i64)>>;
 type ScalaTraitRows = HashMap<String, Vec<i64>>;
@@ -18750,7 +18759,7 @@ fn hydrate_file_state_conn<A: StoreLanguageAdapter + ?Sized>(
         &signatures,
         &signature_metadata,
     )?;
-    let ranges = read_ranges(conn, key, &by_key)?;
+    let (ranges, body_normalized_token_counts) = read_ranges(conn, key, &by_key)?;
     let cpp_template_metadata = if families.cpp_class_templates {
         let cpp_templates_by_oid = cpp_template::read_bulk(conn, key, std::slice::from_ref(&oid))?;
         cpp_template::map_for_file(cpp_templates_by_oid.get(&oid), &by_key)?
@@ -18805,6 +18814,7 @@ fn hydrate_file_state_conn<A: StoreLanguageAdapter + ?Sized>(
         signature_metadata_signature_ordinals,
         cpp_template_metadata,
         ranges,
+        body_normalized_token_counts,
         children: children.into(),
         type_aliases,
         ruby_method_dispatch_modes,
@@ -18875,7 +18885,7 @@ fn summary_file_projection_conn<A: StoreLanguageAdapter + ?Sized>(
     top_level.sort_by_key(|(ordinal, _)| *ordinal);
 
     let signatures = read_unit_string_vec(conn, key, "unit_signatures", "text", &by_key)?;
-    let ranges = read_ranges(conn, key, &by_key)?;
+    let (ranges, _) = read_ranges(conn, key, &by_key)?;
     let children = read_children(conn, key, &by_key)?;
     if count_vec_entries(&signatures) != meta.signature_count
         || count_vec_entries(&ranges) != meta.range_count
@@ -19150,7 +19160,8 @@ fn hydrate_file_states_conn<A: StoreLanguageAdapter + ?Sized>(
                 &signatures,
                 &signature_metadata,
             )?;
-        let ranges = ranges_map_for_file(ranges_by_oid.get(&oid_text), &by_key)?;
+        let (ranges, body_normalized_token_counts) =
+            ranges_map_for_file(ranges_by_oid.get(&oid_text), &by_key)?;
         let cpp_template_metadata =
             cpp_template::map_for_file(cpp_templates_by_oid.get(&oid_text), &by_key)?;
         let children = children_map_for_file(children_by_oid.get(&oid_text), &by_key);
@@ -19201,6 +19212,7 @@ fn hydrate_file_states_conn<A: StoreLanguageAdapter + ?Sized>(
             signature_metadata_signature_ordinals,
             cpp_template_metadata,
             ranges,
+            body_normalized_token_counts,
             children: children.into(),
             type_aliases,
             ruby_method_dispatch_modes,
@@ -20428,7 +20440,7 @@ fn read_signature_metadata_signature_ordinals_bulk(
 fn ranges_bulk_sql(placeholders: &str) -> String {
     format!(
         "SELECT keys.blob_oid, facts.unit_key, facts.start_byte, facts.end_byte,
-                facts.start_line, facts.end_line
+                facts.start_line, facts.end_line, facts.body_normalized_token_count
          FROM blobs AS keys
          JOIN unit_ranges AS facts ON facts.blob_id = keys.id
          WHERE keys.lang = ? AND keys.parse_variant = ? AND keys.blob_oid IN ({placeholders})
@@ -20454,13 +20466,14 @@ fn read_ranges_bulk(conn: &Connection, key: &BlobKey, oids: &[String]) -> Result
                 row.get::<_, i64>(3)?,
                 row.get::<_, i64>(4)?,
                 row.get::<_, i64>(5)?,
+                row.get::<_, Option<i64>>(6)?,
             ))
         })?;
         for row in rows {
-            let (oid, key, start_byte, end_byte, start_line, end_line) = row?;
+            let (oid, key, start_byte, end_byte, start_line, end_line, count) = row?;
             out.entry(oid)
                 .or_default()
-                .push((key, start_byte, end_byte, start_line, end_line));
+                .push((key, start_byte, end_byte, start_line, end_line, count));
         }
     }
     Ok(out)
@@ -20645,24 +20658,85 @@ fn scala_exports_map_for_file(
     Ok(out)
 }
 
+type HydratedRanges = (
+    HashMap<CodeUnit, Vec<Range>>,
+    HashMap<(CodeUnit, Range), u32>,
+);
+
 fn ranges_map_for_file(
     rows: Option<&Vec<RangeRow>>,
     by_key: &HashMap<i64, UnitRow>,
-) -> Result<HashMap<CodeUnit, Vec<Range>>> {
+) -> Result<HydratedRanges> {
     let mut out: HashMap<CodeUnit, Vec<Range>> = HashMap::default();
-    for (key, start_byte, end_byte, start_line, end_line) in rows.into_iter().flatten() {
+    let mut counts = HashMap::default();
+    for (key, start_byte, end_byte, start_line, end_line, count) in rows.into_iter().flatten() {
+        let count = count
+            .map(|value| {
+                u32::try_from(value)
+                    .map_err(|_| StoreError::corrupt("invalid body normalized token count"))
+            })
+            .transpose()?;
         if let Some(unit) = by_key.get(key) {
-            out.entry(unit.unit.clone())
-                .or_default()
-                .push(range_from_coordinate_values(
-                    *start_byte,
-                    *end_byte,
-                    *start_line,
-                    *end_line,
-                )?);
+            let range =
+                range_from_coordinate_values(*start_byte, *end_byte, *start_line, *end_line)?;
+            if let Some(count) = count {
+                counts.insert((unit.unit.clone(), range), count);
+            }
+            out.entry(unit.unit.clone()).or_default().push(range);
         }
     }
-    Ok(out)
+    Ok((out, counts))
+}
+
+#[cfg(test)]
+mod body_count_tests {
+    use super::*;
+
+    #[test]
+    fn identical_ranges_keep_each_units_count() {
+        let root = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(root.path().to_path_buf(), "same.go");
+        let first = CodeUnit::new(file.clone(), CodeUnitType::Function, "p", "first");
+        let second = CodeUnit::new(file, CodeUnitType::Function, "p", "second");
+        let row = |key, unit| UnitRow {
+            key,
+            unit,
+            is_type_alias: false,
+            top_level_ordinal: None,
+            in_declarations: true,
+            in_definition_lookup: true,
+            in_test_region: false,
+        };
+        let units = HashMap::from_iter([(1, row(1, first.clone())), (2, row(2, second.clone()))]);
+        let rows = vec![(1, 0, 5, 1, 1, Some(2)), (2, 0, 5, 1, 1, Some(7))];
+        let (ranges, counts) = ranges_map_for_file(Some(&rows), &units).unwrap();
+        let range = ranges[&first][0];
+        assert_eq!(range, ranges[&second][0]);
+        assert_eq!(counts[&(first, range)], 2);
+        assert_eq!(counts[&(second, range)], 7);
+    }
+
+    #[test]
+    fn invalid_body_counts_fail_closed_for_bulk_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE blobs(id INTEGER, blob_oid TEXT, lang TEXT, parse_variant BLOB); CREATE TABLE unit_ranges(blob_id INTEGER, unit_key INTEGER, ordinal INTEGER, start_byte INTEGER, end_byte INTEGER, start_line INTEGER, end_line INTEGER, body_normalized_token_count INTEGER CHECK(body_normalized_token_count IS NULL OR body_normalized_token_count BETWEEN 0 AND 4294967295)); PRAGMA ignore_check_constraints=ON;").unwrap();
+        let oid = test_blob_oid(b"body-count-corrupt");
+        let key = BlobKey::unvaried(oid, "go");
+        let text = oid.to_string();
+        conn.execute("INSERT INTO blobs VALUES(1, ?1, 'go', x'')", [&text])
+            .unwrap();
+        for invalid in [-1_i64, 4_294_967_296] {
+            conn.execute("DELETE FROM unit_ranges", []).unwrap();
+            conn.execute(
+                "INSERT INTO unit_ranges VALUES(1, 1, 0, 0, 1, 1, 1, ?1)",
+                [invalid],
+            )
+            .unwrap();
+            let rows = read_ranges_bulk(&conn, &key, std::slice::from_ref(&text)).unwrap();
+            let error = ranges_map_for_file(rows.get(&text), &HashMap::default()).unwrap_err();
+            assert!(error.is_corrupt(), "{error:?}");
+        }
+    }
 }
 
 fn range_from_coordinate_values(
@@ -22753,38 +22827,10 @@ fn read_ranges(
     conn: &Connection,
     key: &BlobKey,
     by_key: &HashMap<i64, UnitRow>,
-) -> Result<HashMap<CodeUnit, Vec<Range>>> {
+) -> Result<HydratedRanges> {
     let oid = key.oid.to_string();
-    let lang = key.lang.as_str();
-
-    let mut stmt = conn.prepare_cached(
-        "SELECT unit_key, start_byte, end_byte, start_line, end_line
-         FROM unit_ranges
-         WHERE blob_id = (SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?3)
-         ORDER BY unit_key, ordinal",
-    )?;
-    let rows = stmt.query_map(params![oid, lang, key.variant], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, i64>(4)?,
-        ))
-    })?;
-    let mut out: HashMap<CodeUnit, Vec<Range>> = HashMap::default();
-    for row in rows {
-        let (key, start_byte, end_byte, start_line, end_line) = row?;
-        if let Some(unit) = by_key.get(&key) {
-            out.entry(unit.unit.clone()).or_default().push(Range {
-                start_byte: i64_to_usize(start_byte)?,
-                end_byte: i64_to_usize(end_byte)?,
-                start_line: i64_to_usize(start_line)?,
-                end_line: i64_to_usize(end_line)?,
-            });
-        }
-    }
-    Ok(out)
+    let rows = read_ranges_bulk(conn, key, std::slice::from_ref(&oid))?;
+    ranges_map_for_file(rows.get(&oid), by_key)
 }
 
 fn read_children(
@@ -23297,9 +23343,8 @@ fn stored_blob_cascade_costs_conn(
     prepared: &[&PreparedParsedBlobRows],
     mut on_query: impl FnMut(),
 ) -> Result<Vec<StoredBlobReplacementCost>> {
-    const KEYS_PER_QUERY: usize = PersistBatchTargets::PRODUCTION.max_blobs;
     let mut costs = Vec::with_capacity(prepared.len());
-    for chunk in prepared.chunks(KEYS_PER_QUERY) {
+    for chunk in prepared.chunks(CASCADE_KEYS_PER_QUERY) {
         let missing = StoredBlobReplacementCost {
             cascade: StoredCascadeCost::Missing,
             restored_roots: PersistedMutationCost::default(),
@@ -23398,14 +23443,21 @@ fn stored_blob_cascade_costs_conn(
     Ok(costs)
 }
 
+/// Maximum keys per cascade-cost `VALUES` lookup chunk. Intentionally
+/// independent of `PersistBatchTargets::PRODUCTION.max_blobs`: read-side SQL
+/// arity stays at `[16, 256]` so incremental 17-256-blob lookups do not pad to
+/// 1,024 rows (3,072 binds), while larger writer transactions split cleanly
+/// into cached 256-row chunks.
+const CASCADE_KEYS_PER_QUERY: usize = 256;
+
 /// Fixed arities for the cascade-cost `VALUES` query. Capped at
-/// `PersistBatchTargets::PRODUCTION.max_blobs` (the chunk size), which the SQL
-/// builder asserts against.
-const CASCADE_ARITY_LADDER: [usize; 2] = [16, PersistBatchTargets::PRODUCTION.max_blobs];
+/// `CASCADE_KEYS_PER_QUERY` (the chunk size), which the SQL builder asserts
+/// against.
+const CASCADE_ARITY_LADDER: [usize; 2] = [16, CASCADE_KEYS_PER_QUERY];
 
 #[doc(hidden)]
 pub fn stored_blob_cascade_costs_sql(key_count: usize) -> String {
-    assert!((1..=PersistBatchTargets::PRODUCTION.max_blobs).contains(&key_count));
+    assert!((1..=CASCADE_KEYS_PER_QUERY).contains(&key_count));
     let requested = (0..key_count)
         .map(|ordinal| format!("({ordinal}, ?, ?, ?)"))
         .collect::<Vec<_>>()
@@ -26690,6 +26742,7 @@ pub mod tests {
             cpp_template_metadata: Default::default(),
             ruby_method_dispatch_modes: Default::default(),
             ranges: Default::default(),
+            body_normalized_token_counts: Default::default(),
             children: Default::default(),
             scala_traits: Default::default(),
             type_aliases: Default::default(),
@@ -32882,6 +32935,7 @@ mod roundtrip_unit_properties {
             signature_metadata_signature_ordinals: Default::default(),
             cpp_template_metadata: Default::default(),
             ranges: Default::default(),
+            body_normalized_token_counts: Default::default(),
             children: Default::default(),
             type_aliases: Default::default(),
             ruby_method_dispatch_modes: Default::default(),
@@ -36251,6 +36305,114 @@ mod inactive_module_input_tests {
         );
         conn.execute("UPDATE main.resolution_unit_summary_input_files SET input_value_kind='absent',input_value=NULL",[]).unwrap();
         assert!(query().is_empty());
+    }
+
+    #[test]
+    fn cascade_cost_lookup_chunks_at_256_preserving_order_and_duplicates() {
+        assert_eq!(CASCADE_KEYS_PER_QUERY, 256);
+        const { assert!(CASCADE_KEYS_PER_QUERY < PersistBatchTargets::PRODUCTION.max_blobs) };
+        assert_eq!(padded_arity(17, &CASCADE_ARITY_LADDER), 256);
+        assert_eq!(padded_arity(256, &CASCADE_ARITY_LADDER), 256);
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let make_blob = |tag: &str, source: &str| {
+            let oid = Oid::hash_object(git2::ObjectType::Blob, tag.as_bytes()).unwrap();
+            let mut blob = tests::empty_publication(oid, "java");
+            Arc::get_mut(&mut blob.state).unwrap().source = source.to_owned();
+            blob.payload_bytes += source.len();
+            blob.mutation_payload_bytes += source.len();
+            blob
+        };
+        let blob_a = make_blob("cascade-chunk-a", "class A {}");
+        let blob_b = make_blob("cascade-chunk-b", "class LongerB { void run() {} }");
+        store
+            .ensure_resolution_producer_epoch_value(
+                "java",
+                Language::Java,
+                blob_a.resolution.as_ref().unwrap().producer_epoch(),
+            )
+            .unwrap();
+        let (outcomes, _) =
+            store.persist_prepared_blob_rows(vec![blob_a, blob_b], PersistBatchTargets::PRODUCTION);
+        assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
+
+        let present_a = make_blob("cascade-chunk-a", "class A {}");
+        let present_b = make_blob("cascade-chunk-b", "class LongerB { void run() {} }");
+        let missing_blobs: Vec<_> = (0..257)
+            .map(|index| make_blob(&format!("cascade-missing-{index}"), ""))
+            .collect();
+
+        // Request 257 keys spanning the 256/1 chunk split, with a duplicate
+        // present key on both sides of the boundary and missing keys interspersed.
+        let mut mixed_refs: Vec<&PreparedParsedBlobRows> = missing_blobs.iter().collect();
+        mixed_refs[0] = &present_a;
+        mixed_refs[17] = &present_b;
+        mixed_refs[256] = &present_a;
+
+        let conn = store.conn.lock().expect("store mutex");
+        conn.execute(
+            "UPDATE blob_payload_costs SET payload_bytes = payload_bytes + 1 WHERE blob_id = (SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = 'java')",
+            [present_b.key.oid.to_string()],
+        ).unwrap();
+        let mut mixed_queries = 0usize;
+        let mixed_costs =
+            stored_blob_cascade_costs_conn(&conn, &mixed_refs, || mixed_queries += 1).unwrap();
+        assert_eq!(
+            mixed_queries, 4,
+            "257 keys with hits on both sides of the 256 split must run 2 presence + 2 cost queries"
+        );
+        assert_eq!(mixed_costs.len(), 257);
+        let cost_a = match mixed_costs[0].cascade {
+            StoredCascadeCost::Known(cost) => cost,
+            other => panic!("expected Known cost at index 0, got {other:?}"),
+        };
+        let cost_b = match mixed_costs[17].cascade {
+            StoredCascadeCost::Known(cost) => cost,
+            other => panic!("expected Known cost at index 17, got {other:?}"),
+        };
+        assert_ne!(cost_a, cost_b);
+        assert_eq!(mixed_costs[256].cascade, StoredCascadeCost::Known(cost_a));
+        for (index, entry) in mixed_costs.iter().enumerate() {
+            if !matches!(index, 0 | 17 | 256) {
+                assert_eq!(
+                    entry.cascade,
+                    StoredCascadeCost::Missing,
+                    "index {index} must remain Missing"
+                );
+            }
+        }
+
+        let all_missing_refs: Vec<&PreparedParsedBlobRows> = missing_blobs.iter().collect();
+        let mut missing_queries = 0usize;
+        let missing_costs =
+            stored_blob_cascade_costs_conn(&conn, &all_missing_refs, || missing_queries += 1)
+                .unwrap();
+        assert_eq!(
+            missing_queries, 2,
+            "257 all-missing keys must run only 2 presence queries"
+        );
+        assert!(
+            missing_costs
+                .iter()
+                .all(|entry| entry.cascade == StoredCascadeCost::Missing)
+        );
+
+        let mut single_chunk_queries = 0usize;
+        let single_chunk_costs =
+            stored_blob_cascade_costs_conn(&conn, &mixed_refs[..18], || single_chunk_queries += 1)
+                .unwrap();
+        assert_eq!(
+            single_chunk_queries, 2,
+            "18 keys must stay in one 256-row presence + cost pair"
+        );
+        assert_eq!(
+            single_chunk_costs[0].cascade,
+            StoredCascadeCost::Known(cost_a)
+        );
+        assert_eq!(
+            single_chunk_costs[17].cascade,
+            StoredCascadeCost::Known(cost_b)
+        );
     }
 }
 

@@ -88,6 +88,12 @@ fn aggregate_coverage_reasons(reasons: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DIAGNOSTIC_SOURCE_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static RELATED_FLOW_REASON_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug, Clone)]
 struct SemanticSourceSnapshot {
     source: Arc<str>,
@@ -8795,10 +8801,11 @@ impl SemanticProcedureValue {
     pub(super) fn wire_id(&self) -> String {
         procedure_wire_id(&self.handle)
     }
-
     /// Locate the affected procedure using its held, validated source snapshot.
     /// This is not a source location for an unavailable dependency of the read.
     pub(super) fn diagnostic_source(&self) -> Option<super::CodeQuerySourceSpan> {
+        #[cfg(test)]
+        DIAGNOSTIC_SOURCE_RENDERS.with(|count| count.set(count.get() + 1));
         let mapping = procedure_source_mapping(&self.handle);
         if mapping.kind != SourceMappingKind::Exact {
             return None;
@@ -8824,6 +8831,8 @@ impl SemanticProcedureValue {
         &self,
         reasons: &[brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason],
     ) -> Vec<super::CodeQueryRelatedSource> {
+        #[cfg(test)]
+        RELATED_FLOW_REASON_RENDERS.with(|count| count.set(count.get() + 1));
         self.related_gaps(
             reasons
                 .iter()
@@ -12286,6 +12295,7 @@ fn outer() {
                     file_state: Arc::clone(&state),
                     procedure_index: index,
                     event: 0,
+                    published_axes: brokk_bifrost_flow_lib::flow_state::FlowStateAxisSet::ALL,
                     file: file.clone(),
                     procedure_id: Arc::clone(&id),
                     procedure: handle.clone(),
@@ -12297,6 +12307,7 @@ fn outer() {
                         file_state: state,
                         procedure_index: index,
                         relation: 0,
+                        published_axes: brokk_bifrost_flow_lib::flow_state::FlowStateAxisSet::ALL,
                         file: file.clone(),
                         procedure_id: id,
                         procedure: handle.clone(),
@@ -13809,31 +13820,40 @@ fn outer() {
             .collect::<Vec<_>>();
         assert!(!expected_targets.is_empty());
         let expected_unnamed_boundaries = answer.unnamed_boundaries.clone();
-        let prepared_bytes = calibration.prepared_source_dispatch.account(|entries| {
-            let prepared = entries
-                .last()
-                .expect("the default cap retains the cross-file caller syntax");
-            let prepared_bytes = prepared.retained_bytes;
-            assert_eq!(prepared.session.retained_bytes(), prepared_bytes);
-            prepared_bytes
-        });
+        let (prepared_session_bytes, prepared_syntax_bytes) =
+            calibration.prepared_source_dispatch.read(
+                &memo_attribution(calibration.workspace.analyzer()),
+                |entries| {
+                    let prepared = entries
+                        .last()
+                        .expect("the default cap retains the cross-file caller syntax");
+                    assert_eq!(prepared.session.retained_bytes(), prepared.retained_bytes);
+                    (
+                        prepared.retained_bytes,
+                        prepared.session.retained_syntax_bytes(),
+                    )
+                },
+            );
         let mandatory_bytes = calibration
             .physical_retained_bytes()
-            .checked_sub(prepared_bytes)
-            .expect("prepared syntax is part of the calibrated total");
+            .checked_sub(prepared_session_bytes)
+            .expect("prepared dispatch session is part of the calibrated total");
         assert!(
             mandatory_bytes > root_bytes,
             "cross-file dispatch adds a mandatory target artifact lease"
         );
         calibration.release_artifact_window();
 
-        let fitting_cap = mandatory_bytes.max(root_bytes.saturating_add(prepared_bytes));
+        // The fitting cap must bound the syntax that remains after
+        // discard_optional_retention(), not the full session footprint that
+        // includes optional caches such as retained callee outcomes.
+        let fitting_cap = mandatory_bytes.max(root_bytes.saturating_add(prepared_syntax_bytes));
         assert!(
-            root_bytes.saturating_add(prepared_bytes) <= fitting_cap,
+            root_bytes.saturating_add(prepared_syntax_bytes) <= fitting_cap,
             "the old eager syntax reservation would have fit before target dispatch"
         );
         assert!(
-            fitting_cap < mandatory_bytes.saturating_add(prepared_bytes),
+            fitting_cap < mandatory_bytes.saturating_add(prepared_syntax_bytes),
             "the complete mandatory dependency set leaves no room for retained syntax"
         );
         // The replay varies only the physical lease cap. Do not let the

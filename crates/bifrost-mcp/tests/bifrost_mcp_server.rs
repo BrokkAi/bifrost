@@ -8589,6 +8589,88 @@ fn symbol_sources_accepts_exact_source_byte_budget() {
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21537: list_function_sources failed the whole request with -32603 when any requested path was deterministically refused for an overlong line"
+)]
+fn list_function_sources_reports_refused_file() {
+    let minified = (0..900)
+        .map(|n| format!("function f{n}(a,b){{return a*{n}+b}}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    let workspace = InlineTestProject::new()
+        .file("a.js", "export function alpha(x) { return x + 1; }\n")
+        .file("dist/b-min.js", &minified)
+        .build();
+    let mut child = spawn_server(workspace.root(), "searchtools", &[]);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut stderr = DrainedStderr::spawn(child.stderr.take().unwrap());
+    initialize_session(&mut stdin, &mut reader, &mut stderr);
+    let listed = round_trip(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        json!({"jsonrpc":"2.0", "id":1, "method":"tools/list", "params":{}}),
+    );
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    for (id, args, records, skipped) in [
+        (2, json!({"paths":["a.js"]}), 1, 0),
+        (3, json!({"paths":["dist/b-min.js"]}), 0, 1),
+        (4, json!({"paths":["a.js", "dist/b-min.js"]}), 1, 1),
+        (5, json!({}), 1, 0),
+    ] {
+        let response = call_tool(
+            &mut stdin,
+            &mut reader,
+            &mut stderr,
+            id,
+            "list_function_sources",
+            args,
+        );
+        assert!(response.get("error").is_none(), "{response}");
+        let result = &response["result"]["structuredContent"];
+        assert_eq!(result["summary"]["record_count"], records, "{response}");
+        assert_eq!(result["summary"]["file_count"], records, "{response}");
+        assert_eq!(
+            result["records"].as_array().unwrap().len(),
+            records as usize,
+            "{response}"
+        );
+        assert_eq!(
+            result["summary"]["skipped_files"].as_array().unwrap().len(),
+            skipped,
+            "{response}"
+        );
+        assert!(
+            result
+                .get("incomplete")
+                .is_none_or(|v| v.as_array().unwrap().is_empty()),
+            "{response}"
+        );
+        if records == 1 {
+            assert_eq!(result["records"][0]["name"], "alpha");
+        }
+        if skipped == 1 {
+            assert_eq!(
+                result["summary"]["skipped_files"][0]["rel_path"],
+                "dist/b-min.js"
+            );
+            assert_eq!(
+                result["summary"]["skipped_files"][0]["reason"],
+                "source_admission_refused: structural_line"
+            );
+        }
+        assert_structured_content_matches_advertised_schema(
+            tools,
+            "list_function_sources",
+            &response,
+        );
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 #[hardwon("#12772: annotated Java bounds crashed indexing before MCP source requests")]
 fn list_function_sources_with_annotated_java_bound() {
     let workspace = InlineTestProject::with_language(Language::Java)
@@ -10042,6 +10124,54 @@ fn resident_certified_disjoint_omits_workspace_vacuity_note() {
             assert_eq!(run["work"]["scanned_files"], 0, "{run}");
             assert_eq!(run["work"]["pipeline_rows"], 0, "{run}");
         }
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn function_sources_body_count_schema_and_null_contract() {
+    let workspace = InlineTestProject::new()
+        .file("body.go", "package body\nfunc empty() {}\n")
+        .file("test.py", "def f():\n    return 1\n")
+        .build();
+    let mut child = spawn_server(workspace.root(), "searchtools", &[]);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut stderr = DrainedStderr::spawn(child.stderr.take().unwrap());
+    initialize_session(&mut stdin, &mut reader, &mut stderr);
+    let listed = round_trip(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        json!({"jsonrpc":"2.0", "id":1, "method":"tools/list", "params":{}}),
+    );
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert!(
+        advertised_output_schema(tools, "list_function_sources")
+            .to_string()
+            .contains("body_normalized_token_count")
+    );
+    for (id, path, expected) in [(2, "body.go", json!(0)), (3, "test.py", Value::Null)] {
+        let response = call_tool(
+            &mut stdin,
+            &mut reader,
+            &mut stderr,
+            id,
+            "list_function_sources",
+            json!({"paths":[path]}),
+        );
+        let record = &response["result"]["structuredContent"]["records"][0];
+        assert_eq!(
+            record.get("body_normalized_token_count"),
+            Some(&expected),
+            "{response}"
+        );
+        assert_structured_content_matches_advertised_schema(
+            tools,
+            "list_function_sources",
+            &response,
+        );
     }
     drop(stdin);
     assert!(child.wait().unwrap().success());

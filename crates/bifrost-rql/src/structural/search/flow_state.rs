@@ -1147,17 +1147,9 @@ impl<'a> FlowStateTraversalCache<'a> {
 
 /// The axes a `state_event` row family publishes. A hole in a relation axis
 /// leaves the event rows themselves exactly as complete as they were.
+#[cfg(test)]
 pub(super) const STATE_EVENT_AXES: &[FlowStateAxis] =
     &[FlowStateAxis::BindingEvents, FlowStateAxis::PropertyEvents];
-
-/// The axes a `flow_relation` row family publishes.
-pub(super) const FLOW_RELATION_AXES: &[FlowStateAxis] = &[
-    FlowStateAxis::ReachingRelation,
-    FlowStateAxis::DominanceRelation,
-    FlowStateAxis::PropertyReachingRelation,
-    FlowStateAxis::PropertyDominanceRelation,
-    FlowStateAxis::SameEvaluationRelation,
-];
 
 /// The diagnostic code and human reason of one incompleteness.
 ///
@@ -1355,6 +1347,7 @@ pub(super) struct StateEventValue {
     pub(super) file_state: Arc<FileFlowState>,
     pub(super) procedure_index: usize,
     pub(super) event: usize,
+    pub(super) published_axes: FlowStateAxisSet,
     pub(super) file: ProjectFile,
     /// The wire identity of the seed procedure, carried from the semantic
     /// handle that produced it so two row families agree on one spelling.
@@ -1411,6 +1404,7 @@ pub(super) struct FlowRelationValue {
     pub(super) file_state: Arc<FileFlowState>,
     pub(super) procedure_index: usize,
     pub(super) relation: usize,
+    pub(super) published_axes: FlowStateAxisSet,
     pub(super) file: ProjectFile,
     pub(super) procedure_id: Arc<str>,
     pub(super) procedure: ProcedureHandle,
@@ -1476,6 +1470,7 @@ impl FlowRelationValue {
         StateEventValue {
             file_state: Arc::clone(&self.file_state),
             procedure_index: self.procedure_index,
+            published_axes: self.published_axes,
             event: if target_end {
                 self.row().target_event
             } else {
@@ -1676,6 +1671,68 @@ mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
 
+    fn reaching_only_relation_budget_reports_operational(language: Language) {
+        use brokk_bifrost_flow_lib::flow_state::{FlowRelation, FlowSubjectKind};
+        let directory = tempfile::tempdir().unwrap();
+        let analyzer = crate::analyzer::JavascriptAnalyzer::from_project(
+            crate::analyzer::TestProject::new(directory.path().to_path_buf(), Language::JavaScript),
+        );
+        let completeness = FlowStateCompleteness::from_reasons(
+            [
+                FlowStateAxis::DominanceRelation,
+                FlowStateAxis::ReachingRelation,
+                FlowStateAxis::PropertyReachingRelation,
+                FlowStateAxis::PropertyDominanceRelation,
+            ]
+            .into_iter()
+            .map(|axis| FlowStateIncompleteReason::BudgetExhausted {
+                axis,
+                detail: "limit exceeded".to_owned(),
+            })
+            .collect(),
+        );
+        let axes = FlowStateAxisSet::for_selectors(
+            &[FlowSubjectKind::Binding],
+            Some(&[FlowRelation::Reaching]),
+        )
+        .iter()
+        .collect::<Vec<_>>();
+        let mut diagnostics = Vec::new();
+        FlowStateTraversalCache::default().report_completeness(
+            &analyzer,
+            "src/main",
+            None,
+            language,
+            &completeness,
+            &axes,
+            0,
+            &mut diagnostics,
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_ne!(
+            diagnostics[0].code,
+            CodeQueryDiagnosticCode::FlowStateAxisUnsupported
+        );
+        assert_eq!(
+            diagnostics[0].incompleteness,
+            Incompleteness::Operational(DerivationExecutionCause::Budget)
+        );
+    }
+
+    #[test]
+    #[hardwon("#21567: r3 review: dominator budget stop was labeled an unsupported reaching axis")]
+    fn reaching_only_dominator_budget_is_operational() {
+        reaching_only_relation_budget_reports_operational(Language::JavaScript);
+    }
+
+    #[test]
+    #[hardwon(
+        "#21567: r3 review sweep: Go panic lookup budget stop labeled only Dominance (latent; current provider never refuses)"
+    )]
+    fn reaching_only_go_panic_budget_is_operational() {
+        reaching_only_relation_budget_reports_operational(Language::Go);
+    }
+
     #[test]
     #[hardwon(
         "#14370: RQL dropped snapshot budget details and described retained binding rows as absent"
@@ -1698,7 +1755,10 @@ mod tests {
         };
         let mut cache = FlowStateTraversalCache::default();
         let mut diagnostics = Vec::new();
-        for axes in [STATE_EVENT_AXES, FLOW_RELATION_AXES] {
+        let relation_axes = FlowStateAxisSet::for_selectors(&[], Some(&[]))
+            .iter()
+            .collect::<Vec<_>>();
+        for axes in [STATE_EVENT_AXES, relation_axes.as_slice()] {
             cache.report_completeness(
                 &analyzer,
                 "src/main.js",
@@ -1826,7 +1886,9 @@ mod tests {
             None,
             Language::JavaScript,
             &completeness,
-            FLOW_RELATION_AXES,
+            &FlowStateAxisSet::for_selectors(&[], Some(&[]))
+                .iter()
+                .collect::<Vec<_>>(),
             7,
             &mut diagnostics,
         );

@@ -20,6 +20,7 @@ thread_local! {
     static BUSY_SITE: std::cell::Cell<Option<BusySite>> = const { std::cell::Cell::new(None) };
     static AFTER_RECONCILE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AFTER_READINESS_CHECK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static REPEAT_AFTER_READINESS_CHECK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn run_after_readiness_check() {
@@ -27,6 +28,11 @@ pub(super) fn run_after_readiness_check() {
     if let Some(hook) = hook {
         hook();
     }
+    REPEAT_AFTER_READINESS_CHECK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
 }
 
 pub(super) fn run_after_reconcile() {
@@ -464,6 +470,83 @@ fn go_readiness_revalidates_and_succeeds_after_unrelated_commit() {
             !go.requires_full_summary_reconciliation
                 .load(Ordering::Acquire)
         );
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21140: more than 16 unrelated commits during Go readiness must not return NotPrepared"
+)]
+fn go_readiness_survives_more_than_sixteen_unrelated_commits() {
+    use brokk_bifrost_analysis::analyzer::resolution_backfill::{
+        ResolutionBackfillProvider, ResolutionContextEnsureOutcome,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for ensure in [true, false] {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Go)
+            .file(
+                "go.mod",
+                "module example.test/readiness-many-commits\n\ngo 1.22\n",
+            )
+            .file("a.go", "package commits\nfunc F() {}\n")
+            .build();
+        let go = GoAnalyzer::new(fixture.project_dyn());
+        let store = go.inner.analyzer_store();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        assert_eq!(
+            go.ensure_resolution_context(store, &token).unwrap(),
+            ResolutionContextEnsureOutcome::Ready
+        );
+        go.summary_receipts.lock().unwrap()[0].stamp = None;
+        if ensure {
+            go.requires_full_summary_reconciliation
+                .store(true, Ordering::Release);
+        }
+        let commits = Arc::new(AtomicUsize::new(0));
+        let hook_commits = Arc::clone(&commits);
+        let writer = Arc::clone(store);
+        REPEAT_AFTER_READINESS_CHECK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                if hook_commits.load(Ordering::Acquire) >= 20 {
+                    return;
+                }
+                let concrete = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    writer.as_ref(),
+                );
+                concrete.conn.execute(|conn| {
+                    conn.execute(
+                        "UPDATE resolution_producer_epochs SET producer_epoch = producer_epoch WHERE lang = 'python'",
+                        [],
+                    )
+                    .unwrap();
+                });
+                hook_commits.fetch_add(1, Ordering::Release);
+            }));
+        });
+        if ensure {
+            let outcome = go.ensure_resolution_context(store, &token);
+            REPEAT_AFTER_READINESS_CHECK.with(|slot| *slot.borrow_mut() = None);
+            assert_eq!(outcome.unwrap(), ResolutionContextEnsureOutcome::Ready);
+        } else {
+            let ready = go.resolution_context_ready(store, go.resolution_epoch(), &token);
+            REPEAT_AFTER_READINESS_CHECK.with(|slot| *slot.borrow_mut() = None);
+            assert!(ready.unwrap());
+        }
+        assert_eq!(
+            commits.load(Ordering::Acquire),
+            20,
+            "readiness must observe all twenty unrelated commits"
+        );
+        assert_eq!(
+            go.summary_receipts.lock().unwrap()[0].stamp,
+            store.publication_stamp()
+        );
+        if ensure {
+            assert!(
+                !go.requires_full_summary_reconciliation
+                    .load(Ordering::Acquire)
+            );
+        }
     }
 }
 
@@ -1370,7 +1453,7 @@ fn go_terminal_failed_unit_is_attempted_once_and_healthy_unit_survives() {
     );
     let epoch = brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::resolution_epoch(&go);
     assert!(
-        go.summary_context_ready(go.inner.analyzer_store(), epoch)
+        go.summary_context_ready(go.inner.analyzer_store(), epoch, &token)
             .unwrap(),
         "slow-path revalidation must keep failed-unit readiness across unrelated publications"
     );

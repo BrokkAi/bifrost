@@ -3548,6 +3548,7 @@ pub(super) fn apply_plan_step(
                     | PipelineValue::LockHeld(_)
                     | PipelineValue::SourceSet(_)
                     | PipelineValue::BuildTarget(_)
+                    | PipelineValue::FileTargetOwnership(_)
                     | PipelineValue::TopologyEdge(_)
                     | PipelineValue::BuildConfiguration(_)
                     | PipelineValue::RewritePath(_)
@@ -3668,6 +3669,7 @@ pub(super) fn apply_plan_step(
                                 | PipelineValue::LockHeld(_)
                                 | PipelineValue::SourceSet(_)
                                 | PipelineValue::BuildTarget(_)
+                                | PipelineValue::FileTargetOwnership(_)
                                 | PipelineValue::TopologyEdge(_)
                                 | PipelineValue::BuildConfiguration(_)
                                 | PipelineValue::RewritePath(_)
@@ -3801,6 +3803,7 @@ pub(super) fn apply_plan_step(
                         | PipelineValue::LockHeld(_)
                         | PipelineValue::SourceSet(_)
                         | PipelineValue::BuildTarget(_)
+                        | PipelineValue::FileTargetOwnership(_)
                         | PipelineValue::TopologyEdge(_)
                         | PipelineValue::BuildConfiguration(_)
                         | PipelineValue::RewritePath(_)
@@ -12097,6 +12100,35 @@ fn apply_pipeline_step_general<'a>(
             (PipelineValue::File(file), QueryStep::TargetOf) => {
                 build_target_expansions(topology_cache, analyzer, file, diagnostics)
             }
+            (PipelineValue::File(file), QueryStep::FileTargetOwnershipOf) => {
+                match topology_rows::file_target_ownership_of(
+                    topology_cache,
+                    analyzer,
+                    file,
+                    memory_budget,
+                    seed_cache,
+                    diagnostics,
+                ) {
+                    Ok(values) => values
+                        .into_iter()
+                        .map(|value| {
+                            pipeline_expansion(PipelineValue::FileTargetOwnership(Box::new(value)))
+                        })
+                        .collect(),
+                    Err(exceeded) => {
+                        push_memory_budget_diagnostic(
+                            diagnostics,
+                            exceeded,
+                            "file_target_ownership_of",
+                        );
+                        // dual-write: reuse
+                        analyzer.mark_execution_dependent();
+                        reuse.join_in(EXECUTION_DEPENDENT);
+                        row_exhausted = true;
+                        Vec::new()
+                    }
+                }
+            }
             (PipelineValue::File(file), QueryStep::SourceSetOf) => {
                 source_set_expansions(topology_cache, analyzer, file, diagnostics)
             }
@@ -14754,5 +14786,242 @@ mod semantic_ir_read_tests {
             query_plan_semantic_ir_read_scope(&plan, true),
             Some(SemanticIrReadScope::RustOnly)
         );
+    }
+}
+
+#[cfg(test)]
+mod flow_relation_step_lifecycle_tests {
+    use super::super::tests::inline_project::InlineTestProject;
+    use super::*;
+    use crate::analyzer::semantic::{SemanticBudget, SemanticRequest};
+    use crate::analyzer::{AnalyzerConfig, AnalyzerQueryScope};
+    use brokk_bifrost_core::analyzer::query_token::QueryScope;
+    use brokk_bifrost_flow_lib::flow_state::{FlowRelation, FlowStateAxis, FlowStateAxisSet};
+    use brokk_bifrost_rql::FlowRelationFilter;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21567: r2 review: relation-report dedupe conflated aggregate and retained derivations"
+    )]
+    fn relation_step_reports_retained_gap_in_both_input_orders() {
+        const SOURCE: &str =
+            "function selected(input) { const ns = {}; ns.value = input; return ns.value; }";
+        let project = InlineTestProject::with_language(Language::JavaScript)
+            .file("main.js", SOURCE)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let file = project.file("main.js");
+        let cancellation = CancellationToken::default();
+        let outcome = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .unwrap();
+        let artifact = outcome.available_value().expect("JavaScript artifact");
+        let handle = artifact
+            .procedures()
+            .iter()
+            .find_map(|p| {
+                (p.locator().declaration().last_segment_name() == Some("selected"))
+                    .then(|| artifact.procedure_handle(p.id()).unwrap())
+            })
+            .expect("selected procedure");
+        let procedure =
+            semantic::SemanticProcedureValue::fixture(handle.clone(), file.clone(), SOURCE);
+        let mut flow_cache = flow_state::FlowStateTraversalCache::default();
+        let retained = flow_cache
+            .for_seed_procedure(
+                &workspace,
+                &file,
+                brokk_bifrost_analysis::test_support::same_key_budget_gap_outcome(&handle),
+                &handle,
+                None,
+            )
+            .expect("seed admitted");
+        let aggregate = flow_cache.for_materialized_procedure(
+            &workspace,
+            &file,
+            outcome.clone(),
+            &handle,
+            None,
+        );
+        let property_axis = FlowStateAxis::PropertyReachingRelation;
+        assert!(!retained.completeness.covers(property_axis));
+        assert!(aggregate.completeness.covers(property_axis));
+        assert!(aggregate.procedures[0].completeness.covers(property_axis));
+        let property_row = aggregate.procedures[0]
+            .relations
+            .iter()
+            .find(|r| {
+                r.relation == FlowRelation::Reaching
+                    && aggregate.procedures[0].event(r.target_event).subject.kind()
+                        == brokk_bifrost_flow_lib::flow_state::FlowSubjectKind::Property
+            })
+            .expect("aggregate property reaching relation");
+        let point = aggregate.procedures[0]
+            .event(property_row.target_event)
+            .point;
+        let selected =
+            flow_cache.for_selected_property(&workspace, &file, outcome, &handle, point, None);
+        let selected_derivation = &selected.procedures[0];
+        assert!(!selected_derivation.relations.is_empty());
+        let proof = Arc::new(flow_state::SelectedPropertyRelations {
+            point,
+            relations: selected_derivation.relations.clone().into_boxed_slice(),
+            completeness: selected_derivation.completeness.clone(),
+        });
+        let relation = flow_state::FlowRelationValue {
+            file_state: Arc::clone(&aggregate),
+            procedure_index: 0,
+            relation: 0,
+            published_axes: FlowStateAxisSet::ALL,
+            file: file.clone(),
+            procedure_id: Arc::from(procedure.wire_id()),
+            procedure: handle.clone(),
+            diagnostic_procedure: procedure.clone(),
+            selected_property: Some(proof),
+        };
+        let endpoint = relation.endpoint(true);
+        let seed_event = retained.procedures[0]
+            .events
+            .iter()
+            .position(|e| {
+                e.point == point
+                    && e.subject.kind()
+                        == brokk_bifrost_flow_lib::flow_state::FlowSubjectKind::Property
+            })
+            .expect("retained property event");
+        let seed = flow_state::StateEventValue {
+            file_state: retained,
+            procedure_index: 0,
+            event: seed_event,
+            published_axes: FlowStateAxisSet::ALL,
+            file,
+            procedure_id: Arc::from(procedure.wire_id()),
+            procedure: handle,
+            diagnostic_procedure: procedure,
+            selected_property_origin: None,
+        };
+        let row = |value| PipelineRow {
+            call_path_evidence: None,
+            value,
+            traces: Vec::new(),
+            provenance_truncated: false,
+            row_projection: Vec::new(),
+            tracked_bytes: 0,
+        };
+        let step = QueryStep::FlowRelationsOf(FlowRelationFilter {
+            relations: vec![FlowRelation::Reaching],
+            ..Default::default()
+        });
+        let memory = ExecutionMemoryBudget::unlimited();
+        let mut seed_cache = SeedMemo::default();
+        let mut budget = CodeQueryExecutionBudget::default();
+        let mut semantic = Some(semantic::SemanticQueryContext::new(
+            &workspace,
+            None,
+            CodeQuerySemanticLimits::default(),
+        ));
+        let mut run = |input: Vec<PipelineRow>, diagnostics: &mut Vec<CodeQueryDiagnostic>| {
+            apply_pipeline_step(
+                analyzer,
+                scope.token(),
+                Some(&workspace),
+                StructuralAccessMode::ScanOnly,
+                &step,
+                false,
+                false,
+                PythonReceiverDemand::None,
+                None,
+                &[],
+                call_binding::CallBindingIdentityRequest::None,
+                input,
+                &mut MemoryReservation::empty(),
+                None,
+                None,
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &HashMap::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut flow_cache,
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut None,
+                &mut semantic,
+                &mut budget,
+                &mut Default::default(),
+                false,
+                false,
+                &mut None,
+                &mut Vec::new(),
+                &mut None,
+                &mut ReuseVerdict::Content,
+                CodeQueryExecutionLimits::default(),
+                PipelineOutputLimit::Budget(100),
+                None,
+                diagnostics,
+                None,
+                &mut None,
+                None,
+                None,
+                None,
+                &memory,
+                &mut seed_cache,
+                None,
+            )
+        };
+        // Complete selected-property rows neither report nor render evidence.
+        row_relations::RELATION_REPORT_CALLS.with(|count| count.set(0));
+        semantic::DIAGNOSTIC_SOURCE_RENDERS.with(|count| count.set(0));
+        semantic::RELATED_FLOW_REASON_RENDERS.with(|count| count.set(0));
+        let mut complete_diagnostics = Vec::new();
+        let complete_rows = (0..20)
+            .map(|_| row(PipelineValue::StateEvent(Box::new(endpoint.clone()))))
+            .collect();
+        let (complete_output, _reservation, exhausted, truncated) =
+            run(complete_rows, &mut complete_diagnostics);
+        assert!(
+            !complete_output.is_empty()
+                && !exhausted
+                && !truncated
+                && complete_diagnostics.is_empty()
+        );
+        row_relations::RELATION_REPORT_CALLS.with(|count| assert_eq!(count.get(), 0));
+        semantic::DIAGNOSTIC_SOURCE_RENDERS.with(|count| assert_eq!(count.get(), 0));
+        semantic::RELATED_FLOW_REASON_RENDERS.with(|count| assert_eq!(count.get(), 0));
+
+        for events in [
+            [endpoint.clone(), seed.clone()],
+            [seed.clone(), endpoint.clone()],
+        ] {
+            let mut diagnostics = Vec::new();
+            let input = events
+                .into_iter()
+                .map(|event| row(PipelineValue::StateEvent(Box::new(event))))
+                .collect();
+            let (output, _reservation, exhausted, truncated) = run(input, &mut diagnostics);
+            assert!(!exhausted && !truncated && !output.is_empty());
+            assert!(
+                diagnostics.iter().any(|d| d.incompleteness
+                    == Incompleteness::Operational(DerivationExecutionCause::Budget)),
+                "{diagnostics:?}"
+            );
+        }
     }
 }

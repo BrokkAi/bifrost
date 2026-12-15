@@ -144,16 +144,30 @@ fn scan(conn: &Connection, schema: &str) -> rusqlite::Result<Scan> {
 }
 
 fn temp_shadows_main_relation(conn: &Connection) -> rusqlite::Result<bool> {
-    let mut statement = conn.prepare_cached(
-        "SELECT EXISTS(
-             SELECT 1
-             FROM temp.sqlite_schema AS t
-             JOIN main.sqlite_schema AS m ON lower(t.name) = lower(m.name)
-             WHERE t.type IN ('table', 'view')
-               AND m.type IN ('table', 'view')
-         )",
-    )?;
-    statement.query_row([], |row| row.get(0))
+    let mut temp_names = HashSet::new();
+    {
+        let mut statement = conn.prepare_cached(
+            "SELECT name FROM temp.sqlite_schema WHERE type IN ('table', 'view')",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            temp_names.insert(row.get_ref(0)?.as_str()?.to_ascii_lowercase());
+        }
+    }
+    if temp_names.is_empty() {
+        return Ok(false);
+    }
+    let mut statement =
+        conn.prepare_cached("SELECT name FROM main.sqlite_schema WHERE type IN ('table', 'view')")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: &str = row.get_ref(0)?.as_str()?;
+        // SQLite's built-in lower() folds ASCII only, as does this comparison.
+        if temp_names.contains(&name.to_ascii_lowercase()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn combine<'a>(domain: &[u8], rows: impl Iterator<Item = &'a [u8; 32]>) -> [u8; 32] {
@@ -309,6 +323,122 @@ pub(crate) fn lease_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#21581: the unindexed lower() schema join scaled quadratically")]
+    fn shadow_scan_first_open_vm_scales_linearly() {
+        use rusqlite::StatementStatus::VmStep;
+        fn measure(n: usize) -> (i32, i32) {
+            let conn = Connection::open_in_memory().unwrap();
+            for i in 0..n {
+                conn.execute_batch(&format!(
+                    "CREATE TABLE main.m{i}(x); CREATE TEMP TABLE t{i}(x);"
+                ))
+                .unwrap();
+            }
+            let temp_sql = "SELECT name FROM temp.sqlite_schema WHERE type IN ('table', 'view')";
+            let main_sql = "SELECT name FROM main.sqlite_schema WHERE type IN ('table', 'view')";
+            conn.prepare_cached(temp_sql).unwrap().reset_status(VmStep);
+            conn.prepare_cached(main_sql).unwrap().reset_status(VmStep);
+            assert!(!temp_shadows_main_relation(&conn).unwrap());
+            let steps = conn.prepare_cached(temp_sql).unwrap().get_status(VmStep)
+                + conn.prepare_cached(main_sql).unwrap().get_status(VmStep);
+            let mut old = conn.prepare("SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema AS t JOIN main.sqlite_schema AS m ON lower(t.name) = lower(m.name) WHERE t.type IN ('table', 'view') AND m.type IN ('table', 'view'))").unwrap();
+            assert!(!old.query_row([], |row| row.get::<_, bool>(0)).unwrap());
+            (steps, old.get_status(VmStep))
+        }
+        let (small, old_small) = measure(100);
+        let (large, old_large) = measure(200);
+        assert!(small > 0 && large > small);
+        assert!(large < small * 3, "{small} -> {large}");
+        assert!(
+            large < 10_000 && old_large > large * 20,
+            "new={large}, old={old_large}"
+        );
+        assert!(old_large > old_small * 3, "{old_small} -> {old_large}");
+    }
+
+    #[test]
+    #[hardwon("#21581: unchanged temp captures must not rebuild the shadow lookup")]
+    fn warm_capture_skips_shadow_name_queries() {
+        use rusqlite::StatementStatus::Run;
+        let conn = Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::sql_profile::install_catalog_session(&conn);
+        conn.execute_batch("CREATE TABLE main.base(x); CREATE TEMP TABLE other(x)")
+            .unwrap();
+        let temp_sql = "SELECT name FROM temp.sqlite_schema WHERE type IN ('table', 'view')";
+        let main_sql = "SELECT name FROM main.sqlite_schema WHERE type IN ('table', 'view')";
+        let budget = budget();
+        assert!(
+            !capture_with_full_temp(&conn, &budget)
+                .unwrap()
+                .has_temp_main_shadow
+        );
+        let temp_runs = conn.prepare_cached(temp_sql).unwrap().get_status(Run);
+        let main_runs = conn.prepare_cached(main_sql).unwrap().get_status(Run);
+        assert!(temp_runs > 0 && main_runs > 0);
+        assert!(
+            !capture_with_full_temp(&conn, &budget)
+                .unwrap()
+                .has_temp_main_shadow
+        );
+        assert_eq!(
+            conn.prepare_cached(temp_sql).unwrap().get_status(Run),
+            temp_runs
+        );
+        assert_eq!(
+            conn.prepare_cached(main_sql).unwrap().get_status(Run),
+            main_runs
+        );
+    }
+
+    #[test]
+    #[hardwon("#21581: replacing the quadratic shadow join must preserve SQLite name semantics")]
+    fn shadow_names_match_builtin_lower_and_exclude_other_objects() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE main.foo(x); CREATE TABLE main.\"Ä\"(x); CREATE TABLE main.base(x); CREATE INDEX main.only_index ON base(x); CREATE TRIGGER main.only_trigger AFTER INSERT ON base BEGIN SELECT 1; END; ATTACH ':memory:' AS extra; CREATE TABLE extra.attached_only(x); CREATE TEMP TABLE \"ä\"(x); CREATE TEMP TABLE only_index(x); CREATE TEMP TABLE only_trigger(x); CREATE TEMP TABLE attached_only(x);").unwrap();
+        let old = || {
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema t JOIN main.sqlite_schema m ON lower(t.name)=lower(m.name) WHERE t.type IN ('table','view') AND m.type IN ('table','view'))", [], |r| r.get::<_, bool>(0)).unwrap()
+        };
+        let budget = budget();
+        let capture = capture_with_full_temp(&conn, &budget).unwrap();
+        assert!(!old());
+        assert!(!capture.has_temp_main_shadow && capture.selection_memo_safe());
+        assert_ne!(
+            conn.query_row("SELECT lower('Ä') = lower('ä')", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        conn.execute_batch("CREATE TEMP VIEW Foo AS SELECT 1;")
+            .unwrap();
+        assert!(old());
+        let capture = capture_with_full_temp(&conn, &budget).unwrap();
+        assert!(capture.has_temp_main_shadow && !capture.selection_memo_safe());
+        // The cached statement must be reset after the early match.
+        assert!(
+            capture_with_full_temp(&conn, &budget)
+                .unwrap()
+                .has_temp_main_shadow
+        );
+    }
+
+    #[test]
+    #[hardwon("#21581: malformed schema names must not turn shadow checks into false negatives")]
+    fn malformed_schema_names_refuse_capture() {
+        for schema in ["main", "temp"] {
+            for value in ["CAST(x'80' AS TEXT)", "NULL"] {
+                let conn = Connection::open_in_memory().unwrap();
+                conn.execute_batch(&format!("CREATE TABLE {schema}.victim(x); CREATE TEMP TABLE IF NOT EXISTS other(x); PRAGMA writable_schema=ON; UPDATE {schema}.sqlite_schema SET name={value} WHERE name='victim';")).unwrap();
+                let budget = budget();
+                assert!(
+                    capture_with_full_temp(&conn, &budget).is_err(),
+                    "{schema} {value}"
+                );
+            }
+        }
+    }
 
     fn budget() -> StoreCacheBudget {
         StoreCacheBudget::new(&brokk_bifrost_core::retention_budget::RetentionBudget::for_tests())

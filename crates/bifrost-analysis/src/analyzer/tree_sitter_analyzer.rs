@@ -3330,7 +3330,10 @@ impl GenerationWorkspaceMembership {
         })
     }
 
-    pub(crate) fn configuration_omissions_complete(&self) -> bool {
+    /// Whether this generation's listing accounts for omitted links and other
+    /// skips. A caller that reads [`Self::listing`] as an inventory proof must
+    /// require this.
+    pub fn configuration_omissions_complete(&self) -> bool {
         self.configuration_omissions_complete
     }
 
@@ -11632,7 +11635,7 @@ impl TreeSitterAnalyzerCore {
                 ));
             }
         };
-        let base_flows = self.stored_partial_flows(file, base.artifact().key(), base.id())?;
+        let base_flows = self.stored_partial_flows(file, base.artifact().key(), base.id())?.filter(|flows| flows.outcome != crate::analyzer::semantic::partial_flow::fixpoint::PartialFlowOutcome::ExceededBudget || base.interpretation() != crate::analyzer::semantic::ProcedureInterpretation::Base || base.artifact().stored_producer_exceeded_partial_flow(base.id()));
         // A stored file publication can exist without an alternate for this
         // procedure. Such bodies use only the base acquisition: no admission
         // syntax (which may differ from a language's effective semantic source).
@@ -13025,6 +13028,7 @@ impl TreeSitterAnalyzerCore {
             cpp_template_metadata: parsed.cpp_template_metadata,
             ruby_method_dispatch_modes: parsed.ruby_method_dispatch_modes,
             ranges: parsed.ranges,
+            body_normalized_token_counts: parsed.body_normalized_token_counts,
             children: parsed.children.into(),
             scala_traits: parsed.scala_traits,
             type_aliases: parsed.type_aliases,
@@ -25894,8 +25898,11 @@ impl TreeSitterAnalyzerCore {
         Some(())
     }
 
-    fn sql_declarations_for_files(&self, files: &[ProjectFile]) -> Option<Vec<CodeUnit>> {
-        let read = || -> Result<Vec<CodeUnit>, StoreError> {
+    fn sql_declarations_for_files(
+        &self,
+        files: &[ProjectFile],
+    ) -> Option<brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory> {
+        let read = || -> Result<brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory, StoreError> {
             let snapshots = self.selected_workspace_snapshots();
             let snapshot = self.live_snapshot();
             let mut entries = Vec::new();
@@ -25903,6 +25910,7 @@ impl TreeSitterAnalyzerCore {
             let mut authoritative = HashSet::default();
             let mut units = Vec::new();
             let mut seen = HashSet::default();
+            let mut refused = Vec::new();
             for file in files {
                 if !seen.insert(file) || !self.adapter_owns_file(file, &snapshot) {
                     continue;
@@ -25929,7 +25937,16 @@ impl TreeSitterAnalyzerCore {
                         "requested rendered path has multiple stored identities",
                     ));
                 }
-                if stored.is_empty() && snapshot.oid_for_path(file).is_some() {
+                if stored.is_empty()
+                    && let Some(live_oid) = snapshot.oid_for_path(file)
+                {
+                    if let Some((refused_oid, reason)) = self.store_context.store.persisted_source_admission_refusal_for_path(snapshots.as_ref(), lang, &path)?
+                        && refused_oid == live_oid
+                    {
+                        let code = parse_source_admission_refusal_code(&reason)?;
+                        refused.push(brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile::source_admission_refused(file.rel_path().to_path_buf(), live_oid, code));
+                        continue;
+                    }
                     return Err(StoreError::new(
                         "selected declaration publication unavailable",
                     ));
@@ -26078,7 +26095,9 @@ impl TreeSitterAnalyzerCore {
             units.retain(|unit| !unit.is_file_scope());
             units.sort();
             units.dedup();
-            Ok(units)
+            refused.sort();
+            refused.dedup();
+            Ok(brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory { units, refused })
         };
         self.record_reads(|sink| sink.push(self.scope_read_key()));
         match read() {
@@ -32280,7 +32299,9 @@ impl crate::analyzer::CodeUnitIndex for TreeSitterAnalyzerCore {
     fn declarations_for_files_answer(
         &self,
         files: &[ProjectFile],
-    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<Vec<CodeUnit>> {
+    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<
+        brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory,
+    > {
         use brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome;
         crate::analyzer::i_analyzer::capture_lookup_answer(self, || {
             // All delegates share the package/name identity authority. File facts
@@ -32561,6 +32582,40 @@ impl crate::analyzer::CodeUnitIndex for TreeSitterAnalyzerCore {
             .or_else(|| {
                 self.fetch_file_state_from_current_source(code_unit.source())
                     .and_then(|state| state.ranges.get(code_unit).cloned())
+            })
+            .unwrap_or_default()
+    }
+
+    fn ranges_with_body_normalized_token_counts(
+        &self,
+        code_unit: &CodeUnit,
+    ) -> Vec<(Range, Option<u32>)> {
+        let code_unit = code_unit.physical_unit();
+        if !self.workspace_declaration_identities_authoritative() {
+            return Vec::new();
+        }
+        let from_state = |state: Arc<FileState>| {
+            state.ranges.get(code_unit).map(|ranges| {
+                ranges
+                    .iter()
+                    .map(|range| {
+                        (
+                            *range,
+                            state
+                                .body_normalized_token_counts
+                                .get(&(code_unit.clone(), *range))
+                                .copied(),
+                        )
+                    })
+                    .collect()
+            })
+        };
+        self.source_snapshot_file_state(code_unit.source())
+            .or_else(|| self.fetch_file_state(code_unit.source()))
+            .and_then(from_state)
+            .or_else(|| {
+                self.fetch_file_state_from_current_source(code_unit.source())
+                    .and_then(from_state)
             })
             .unwrap_or_default()
     }
@@ -33647,6 +33702,7 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
             }
             Ok(None) => self.analyzer_store().dependency_file_locations(
                 &*self.request_evidence_snapshots()?,
+                self.adapter.language(),
                 &super::workspace_authority::QueryEvidenceReadRecorder,
             ),
             Err(error) => Err(error.clone()),
@@ -40356,7 +40412,9 @@ impl<A: LanguageAdapter> crate::analyzer::CodeUnitIndex for TreeSitterAnalyzer<A
     fn declarations_for_files_answer(
         &self,
         files: &[ProjectFile],
-    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<Vec<CodeUnit>> {
+    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<
+        brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory,
+    > {
         <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::declarations_for_files_answer(
             &self.core, files,
         )
@@ -40432,6 +40490,13 @@ impl<A: LanguageAdapter> crate::analyzer::CodeUnitIndex for TreeSitterAnalyzer<A
     fn ranges(&self, code_unit: &CodeUnit) -> Vec<Range> {
         <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::ranges(&self.core, code_unit)
     }
+    fn ranges_with_body_normalized_token_counts(
+        &self,
+        code_unit: &CodeUnit,
+    ) -> Vec<(Range, Option<u32>)> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::ranges_with_body_normalized_token_counts(&self.core, code_unit)
+    }
+
     fn location_ranges(&self, code_unit: &CodeUnit) -> Vec<Range> {
         <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::location_ranges(
             &self.core, code_unit,

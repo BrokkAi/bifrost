@@ -2364,6 +2364,7 @@ fn wrapper_query_to_json(expr: &Expr) -> LowerResult<Option<Value>> {
         RqlForm::FlowSource
         | RqlForm::FlowTarget
         | RqlForm::TargetOf
+        | RqlForm::FileTargetOwnershipOf
         | RqlForm::SourceSetOf
         | RqlForm::BuildConfigurationOf
         | RqlForm::TopologyEdgesOf
@@ -3638,6 +3639,7 @@ fn pattern_to_json(expr: &Expr) -> LowerResult<Value> {
         | RqlForm::FlowRelationsOf
         | RqlForm::FlowSource
         | RqlForm::TargetOf
+        | RqlForm::FileTargetOwnershipOf
         | RqlForm::SourceSetOf
         | RqlForm::BuildConfigurationOf
         | RqlForm::TopologyEdgesOf

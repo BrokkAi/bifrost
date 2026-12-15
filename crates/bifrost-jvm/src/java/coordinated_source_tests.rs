@@ -378,6 +378,168 @@ fn package_identity_shares_structured_path_with_native_segments() {
 }
 
 #[test]
+fn recovered_package_header_keeps_complete_paths() {
+    use super::imports::{JavaPackageHeader, classify_package_header, parse_package_syntax};
+
+    for (source, expected_header, expected_package, expected_segments) in [
+        (
+            "package app\npublic class W {}",
+            JavaPackageHeader::Valid,
+            "app",
+            vec!["app"],
+        ),
+        // A missing terminator followed by a top-level block is recovery.
+        (
+            "package a\n{ }",
+            JavaPackageHeader::MalformedUnknown,
+            "",
+            vec![],
+        ),
+        (
+            "package a\n/*comment*/ { }",
+            JavaPackageHeader::MalformedUnknown,
+            "",
+            vec![],
+        ),
+        ("package app", JavaPackageHeader::Valid, "app", vec!["app"]),
+        // The ERROR is after the complete `app.x` path; it does not alter it.
+        (
+            "package app.x junk; public class W {}",
+            JavaPackageHeader::Valid,
+            "app.x",
+            vec!["app", "x"],
+        ),
+        (
+            "package ${package}.x; public class W {}",
+            JavaPackageHeader::MalformedUnknown,
+            "",
+            vec![],
+        ),
+        (
+            "package ${package}; public class W {}",
+            JavaPackageHeader::MalformedUnknown,
+            "",
+            vec![],
+        ),
+        (
+            "package app.x.; public class W {}",
+            JavaPackageHeader::MalformedUnknown,
+            "",
+            vec![],
+        ),
+        (
+            "package app x.y; public class W {}",
+            JavaPackageHeader::MalformedUnknown,
+            "",
+            vec![],
+        ),
+    ] {
+        let (parsed, tree) = parse(source);
+        let package = tree
+            .root_node()
+            .named_child(0)
+            .expect("package declaration");
+        assert_eq!(package.kind(), "package_declaration", "{source}");
+        let syntax = parse_package_syntax(package, source);
+        assert_eq!(
+            classify_package_header(Some(&syntax)),
+            expected_header,
+            "{source}"
+        );
+        assert_eq!(parsed.package_name, expected_package, "{source}");
+        let facts = &parsed.resolution_facts;
+        assert_eq!(
+            facts
+                .package_segments
+                .iter()
+                .map(|segment| facts.name(segment.name))
+                .collect::<Vec<_>>(),
+            expected_segments,
+            "{source}"
+        );
+        assert_eq!(
+            facts.packages.len(),
+            usize::from(expected_header == JavaPackageHeader::Valid),
+            "{source}"
+        );
+        if expected_header == JavaPackageHeader::Valid {
+            assert!(
+                facts
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.kind == ResolutionGapKind::MalformedSyntax),
+                "{source}"
+            );
+        }
+    }
+    // Recovery also constructs an inner package whose only path is the
+    // misleading `x`, preceded by an ERROR covering the placeholder tail.
+    let source = "package ${package}.x; public class W {}";
+    let (_, tree) = parse(source);
+    let block = tree.root_node().named_child(1).expect("recovered block");
+    assert_eq!(block.kind(), "block");
+    let inner = block.named_child(0).expect("recovered package");
+    assert_eq!(inner.kind(), "package_declaration");
+    let syntax = parse_package_syntax(inner, source);
+    assert_eq!(syntax.segments.as_ref().unwrap()[0].1, "x");
+    assert_eq!(
+        classify_package_header(Some(&syntax)),
+        JavaPackageHeader::MalformedUnknown
+    );
+    assert_eq!(classify_package_header(None), JavaPackageHeader::None);
+}
+
+#[test]
+fn missing_package_terminator_preserves_path_before_top_level_error() {
+    use super::imports::{JavaPackageHeader, classify_package_header, parse_package_syntax};
+
+    for source in [
+        "package app\n! @A class W {}\npublic class Z {}",
+        "package app\n+ @A class W {}\n//comment\npublic class Z {}",
+    ] {
+        let (parsed, tree) = parse(source);
+        let root = tree.root_node();
+        let package = root.child(0).expect("package declaration");
+        assert_eq!(package.kind(), "package_declaration", "{source}");
+        let error = package.next_sibling().expect("independent top-level error");
+        assert!(error.is_error(), "{source}: {root:?}");
+        assert_eq!(
+            classify_package_header(Some(&parse_package_syntax(package, source))),
+            JavaPackageHeader::Valid,
+            "{source}"
+        );
+        assert_eq!(parsed.package_name, "app", "{source}");
+        assert!(
+            parsed
+                .top_level_declarations
+                .iter()
+                .any(|unit| unit.fq_name() == "app.Z"),
+            "{source}"
+        );
+        let facts = &parsed.resolution_facts;
+        assert_eq!(facts.packages.len(), 1, "{source}");
+        assert_eq!(
+            facts
+                .package_segments
+                .iter()
+                .map(|segment| facts.name(segment.name))
+                .collect::<Vec<_>>(),
+            vec!["app"],
+            "{source}"
+        );
+        assert!(
+            facts.gaps.iter().any(|gap| {
+                let site = facts.sites[gap.site.index()];
+                gap.kind == ResolutionGapKind::MalformedSyntax
+                    && site.start_byte == error.start_byte()
+                    && site.end_byte == error.end_byte()
+            }),
+            "the top-level ERROR retains its syntax gap: {source}"
+        );
+    }
+}
+
+#[test]
 fn late_and_malformed_package_admission_stays_native_only() {
     for (source, expected_package_name) in [
         ("; package p; class A {}", "p"),

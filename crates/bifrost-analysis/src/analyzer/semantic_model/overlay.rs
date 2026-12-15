@@ -13659,6 +13659,7 @@ pub fn dependency_gaps(
             dependency_id: failure.dependency.id.clone(),
             cause: JvmDependencyGapCause::PreparationFailure(failure.cause),
             partial_pack_id: None,
+            partial_pack_digest: None,
         })
         .collect();
     let shards = active.shards();
@@ -13730,6 +13731,7 @@ pub fn dependency_gaps(
                 ),
                 cause: JvmDependencyGapCause::PartialCoverage,
                 partial_pack_id: Some(shard.manifest.pack_id.clone()),
+                partial_pack_digest: Some(shard.manifest.semantic_sha256.clone()),
             }),
     );
     // Several active shards of one pack give identical gaps. The set of gaps
@@ -13739,7 +13741,7 @@ pub fn dependency_gaps(
         seen.insert((
             gap.dependency_id.clone(),
             gap.cause_label(),
-            gap.partial_pack_id.clone(),
+            gap.partial_pack_digest.clone(),
         ))
     });
     gaps

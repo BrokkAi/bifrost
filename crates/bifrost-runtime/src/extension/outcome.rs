@@ -78,7 +78,10 @@ pub struct ExtensionWork {
     pub traversal_steps: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Equality compares the same answer. Physical work caps still use the work
+/// counters; `work.source_bytes` and `tiers` are excluded because cache and
+/// warm state affect them independently of the answer.
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
 pub struct ExtensionResultMetadata {
     pub api: ExtensionApiVersion,
     pub operation: ExtensionCapabilityId,
@@ -92,6 +95,65 @@ pub struct ExtensionResultMetadata {
     pub tiers: ExtensionTierReport,
     pub limits: ExtensionLimitValues,
     pub provenance: Box<[Box<str>]>,
+}
+
+/// Equality excludes `work.source_bytes` and `tiers` because they vary with
+/// cache warmth. Work caps charge only physical work, so a cached request is
+/// not charged for work that did not happen. Do not replace this with a derive:
+/// equality means the same answer, not the same execution.
+impl PartialEq for ExtensionResultMetadata {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            api,
+            operation,
+            stability,
+            generation,
+            diagnostics,
+            work,
+            tiers: _,
+            limits,
+            provenance,
+        } = self;
+        let Self {
+            api: other_api,
+            operation: other_operation,
+            stability: other_stability,
+            generation: other_generation,
+            diagnostics: other_diagnostics,
+            work: other_work,
+            tiers: _,
+            limits: other_limits,
+            provenance: other_provenance,
+        } = other;
+        let ExtensionWork {
+            result_items,
+            result_bytes,
+            semantic_nodes,
+            semantic_edges,
+            source_bytes: _,
+            traversal_steps,
+        } = work;
+        let ExtensionWork {
+            result_items: other_result_items,
+            result_bytes: other_result_bytes,
+            semantic_nodes: other_semantic_nodes,
+            semantic_edges: other_semantic_edges,
+            source_bytes: _,
+            traversal_steps: other_traversal_steps,
+        } = other_work;
+        api == other_api
+            && operation == other_operation
+            && stability == other_stability
+            && generation == other_generation
+            && diagnostics == other_diagnostics
+            && result_items == other_result_items
+            && result_bytes == other_result_bytes
+            && semantic_nodes == other_semantic_nodes
+            && semantic_edges == other_semantic_edges
+            && traversal_steps == other_traversal_steps
+            && limits == other_limits
+            && provenance == other_provenance
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

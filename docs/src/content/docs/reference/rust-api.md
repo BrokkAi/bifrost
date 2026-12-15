@@ -388,7 +388,7 @@ the operations whose support is `Complete` or `Partial`.
 | Operation id | Stability | Support | Entry point |
 | --- | --- | --- | --- |
 | `structural.query` | stable | complete | `ExtensionWorkspace::structural_query` |
-| `experimental.semantic.control_flow` | experimental since minor 0 | complete | `ExtensionWorkspace::semantic_relations` |
+| `experimental.semantic.control_flow` | experimental since minor 0 | partial | `ExtensionWorkspace::semantic_relations` |
 | `experimental.semantic.value_dependence` | experimental since minor 0 | partial | `ExtensionWorkspace::semantic_relations` with `SemanticRelationKind::ValueDependence` |
 | `experimental.semantic.typestate` | experimental since minor 1 | partial | `ExtensionWorkspace::typestate_check` |
 
@@ -476,6 +476,9 @@ actual }`, `InvalidRequest`, and `Execution`.
 | `TypestateRequest` | `schema_version`, `compatibility`, `expected_generation`, `protocol` (the protocol document as JSON), `subject`, `events`, `terminals`, `scope` (only `Procedure` is served), `limits: TypestateLimits`. |
 | `ObservationDocument` | `schema_version`, `compatibility`, `expected_generation`, `repository`, `subject`, the observation records, and mapping limits. |
 
+
+Semantic relations currently support only `Procedure` scope and `Both` direction. `File`, `BoundedCalls`, `Incoming`, and `Outgoing` return `Unsupported` naming the unsupported scope or direction. `from_source` defaults to `Both`. Follow-up implementation is tracked in #21604.
+
 ### Limits and Cancellation
 
 `ExtensionLimits::new(ExtensionLimitValues)` rejects any zero value.
@@ -506,6 +509,12 @@ cancelled request returns completion `Cancelled`.
 Option<T>`, and `metadata: ExtensionResultMetadata`. The metadata holds `api`,
 `operation`, `stability`, `generation`, `diagnostics`, `work`, `tiers`,
 `limits`, and `provenance`.
+
+Outcome equality compares answers and excludes `work.source_bytes` and `tiers`:
+their values depend on execution and cache warmth. The work fields
+`result_items`, `result_bytes`, `semantic_nodes`, `semantic_edges`, and
+`traversal_steps` participate in equality. Work caps use physical counters;
+serialization retains all fields, including those excluded from equality.
 
 | `ExtensionCompletion` | Meaning |
 | --- | --- |

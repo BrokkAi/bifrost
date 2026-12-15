@@ -332,6 +332,8 @@ fn obligation_overflow_restores_prior_obligations() {
         original.partitions().to_vec(),
         original.partitions_truncated(),
         original.reasons().to_vec(),
+        None,
+        None,
     )
     .unwrap();
     let mut sample_trimmed = run.clone();

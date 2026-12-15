@@ -8,12 +8,26 @@ pub enum Error {
     UnknownConstantTag(u8),
     InvalidModifiedUtf8,
     NestingLimit,
+    ScratchLimit,
 }
 type Result<T> = std::result::Result<T, Error>;
 // At most 64 attrs + 128 alternating annotation/element + 1 rejecting frame,
 // plus fixed helpers, can be on the stack at once.
 const MAX_ANNOTATION_DEPTH: usize = 64;
 
+// The unbounded parser uses the same accounting path without a finite ceiling.
+struct Scratch(Option<usize>);
+impl Scratch {
+    fn charge<T>(&mut self, count: usize) -> Result<()> {
+        if let Some(remaining) = &mut self.0 {
+            let bytes = count
+                .checked_mul(std::mem::size_of::<T>())
+                .ok_or(Error::ScratchLimit)?;
+            *remaining = remaining.checked_sub(bytes).ok_or(Error::ScratchLimit)?;
+        }
+        Ok(())
+    }
+}
 struct Cursor<'a>(&'a [u8]);
 impl<'a> Cursor<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -200,6 +214,10 @@ pub mod class_file {
     pub fn parse(bytes: &[u8]) -> Result<ClassFile> {
         super::parse(bytes)
     }
+    /// Parse with an aggregate cap on allocation capacities.
+    pub fn parse_with_scratch_limit(bytes: &[u8], limit: usize) -> Result<ClassFile> {
+        super::parse_inner(bytes, &mut Scratch(Some(limit)))
+    }
 }
 pub mod fields {
     use super::*;
@@ -374,10 +392,19 @@ fn element(c: &mut Cursor<'_>, depth: usize) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
 fn attrs(
     c: &mut Cursor<'_>,
     pool: &[constant_pool::ConstantPool],
     depth: usize,
+) -> Result<Vec<attributes::Attribute>> {
+    attrs_bounded(c, pool, depth, &mut Scratch(None))
+}
+fn attrs_bounded(
+    c: &mut Cursor<'_>,
+    pool: &[constant_pool::ConstantPool],
+    depth: usize,
+    budget: &mut Scratch,
 ) -> Result<Vec<attributes::Attribute>> {
     use attributes::*;
     use constant_pool::ConstantPool;
@@ -385,6 +412,7 @@ fn attrs(
         return Err(Error::NestingLimit);
     }
     let n = c.count(6)?;
+    budget.charge::<Attribute>(n)?;
     let mut result = Vec::with_capacity(n);
     for _ in 0..n {
         let name = c.u2()?;
@@ -404,6 +432,7 @@ fn attrs(
             }),
             "InnerClasses" => {
                 let n = a.count(8)?;
+                budget.charge::<InnerClassRecord>(n)?;
                 let mut classes = Vec::with_capacity(n);
                 for _ in 0..n {
                     classes.push(InnerClassRecord {
@@ -424,7 +453,7 @@ fn attrs(
                 let n = a.count(6)?;
                 for _ in 0..n {
                     a.take(4)?;
-                    attrs(&mut a, pool, depth + 1)?;
+                    attrs_bounded(&mut a, pool, depth + 1, budget)?;
                 }
                 Some(Attribute::Record)
             }
@@ -433,6 +462,7 @@ fn attrs(
                 if n > a.0.len() / 4 {
                     return Err(Error::Truncated);
                 }
+                budget.charge::<Parameter>(n)?;
                 let mut parameters = Vec::with_capacity(n);
                 for _ in 0..n {
                     let name = a.u2()?;
@@ -447,11 +477,12 @@ fn attrs(
                 a.take(length)?;
                 let n = a.count(8)?;
                 a.take(n * 8)?;
-                attrs(&mut a, pool, depth + 1)?;
+                attrs_bounded(&mut a, pool, depth + 1, budget)?;
                 Some(Attribute::Code { length })
             }
             "RuntimeVisibleAnnotations" | "RuntimeInvisibleAnnotations" => {
                 let n = a.count(4)?;
+                budget.charge::<Annotation>(n)?;
                 let mut annotations = Vec::with_capacity(n);
                 for _ in 0..n {
                     annotations.push(annotation(&mut a, 0)?);
@@ -472,6 +503,9 @@ fn attrs(
     Ok(result)
 }
 fn parse(bytes: &[u8]) -> Result<class_file::ClassFile> {
+    parse_inner(bytes, &mut Scratch(None))
+}
+fn parse_inner(bytes: &[u8], budget: &mut Scratch) -> Result<class_file::ClassFile> {
     use constant_pool::ConstantPool as CP;
     let mut c = Cursor(bytes);
     if c.u4()? != 0xcafebabe {
@@ -482,6 +516,7 @@ fn parse(bytes: &[u8]) -> Result<class_file::ClassFile> {
     if count == 0 || count - 1 > c.0.len() {
         return Err(Error::Truncated);
     }
+    budget.charge::<CP>(count)?;
     let mut pool = Vec::with_capacity(count);
     pool.push(CP::Empty);
     while pool.len() < count {
@@ -489,8 +524,10 @@ fn parse(bytes: &[u8]) -> Result<class_file::ClassFile> {
         let x = match tag {
             1 => {
                 let n = usize::from(c.u2()?);
+                let bytes = c.take(n)?;
+                budget.charge::<u8>(n)?;
                 CP::Utf8 {
-                    value: modified_utf8(c.take(n)?)?,
+                    value: modified_utf8(bytes)?,
                 }
             }
             7 => CP::Class {
@@ -528,17 +565,19 @@ fn parse(bytes: &[u8]) -> Result<class_file::ClassFile> {
     let this_class = c.u2()?;
     let super_class = c.u2()?;
     let n = c.count(2)?;
+    budget.charge::<u16>(n)?;
     let mut interfaces = Vec::with_capacity(n);
     for _ in 0..n {
         interfaces.push(c.u2()?);
     }
     let n = c.count(8)?;
+    budget.charge::<fields::FieldInfo>(n)?;
     let mut fields = Vec::with_capacity(n);
     for _ in 0..n {
         let access_flags = fields::FieldFlags(c.u2()? & 0x50df);
         let name_index = c.u2()?;
         let descriptor_index = c.u2()?;
-        let attributes = attrs(&mut c, &pool, 0)?;
+        let attributes = attrs_bounded(&mut c, &pool, 0, budget)?;
         fields.push(fields::FieldInfo {
             access_flags,
             name_index,
@@ -547,12 +586,13 @@ fn parse(bytes: &[u8]) -> Result<class_file::ClassFile> {
         });
     }
     let n = c.count(8)?;
+    budget.charge::<methods::MethodInfo>(n)?;
     let mut methods = Vec::with_capacity(n);
     for _ in 0..n {
         let access_flags = methods::MethodFlags(c.u2()? & 0x1dff);
         let name_index = c.u2()?;
         let descriptor_index = c.u2()?;
-        let attributes = attrs(&mut c, &pool, 0)?;
+        let attributes = attrs_bounded(&mut c, &pool, 0, budget)?;
         methods.push(methods::MethodInfo {
             access_flags,
             name_index,
@@ -560,7 +600,7 @@ fn parse(bytes: &[u8]) -> Result<class_file::ClassFile> {
             attributes,
         });
     }
-    let attributes = attrs(&mut c, &pool, 0)?;
+    let attributes = attrs_bounded(&mut c, &pool, 0, budget)?;
     c.finish()?;
     Ok(class_file::ClassFile {
         constant_pool: pool,
@@ -855,5 +895,67 @@ mod tests {
             super::super::class_name_at(&class, class.this_class()).as_deref(),
             Some("\u{e9}\u{1f600}")
         );
+    }
+    #[test]
+    fn bounded_scratch_matches_parse_and_rejects_large_pool() {
+        let bytes = fixture();
+        let ordinary = parse(&bytes).unwrap();
+        let bounded = class_file::parse_with_scratch_limit(&bytes, 1_000_000).unwrap();
+        assert_eq!(format!("{ordinary:?}"), format!("{bounded:?}"));
+        assert!(matches!(
+            class_file::parse_with_scratch_limit(&bytes, 1),
+            Err(Error::ScratchLimit)
+        ));
+        let mut bytes = fixture();
+        let pool_end = 10
+            + [
+                "X",
+                "java/lang/Object",
+                "f",
+                "I",
+                "m",
+                "()V",
+                "Other",
+                "Code",
+                "Record",
+            ]
+            .iter()
+            .map(|s| 3 + s.len())
+            .sum::<usize>()
+            + 3;
+        let mut extra = Vec::new();
+        for _ in 0..100 {
+            extra.push(1);
+            u2(&mut extra, 1000);
+            extra.extend(std::iter::repeat_n(b'x', 1000));
+        }
+        bytes[8..10].copy_from_slice(&111u16.to_be_bytes());
+        bytes.splice(pool_end..pool_end, extra);
+        assert!(parse(&bytes).is_ok());
+        assert!(matches!(
+            class_file::parse_with_scratch_limit(&bytes, 10_000),
+            Err(Error::ScratchLimit)
+        ));
+    }
+    #[test]
+    fn bounded_scratch_charges_repeated_inner_rows() {
+        let mut bytes = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 61];
+        u2(&mut bytes, 2);
+        bytes.push(1);
+        u2(&mut bytes, 12);
+        bytes.extend(b"InnerClasses");
+        for value in [0, 0, 0, 0, 0, 0, 1] {
+            u2(&mut bytes, value);
+        }
+        let mut rows = Vec::new();
+        u2(&mut rows, 2000);
+        rows.extend(vec![0; 2000 * 8]);
+        attribute(&mut bytes, 1, &rows);
+        assert!(parse(&bytes).is_ok());
+        assert!(class_file::parse_with_scratch_limit(&bytes, 100_000).is_ok());
+        assert!(matches!(
+            class_file::parse_with_scratch_limit(&bytes, 1024),
+            Err(Error::ScratchLimit)
+        ));
     }
 }

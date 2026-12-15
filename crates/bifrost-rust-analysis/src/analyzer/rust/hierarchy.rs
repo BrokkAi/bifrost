@@ -77,6 +77,36 @@ fn hierarchy_capture_scope<'a>(
     (capture, effective)
 }
 
+/// Conservatively keep any direct where bound that can contribute a trait open.
+fn trait_where_may_declare_supertraits(item: tree_sitter::Node<'_>) -> bool {
+    let mut cursor = item.walk();
+    for clause in item
+        .named_children(&mut cursor)
+        .filter(|node| node.kind() == "where_clause")
+    {
+        let mut cursor = clause.walk();
+        for predicate in clause
+            .named_children(&mut cursor)
+            .filter(|node| !node.is_extra())
+        {
+            if predicate.kind() != "where_predicate" {
+                return true;
+            }
+            let Some(bounds) = predicate.child_by_field_name("bounds") else {
+                return true;
+            };
+            let mut cursor = bounds.walk();
+            if brokk_bifrost_rust::syntax::rust_supertrait_bound_entries(bounds, &mut cursor)
+                .next()
+                .is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl TypeHierarchyProvider for RustAnalyzer {
     fn get_direct_ancestors(&self, code_unit: &CodeUnit) -> HierarchyAnswer {
         self.direct_ancestors_answer(code_unit, None)
@@ -1028,6 +1058,83 @@ impl RustAnalyzer {
             || is_rust_enum_declaration(self, code_unit)?
             || brokk_bifrost_rust::graph_support::is_rust_union_declaration(self, code_unit)?
             || is_rust_type_alias_declaration(self, code_unit)?;
+        if !is_type && is_rust_trait_declaration(self, code_unit)? {
+            use brokk_bifrost_rust::graph_support::{
+                RustProofAnswer, RustProofCause, RustProofCompletion, RustRoutedAnswer,
+            };
+            let open = || RustProofAnswer {
+                value: RustRoutedAnswer::complete(Vec::new()),
+                completion: RustProofCompletion::Open {
+                    first: RustProofCause::UnsupportedTraitSupertypes,
+                    rest: Vec::new(),
+                },
+            };
+            if !keep_going() {
+                return Err(RustCargoRouteError::Cancelled);
+            }
+            match brokk_bifrost_rust::hierarchy::generated_surface_reasons(
+                self, code_unit, keep_going,
+            ) {
+                Ok(reasons) if reasons.is_empty() => {}
+                Err(RustCargoRouteError::Cancelled) => return Err(RustCargoRouteError::Cancelled),
+                _ => return Ok(open()),
+            }
+            let scope = AnalyzerQueryScope::new(self);
+            let Some(parsed) = self.prepared_syntax(scope.token(), code_unit.source()) else {
+                return Ok(open());
+            };
+            let ranges = self.ranges(code_unit);
+            if ranges.is_empty() {
+                return Ok(open());
+            }
+            for range in ranges {
+                if !keep_going() {
+                    return Err(RustCargoRouteError::Cancelled);
+                }
+                let Some(node) = parsed
+                    .tree()
+                    .root_node()
+                    .named_descendant_for_byte_range(range.start_byte, range.end_byte)
+                else {
+                    return Ok(open());
+                };
+                if node.kind() != "trait_item" {
+                    return Ok(open());
+                }
+                match brokk_bifrost_rust::hierarchy::enclosing_generated_surface_boundary(
+                    node,
+                    parsed.source(),
+                    keep_going,
+                ) {
+                    Some(false) => {}
+                    Some(true) => return Ok(open()),
+                    None => return Err(RustCargoRouteError::Cancelled),
+                }
+                if node.has_error() || node.is_missing() {
+                    return Ok(open());
+                }
+                let Some(name) = node.child_by_field_name("name") else {
+                    return Ok(open());
+                };
+                if brokk_bifrost_rust::declarations::rust_node_text(name, parsed.source()).trim()
+                    != code_unit.identifier()
+                {
+                    return Ok(open());
+                }
+                if node.child_by_field_name("bounds").is_some_and(|bounds| {
+                    let mut cursor = bounds.walk();
+                    brokk_bifrost_rust::syntax::rust_supertrait_bound_entries(bounds, &mut cursor)
+                        .next()
+                        .is_some()
+                }) || trait_where_may_declare_supertraits(node)
+                {
+                    return Ok(open());
+                }
+            }
+            return Ok(RustProofAnswer::complete(RustRoutedAnswer::complete(
+                Vec::new(),
+            )));
+        }
         if !is_type {
             return Ok(
                 brokk_bifrost_rust::graph_support::RustProofAnswer::complete(

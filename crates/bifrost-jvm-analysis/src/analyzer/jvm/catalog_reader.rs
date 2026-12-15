@@ -47,6 +47,22 @@ use brokk_bifrost_analysis::analyzer::store::active_models::{
 /// no JVM catalog. Names `update_paths`, the only call that refreshes it.
 const STALE_MEMBERSHIP_REASON: &str = "JVM catalog stale: the resident listing names a build manifest that is gone or unreadable; update_paths and retry";
 
+// Present rows have had their descriptor and payload verified by the pinned reader.
+fn is_verified_summary(row: &PinnedCatalogRow) -> bool {
+    use brokk_bifrost_analysis::analyzer::semantic_model::artifact::PayloadKind;
+    row.status == PinnedCatalogStatus::Present
+        && row
+            .manifest
+            .as_ref()
+            .zip(row.shard_id.as_ref())
+            .is_some_and(|(manifest, shard_id)| {
+                manifest.shards.iter().any(|descriptor| {
+                    descriptor.shard_id == *shard_id
+                        && descriptor.payload_kind == PayloadKind::ProcedureSummaries
+                })
+            })
+}
+
 /// The producer site of a plain `JVM catalog stale` refusal.
 ///
 /// Every site used to collapse into the same message, so a scheduled failure
@@ -885,13 +901,14 @@ impl JvmRequestRowReaderSource {
                     ) && !active.contains(&(
                         row.kind.shard_database(),
                         row.shard_key.expect("present row has a shard key"),
-                    )) && active_providers.contains(
-                        row.manifest
-                            .as_ref()
-                            .expect("present row has a manifest")
-                            .semantic_sha256
-                            .as_str(),
-                    )
+                    )) && !is_verified_summary(row)
+                        && active_providers.contains(
+                            row.manifest
+                                .as_ref()
+                                .expect("present row has a manifest")
+                                .semantic_sha256
+                                .as_str(),
+                        )
                 }) {
                     return Err(ReaderRefusal::new(
                         ReaderRefusalReason::CuratedPackPartiallySelected,
@@ -3939,6 +3956,254 @@ verified_raw_artifacts: Vec::new(),
             source.jvm_reader(&active).err(),
             Some(FamilyOpen::jvm("curated JVM pack partially selected"))
         );
+    }
+
+    #[test]
+    #[hardwon("#21617: an excluded summary sibling disabled selected JVM declarations")]
+    fn curated_excluded_shards_respect_payload_kind_at_request_bind() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            DurablePackSource, DurablePackSourceKind,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            SemanticModelActivationRequest, SemanticModelRuntimeOutcome,
+            acquire_active_semantic_models,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            AuthoredSemanticModelPack, CompilerOptions, compile_pack,
+        };
+        for excluded_kind in ["summary", "declaration"] {
+            let root = tempfile::tempdir().unwrap();
+            let repository = root.path().join("repository");
+            let jar = repository.join("com/acme/widget/1.2.0/widget-1.2.0.jar");
+            std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+            super::super::external::write_test_class_jar(
+                &jar,
+                &[super::super::external::TestClassFile {
+                    internal_name: "A",
+                    super_internal_name: "java/lang/Object",
+                    methods: &[],
+                    private_nested: false,
+                }],
+            );
+            let home = root.path().join("jdk");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::write(home.join("release"), "JAVA_VERSION=\"21.0.2\"\n").unwrap();
+            let project: Arc<dyn Project> = Arc::new(TestProject::new(root.path(), Language::Java));
+            let mut config = brokk_bifrost_core::analyzer::config::AnalyzerConfig::default();
+            config.jvm.standard_library_discovery.jdk_homes = vec![home];
+            config.jvm.standard_library_discovery.discover_java_home = false;
+            config.jvm.dependency_discovery.mode =
+                brokk_bifrost_core::analyzer::config::JvmDependencyDiscoveryMode::Metadata;
+            config.jvm.external_dependencies.repository_roots = vec![repository];
+            config.jvm.external_dependencies.coordinates = vec![
+                brokk_bifrost_core::analyzer::config::JvmMavenCoordinate::new(
+                    "com.acme", "widget", "1.2.0",
+                ),
+            ];
+            let analyzer = crate::analyzer::java::JavaAnalyzer::new_with_config(
+                Arc::clone(&project),
+                config.clone(),
+            );
+            let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            let authored: serde_json::Value = serde_json::from_str(
+                r#"{
+  "schema_version": 2,
+  "pack_id": "fixture.jdk",
+  "version": "21.0.2",
+  "producer": { "name": "bifrost-fixture", "version": "1.0.0" },
+  "language": "java",
+  "ecosystem": "jdk",
+  "compatibility": {
+    "bifrost": ">=0.8.0, <1.0.0",
+    "toolchains": [{ "name": "jdk", "requirement": "=21.0.2" }]
+  },
+  "provenance": { "source": "checked-in test source", "revision": "fixture-v1" },
+  "license": "GPL-2.0-only WITH Classpath-exception-2.0",
+  "completeness": "complete",
+  "safety": { "generated_code_only": false, "review_required": false },
+  "shards": [{
+    "id": "jdk.core",
+    "activation": [{
+      "toolchain": { "name": "jdk", "version": "=21.0.2" },
+      "targets": ["jvm"]
+    }],
+    "payload": {
+      "kind": "declaration_facts",
+      "types": [{
+        "id": "jdk.java-util-arraylist",
+        "name": "java.util.ArrayList",
+        "type_kind": "class",
+        "visibility": "public",
+        "type_parameters": [],
+        "hierarchy": [],
+        "aliases": [],
+        "extension_surfaces": [],
+        "locator": {
+          "kind": "artifact",
+          "path": "java.base/java/util/ArrayList.java",
+          "symbol": "java.util.ArrayList"
+        }
+      }],
+      "members": [],
+      "relations": []
+    }
+  }]
+}"#,
+            )
+            .unwrap();
+            let install_jdk = |authored: &serde_json::Value| {
+                let pack = compile_pack(
+                    &serde_json::from_value::<AuthoredSemanticModelPack>(authored.clone()).unwrap(),
+                    &CompilerOptions::default(),
+                )
+                .unwrap();
+                catalog
+                    .install(
+                        &pack,
+                        &DurablePackSource {
+                            kind: DurablePackSourceKind::PreShipped,
+                            source_id: "test:jdk".into(),
+                        },
+                    )
+                    .unwrap();
+            };
+            install_jdk(&authored);
+            // Test-only curated declaration fixture; the second shard requires a
+            // package absent from this JDK activation's evidence.
+            let mut authored: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../bifrost-analysis/testdata/semantic-model-packs/declarations-v1.json"
+            )))
+            .unwrap();
+            authored["schema_version"] = serde_json::json!(
+                brokk_bifrost_analysis::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION
+            );
+            authored["ecosystem"] = serde_json::json!("maven");
+            authored["compatibility"] = serde_json::json!({});
+            authored["shards"][0]["activation"] =
+                serde_json::json!([{"package":{"name":"com.acme:widget", "version":"=1.2.0"}}]);
+            let mut rejected = if excluded_kind == "summary" {
+                let summary: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../bifrost-analysis/testdata/semantic-model-packs/procedure-summaries-v1.json"
+                )))
+                .unwrap();
+                summary["shards"][0].clone()
+            } else {
+                let mut declaration: serde_json::Value = serde_json::from_str(
+                    &authored["shards"][0]
+                        .to_string()
+                        .replace("widget", "rejected")
+                        .replace("Widget", "Rejected"),
+                )
+                .unwrap();
+                declaration["id"] = serde_json::json!("declarations.rejected");
+                declaration
+            };
+            rejected["activation"] = serde_json::json!([{
+                "package": { "name": "com.acme:missing", "version": ">=1.0.0" }
+            }]);
+            let summary_id = rejected["id"].as_str().unwrap().to_owned();
+            authored["shards"].as_array_mut().unwrap().push(rejected);
+            let install = |authored: &serde_json::Value| {
+                let pack = compile_pack(
+                    &serde_json::from_value::<AuthoredSemanticModelPack>(authored.clone()).unwrap(),
+                    &CompilerOptions::default(),
+                )
+                .unwrap();
+                catalog
+                    .install(
+                        &pack,
+                        &DurablePackSource {
+                            kind: DurablePackSourceKind::PreShipped,
+                            source_id: "test:jdk".into(),
+                        },
+                    )
+                    .unwrap();
+            };
+            install(&authored);
+            let preparation_store = AnalyzerStore::open_ephemeral().unwrap();
+            let limits = Default::default();
+            let discovery = super::super::external::resolve_jvm_semantic_pack_dependencies(
+                &config.jvm,
+                project.as_ref(),
+                &super::super::external::test_digests(),
+                &preparation_store.toolchain_verifications(),
+                &limits,
+                None,
+            );
+            let preparation = brokk_bifrost_analysis::analyzer::semantic_model::dependency::prepare_dependency_semantic_packs(
+            &catalog, &super::super::external::JvmDependencyPackAdapter, &discovery.dependencies, &limits, None,
+        );
+            assert!(preparation.complete, "{:?}", preparation.diagnostics);
+            assert!(!preparation.packs.is_empty());
+            let mut request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::new(0, 15, 1),
+            approximate_standard_libraries: Vec::new(),
+            evidence: vec![brokk_bifrost_analysis::analyzer::semantic_model::runtime::SemanticModelActivationEvidence {
+            authored_block: None,
+                language: "java".into(), ecosystem: "jdk".into(), package: None, module: None,
+                toolchain: Some(brokk_bifrost_analysis::analyzer::semantic_model::catalog::CatalogCoordinate { name: "jdk".into(), version: Some(semver::Version::new(21, 0, 2)) }),
+                target: Some("jvm".into()), configuration: None, production_input_digest: None,
+verified_raw_artifacts: Vec::new(),
+            }],
+            controls: Vec::new(),
+            limits: Default::default(),
+        };
+            let mut dependency = request.evidence[0].clone();
+            dependency.ecosystem = "maven".into();
+            dependency.toolchain = None;
+            dependency.package = Some(
+                brokk_bifrost_analysis::analyzer::semantic_model::catalog::CatalogCoordinate {
+                    name: "com.acme:widget".into(),
+                    version: Some(semver::Version::new(1, 2, 0)),
+                },
+            );
+            request.evidence.push(dependency);
+            request
+                .evidence
+                .extend(preparation.packs.iter().map(|pack| pack.evidence.clone()));
+            let SemanticModelRuntimeOutcome::Ready { active, .. } = acquire_active_semantic_models(
+                &analyzer,
+                &catalog,
+                None,
+                &request,
+                &CancellationToken::new(),
+            ) else {
+                panic!("JDK activation ready")
+            };
+            let selected = active
+                .shards
+                .iter()
+                .find(|shard| shard.descriptor.shard_id == "declarations.widget")
+                .expect("mixed declaration selected");
+            assert!(
+                active
+                    .excluded_shards()
+                    .contains(&selected.manifest.content_sha256, &summary_id),
+                "{:?}",
+                active.activation_report()
+            );
+            let source = analyzer
+                .request_row_reader_source(&catalog.pinned_catalog_source(
+                    &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
+                        &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                    ),
+                ))
+                .unwrap();
+            let _scope = AnalyzerQueryScope::with_outer_request(&analyzer, OuterRequest::new());
+            let result = source.jvm_reader(&active);
+            if excluded_kind == "summary" {
+                result.expect("excluded summary must not prevent binding");
+            } else {
+                assert_eq!(
+                    result.err(),
+                    Some(FamilyOpen::jvm("curated JVM pack partially selected"))
+                );
+            }
+        }
     }
 
     #[test]

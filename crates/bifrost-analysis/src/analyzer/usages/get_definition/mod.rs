@@ -228,6 +228,7 @@ pub(crate) use call_sites::ExactCallReferenceGap;
 pub(crate) use call_sites::call_reference_ranges_in_tree;
 pub(crate) use call_sites::call_reference_requires_point_lookup;
 pub(crate) use call_sites::call_site_syntax_for_reference;
+pub(crate) use call_sites::exact_call_for_call;
 pub(crate) use call_sites::exact_call_reference_for_call;
 pub(crate) use call_sites::range_is_call_keyword_label;
 
@@ -5205,6 +5206,21 @@ pub fn resolve_definition_batch_with_source_tree_and_cancellation(
 pub(crate) trait DefinitionDispatchSession:
     super::call_conversion::ConversionMacroResolver
 {
+    /// Lineage of the retained cumulative memo reads for `file`, if any.
+    fn retained_reads_lineage(&self, _file: &ProjectFile) -> Option<u64> {
+        None
+    }
+
+    /// Replay retained cumulative reads only when their lineage still matches.
+    fn replay_retained_reads(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _file: &ProjectFile,
+        _lineage: u64,
+    ) -> bool {
+        false
+    }
+
     fn resolve(
         &mut self,
         token: QueryToken<'_>,
@@ -5574,7 +5590,27 @@ impl brokk_bifrost_core::retention_budget::RetainedBytes for ScalarDefinitionMem
     }
 }
 
+static NEXT_SCALAR_MEMO_LINEAGE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! { static SCALAR_CONTENT_GAP_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn with_scalar_content_gap_for_test<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SCALAR_CONTENT_GAP_FOR_TEST.with(|active| active.set(false));
+        }
+    }
+    SCALAR_CONTENT_GAP_FOR_TEST.with(|active| assert!(!active.replace(true)));
+    let _reset = Reset;
+    f()
+}
+
 struct ScalarDefinitionMemo {
+    lineage: u64,
     reads: Option<super::common::RequestReadState>,
     language_state: HashMap<std::any::TypeId, Box<dyn DefinitionLanguageState>>,
     sources: HashMap<ProjectFile, Result<Arc<str>, String>>,
@@ -5625,6 +5661,41 @@ impl<'a> ScalarCallTargetSession<'a> {
         if let Some(region) = &self.memos {
             drop(region.insert(file, ScalarDefinitionMemoSlot::new(memo)));
         }
+    }
+
+    pub(crate) fn retained_reads_lineage(&self, file: &ProjectFile) -> Option<u64> {
+        if self.disabled {
+            return None;
+        }
+        let slot = self.memos.as_ref()?.get(file)?;
+        let guard = slot.memo.lock().expect("scalar memo slot poisoned");
+        guard
+            .as_ref()
+            .filter(|memo| memo.reads.is_some())
+            .map(|memo| memo.lineage)
+    }
+
+    pub(crate) fn replay_retained_reads(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        lineage: u64,
+    ) -> bool {
+        if self.disabled {
+            return false;
+        }
+        let Some(slot) = self.memos.as_ref().and_then(|region| region.get(file)) else {
+            return false;
+        };
+        let guard = slot.memo.lock().expect("scalar memo slot poisoned");
+        let Some(memo) = guard.as_ref().filter(|memo| memo.lineage == lineage) else {
+            return false;
+        };
+        let Some(reads) = memo.reads.as_ref() else {
+            return false;
+        };
+        reads.replay(analyzer);
+        true
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -5820,6 +5891,10 @@ impl<'a> ScalarCallTargetSession<'a> {
         let analyzer = self.analyzer;
         let memo_file = file.clone();
         let memo = std::cell::RefCell::new(self.take_memo(&memo_file));
+        let existing_lineage = memo
+            .borrow()
+            .as_ref()
+            .and_then(|memo| memo.reads.as_ref().map(|_| memo.lineage));
         let previous = memo
             .borrow_mut()
             .as_mut()
@@ -5840,6 +5915,15 @@ impl<'a> ScalarCallTargetSession<'a> {
             },
             |session| {
                 let build = |session: &mut Self| {
+                    #[cfg(any(test, feature = "test-support"))]
+                    SCALAR_CONTENT_GAP_FOR_TEST.with(|active| {
+                        if active.get() {
+                            analyzer.record_query_incomplete(crate::analyzer::QueryReadIncomplete::ProofStopped {
+                                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content("not_found"),
+                                scope: crate::analyzer::QueryReadIncomplete::GLOBAL_STOP,
+                            });
+                        }
+                    });
                     session.resolve_with_memo(
                         token,
                         requests,
@@ -5871,6 +5955,15 @@ impl<'a> ScalarCallTargetSession<'a> {
                 }
             },
         );
+        let completed = completed.map(|mut memo| {
+            memo.lineage = existing_lineage.unwrap_or_else(|| {
+                let lineage =
+                    NEXT_SCALAR_MEMO_LINEAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                assert_ne!(lineage, 0, "scalar memo lineage exhausted");
+                lineage
+            });
+            memo
+        });
         self.retain_completed_memo(memo_file, completed, reads);
         outcomes
     }
@@ -5985,6 +6078,7 @@ impl<'a> ScalarCallTargetSession<'a> {
             return (outcomes, None);
         }
         let memo = ScalarDefinitionMemo {
+            lineage: 0,
             reads: None,
             language_state: context.language_state,
             sources: context.sources,
@@ -6006,6 +6100,18 @@ impl Drop for ScalarCallTargetSession<'_> {
 }
 
 impl DefinitionDispatchSession for ScalarCallTargetSession<'_> {
+    fn retained_reads_lineage(&self, file: &ProjectFile) -> Option<u64> {
+        ScalarCallTargetSession::retained_reads_lineage(self, file)
+    }
+    fn replay_retained_reads(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        lineage: u64,
+    ) -> bool {
+        ScalarCallTargetSession::replay_retained_reads(self, analyzer, file, lineage)
+    }
+
     fn resolve(
         &mut self,
         token: QueryToken<'_>,

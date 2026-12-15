@@ -626,8 +626,19 @@ struct GapCandidateSites {
 /// on the target and the request's admission, not on the references that
 /// confirmation later accounts for, and the gap query is asked twice per
 /// target. The caller releases them when the target is done.
-pub(crate) const GAP_CANDIDATE_MOUNTS_SQL: &str =
-    "SELECT DISTINCT host FROM temp.selected_rust_reverse_gap_sites WHERE target_key=?1";
+pub(crate) const GAP_CANDIDATE_REASONS_SQL: &str = "
+SELECT DISTINCT candidate.host, reason.reason, reason.origin
+FROM temp.selected_rust_reverse_gap_sites AS candidate
+CROSS JOIN main.resolution_gap_reasons AS reason
+  INDEXED BY resolution_gap_reasons_site
+  ON reason.blob_id=candidate.blob_id AND reason.site=candidate.site
+WHERE candidate.target_key=?1
+  AND (reason.origin IN (?2, ?3, ?4) OR EXISTS (
+    SELECT 1 FROM main.source_rust_macro_inputs AS input
+      INDEXED BY source_rust_macro_inputs_conditional_frontier
+    WHERE input.blob_id=reason.blob_id AND input.native_gap_site=reason.site
+      AND input.cfg_condition<>'always' AND input.native_gap_site IS NOT NULL
+  ))";
 
 /// Reverse reads consult reason closure before any forward lookup has run.
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -636,18 +647,66 @@ fn decide_gap_candidate_helpers(
     sites: &GapCandidateSites,
     target: &CodeUnit,
     cancellation: &CancellationToken,
-) -> Result<String> {
-    let mounts = selected
-        .ready
-        .inventory
-        .connection()
-        .prepare_cached(GAP_CANDIDATE_MOUNTS_SQL)?
-        .query_map([sites.key], |row| row.get::<_, u32>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    selected
-        .ready
-        .inventory
-        .decide_derive_helpers_of_mounts(mounts.iter().copied(), cancellation)?;
+) -> Result<Option<String>> {
+    use crate::analyzer::resolution::LoweringGapOrigin;
+    use brokk_bifrost_core::analyzer::structural::resolution::ResolutionGapOriginKind;
+    let origin = |kind| gap_origin_code(LoweringGapOrigin::from_kind(kind));
+    let placement_origin = origin(ResolutionGapOriginKind::UnsupportedPlacementBoundary);
+    let inventory = &selected.ready.inventory;
+    if cancellation.is_cancelled() || inventory.selected_read_cancellation().is_cancelled() {
+        return Ok(None);
+    }
+    let connection = inventory.connection();
+    let Some(rows) = crate::analyzer::store::resolution::read_resolution_statement(
+        connection,
+        cancellation,
+        |connection| {
+            let rows = connection
+                .prepare_cached(GAP_CANDIDATE_REASONS_SQL)?
+                .query_map(
+                    params![
+                        sites.key,
+                        origin(ResolutionGapOriginKind::UnsupportedScopeOrBinder),
+                        origin(ResolutionGapOriginKind::GeneratedItemSurface),
+                        placement_origin
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, u32>(0)?,
+                            row.get::<_, u32>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(Some(rows))
+        },
+    )?
+    else {
+        return Ok(None);
+    };
+    if cancellation.is_cancelled() || inventory.selected_read_cancellation().is_cancelled() {
+        return Ok(None);
+    }
+    let Some(()) = crate::analyzer::store::resolution::read_resolution_statement(
+        connection,
+        cancellation,
+        |_| {
+            Ok(inventory
+                .decide_derive_helpers_of_semantics(
+                    rows.iter()
+                        .map(|&(host, reason, _)| SemanticId::local(host, reason)),
+                    cancellation,
+                )?
+                .then_some(()))
+        },
+    )?
+    else {
+        return Ok(None);
+    };
+    let mounts = rows
+        .into_iter()
+        .filter_map(|(host, _, origin)| (origin == placement_origin).then_some(host));
     // Keep this exhaustive: each new target kind needs an explicit namespace
     // decision before it can consume a non-Macro placement proof (#15855).
     match target.kind() {
@@ -657,7 +716,7 @@ fn decide_gap_candidate_helpers(
         | brokk_bifrost_core::analyzer::model::CodeUnitType::Field => {}
         brokk_bifrost_core::analyzer::model::CodeUnitType::Macro
         | brokk_bifrost_core::analyzer::model::CodeUnitType::FileScope => {
-            return Ok("[]".to_owned());
+            return Ok(Some("[]".to_owned()));
         }
     }
     let Some(proofs) = selected
@@ -665,7 +724,7 @@ fn decide_gap_candidate_helpers(
         .inventory
         .active_placed_module_boundaries_of_mounts(mounts, cancellation)?
     else {
-        return Ok("[]".to_owned());
+        return Ok(None);
     };
     let keys = proofs
         .into_iter()
@@ -676,7 +735,9 @@ fn decide_gap_candidate_helpers(
             ))
         })
         .collect::<Vec<_>>();
-    Ok(serde_json::to_string(&keys).expect("non-macro placement reasons serialize"))
+    Ok(Some(
+        serde_json::to_string(&keys).expect("non-macro placement reasons serialize"),
+    ))
 }
 
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -2687,11 +2748,24 @@ fn initial_reference_inventory_gap_locators(
     sites: &GapCandidateSites,
     target: &CodeUnit,
     cancellation: &CancellationToken,
-) -> Result<Vec<SelectedSemanticLocator>> {
-    if sites.admits_nothing {
-        return Ok(Vec::new());
+) -> Result<Option<Vec<SelectedSemanticLocator>>> {
+    if cancellation.is_cancelled()
+        || selected
+            .ready
+            .inventory
+            .selected_read_cancellation()
+            .is_cancelled()
+    {
+        return Ok(None);
     }
-    let nonmacro_placements = decide_gap_candidate_helpers(selected, sites, target, cancellation)?;
+    if sites.admits_nothing {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(nonmacro_placements) =
+        decide_gap_candidate_helpers(selected, sites, target, cancellation)?
+    else {
+        return Ok(None);
+    };
     let mut locators = Vec::new();
     let connection = selected.ready.inventory.connection();
     let result = super::super::resolution::with_resolution_read_progress_handler(
@@ -2739,7 +2813,13 @@ fn initial_reference_inventory_gap_locators(
                     brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId::new(site),
                     LoweredSemanticRole::Reference,
                 ));
-                if cancellation.is_cancelled() {
+                if cancellation.is_cancelled()
+                    || selected
+                        .ready
+                        .inventory
+                        .selected_read_cancellation()
+                        .is_cancelled()
+                {
                     return Ok(());
                 }
             }
@@ -2747,13 +2827,29 @@ fn initial_reference_inventory_gap_locators(
         },
     );
     match result {
-        Err(error) if error.is_sqlite_interrupted() && cancellation.is_cancelled() => {}
+        Err(error)
+            if error.is_sqlite_interrupted()
+                && (cancellation.is_cancelled()
+                    || selected
+                        .ready
+                        .inventory
+                        .selected_read_cancellation()
+                        .is_cancelled()) => {}
         Err(error) => return Err(error),
         Ok(()) => {}
     }
+    if cancellation.is_cancelled()
+        || selected
+            .ready
+            .inventory
+            .selected_read_cancellation()
+            .is_cancelled()
+    {
+        return Ok(None);
+    }
     locators.sort();
     locators.dedup();
-    Ok(locators)
+    Ok(Some(locators))
 }
 
 /// The reference-inventory gaps of a target's candidate sites that remain
@@ -2782,7 +2878,17 @@ fn target_scoped_reference_inventory_gaps(
         });
     }
 
-    let nonmacro_placements = decide_gap_candidate_helpers(selected, sites, target, cancellation)?;
+    let Some(nonmacro_placements) =
+        decide_gap_candidate_helpers(selected, sites, target, cancellation)?
+    else {
+        return Ok(TargetScopedInventoryGaps {
+            completion: ResolutionCompletion::incomplete(vec![
+                crate::analyzer::resolution::ResolutionIncompleteReason::Cancelled,
+            ]),
+            open_sites: Vec::new(),
+            open_paths: Vec::new(),
+        });
+    };
     let accounted_reference_sites_json = serde_json::to_string(accounted_reference_sites)
         .expect("confirmed reverse reference sites serialize as JSON");
     let qualified_reference_sites_json = serde_json::to_string(qualified_reference_sites)
@@ -2897,7 +3003,13 @@ fn target_scoped_reference_inventory_gaps(
                         );
                     }
                 }
-                if cancellation.is_cancelled() {
+                if cancellation.is_cancelled()
+                    || selected
+                        .ready
+                        .inventory
+                        .selected_read_cancellation()
+                        .is_cancelled()
+                {
                     return Ok(());
                 }
             }
@@ -2905,11 +3017,24 @@ fn target_scoped_reference_inventory_gaps(
         },
     );
     match result {
-        Err(error) if error.is_sqlite_interrupted() && cancellation.is_cancelled() => {}
+        Err(error)
+            if error.is_sqlite_interrupted()
+                && (cancellation.is_cancelled()
+                    || selected
+                        .ready
+                        .inventory
+                        .selected_read_cancellation()
+                        .is_cancelled()) => {}
         Err(error) => return Err(error),
         Ok(()) => {}
     }
-    if cancellation.is_cancelled() {
+    if cancellation.is_cancelled()
+        || selected
+            .ready
+            .inventory
+            .selected_read_cancellation()
+            .is_cancelled()
+    {
         reasons.push(crate::analyzer::resolution::ResolutionIncompleteReason::Cancelled);
     }
     let completion = if reasons.is_empty() {
@@ -3821,6 +3946,15 @@ impl SelectedResolutionOperation<'_, '_> {
             super::super::resolution_selection::MissingDefinitionReason,
         >,
     > {
+        if cancellation.is_cancelled()
+            || self
+                .ready
+                .inventory
+                .selected_read_cancellation()
+                .is_cancelled()
+        {
+            return Ok(Ok(None));
+        }
         let definition = match self.locate_rust_definition(target, cancellation)? {
             SelectedRustDefinitionSemanticOutcome::Found(definition) => definition,
             SelectedRustDefinitionSemanticOutcome::Cancelled => return Ok(Ok(None)),
@@ -3844,7 +3978,16 @@ impl SelectedResolutionOperation<'_, '_> {
             target_scoped_reference_inventory_gaps(self, &sites, target, &[], &[], cancellation);
         release_gap_candidate_sites(self, sites)?;
         let gaps = gaps?;
-        if cancellation.is_cancelled() {
+        if cancellation.is_cancelled()
+            || self
+                .ready
+                .inventory
+                .selected_read_cancellation()
+                .is_cancelled()
+            || gaps
+                .completion
+                .contains_reason(crate::analyzer::resolution::ResolutionIncompleteReason::Cancelled)
+        {
             return Ok(Ok(None));
         }
         Ok(Ok(Some(gaps.open_paths)))
@@ -7210,6 +7353,17 @@ impl RustReverseQueries<'_, '_, '_> {
         &mut self,
         targets: &[CodeUnit],
     ) -> Result<Option<Vec<RustReverseCandidateSet>>> {
+        if self.cancellation.is_cancelled()
+            || self
+                .selected
+                .ready
+                .inventory
+                .selected_read_cancellation()
+                .is_cancelled()
+        {
+            self.cancelled = true;
+            return Ok(None);
+        }
         let mut missing_reason = crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition;
         match group_reverse_inputs(targets, |target| {
             Ok(
@@ -7229,7 +7383,10 @@ impl RustReverseQueries<'_, '_, '_> {
                                 set.open_frontier_paths = paths;
                                 Some(set)
                             }
-                            Ok(None) => None,
+                            Ok(None) => {
+                                self.cancelled = true;
+                                None
+                            }
                             Err(reason) => {
                                 missing_reason = reason;
                                 None
@@ -7275,7 +7432,14 @@ impl RustReverseQueries<'_, '_, '_> {
             targets.len(),
             "reverse targets must be unique: {targets:?}"
         );
-        if self.cancellation.is_cancelled() {
+        if self.cancellation.is_cancelled()
+            || self
+                .selected
+                .ready
+                .inventory
+                .selected_read_cancellation()
+                .is_cancelled()
+        {
             return Ok(SelectedRustReverseBatchOutcome::Cancelled);
         }
         if let Some(reason) = &self.unavailable {
@@ -7461,8 +7625,18 @@ impl RustReverseQueries<'_, '_, '_> {
                         &sites,
                         target,
                         self.cancellation,
-                    )?;
-                    (Some(sites), locators)
+                    );
+                    match locators {
+                        Ok(Some(locators)) => (Some(sites), locators),
+                        Ok(None) => {
+                            release_gap_candidate_sites(self.selected, sites)?;
+                            return Ok(SelectedRustReverseBatchOutcome::Cancelled);
+                        }
+                        Err(error) => {
+                            release_gap_candidate_sites(self.selected, sites)?;
+                            return Err(error);
+                        }
+                    }
                 }
             };
             let mut locators = merged_locators([nominated, &gap_locators, &[]]);
@@ -8181,6 +8355,17 @@ impl RustReverseQueries<'_, '_, '_> {
                 release_gap_candidate_sites(self.selected, sites)?;
             }
             let inventory_completion = inventory.finish();
+            if inventory_completion.contains_reason(ResolutionIncompleteReason::Cancelled)
+                || self.cancellation.is_cancelled()
+                || self
+                    .selected
+                    .ready
+                    .inventory
+                    .selected_read_cancellation()
+                    .is_cancelled()
+            {
+                return Ok(SelectedRustReverseBatchOutcome::Cancelled);
+            }
             let inventory_completion = crate::analyzer::resolution::FactResolutionOperation::refine_reference_inventory_from_sources(
                 &self.selected.ready.lexical_source(),
                 &self.selected.ready.typed_source(),
@@ -8746,6 +8931,653 @@ mod tests {
     use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
     use brokk_bifrost_test_macros::hardwon;
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture setup and assertions inspect selected rows"
+    )]
+    fn with_gap_candidate_fixture(
+        bridge_required: bool,
+        setup: impl FnOnce(&rusqlite::Connection) + Send + 'static,
+        run: impl FnOnce(&mut SelectedResolutionOperation<'_, '_>, &CodeUnit, &GapCandidateSites),
+    ) {
+        use crate::analyzer::store::resolution_selection::{SelectedResolutionLanguage, tests};
+        use brokk_bifrost_core::analyzer::model::{CodeUnitType, ProjectFile};
+
+        let (store, workspace, snapshots) = tests::qualifier_completion_gap_fixture_in_language(
+            crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+            Language::Rust,
+        );
+        store.conn.execute_fixture(move |conn| {
+            let blob: i64 = conn.query_row("SELECT id FROM blobs WHERE lang='rust'", [], |row| row.get(0)).unwrap();
+            let origin = gap_origin_code(crate::analyzer::resolution::LoweringGapOrigin::Extracted(
+                ResolutionGapKind::GeneratedItemSurface,
+            ));
+            conn.execute("UPDATE resolution_gap_reasons SET origin=?1 WHERE blob_id=?2 AND reason=2", params![origin, blob]).unwrap();
+            conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state,native_bridge_count) VALUES(?1,1,4,0,0,0,0,0,0,1,0,'building',?2)", params![blob,bridge_required.then_some(1)]).unwrap();
+            conn.execute("INSERT INTO source_rust_manifests(blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,macro_contexts_version,census_version,impl_count,boundary_count,arguments_version) VALUES(?1,1,0,0,4,0,2,4,0,1,1,1,1,0,0,1)", [blob]).unwrap();
+            conn.execute("INSERT INTO source_rust_module_scopes VALUES(?1,0,NULL,NULL,'',1,NULL)", [blob]).unwrap();
+            conn.execute("INSERT INTO source_rust_module_inventory VALUES(?1,0,0,NULL,'')", [blob]).unwrap();
+            conn.execute("INSERT INTO source_rust_item_syntax VALUES(?1,0,0)", [blob]).unwrap();
+            conn.execute("INSERT INTO source_rust_item_contexts VALUES(?1,0,0,NULL,NULL,0,0,4,0,NULL)", [blob]).unwrap();
+            setup(conn);
+            conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1", [blob]).unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Rust);
+        let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
+        let cancellation = CancellationToken::new();
+        let SelectedResolutionOperationOpenOutcome::Ready(mut operation) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                ),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture opens")
+        };
+        let inventory = &operation.ready.inventory;
+        inventory.enable_derive_helper_decisions();
+        let conn = inventory.connection();
+        conn.execute_batch(GAP_CANDIDATE_SITES_SCHEMA_SQL).unwrap();
+        let (host, blob): (u32, i64) = conn
+            .query_row(
+                "SELECT mount_ordinal,blob_id FROM selected_resolution_mounts WHERE persisted_relative_path='fixture.rust' LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO selected_rust_reverse_gap_sites VALUES(1,?1,?2,0)",
+            params![host, blob],
+        )
+        .unwrap();
+        let target = CodeUnit::new(
+            ProjectFile::new(root.path(), "fixture.rs"),
+            CodeUnitType::Function,
+            "",
+            "target",
+        );
+        let sites = GapCandidateSites {
+            key: 1,
+            names_json: "[]".into(),
+            admits_nothing: false,
+        };
+        run(&mut operation, &target, &sites);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture setup and assertions inspect selected rows"
+    )]
+    fn cancelled_candidate_reason_read_does_not_decide_helpers() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        with_gap_candidate_fixture(
+            false,
+            |_| {},
+            |operation, target, sites| {
+                let conn = operation.ready.inventory.connection();
+                let cancel_during = CancellationToken::new();
+                let trigger = cancel_during.clone();
+                let seen = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::clone(&seen);
+                let subscription =
+                    brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
+                        conn,
+                        Arc::new(move |sql| {
+                            if sql.contains(
+                                "SELECT DISTINCT candidate.host, reason.reason, reason.origin",
+                            ) {
+                                observed.fetch_add(1, Ordering::SeqCst);
+                                trigger.cancel();
+                            }
+                        }),
+                    );
+                assert!(
+                    decide_gap_candidate_helpers(operation, sites, target, &cancel_during)
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(seen.load(Ordering::SeqCst), 1);
+                drop(subscription);
+                let probes = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::clone(&probes);
+                let subscription =
+                    brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
+                        conn,
+                        Arc::new(move |sql| {
+                            if sql.contains(
+                                crate::analyzer::store::resolution_operation::rust_crate_context::DERIVE_HELPER_CONDITIONS,
+                            ) {
+                                observed.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }),
+                    );
+                assert!(
+                    decide_gap_candidate_helpers(
+                        operation,
+                        sites,
+                        target,
+                        &CancellationToken::new()
+                    )
+                    .unwrap()
+                    .is_some()
+                );
+                assert_eq!(
+                    probes.load(Ordering::SeqCst),
+                    1,
+                    "the candidate was not marked decided"
+                );
+                drop(subscription);
+            },
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test observes selected SQL and closure rows"
+    )]
+    fn cancelled_selected_read_skips_candidate_and_helper_decisions() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        with_gap_candidate_fixture(
+            false,
+            |_| {},
+            |operation, target, sites| {
+                let inventory = &operation.ready.inventory;
+                let conn = inventory.connection();
+                let seen = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::clone(&seen);
+                let subscription =
+                    brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
+                        conn,
+                        Arc::new(move |sql| {
+                            if sql.contains(
+                                "SELECT DISTINCT candidate.host, reason.reason, reason.origin",
+                            ) || sql.contains(
+                                crate::analyzer::store::resolution_operation::rust_crate_context::DERIVE_HELPER_CONDITIONS,
+                            ) {
+                                observed.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }),
+                    );
+                inventory.selected_read_cancellation().cancel();
+                assert!(
+                    decide_gap_candidate_helpers(
+                        operation,
+                        sites,
+                        target,
+                        &CancellationToken::new()
+                    )
+                    .unwrap()
+                    .is_none()
+                );
+                assert_eq!(seen.load(Ordering::SeqCst), 0);
+                drop(subscription);
+                let closed: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM selected_resolution_stage_closed_reasons",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(closed, 0);
+                let host: u32 = conn
+                    .query_row(
+                        "SELECT host FROM selected_rust_reverse_gap_sites WHERE target_key=1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let probes = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::clone(&probes);
+                let retry = brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
+                    conn,
+                    Arc::new(move |sql| {
+                        if sql.contains(
+                            crate::analyzer::store::resolution_operation::rust_crate_context::DERIVE_HELPER_CONDITIONS,
+                        ) {
+                            observed.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }),
+                );
+                assert!(
+                    inventory
+                        .decide_derive_helpers_of_semantics(
+                            [SemanticId::local(host, 2)],
+                            &CancellationToken::new()
+                        )
+                        .unwrap()
+                );
+                assert_eq!(
+                    probes.load(Ordering::SeqCst),
+                    1,
+                    "the cancelled read did not mark the reason decided"
+                );
+                drop(retry);
+            },
+        );
+    }
+
+    #[test]
+    fn selected_read_cancellation_propagates_to_reverse_callers() {
+        with_gap_candidate_fixture(
+            false,
+            |_| {},
+            |operation, target, sites| {
+                let cancellation = CancellationToken::new();
+                operation
+                    .ready
+                    .inventory
+                    .selected_read_cancellation()
+                    .cancel();
+                assert!(!cancellation.is_cancelled());
+                assert!(
+                    initial_reference_inventory_gap_locators(
+                        operation,
+                        sites,
+                        target,
+                        &cancellation
+                    )
+                    .unwrap()
+                    .is_none()
+                );
+                assert!(matches!(
+                    operation
+                        .rust_reverse_open_frontier_paths(target, &[], &cancellation)
+                        .unwrap(),
+                    Ok(None)
+                ));
+                let confirm =
+                    |_: &mut SelectedResolutionOperation<'_, '_>,
+                     _: &Path,
+                     _: &[&SelectedSemanticLocator]|
+                     -> Result<RustReverseConfirmation> { unreachable!() };
+                let mut queries = RustReverseQueries {
+                    selected: operation,
+                    cancellation: &cancellation,
+                    admitted: None,
+                    advisory_admitted: None,
+                    confirm: &confirm,
+                    unavailable: None,
+                    stale: None,
+                    cancelled: false,
+                    inherent_targets: HashMap::default(),
+                    definition_mounts: HashSet::default(),
+                };
+                assert!(
+                    queries
+                        .held_candidate_sets(std::slice::from_ref(target))
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(queries.cancelled);
+                assert!(queries.unavailable.is_none());
+            },
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture setup and assertions inspect selected rows"
+    )]
+    fn nonstandard_macro_reason_closes_only_when_every_membership_is_inactive() {
+        for state in ["inactive", "active", "unknown"] {
+            with_gap_candidate_fixture(
+                false,
+                move |conn| {
+                    let blob: i64 = conn
+                        .query_row("SELECT id FROM blobs WHERE lang='rust'", [], |r| r.get(0))
+                        .unwrap();
+                    let origin =
+                        gap_origin_code(crate::analyzer::resolution::LoweringGapOrigin::Extracted(
+                            ResolutionGapKind::UnsupportedExpression,
+                        ));
+                    conn.execute(
+                        "UPDATE resolution_gap_reasons SET origin=?1 WHERE blob_id=?2 AND reason=2",
+                        params![origin, blob],
+                    )
+                    .unwrap();
+                    conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+                    conn.execute("INSERT INTO source_rust_macro_inputs(blob_id,invocation_occurrence_id,start_byte,source,native_gap_site,native_scope,invocation_start_byte,cfg_condition) VALUES(?1,1,0,'m!()',0,0,0,'atom windows')", [blob]).unwrap();
+                    conn.execute_batch("
+                    INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,member_count,output_digest,publication_state)
+                    VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'test',zeroblob(32),1,1,zeroblob(32),'complete'),
+                          (2,'rust','rust_crate',CAST(zeroblob(31)||X'01' AS BLOB),CAST(zeroblob(31)||X'02' AS BLOB),'test',zeroblob(32),1,1,zeroblob(32),'complete');").unwrap();
+                    conn.execute("INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(1,0,?1,'fixture.rust','source'),(2,0,?1,'fixture.rust','source')", [blob]).unwrap();
+                    conn.execute("INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable) VALUES(1,'lib','fixture','2024','std',jsonb('[\"unix\",\"target_endian = \\\"little\\\"\"]'),1,0)", []).unwrap();
+                    if state != "unknown" {
+                        let atoms = if state == "active" {
+                            "[\"windows\"]"
+                        } else {
+                            r#"["unix","target_endian = \"little\""]"#
+                        };
+                        conn.execute("INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable) VALUES(2,'lib','fixture','2024','std',jsonb(?1),1,0)", [atoms]).unwrap();
+                    }
+                    conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+                },
+                |operation, target, sites| {
+                    let inventory = &operation.ready.inventory;
+                    let conn = inventory.connection();
+                    crate::analyzer::store::rust_crates::register_functions(conn).unwrap();
+                    crate::analyzer::store::insert_reverse_gap_selected_summaries_fixture(conn)
+                        .unwrap();
+                    let members: i64 = conn.query_row("SELECT count(*) FROM selected_unit_member_blobs WHERE summary_id IN (1,2)", [], |r| r.get(0)).unwrap();
+                    assert_eq!(members, 2);
+                    assert!(
+                        decide_gap_candidate_helpers(
+                            operation,
+                            sites,
+                            target,
+                            &CancellationToken::new()
+                        )
+                        .unwrap()
+                        .is_some()
+                    );
+                    let closed: i64 = conn
+                        .query_row(
+                            "SELECT count(*) FROM selected_resolution_stage_closed_reasons",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(closed, i64::from(state == "inactive"), "{state}");
+                },
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture setup and assertions inspect selected rows"
+    )]
+    fn reverse_candidate_then_whole_mount_preserves_unrelated_builtin_reason() {
+        use crate::analyzer::store::resolution_lexical::CandidateDirection;
+        let mut answers = Vec::new();
+        for reverse_first in [false, true] {
+            let answer = std::cell::RefCell::new(None);
+            with_gap_candidate_fixture(
+                true,
+                |conn| {
+                    let blob: i64 = conn
+                        .query_row("SELECT id FROM blobs WHERE lang='rust'", [], |r| r.get(0))
+                        .unwrap();
+                    let origin =
+                        gap_origin_code(crate::analyzer::resolution::LoweringGapOrigin::Extracted(
+                            ResolutionGapKind::GeneratedItemSurface,
+                        ));
+                    conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+                    conn.execute("INSERT INTO resolution_gap_reasons(blob_id,reason,site,origin) VALUES(?1,3,1,?2)", params![blob,origin]).unwrap();
+                    conn.execute("INSERT INTO resolution_gaps(blob_id,covers,subject,lookup,gap,reason) VALUES(?1,2,0,0,0,3)", [blob]).unwrap();
+                    conn.execute("INSERT INTO resolution_gaps(blob_id,covers,subject,lookup,gap,reason) VALUES(?1,4,0,0,1,2)", [blob]).unwrap();
+                    conn.execute("INSERT INTO source_native_declaration_bridges(blob_id,source_site,declaration_id) VALUES(?1,1,1)", [blob]).unwrap();
+                    conn.execute("INSERT INTO source_rust_declaration_properties(blob_id,declaration_id,visibility,cfg_condition,declaration_kind,macro_exported,trait_impl_member,has_impl_or_trait_ancestor,nearest_declaration_boundary,builtin_derives) VALUES(?1,1,'public','always',1,0,0,0,0,jsonb('[\"Clone\"]'))", [blob]).unwrap();
+                    conn.execute("INSERT INTO resolution_rust_declaration_authorities(blob_id,semantic_key,source_site,declaration,module_context,module_declaration,cfg_condition) VALUES(?1,1,1,1,0,NULL,jsonb('[]'))", [blob]).unwrap();
+                    conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,member_count,output_digest,publication_state) VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'test',zeroblob(32),1,1,zeroblob(32),'complete')", []).unwrap();
+                    conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+                },
+                |operation, target, sites| {
+                    let inventory = &operation.ready.inventory;
+                    let conn = inventory.connection();
+                    let (host, blob): (u32, i64) = conn
+                        .query_row(
+                            "SELECT mount_ordinal,blob_id FROM selected_resolution_mounts WHERE persisted_relative_path='fixture.rust' LIMIT 1",
+                            [],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .unwrap();
+                    conn.execute_batch("DROP VIEW selected_rust_container_placements; CREATE TEMP TABLE selected_rust_container_placements(mount_ordinal INTEGER,blob_id INTEGER,scope_ordinal INTEGER,module_declaration INTEGER,unit_key BLOB,summary_id INTEGER,member_ordinal INTEGER,container_path TEXT,placement_blob INTEGER);").unwrap();
+                    conn.execute("INSERT INTO selected_rust_container_placements VALUES(?1,?2,0,NULL,zeroblob(32),1,0,'crate',?2)", params![host,blob]).unwrap();
+                    if reverse_first {
+                        let reverse = target_scoped_reference_inventory_gaps(
+                            operation,
+                            sites,
+                            target,
+                            &[],
+                            &[],
+                            &CancellationToken::new(),
+                        )
+                        .unwrap();
+                        assert!(matches!(
+                            reverse.completion,
+                            ResolutionCompletion::Incomplete(_)
+                        ));
+
+                        let key = crate::analyzer::store::resolution_stage::codec::encode_semantic(
+                            SemanticId::local(host, 3),
+                        );
+                        let closed: i64 = conn.query_row("SELECT count(*) FROM selected_resolution_stage_closed_reasons WHERE semantic_key=?1", [key], |r| r.get(0)).unwrap();
+                        assert_eq!(
+                            closed, 0,
+                            "unrelated builtin reason is not closed by the reverse demand"
+                        );
+                    }
+                    let lexical = operation.ready.lexical_source();
+                    let (before, cancelled) = lexical
+                        .lazy_candidate_completion(
+                            CandidateDirection::Forward,
+                            &[],
+                            None,
+                            None,
+                            &CancellationToken::new(),
+                        )
+                        .unwrap();
+                    assert!(!cancelled);
+                    assert!(
+                        matches!(
+                            before.unconditional_completion(),
+                            ResolutionCompletion::Incomplete(_)
+                        ),
+                        "fixture must exercise unconditional evidence"
+                    );
+                    assert!(
+                        inventory
+                            .decide_derive_helpers_of_mounts([host], &CancellationToken::new())
+                            .unwrap()
+                    );
+                    let key = crate::analyzer::store::resolution_stage::codec::encode_semantic(
+                        SemanticId::local(host, 3),
+                    );
+                    let closed: i64 = conn.query_row("SELECT count(*) FROM selected_resolution_stage_closed_reasons WHERE semantic_key=?1", [key], |r| r.get(0)).unwrap();
+                    assert_eq!(
+                        closed, 1,
+                        "whole-mount demand closes the unrelated builtin reason"
+                    );
+                    let (completion, cancelled) = lexical
+                        .lazy_candidate_completion(
+                            CandidateDirection::Forward,
+                            &[],
+                            None,
+                            None,
+                            &CancellationToken::new(),
+                        )
+                        .unwrap();
+                    assert!(!cancelled);
+                    *answer.borrow_mut() = Some(completion);
+                },
+            );
+            answers.push(answer.into_inner().unwrap());
+        }
+        assert_eq!(
+            answers[0], answers[1],
+            "unconditional forward completion matches a fresh inventory"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture setup and assertions inspect selected rows"
+    )]
+    fn nonmacro_placement_proof_does_not_close_later_macro_lookup() {
+        use brokk_bifrost_core::analyzer::model::CodeUnitType;
+        with_gap_candidate_fixture(
+            true,
+            |conn| {
+                let blob: i64 = conn
+                    .query_row("SELECT id FROM blobs WHERE lang='rust'", [], |r| r.get(0))
+                    .unwrap();
+                let origin =
+                    gap_origin_code(crate::analyzer::resolution::LoweringGapOrigin::Extracted(
+                        ResolutionGapKind::UnsupportedPlacementBoundary,
+                    ));
+                let identity =
+                    crate::analyzer::resolution::fact_lowering::placement_terminal_node_identity(
+                        brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId::new(0),
+                    );
+                conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+                conn.execute(
+                    "UPDATE resolution_gap_reasons SET origin=?1 WHERE blob_id=?2 AND reason=2",
+                    params![origin, blob],
+                )
+                .unwrap();
+                conn.execute("INSERT INTO resolution_gaps(blob_id,covers,subject,lookup,gap,reason) VALUES(?1,3,0,0,0,2)", [blob]).unwrap();
+                conn.execute(
+                    "INSERT INTO source_native_declaration_bridges VALUES(?1,0,1)",
+                    [blob],
+                )
+                .unwrap();
+                conn.execute("INSERT INTO source_rust_declaration_properties(blob_id,declaration_id,visibility,cfg_condition,declaration_kind,macro_exported,trait_impl_member,has_impl_or_trait_ancestor,nearest_declaration_boundary) VALUES(?1,1,'public','always',5,0,0,0,0)", [blob]).unwrap();
+                conn.execute("INSERT INTO resolution_node_catalog(blob_id,local_key,identity_digest) VALUES(?1,42,?2)", params![blob,identity.digest().as_slice()]).unwrap();
+                conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,member_count,output_digest,publication_state) VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'test',zeroblob(32),1,1,zeroblob(32),'complete')", []).unwrap();
+                conn.execute("INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(1,0,?1,'fixture.rust','source')", [blob]).unwrap();
+                conn.execute("INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable) VALUES(1,'lib','fixture','2024','std',jsonb('[]'),1,0)", []).unwrap();
+                conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from) SELECT workspace_id,lang,generation,'child.rust',blob_oid,projection_digest,valid_from FROM workspace_file_versions WHERE lang='rust' AND rel_path='fixture.rust'", []).unwrap();
+                conn.execute("INSERT INTO rust_resolution_unit_summary_walk_rows(summary_id,walk_ordinal,module_path,rel_path,placement,activation,frontier,depth_capped,source_oid,parse_variant,attachment,multiplicity) SELECT 1,0,'crate','fixture.rust','root',1,0,0,blob_oid,parse_variant,'complete',1 FROM blobs WHERE id=?1", [blob]).unwrap();
+                conn.execute("INSERT INTO rust_resolution_unit_summary_walk_rows(summary_id,walk_ordinal,module_path,rel_path,parent_module_path,placement,activation,frontier,depth_capped,source_oid,parse_variant,attachment,multiplicity) SELECT 1,1,'crate::child','child.rust','crate','mod_declaration',1,0,0,blob_oid,parse_variant,'complete',1 FROM blobs WHERE id=?1", [blob]).unwrap();
+                conn.execute("INSERT INTO rust_resolution_unit_summary_walk_occurrences(summary_id,placement_ordinal,walk_ordinal,parent_placement_ordinal,rel_path,path_role,source_site_kind,declaring_path,declaring_role,source_site_surface_ordinal,depth,activation) VALUES(1,0,0,NULL,'fixture.rust','declared','root',NULL,NULL,NULL,0,1),(1,1,1,0,'child.rust','declared','module_declaration','fixture.rust','declared',0,1,1)", []).unwrap();
+                conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+            },
+            |operation, target, sites| {
+                let inventory = &operation.ready.inventory;
+                let conn = inventory.connection();
+                crate::analyzer::store::rust_crates::register_functions(conn).unwrap();
+                let (host, blob): (u32, i64) = conn
+                    .query_row(
+                        "SELECT mount_ordinal,blob_id FROM selected_resolution_mounts WHERE persisted_relative_path='fixture.rust' LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                crate::analyzer::store::insert_selected_rust_census_fixture(conn).unwrap();
+                conn.execute_batch("DROP VIEW surface_dense; CREATE TEMP TABLE surface_dense(blob_id INTEGER,id_space INTEGER,dense_id INTEGER,surface_ordinal INTEGER); DROP VIEW selected_rust_container_placements; CREATE TEMP TABLE selected_rust_container_placements(mount_ordinal INTEGER,blob_id INTEGER,scope_ordinal INTEGER,module_declaration INTEGER,unit_key BLOB,summary_id INTEGER,member_ordinal INTEGER,container_path TEXT,placement_blob INTEGER);").unwrap();
+                conn.execute("INSERT INTO surface_dense VALUES(?1,2,1,0)", [blob])
+                    .unwrap();
+                conn.execute("INSERT INTO selected_rust_container_placements VALUES(?1,?2,0,NULL,zeroblob(32),1,0,'crate::child',?2)", params![host,blob]).unwrap();
+                let token = CancellationToken::new();
+                let members: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM selected_unit_member_blobs WHERE summary_id=1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(members, 1, "selected membership");
+                let origin =
+                    gap_origin_code(crate::analyzer::resolution::LoweringGapOrigin::Extracted(
+                        ResolutionGapKind::UnsupportedPlacementBoundary,
+                    ));
+                let reached = format!("[[{host},null]]");
+                let candidates = conn
+                    .prepare(super::super::rust_crate_context::ACTIVE_PLACED_MODULES)
+                    .unwrap()
+                    .query_map(params![origin, reached], |r| {
+                        Ok((
+                            r.get::<_, u32>(0)?,
+                            r.get::<_, u32>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, u32>(3)?,
+                        ))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(candidates.len(), 1, "the active placement is proven");
+                let nonmacro = target_scoped_reference_inventory_gaps(
+                    operation,
+                    sites,
+                    target,
+                    &[],
+                    &[],
+                    &token,
+                )
+                .unwrap();
+                assert_eq!(nonmacro.completion, ResolutionCompletion::Complete);
+                let closed: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM selected_resolution_stage_closed_reasons",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(closed, 0, "placement proof is not a global closure");
+                let macro_target =
+                    CodeUnit::new(target.source().clone(), CodeUnitType::Macro, "", "target");
+                let macro_result = target_scoped_reference_inventory_gaps(
+                    operation,
+                    sites,
+                    &macro_target,
+                    &[],
+                    &[],
+                    &token,
+                )
+                .unwrap();
+                assert!(
+                    matches!(macro_result.completion, ResolutionCompletion::Incomplete(_)),
+                    "macro lookup retains the boundary"
+                );
+                let closed: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM selected_resolution_stage_closed_reasons",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(closed, 0);
+            },
+        );
+    }
+
+    #[test]
+    fn candidate_reason_selection_includes_conditional_macro_of_any_origin() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(GAP_CANDIDATE_SITES_SCHEMA_SQL).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE resolution_gap_reasons(blob_id INTEGER, site INTEGER, reason INTEGER, origin INTEGER);
+             CREATE INDEX resolution_gap_reasons_site ON resolution_gap_reasons(blob_id, site, reason, origin);
+             CREATE TABLE source_rust_macro_inputs(blob_id INTEGER, native_gap_site INTEGER, cfg_condition TEXT);
+             CREATE INDEX source_rust_macro_inputs_conditional_frontier ON source_rust_macro_inputs(blob_id, native_gap_site, cfg_condition);
+             INSERT INTO selected_rust_reverse_gap_sites VALUES(1, 7, 8, 10), (1, 7, 8, 11), (1, 7, 8, 12), (2, 7, 8, 13);
+             INSERT INTO resolution_gap_reasons VALUES(8, 10, 20, 1), (8, 11, 21, 9), (8, 12, 22, 9), (8, 13, 23, 1), (8, 14, 24, 1);
+             INSERT INTO source_rust_macro_inputs VALUES(8, 11, 'cfg(test)'), (8, 12, 'always');",
+        ).unwrap();
+        let mut rows = conn
+            .prepare(GAP_CANDIDATE_REASONS_SQL)
+            .unwrap()
+            .query_map(params![1, 1, 2, 3], |row| {
+                Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows.sort_unstable();
+        assert_eq!(rows, vec![(7, 20), (7, 21)]);
+    }
+
     #[test]
     fn macro_definition_read_cache_reuses_rows_and_refuses_over_budget() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
@@ -8884,6 +9716,65 @@ mod tests {
             // The candidate sites are enumerated once per target.
             for sites_query in [&sites_query, &broad_sites_query] {
                 let plan = explain_pin(&connection, sites_query);
+                let hosts_start = plan
+                    .iter()
+                    .position(|line| line == "MATERIALIZE target_hosts")
+                    .unwrap();
+                let member = hosts_start
+                    + plan[hosts_start..]
+                        .iter()
+                        .position(|line| {
+                            line.contains("SEARCH member USING PRIMARY KEY (summary_id=?)")
+                        })
+                        .unwrap();
+                let hosts_end = member
+                    + plan[member..]
+                        .iter()
+                        .position(|line| line == "USE TEMP B-TREE FOR DISTINCT")
+                        .unwrap();
+                let hosts = &plan[member..hosts_end];
+                for expected in [
+                    "SEARCH member USING PRIMARY KEY (summary_id=?)",
+                    "(storage_language=? AND persisted_relative_path=?)",
+                    "SEARCH selected USING PRIMARY KEY (mount_ordinal=?)",
+                    "SEARCH members USING PRIMARY KEY (summary_id=? AND member_ordinal=?)",
+                ] {
+                    assert!(
+                        hosts.iter().any(|line| line.contains(expected)),
+                        "{state:?}: missing {expected}: {hosts:?}"
+                    );
+                }
+                assert!(
+                    !hosts.iter().any(|line| line.contains("SEARCH mount ")
+                        && line.contains("(storage_language=?)")),
+                    "{state:?}: language-only mount walk: {hosts:?}"
+                );
+                let scopes_start = plan
+                    .iter()
+                    .position(|line| line == "MATERIALIZE target_self_scopes")
+                    .unwrap();
+                let scopes_end = scopes_start
+                    + plan[scopes_start..]
+                        .iter()
+                        .position(|line| line == "USE TEMP B-TREE FOR DISTINCT")
+                        .unwrap();
+                let scopes = &plan[scopes_start..scopes_end];
+                for expected in [
+                    "SEARCH segment USING COVERING INDEX source_rust_type_segments_name (name=? AND blob_id=?)",
+                    "SEARCH typ USING PRIMARY KEY (blob_id=? AND occurrence_id=?)",
+                    "(target_type_occurrence_id=? AND blob_id=? AND item_kind=?)",
+                ] {
+                    assert!(
+                        scopes.iter().any(|line| line.contains(expected)),
+                        "{state:?}: missing {expected}: {scopes:?}"
+                    );
+                }
+                assert!(
+                    !scopes
+                        .iter()
+                        .any(|line| line.contains("SCAN source_rust_items")),
+                    "{state:?}: impl scan: {scopes:?}"
+                );
                 assert!(
                     plan.iter()
                         .any(|line| line.contains("resolution_rust_reverse_gap_candidates_name")),

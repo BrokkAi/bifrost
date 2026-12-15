@@ -3954,7 +3954,11 @@ fn write_run_obligation<W: Write>(
         }
         write!(output, "{}", incomplete_reason(*reason)).map_err(map_io_error)?;
     }
-    writeln!(output, ")").map_err(map_io_error)
+    write!(output, ")").map_err(map_io_error)?;
+    if let Some(reason) = obligation.declared_reason() {
+        write!(output, ": {}", escape_terminal_text(reason)).map_err(map_io_error)?;
+    }
+    writeln!(output).map_err(map_io_error)
 }
 
 fn write_gap_sites<W: Write>(

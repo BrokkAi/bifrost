@@ -16,7 +16,9 @@ use crate::analyzer::jvm::hierarchy::{
     DirectMemberType, MemberTypeCyclePolicy, MemberTypeGraph, MemberTypeWalkOpen,
     inherited_member_types,
 };
-use crate::analyzer::jvm::java_artifact::source_declaration_index_from_root;
+use crate::analyzer::jvm::java_artifact::{
+    declaration_has_recovered_syntax, source_body_recovery, source_declaration_index_from_root,
+};
 
 #[cfg(test)]
 use crate::analyzer::jvm::java_artifact::zip_directory_declared_entries;
@@ -829,15 +831,25 @@ impl JdkSourceArchivePackProducer {
             match String::from_utf8(bytes) {
                 Ok(source) => {
                     let previous_index_limit = index_limit_hit;
-                    let Some((tree, declarations)) = parse_tree(&source).and_then(|tree| {
-                        let declarations = source_declaration_index_from_root(
-                            tree.root_node(),
-                            &source,
-                            &mut index_remaining,
-                            &mut index_limit_hit,
-                        )?;
-                        Some((tree, declarations))
-                    }) else {
+                    let Some((tree, declarations, recovery)) =
+                        parse_tree(&source).and_then(|tree| {
+                            let recovery = source_body_recovery(tree.root_node(), cancellation);
+                            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                                return None;
+                            }
+                            let declarations = source_declaration_index_from_root(
+                                tree.root_node(),
+                                &source,
+                                &mut index_remaining,
+                                &mut index_limit_hit,
+                                recovery,
+                            )?;
+                            Some((tree, declarations, recovery))
+                        })
+                    else {
+                        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                            return brokk_bifrost_semantic_model::analyzer::semantic_model::producer::failed_artifact_production("artifact.cancelled", "JDK source production was cancelled", limits);
+                        }
                         inventory_complete = false;
                         let _ = discovery_loss_budget.record(
                             &mut loss_report,
@@ -854,6 +866,7 @@ impl JdkSourceArchivePackProducer {
                         );
                         continue;
                     };
+                    let body_only_recovery = recovery;
                     if index_limit_hit && !previous_index_limit {
                         let _ = discovery_loss_budget.record(
                             &mut loss_report,
@@ -913,6 +926,7 @@ impl JdkSourceArchivePackProducer {
                                 &source,
                                 &mut graph_budget,
                                 cancellation,
+                                body_only_recovery,
                             )
                         } else {
                             None
@@ -1291,7 +1305,11 @@ impl JdkSourceArchivePackProducer {
                     },
                     Some(&mut entry_header_witnesses),
                     Some(&mut discovery_loss_budget),
+                    cancellation,
                 );
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return brokk_bifrost_semantic_model::analyzer::semantic_model::producer::failed_artifact_production("artifact.cancelled", "JDK source production was cancelled", limits);
+                }
                 if discovery_loss_budget.exhausted {
                     // Keep the actual overflow sentinel before discarding the
                     // partial header/witness set; no hidden proof survives.
@@ -1629,7 +1647,11 @@ impl JdkSourceArchivePackProducer {
                             SourceEmissionMode::Selected(selected_names),
                             Some(&mut source_loss_witnesses),
                             Some(&mut extraction_loss_budget),
+                            cancellation,
                         ));
+                        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                            return brokk_bifrost_semantic_model::analyzer::semantic_model::producer::failed_artifact_production("artifact.cancelled", "JDK source production was cancelled", limits);
+                        }
                     }
                     declarations.sort_unstable_by(|left, right| left.name.cmp(&right.name));
                     for mut declaration in declarations {
@@ -3362,9 +3384,10 @@ fn walk_source_graph<'a>(
     root: tree_sitter::Node<'a>,
     depth_limit: usize,
     cancellation: Option<&CancellationToken>,
+    body_only_recovery: bool,
     mut emit: impl FnMut(SourceGraphEvent<'a>) -> Option<()>,
 ) -> Option<()> {
-    if root.has_error() {
+    if declaration_has_recovered_syntax(root, body_only_recovery) {
         return None;
     }
     for child in named_children_iter(root) {
@@ -3472,7 +3495,11 @@ fn source_graph_file(
     cancellation: Option<&CancellationToken>,
 ) -> Option<SourceGraphFile> {
     let tree = parse_tree(source)?;
-    source_graph_file_from_root(tree.root_node(), source, budget, cancellation)
+    let recovery = source_body_recovery(tree.root_node(), cancellation);
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return None;
+    }
+    source_graph_file_from_root(tree.root_node(), source, budget, cancellation, recovery)
 }
 
 fn source_graph_file_from_root(
@@ -3480,50 +3507,57 @@ fn source_graph_file_from_root(
     source: &str,
     budget: &mut SourceGraphBudget,
     cancellation: Option<&CancellationToken>,
+    body_only_recovery: bool,
 ) -> Option<SourceGraphFile> {
     let mut counts = [0usize; 5];
     let mut text_bytes = 0usize;
     let mut max_parameters = 0usize;
-    walk_source_graph(root, budget.limits.depth, cancellation, |event| {
-        if !budget.construction_visit() {
-            return None;
-        }
-        let index = match event {
-            SourceGraphEvent::Import(node) => {
-                let name = named_children_iter(node)
-                    .find(|child| matches!(child.kind(), "identifier" | "scoped_identifier"))?;
-                let parts = java_type_name_components(name, source)?;
-                let qualified = parts
-                    .iter()
-                    .try_fold(parts.len().saturating_sub(1), |length, part| {
-                        length.checked_add(part.len())
-                    })?;
-                let simple = parts.last()?.len();
-                text_bytes = text_bytes.checked_add(qualified)?.checked_add(simple)?;
-                0
+    walk_source_graph(
+        root,
+        budget.limits.depth,
+        cancellation,
+        body_only_recovery,
+        |event| {
+            if !budget.construction_visit() {
+                return None;
             }
-            SourceGraphEvent::Declaration(node, ..) => {
-                let parameters = source_type_parameters(node, source);
-                max_parameters = max_parameters.max(parameters.len());
-                for parameter in parameters {
-                    counts[4] = counts[4].checked_add(1)?;
-                    text_bytes = text_bytes.checked_add(parameter.len())?;
+            let index = match event {
+                SourceGraphEvent::Import(node) => {
+                    let name = named_children_iter(node)
+                        .find(|child| matches!(child.kind(), "identifier" | "scoped_identifier"))?;
+                    let parts = java_type_name_components(name, source)?;
+                    let qualified = parts
+                        .iter()
+                        .try_fold(parts.len().saturating_sub(1), |length, part| {
+                            length.checked_add(part.len())
+                        })?;
+                    let simple = parts.last()?.len();
+                    text_bytes = text_bytes.checked_add(qualified)?.checked_add(simple)?;
+                    0
                 }
-                1
-            }
-            SourceGraphEvent::Edge(..) => 2,
-            SourceGraphEvent::SyntaxEnd(_) | SourceGraphEvent::ChildVisit => return Some(()),
-            SourceGraphEvent::Syntax(node, ..) => {
-                if source_graph_syntax_has_leaf_text(node) {
-                    text_bytes =
-                        text_bytes.checked_add(node.end_byte().checked_sub(node.start_byte())?)?;
+                SourceGraphEvent::Declaration(node, ..) => {
+                    let parameters = source_type_parameters(node, source);
+                    max_parameters = max_parameters.max(parameters.len());
+                    for parameter in parameters {
+                        counts[4] = counts[4].checked_add(1)?;
+                        text_bytes = text_bytes.checked_add(parameter.len())?;
+                    }
+                    1
                 }
-                3
-            }
-        };
-        counts[index] = counts[index].checked_add(1)?;
-        Some(())
-    })?;
+                SourceGraphEvent::Edge(..) => 2,
+                SourceGraphEvent::SyntaxEnd(_) | SourceGraphEvent::ChildVisit => return Some(()),
+                SourceGraphEvent::Syntax(node, ..) => {
+                    if source_graph_syntax_has_leaf_text(node) {
+                        text_bytes = text_bytes
+                            .checked_add(node.end_byte().checked_sub(node.start_byte())?)?;
+                    }
+                    3
+                }
+            };
+            counts[index] = counts[index].checked_add(1)?;
+            Some(())
+        },
+    )?;
     let [imports, declarations, edges, syntax, parameters] = counts;
     let parameter_scratch = max_parameters.checked_mul(4 * (std::mem::size_of::<&str>() + 1))?;
     let bytes = imports
@@ -3551,117 +3585,126 @@ fn source_graph_file_from_root(
             u32::try_from(node.end_byte()).ok()?,
         ))
     };
-    walk_source_graph(root, budget.limits.depth, cancellation, |event| {
-        if !budget.construction_visit() {
-            return None;
-        }
-        match event {
-            SourceGraphEvent::ChildVisit => {}
-            SourceGraphEvent::Import(node) => {
-                let name = named_children_iter(node)
-                    .find(|child| matches!(child.kind(), "identifier" | "scoped_identifier"))?;
-                let is_static = (0..node.child_count())
-                    .filter_map(|i| node.child(i))
-                    .any(|child| child.kind() == "static");
-                let on_demand = named_children_iter(node).any(|child| child.kind() == "asterisk");
-                let parts = java_type_name_components(name, source)?;
-                let simple = parts.last()?.clone();
-                let qualifier_len = parts
-                    .iter()
-                    .take(parts.len().saturating_sub(1))
-                    .try_fold(0usize, |length, part| length.checked_add(part.len() + 1))?
-                    .saturating_sub(1);
-                result.imports.push(SourceGraphImport {
-                    qualifier_len,
-                    qualified: parts.join("."),
-                    simple,
-                    is_static,
-                    on_demand,
-                });
+    walk_source_graph(
+        root,
+        budget.limits.depth,
+        cancellation,
+        body_only_recovery,
+        |event| {
+            if !budget.construction_visit() {
+                return None;
             }
-            SourceGraphEvent::Declaration(node, parent, parent_interface) => {
-                let default = if parent_interface {
-                    Visibility::Public
-                } else {
-                    Visibility::Package
-                };
-                let parameter_start = u32::try_from(result.parameters.len()).ok()?;
-                let parameters = source_type_parameters(node, source);
-                if !budget.charge_construction_work(parameters.len()) {
-                    return None;
-                }
-                let mut unique =
-                    HashSet::with_capacity_and_hasher(parameters.len(), Default::default());
-                let parameters_complete = source_type_parameters_complete(node, source)
-                    && parameters
-                        .iter()
-                        .all(|parameter| unique.insert(parameter.as_str()));
-                result.parameters.extend(parameters);
-                let parameter_end = u32::try_from(result.parameters.len()).ok()?;
-                result.declarations.push(SourceGraphDeclaration {
-                    name: span(node.child_by_field_name("name")?)?,
-                    parent,
-                    declared_visibility: source_visibility(node, default),
-                    kind: match node.kind() {
-                        "class_declaration" => SourceGraphDeclarationKind::Class,
-                        "interface_declaration" => SourceGraphDeclarationKind::Interface,
-                        "enum_declaration" => SourceGraphDeclarationKind::Enum,
-                        "record_declaration" => SourceGraphDeclarationKind::Record,
-                        "annotation_type_declaration" => SourceGraphDeclarationKind::Annotation,
-                        _ => unreachable!("source graph declaration kind"),
-                    },
-                    has_written_superclass: node.child_by_field_name("superclass").is_some(),
-                    is_final: brokk_bifrost_jvm::java::declarations::java_modifier_keywords(node)
-                        .any(|modifier| modifier == "final"),
-                    type_parameters: parameter_start..parameter_end,
-                    type_parameters_complete: parameters_complete,
-                });
-            }
-            SourceGraphEvent::Edge(owner, syntax_root, superclass) => {
-                result.edges.push(SourceGraphEdge {
-                    owner,
-                    syntax_root,
-                    superclass,
-                })
-            }
-            SourceGraphEvent::SyntaxEnd(id) => {
-                let end = u32::try_from(result.syntax.len()).ok()?;
-                result.syntax.get_mut(id as usize)?.subtree_end = end;
-            }
-            SourceGraphEvent::Syntax(node, parent) => {
-                let wildcard_variance = if node.kind() == "wildcard" {
-                    (0..node.child_count())
+            match event {
+                SourceGraphEvent::ChildVisit => {}
+                SourceGraphEvent::Import(node) => {
+                    let name = named_children_iter(node)
+                        .find(|child| matches!(child.kind(), "identifier" | "scoped_identifier"))?;
+                    let is_static = (0..node.child_count())
                         .filter_map(|i| node.child(i))
-                        .find_map(|child| match child.kind() {
-                            "extends" => Some(1),
-                            "super" => Some(2),
-                            _ => None,
-                        })
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                result.syntax.push(SourceGraphSyntax {
-                    span: span(node)?,
-                    kind: node.kind(),
-                    parent,
-                    subtree_end: 0,
-                    wildcard_variance,
-                    array_dimensions: if node.kind() == "dimensions" {
-                        u32::try_from(super::java_array_dimension_count(node)).ok()?
+                        .any(|child| child.kind() == "static");
+                    let on_demand =
+                        named_children_iter(node).any(|child| child.kind() == "asterisk");
+                    let parts = java_type_name_components(name, source)?;
+                    let simple = parts.last()?.clone();
+                    let qualifier_len = parts
+                        .iter()
+                        .take(parts.len().saturating_sub(1))
+                        .try_fold(0usize, |length, part| length.checked_add(part.len() + 1))?
+                        .saturating_sub(1);
+                    result.imports.push(SourceGraphImport {
+                        qualifier_len,
+                        qualified: parts.join("."),
+                        simple,
+                        is_static,
+                        on_demand,
+                    });
+                }
+                SourceGraphEvent::Declaration(node, parent, parent_interface) => {
+                    let default = if parent_interface {
+                        Visibility::Public
+                    } else {
+                        Visibility::Package
+                    };
+                    let parameter_start = u32::try_from(result.parameters.len()).ok()?;
+                    let parameters = source_type_parameters(node, source);
+                    if !budget.charge_construction_work(parameters.len()) {
+                        return None;
+                    }
+                    let mut unique =
+                        HashSet::with_capacity_and_hasher(parameters.len(), Default::default());
+                    let parameters_complete = source_type_parameters_complete(node, source)
+                        && parameters
+                            .iter()
+                            .all(|parameter| unique.insert(parameter.as_str()));
+                    result.parameters.extend(parameters);
+                    let parameter_end = u32::try_from(result.parameters.len()).ok()?;
+                    result.declarations.push(SourceGraphDeclaration {
+                        name: span(node.child_by_field_name("name")?)?,
+                        parent,
+                        declared_visibility: source_visibility(node, default),
+                        kind: match node.kind() {
+                            "class_declaration" => SourceGraphDeclarationKind::Class,
+                            "interface_declaration" => SourceGraphDeclarationKind::Interface,
+                            "enum_declaration" => SourceGraphDeclarationKind::Enum,
+                            "record_declaration" => SourceGraphDeclarationKind::Record,
+                            "annotation_type_declaration" => SourceGraphDeclarationKind::Annotation,
+                            _ => unreachable!("source graph declaration kind"),
+                        },
+                        has_written_superclass: node.child_by_field_name("superclass").is_some(),
+                        is_final: brokk_bifrost_jvm::java::declarations::java_modifier_keywords(
+                            node,
+                        )
+                        .any(|modifier| modifier == "final"),
+                        type_parameters: parameter_start..parameter_end,
+                        type_parameters_complete: parameters_complete,
+                    });
+                }
+                SourceGraphEvent::Edge(owner, syntax_root, superclass) => {
+                    result.edges.push(SourceGraphEdge {
+                        owner,
+                        syntax_root,
+                        superclass,
+                    })
+                }
+                SourceGraphEvent::SyntaxEnd(id) => {
+                    let end = u32::try_from(result.syntax.len()).ok()?;
+                    result.syntax.get_mut(id as usize)?.subtree_end = end;
+                }
+                SourceGraphEvent::Syntax(node, parent) => {
+                    let wildcard_variance = if node.kind() == "wildcard" {
+                        (0..node.child_count())
+                            .filter_map(|i| node.child(i))
+                            .find_map(|child| match child.kind() {
+                                "extends" => Some(1),
+                                "super" => Some(2),
+                                _ => None,
+                            })
+                            .unwrap_or(0)
                     } else {
                         0
-                    },
-                    leaf_text: if source_graph_syntax_has_leaf_text(node) {
-                        Some(source.get(node.start_byte()..node.end_byte())?.to_owned())
-                    } else {
-                        None
-                    },
-                });
+                    };
+                    result.syntax.push(SourceGraphSyntax {
+                        span: span(node)?,
+                        kind: node.kind(),
+                        parent,
+                        subtree_end: 0,
+                        wildcard_variance,
+                        array_dimensions: if node.kind() == "dimensions" {
+                            u32::try_from(super::java_array_dimension_count(node)).ok()?
+                        } else {
+                            0
+                        },
+                        leaf_text: if source_graph_syntax_has_leaf_text(node) {
+                            Some(source.get(node.start_byte()..node.end_byte())?.to_owned())
+                        } else {
+                            None
+                        },
+                    });
+                }
             }
-        }
-        Some(())
-    })?;
+            Some(())
+        },
+    )?;
     budget.release_scratch(parameter_scratch);
     Some(result)
 }
@@ -9375,6 +9418,7 @@ public class Derived extends Ancestor implements Left, Right {
                 SourceEmissionMode::All,
                 None,
                 None,
+                None,
             );
             let owner = declarations.iter().find(|ty| ty.name == "p.E").unwrap();
             assert_eq!(
@@ -11711,6 +11755,9 @@ public class Derived extends Ancestor implements Left, Right {
     }
 
     #[test]
+    #[hardwon(
+        "#21444: one body-only parse error in a Java source archive collapsed the whole JDK pack"
+    )]
     fn source_member_loss_fences_only_its_verified_family() {
         use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_artifact;
         let fixture = tempdir().unwrap();
@@ -11728,7 +11775,7 @@ public class Derived extends Ancestor implements Left, Right {
                 ),
                 (
                     "java.base/api/Api.java",
-                    "package api; public class Api { public void wanted() {} public Missing broken() { return null; } public int broken(int x) { return x; } }",
+                    "package api; public class Api { public void wanted() {} public Missing broken() { switch (x) { case A _, B _ -> 2; default -> 0; } return null; } public int broken(int x) { return x; } }",
                 ),
             ],
         );
@@ -11868,6 +11915,105 @@ public class Derived extends Ancestor implements Left, Right {
                 .iter()
                 .any(|diagnostic| diagnostic.code == "limit.records")
         );
+    }
+
+    #[test]
+    #[hardwon(
+        "#21444: one body-only parse error in a Java source archive collapsed the whole JDK pack"
+    )]
+    fn body_recovery_preserves_jdk_declarations() {
+        for (broken, expected_complete) in [
+            (
+                "void f(Object v) { switch (v) { case A _, B _ -> 2; default -> 0; } }",
+                true,
+            ),
+            (
+                "Broken(Object v) { switch (v) { case A _, B _ -> 2; default -> 0; } }",
+                true,
+            ),
+            (
+                "void f(Object v) { class Local {} switch (v) { case A _, B _ -> 2; default -> 0; } }",
+                false,
+            ),
+            ("public Missing extends {", false),
+            (
+                "void f(Object v) { switch (v) { case A _, B _ -> 2; } public void swallowed() {}",
+                false,
+            ),
+        ] {
+            let fixture = tempdir().unwrap();
+            let archive = fixture.path().join("src.zip");
+            let source = format!("package java.lang; public class Broken {{ {broken} }}");
+            write_zip(
+                &archive,
+                &[
+                    (
+                        "java.base/module-info.java",
+                        "module java.base { exports java.lang; }",
+                    ),
+                    (
+                        "java.base/java/lang/Object.java",
+                        "package java.lang; public class Object {}",
+                    ),
+                    (
+                        "java.base/java/lang/String.java",
+                        "package java.lang; public class String { public String trim() { return this; } }",
+                    ),
+                    (
+                        "java.base/java/lang/Runtime.java",
+                        "package java.lang; public class Runtime { public static Runtime getRuntime() { return null; } public void exec(String s) {} }",
+                    ),
+                    (
+                        "java.base/java/lang/System.java",
+                        "package java.lang; public class System { public static String getenv(String s) { return null; } }",
+                    ),
+                    ("java.base/java/lang/Broken.java", &source),
+                ],
+            );
+            let production =
+                JdkSourceArchivePackProducer::new(JdkSourceArchiveLayout::ModulePrefixed)
+                    .produce_exact_artifact(&request(archive), &ArtifactProducerLimits::default());
+            assert_eq!(
+                production.completeness == Completeness::Complete,
+                expected_complete,
+                "{broken}: {:?} {:?}",
+                production.diagnostics,
+                production.loss_report
+            );
+            if !expected_complete {
+                assert!(
+                    production
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == "java.source.parse")
+                );
+            }
+            if expected_complete {
+                assert!(
+                    production.diagnostics.is_empty(),
+                    "{:?}",
+                    production.diagnostics
+                );
+                assert!(
+                    production.loss_report.exhaustive && production.loss_report.losses.is_empty()
+                );
+                let pack = production.pack.unwrap();
+                let members = pack
+                    .shards
+                    .iter()
+                    .flat_map(|shard| match &shard.payload {
+                        AuthoredPayload::DeclarationFacts { members, .. } => members.as_slice(),
+                        _ => &[],
+                    })
+                    .collect::<Vec<_>>();
+                for name in ["getRuntime", "exec", "getenv", "trim"] {
+                    assert!(
+                        members.iter().any(|member| member.name == name),
+                        "missing {name}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

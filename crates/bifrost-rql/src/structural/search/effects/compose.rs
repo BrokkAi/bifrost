@@ -527,6 +527,15 @@ impl ExecutionInputs<'_, '_> {
                     rust_receiver_closed,
                 );
             }
+            if leaf.as_ref().is_some_and(|leaf| leaf.callback_not_followed) {
+                self.incomplete(
+                    EffectReason::ModeledCallbackNotFollowed,
+                    EffectCoverage::Open,
+                );
+            }
+            if leaf.as_ref().is_some_and(|leaf| leaf.unknown_execution) {
+                self.incomplete(EffectReason::ModeledUnknownCall, EffectCoverage::Open);
+            }
             match &effect.lookup {
                 ArmLookup::Conflict => {
                     self.incomplete(EffectReason::ModelConflict, EffectCoverage::Open)
@@ -669,6 +678,8 @@ impl ExecutionInputs<'_, '_> {
                             effects,
                             complete,
                             covers_overrides,
+                            callback_not_followed,
+                            unknown_execution,
                             ..
                         },
                         key,
@@ -679,6 +690,15 @@ impl ExecutionInputs<'_, '_> {
                                     key.has_receiver,
                                     false,
                                 ));
+                        if input.declaration_only && callback_not_followed {
+                            self.incomplete(
+                                EffectReason::ModeledCallbackNotFollowed,
+                                EffectCoverage::Open,
+                            );
+                        }
+                        if input.declaration_only && unknown_execution {
+                            self.incomplete(EffectReason::ModeledUnknownCall, EffectCoverage::Open);
+                        }
                         let status = if !input.declaration_only || summary_closed {
                             ExecutionEndpointStatus::Complete
                         } else {

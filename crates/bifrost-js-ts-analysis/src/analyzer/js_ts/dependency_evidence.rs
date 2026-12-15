@@ -29,7 +29,9 @@ use brokk_bifrost_analysis::analyzer::semantic::topology::DependencyScope;
 
 use brokk_bifrost_analysis::analyzer::topology::TopologyCompleteness;
 
-use brokk_bifrost_analysis::analyzer::topology::TopologyEntity;
+use brokk_bifrost_analysis::analyzer::topology::{
+    TopologyBuildSystem, TopologyEntity, TopologyEntityAttributes,
+};
 
 use brokk_bifrost_analysis::analyzer::topology::TopologyEntityKind;
 
@@ -445,7 +447,7 @@ pub(crate) fn workspace_npm_versions(
                         .find(|root| root.evidence.path == Path::new("package.json"))
                         .is_some_and(|root| {
                             prepared.associations.iter().any(|association| {
-                                association.owner_id == root.entity.id()
+                                association.owner_id == root.entity.id().as_str()
                                     && association.alias == declaration.alias
                                     && association.requirement == declaration.specifier
                                     && prepared.instances.iter().any(|instance| {
@@ -607,29 +609,42 @@ const CATEGORIES: [(&str, JsTsDependencyCategory); 4] = [
     ("peerDependencies", JsTsDependencyCategory::Peer),
 ];
 
-fn manifest(document: &Document, out: &mut JsTsEvidencePreparation) -> JsTsManifestEvidence {
+fn manifest(
+    document: &Document,
+    out: &mut JsTsEvidencePreparation,
+) -> Option<JsTsManifestEvidence> {
     let name = document
         .value
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let entity = TopologyEntity {
-        kind: TopologyEntityKind::BuildProject,
-        // A manifest path is a declared project coordinate, not a guessed
-        // source-file owner. Same-name unrelated manifests remain distinct.
-        name: format!(
-            "npm:{}:{name}",
-            document.path.to_string_lossy().replace('\\', "/")
-        ),
-        owner: None,
-        root: document.path.parent().map(Path::to_path_buf),
-        provenance: vec![TopologyProvenance::new(
+    let Some(entity) = TopologyEntity::project(
+        TopologyBuildSystem::Npm,
+        None,
+        name,
+        TopologyEntityAttributes {
+            kind: TopologyEntityKind::BuildProject,
+            name: format!(
+                "npm:{}:{name}",
+                document.path.to_string_lossy().replace('\\', "/")
+            ),
+            owner_id: None,
+            root: document.path.parent().map(Path::to_path_buf),
+            provenance: vec![TopologyProvenance::new(
+                &document.path,
+                TopologyProvenanceKind::ProjectDeclaration,
+            )],
+            completeness: TopologyCompleteness::Complete,
+        },
+    ) else {
+        out.diagnose(
+            JsTsEvidenceDiagnosticKind::Unresolved,
             &document.path,
-            TopologyProvenanceKind::ProjectDeclaration,
-        )],
-        completeness: TopologyCompleteness::Complete,
+            "project identity path is not a valid workspace-relative UTF-8 path",
+        );
+        return None;
     };
-    let owner_id = entity.id();
+    let owner_id = entity.id().to_string();
     let mut declarations = Vec::new();
     for (field, category) in CATEGORIES {
         let Some(value) = document.value.get(field) else {
@@ -714,7 +729,7 @@ fn manifest(document: &Document, out: &mut JsTsEvidencePreparation) -> JsTsManif
             );
         }
     }
-    JsTsManifestEvidence {
+    Some(JsTsManifestEvidence {
         entity,
         package: document
             .value
@@ -731,7 +746,7 @@ fn manifest(document: &Document, out: &mut JsTsEvidencePreparation) -> JsTsManif
         toolchain,
         directives,
         evidence: document.evidence(&[]),
-    }
+    })
 }
 
 /// Prepare only supported build inputs. Unrelated source bytes are excluded
@@ -819,8 +834,9 @@ pub fn prepare_js_ts_dependency_evidence(
         }
     }
     for document in documents.values() {
-        let parsed = manifest(document, &mut out);
-        out.manifests.push(parsed);
+        if let Some(parsed) = manifest(document, &mut out) {
+            out.manifests.push(parsed);
+        }
     }
     if let Some(root) = documents.get(Path::new("package.json")) {
         if let Some(workspaces) = root.value.get("workspaces") {
@@ -1079,7 +1095,7 @@ fn diagnose_missing_importer_edges(
     let missing: Vec<_> = out
         .manifests
         .iter()
-        .find(|manifest| manifest.entity.id() == owner_id)
+        .find(|manifest| manifest.entity.id().as_str() == owner_id)
         .expect("exact importer has a known manifest")
         .declarations
         .iter()
@@ -1401,7 +1417,7 @@ fn prepare_npm_lock(
             }
             packages
                 .get(&locator)
-                .map(|entry| (manifest.entity.id(), locator, entry))
+                .map(|entry| (manifest.entity.id().to_string(), locator, entry))
         })
         .collect();
     for (owner_id, locator, entry) in consumers {
@@ -1433,7 +1449,7 @@ fn prepare_npm_lock(
                 if let Some(manifest) = out
                     .manifests
                     .iter()
-                    .find(|manifest| manifest.entity.id() == owner_id)
+                    .find(|manifest| manifest.entity.id().as_str() == owner_id)
                     && !manifest.declarations.iter().any(|declaration| {
                         declaration.alias == *alias
                             && declaration.category == category
@@ -1673,7 +1689,12 @@ fn prepare_pnpm_lock(
     let owners: BTreeMap<_, _> = out
         .manifests
         .iter()
-        .filter_map(|manifest| Some((manifest.entity.root.as_ref()?.clone(), manifest.entity.id())))
+        .filter_map(|manifest| {
+            Some((
+                manifest.entity.root.as_ref()?.clone(),
+                manifest.entity.id().to_string(),
+            ))
+        })
         .collect();
     let missing_importers: Vec<_> = out
         .manifests
@@ -1772,7 +1793,7 @@ fn prepare_pnpm_lock(
                 if let Some(manifest) = out
                     .manifests
                     .iter()
-                    .find(|manifest| manifest.entity.id() == *owner_id)
+                    .find(|manifest| manifest.entity.id().as_str() == owner_id.as_str())
                     && !manifest.declarations.iter().any(|declaration| {
                         declaration.alias == *alias
                             && declaration.category == category
@@ -2450,7 +2471,7 @@ fn prepare_yarn_berry_lock(
             let name = manifest.package.as_deref()?;
             Some((
                 index,
-                manifest.entity.id(),
+                manifest.entity.id().to_string(),
                 format!("{name}@workspace:{path}"),
             ))
         })
@@ -2507,7 +2528,7 @@ fn prepare_yarn_berry_lock(
         let declarations: Vec<_> = out
             .manifests
             .iter()
-            .find(|manifest| manifest.entity.id() == owner_id)
+            .find(|manifest| manifest.entity.id().as_str() == owner_id)
             .expect("known member")
             .declarations
             .clone();
@@ -2755,7 +2776,7 @@ fn project_js_ts_dependency_evidence(
                     toolchain.evidence.path.to_string_lossy(),
                     toolchain.tool
                 )),
-                Some(manifest.entity.id()),
+                Some(manifest.entity.id().to_string()),
                 DependencyScope::Provided,
                 vec![DependencyCondition {
                     kind: "declared_toolchain".to_owned(),
@@ -2782,7 +2803,7 @@ fn project_js_ts_dependency_evidence(
                     directive.evidence.path.to_string_lossy(),
                     directive.kind
                 )),
-                Some(manifest.entity.id()),
+                Some(manifest.entity.id().to_string()),
                 DependencyScope::Unknown,
                 vec![DependencyCondition {
                     kind: directive.kind.clone(),

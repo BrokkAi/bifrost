@@ -160,6 +160,25 @@ pub trait ValueTypeBarrierContext {
         Err(crate::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason::UnprovenComparisonSemantics)
     }
 
+    /// Language-specific affirmative proof that this by-value actual cannot
+    /// alias mutable storage or run hidden user-defined coercion. None falls
+    /// back to observed type and declared referent immutability.
+    fn guard_by_value_actual_isolated(
+        &self,
+        _observation: &BarrierObservation,
+        _request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
+    ) -> Option<
+        Result<bool, crate::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason>,
+    > {
+        None
+    }
+
+    /// Permit an isolated actual in the selected external boolean predicate
+    /// when a complete summary rules out effects and escape.
+    fn guard_allows_isolated_external_predicate_call(&self) -> bool {
+        false
+    }
+
     /// Prove that passing a guarded value to this exact selected formal cannot
     /// mutate its guarded data. A moved mutable reference is still mutable.
     fn guard_argument_nonmutating(

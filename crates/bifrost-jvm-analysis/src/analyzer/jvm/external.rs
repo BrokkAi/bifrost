@@ -1725,6 +1725,7 @@ pub(crate) enum JvmExternalDeclarationSource {
     /// the type and the declaration identity inside it.
     SemanticPack {
         pack_id: String,
+        pack_digest: Option<String>,
         declaration_id: String,
         /// The declaration came from a pack activated for the JDK itself, as
         /// opposed to a library pack. Only a JDK pack can speak for a `java.*`
@@ -8692,10 +8693,12 @@ impl JvmExternalDeclarationIndex {
                 }
                 JvmExternalDeclarationSource::SemanticPack {
                     pack_id,
+                    pack_digest,
                     declaration_id,
                     ..
                 } => {
                     heap.add_allocation(pack_id.capacity());
+                    heap.add_allocation(pack_digest.as_ref().map_or(0, String::capacity));
                     heap.add_allocation(declaration_id.capacity());
                 }
             }
@@ -9206,6 +9209,7 @@ impl JvmExternalDeclarationIndex {
                         dependency_id: dependency.id.clone(),
                         cause: JvmDependencyGapCause::PartialCoverage,
                         partial_pack_id: None,
+                        partial_pack_digest: None,
                     },
                 ]));
             }
@@ -11152,7 +11156,7 @@ impl ExplicitImportHit {
 fn hit_discharges_overlay_gap(provider_pack: Option<&str>, gap: &JvmDependencyGap) -> bool {
     gap.cause == JvmDependencyGapCause::PartialCoverage
         && provider_pack.is_some()
-        && gap.partial_pack_id.as_deref() == provider_pack
+        && gap.partial_pack_digest.as_deref() == provider_pack
 }
 
 fn unshadowed_jdk_discharges_gap(gap: &JvmDependencyGap) -> bool {
@@ -12408,7 +12412,9 @@ impl<'a> JvmExternalDeclarations<'a> {
             return false;
         };
         let pack = match &provider.source {
-            JvmExternalDeclarationSource::SemanticPack { pack_id, .. } => Some(pack_id.as_str()),
+            JvmExternalDeclarationSource::SemanticPack { pack_digest, .. } => {
+                pack_digest.as_deref()
+            }
             _ => None,
         };
         overlay_hit_authority_complete(pack, jdk, &gaps)
@@ -12450,7 +12456,9 @@ impl<'a> JvmExternalDeclarations<'a> {
                 .dependency(&self.artifacts);
         }
         let provider_pack = match &provider.source {
-            JvmExternalDeclarationSource::SemanticPack { pack_id, .. } => Some(pack_id.as_str()),
+            JvmExternalDeclarationSource::SemanticPack { pack_digest, .. } => {
+                pack_digest.as_deref()
+            }
             _ => None,
         };
         self.record_overlay_gaps(recorder, provider_pack, jdk);
@@ -15501,6 +15509,8 @@ fn pack_external_type(
         is_final: symbol.declaration_is_final(),
         source: JvmExternalDeclarationSource::SemanticPack {
             pack_id: symbol.provenance.pack_id.clone(),
+            pack_digest: (!symbol.provenance.pack_digest.is_empty())
+                .then(|| symbol.provenance.pack_digest.clone()),
             declaration_id: symbol.id.clone(),
             jdk: symbol.provenance.activation.matched_evidence.ecosystem == "jdk",
         },
@@ -15571,6 +15581,7 @@ impl JvmExternalType {
             is_final: None,
             source: JvmExternalDeclarationSource::SemanticPack {
                 pack_id: "test".to_owned(),
+                pack_digest: None,
                 declaration_id: fqn.to_owned(),
                 jdk: false,
             },
@@ -20996,6 +21007,7 @@ verified_raw_artifacts: Vec::new(),
             dependency_id: "g:a:1".to_owned(),
             cause,
             partial_pack_id: None,
+            partial_pack_digest: None,
         };
         let unresolved = || {
             JvmDependencyGap::unresolved(
@@ -25172,6 +25184,7 @@ verified_raw_artifacts: Vec::new(),
             dependency_id: format!("{pack}@1"),
             cause: JvmDependencyGapCause::PartialCoverage,
             partial_pack_id: Some(pack.to_owned()),
+            partial_pack_digest: Some(pack.to_owned()),
         };
         assert!(hit_discharges_overlay_gap(Some("own"), &gap("own")));
         assert!(!hit_discharges_overlay_gap(Some("own"), &gap("rival")));
@@ -25200,6 +25213,164 @@ verified_raw_artifacts: Vec::new(),
             Some("own"),
             true,
             &[JvmDependencyGap::listing_omitted(Vec::new())]
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21552: generated local packs sharing pack_id bifrost.external.java let one pack's hit discharge another pack's PartialCoverage gap"
+    )]
+    fn partial_pack_discharge_uses_semantic_digest() {
+        let gap = |id: &str, digest: Option<&str>| JvmDependencyGap {
+            dependency_id: format!("{id}@1"),
+            cause: JvmDependencyGapCause::PartialCoverage,
+            partial_pack_id: Some(id.into()),
+            partial_pack_digest: digest.map(str::to_owned),
+        };
+        let generated = "bifrost.external.java";
+        let a = gap(generated, Some("digest-a"));
+        let b = gap(generated, Some("digest-b"));
+        assert!(hit_discharges_overlay_gap(Some("digest-a"), &a));
+        assert!(!hit_discharges_overlay_gap(Some("digest-a"), &b));
+        assert!(!overlay_hit_authority_complete(
+            Some("digest-a"),
+            false,
+            &[a, b]
+        ));
+        let installed = gap("installed.library", Some("digest-c"));
+        assert!(!hit_discharges_overlay_gap(Some("digest-d"), &installed));
+        assert!(!hit_discharges_overlay_gap(None, &installed));
+        assert!(!hit_discharges_overlay_gap(
+            Some("digest-c"),
+            &gap("installed.library", None)
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21552: generated local packs sharing pack_id bifrost.external.java let one pack's hit discharge another pack's PartialCoverage gap"
+    )]
+    fn partial_pack_gaps_keep_distinct_manifest_digests_and_dedupe_shards() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            SemanticPackCatalog, SessionPackSource, SessionPackSourceKind,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            SemanticModelResolutionOutcome, resolve_active_semantic_models,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            CatalogOptions, SemanticModelActivationEvidence, SemanticModelActivationRequest,
+        };
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::{
+            CompilerOptions, compile_pack,
+        };
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::{
+            ArtifactExtraction, ArtifactExtractionKind, AuthoredSemanticModelPack,
+        };
+
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let make_pack = |suffix: &str, multi: bool| {
+            let mut source: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../bifrost-analysis/testdata/semantic-model-packs/declarations-v1.json"
+            )))
+            .unwrap();
+            source["schema_version"] = serde_json::json!(
+                brokk_bifrost_analysis::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION
+            );
+            source["pack_id"] = serde_json::json!("bifrost.external.java");
+            source["compatibility"] = serde_json::json!({});
+            source["completeness"] = serde_json::json!("partial");
+            source["shards"][0]["activation"] = serde_json::json!([{}]);
+            source["shards"][0]["payload"] = serde_json::json!({"kind":"declaration_facts", "types":[model_type(&format!("fixture.{suffix}"), &[], &[])], "members":[], "relations":[]});
+            if multi {
+                let mut second = source["shards"][0].clone();
+                second["id"] = serde_json::json!("decls.second");
+                second["payload"]["types"] =
+                    serde_json::json!([model_type("fixture.Extra", &[], &[])]);
+                source["shards"].as_array_mut().unwrap().push(second);
+            }
+            let mut authored: AuthoredSemanticModelPack = serde_json::from_value(source).unwrap();
+            authored.extraction = Some(ArtifactExtraction::single(
+                ArtifactExtractionKind::JavaClassJar,
+                &suffix.repeat(64),
+            ));
+            compile_pack(&authored, &CompilerOptions::default()).unwrap()
+        };
+        let a = make_pack("a", true);
+        let b = make_pack("b", false);
+        assert_ne!(a.manifest.semantic_sha256, b.manifest.semantic_sha256);
+        for pack in [&a, &b] {
+            catalog
+                .register_session_pack(
+                    pack,
+                    &SessionPackSource {
+                        kind: SessionPackSourceKind::Embedded,
+                        source_id: "test:21552".into(),
+                    },
+                )
+                .unwrap();
+        }
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            evidence: vec![SemanticModelActivationEvidence { authored_block: None, language: "java".into(), ecosystem: "maven".into(), package: None, module: None, toolchain: None, target: None, configuration: None, production_input_digest: None, verified_raw_artifacts: Vec::new() }],
+            approximate_standard_libraries: Vec::new(), controls: Vec::new(), limits: Default::default(),
+        };
+        let cancellation = CancellationToken::default();
+        let SemanticModelResolutionOutcome::Ready(active) =
+            resolve_active_semantic_models(&catalog, &request, &cancellation)
+        else {
+            panic!("activation must be ready")
+        };
+        let active = Arc::new(active);
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = crate::analyzer::java::JavaAnalyzer::from_project(
+            brokk_bifrost_core::analyzer::project::TestProject::new(
+                root.path(),
+                brokk_bifrost_core::analyzer::model::Language::Java,
+            ),
+        );
+        let overlay = SemanticModelOverlay::build(
+            &analyzer,
+            &active,
+            &cancellation,
+            64 << 20,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let gaps = overlay.jvm_dependency_gaps().unwrap();
+        assert_eq!(gaps.len(), 2, "{gaps:?}");
+        assert!(
+            gaps.iter()
+                .any(|g| g.partial_pack_digest.as_deref()
+                    == Some(a.manifest.semantic_sha256.as_str()))
+        );
+        assert!(
+            gaps.iter()
+                .any(|g| g.partial_pack_digest.as_deref()
+                    == Some(b.manifest.semantic_sha256.as_str()))
+        );
+        let found = qualified_model_symbols(&overlay, "fixture.a");
+        let provider = pack_external_type(found.records.first().expect("provider A")).unwrap();
+        let JvmExternalDeclarationSource::SemanticPack { pack_digest, .. } = provider.source else {
+            panic!("semantic provider")
+        };
+        assert_eq!(
+            pack_digest.as_deref(),
+            Some(a.manifest.semantic_sha256.as_str())
+        );
+        assert_eq!(
+            gaps.iter()
+                .filter(|gap| hit_discharges_overlay_gap(pack_digest.as_deref(), gap))
+                .count(),
+            1
+        );
+        assert!(!overlay_hit_authority_complete(
+            pack_digest.as_deref(),
+            false,
+            &gaps
         ));
     }
 

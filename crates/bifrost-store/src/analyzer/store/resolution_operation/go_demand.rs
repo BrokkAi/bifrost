@@ -230,7 +230,11 @@ impl<'store, 'input> GoDemandState<'_, 'store, 'input> {
             }
         };
         let GoPreparedImportContext {
-            context, demand, ..
+            context,
+            demand,
+            blueprint: candidate,
+            package_inventory,
+            ..
         } = prepared;
         let completion = context.inventory_completion().clone();
         assert_eq!(
@@ -238,20 +242,59 @@ impl<'store, 'input> GoDemandState<'_, 'store, 'input> {
             Some(&completion),
             "one prepared Go file context has one matching completion"
         );
-        let Some(blueprint) = self.operation.publish_provider_context(
-            context,
-            self.cancellation,
-            self.session,
-            |blueprint| self.register_blueprint(blueprint, key.0, &key.1),
-        )?
-        else {
-            return Ok(LanguageContextPreparation::Cancelled(cancelled_completion()));
-        };
-        self.operation
-            .go_prepared_contexts
-            .update(&preparation, |prepared| {
-                prepared.blueprint = Some(std::sync::Arc::new(blueprint.clone()));
+        let cached = self
+            .operation
+            .reusable_go_blueprint_for_key(
+                &preparation,
+                candidate.as_ref(),
+                &context,
+                &package_inventory,
+            )
+            .map(|handle| {
+                super::concrete_fact_blueprint(handle.as_ref())
+                    .expect("validated Go blueprint")
+                    .clone()
             });
+        let (blueprint, publication_context) = if let Some(blueprint) = cached {
+            let validation = context.validate_exact_mounts_in_session(
+                self.operation.mount_table().mount_count(),
+                &super::selected_mount_lookup(self.operation.mount_table()),
+                self.cancellation,
+                self.session,
+            )?;
+            if !matches!(
+                validation,
+                super::SelectedResolutionContextValidationOutcome::Ready(_)
+            ) || matches!(
+                self.register_blueprint(&blueprint, key.0, &key.1)?,
+                ContextRegistrationOutcome::Cancelled
+            ) {
+                return Ok(LanguageContextPreparation::Cancelled(cancelled_completion()));
+            }
+            (blueprint, None)
+        } else {
+            let Some(blueprint) = self.operation.publish_provider_context(
+                context.clone(),
+                self.cancellation,
+                self.session,
+                |blueprint| self.register_blueprint(blueprint, key.0, &key.1),
+            )?
+            else {
+                return Ok(LanguageContextPreparation::Cancelled(cancelled_completion()));
+            };
+            (blueprint, Some(context))
+        };
+        if self.cancellation.is_cancelled() || self.session.is_stopped() {
+            return Ok(LanguageContextPreparation::Cancelled(cancelled_completion()));
+        }
+        if let Some(context) = publication_context {
+            self.operation.record_go_published_blueprint(
+                preparation.clone(),
+                std::sync::Arc::new(blueprint.clone()),
+                context,
+                package_inventory,
+            );
+        }
         // Go attaches inventory completion only to roots whose binding uses
         // that file's package/import context. The adapter decides that after
         // resolving a qualified prefix.
@@ -1075,22 +1118,33 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
         = super::demand_closure::EmptyHalf
     where
         Self: 'a;
-    type PreparationKey = super::go_named::GoPreparedContextKey;
+    type PreparationKey = super::demand_closure::ContextId;
     type Certificate = GoPublicationCertificate<'request, 'store, 'input>;
 
     fn prepared_publication(
         &self,
         key: &Self::PreparationKey,
     ) -> Result<SelectedFactOperationBlueprint> {
-        let prepared = self
-            .language
-            .operation
-            .go_prepared_contexts
+        #[cfg(any(test, feature = "test-support"))]
+        GO_PUBLICATION_CALLS.with(|count| count.set(count.get() + 1));
+        #[cfg(any(test, feature = "test-support"))]
+        if GO_INVALIDATE_AT_PUBLICATION.with(|flag| flag.replace(false)) {
+            self.language.operation.record_go_package_inventory_state(
+                &super::go_context::GoPackageInventoryState {
+                    complete: false,
+                    fragments: [(BindingFragmentId::at_ordinal(1_000_000), false)]
+                        .into_iter()
+                        .collect(),
+                },
+            );
+            GO_PUBLICATION_INVALIDATIONS.with(|count| count.set(count.get() + 1));
+        }
+        Ok(self
+            .prepared
             .get(key)
-            .expect("a promised ready Go preparation remains in its request memo")
+            .expect("a promised ready Go preparation remains in GoRules")
             .blueprint
-            .expect("Go preparation already validated its publication blueprint");
-        Ok(super::concrete_fact_blueprint(prepared.as_ref())?.clone())
+            .clone())
     }
 
     fn closure_policy(
@@ -1256,11 +1310,16 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
                 certificate: None,
             };
         };
+        let demand = self
+            .prepared
+            .get(key)
+            .expect("a promised ready Go preparation remains in GoRules");
+        let prep_key = &demand.preparation;
         let prepared = self
             .language
             .operation
             .go_prepared_contexts
-            .get(key)
+            .get(prep_key)
             .expect("a promised ready Go preparation remains in its request memo");
         let imports = crate::analyzer::resolution::selected_context::GoRemoteImportPublication {
             imports: std::sync::Arc::clone(registration.go_import_publication()),
@@ -1272,11 +1331,11 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
                 operation: self.language.operation,
                 inventory: prepared.package_inventory,
                 go_import_publications: self.language.go_import_publications,
-                key: key.clone(),
+                key: prep_key.clone(),
                 is_base_mount: self
                     .language
                     .base_context_mounts
-                    .contains(&key.caller_mount),
+                    .contains(&prep_key.caller_mount),
                 imports,
             }),
         }
@@ -1292,26 +1351,20 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
         let prepared = frame.context.and_then(|key| self.prepared.get(&key));
         if frame.halves.is_empty() {
             assert!(inputs.is_empty(), "a file context has no prefix");
-            let preparation = self
-                .preparation
-                .clone()
-                .or_else(|| prepared.map(|prepared| prepared.preparation.clone()));
-            let Some(preparation) = preparation else {
+            assert!(self.preparation.is_none());
+            let Some((context_id, prepared)) = frame
+                .context
+                .and_then(|id| self.prepared.get(&id).map(|prepared| (id, prepared)))
+            else {
                 return Ok(Some(ProviderPreparation::Unavailable(
                     ResolutionCompletion::incomplete([
                         ResolutionIncompleteReason::UnsupportedSemantic(source.root_semantic),
                     ]),
                 )));
             };
-            let value = self
-                .language
-                .operation
-                .go_prepared_contexts
-                .get(&preparation)
-                .expect("a promised ready Go preparation remains in its request memo");
             return Ok(Some(ProviderPreparation::Prepared {
-                completion: value.context.inventory_completion().clone(),
-                key: preparation,
+                completion: prepared.completion.clone(),
+                key: context_id,
                 endpoint_completion: None,
             }));
         }
@@ -2049,6 +2102,73 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
 impl SelectedResolutionOperation<'_, '_> {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
+    pub fn go_prepare_provider_for_test(
+        &self,
+        context_id: i64,
+        caller_path: &str,
+        provider_path: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<i64>> {
+        let caller = self
+            .mount_table()
+            .mount_for_path("go", caller_path)?
+            .expect("caller")
+            .ordinal();
+        let provider = self
+            .mount_table()
+            .mount_for_path("go", provider_path)?
+            .expect("provider")
+            .ordinal();
+        let Some(role) = self.go_source_role_for_mount(context_id, provider, cancellation)? else {
+            return Ok(None);
+        };
+        let session = ResolutionSession::unbounded();
+        let arena = RefCell::new(ClosedRelations::default());
+        let publications = RefCell::new(HashMap::default());
+        let paths = self.ready.lexical_source();
+        let mut language = GoDemandState {
+            operation: self,
+            base: &paths,
+            arena: &arena,
+            go_import_publications: &publications,
+            base_go_imports: Default::default(),
+            session: &session,
+            cancellation,
+            demand: GoDemandContext {
+                context_id,
+                import_packages: HashMap::default(),
+                context_completions: HashMap::default(),
+                import_name_completions: HashMap::default(),
+                modeled_imports: HashMap::default(),
+            },
+            caller,
+            remote_root_expansion: GoRemoteRootExpansion::CallerContextOnly,
+            package_mounts: HashMap::default(),
+            package_inventories: HashSet::default(),
+            export_index: HashMap::default(),
+            source_roles: HashMap::default(),
+            base_context_mounts: HashSet::default(),
+            receipts: GoReceiptStore::default(),
+        };
+        let question = GoSourceDemand {
+            mount: provider,
+            root_semantic: SemanticId::for_test(b"go-blueprint-provider"),
+            source_role: Some(role.clone()),
+            qualified: None,
+        };
+        Ok(
+            match language.prepare_file_context(&(provider, role), &question)? {
+                LanguageContextPreparation::Ready { data, .. } => {
+                    Some(data.blueprint.context_token().get())
+                }
+                LanguageContextPreparation::Cancelled(_)
+                | LanguageContextPreparation::Unavailable(_) => None,
+            },
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn assert_go_demand_deadline_at_preparation_boundary_for_test(
         &self,
         context_id: i64,
@@ -2763,4 +2883,31 @@ mod receipt_currency_tests {
             .unwrap();
         assert_eq!(certified(&provider, &store, key), None);
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static GO_INVALIDATE_AT_PUBLICATION: Cell<bool> = const { Cell::new(false) };
+    static GO_PUBLICATION_INVALIDATIONS: Cell<usize> = const { Cell::new(0) };
+    static GO_PUBLICATION_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn invalidate_go_at_publication_for_test() {
+    GO_INVALIDATE_AT_PUBLICATION.with(|flag| flag.set(true));
+    GO_PUBLICATION_INVALIDATIONS.with(|count| count.set(0));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn go_publication_invalidations_for_test() -> usize {
+    GO_INVALIDATE_AT_PUBLICATION.with(|flag| flag.set(false));
+    GO_PUBLICATION_INVALIDATIONS.with(|count| count.replace(0))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn take_go_prepared_publication_calls_for_test() -> usize {
+    GO_PUBLICATION_CALLS.with(|count| count.replace(0))
 }

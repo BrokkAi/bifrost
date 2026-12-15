@@ -9119,15 +9119,39 @@ fn check_go_predeclared_assumptions(
             if has_panic_terminator {
                 reasons.push(FlowStateIncompleteReason::GoPanicTerminatorUnproven);
             }
-            reasons.push(match stop {
-                Interruption::Cancelled => FlowStateIncompleteReason::Cancelled,
-                Interruption::Budget(exceeded) => FlowStateIncompleteReason::BudgetExhausted {
-                    axis: FlowStateAxis::DominanceRelation,
-                    detail: exceeded.to_string(),
-                },
-            });
+            push_go_assumption_stop(stop, has_panic_terminator, reasons);
             workspace.analyzer().mark_execution_dependent();
             EXECUTION_STOP
+        }
+    }
+}
+
+fn push_go_assumption_stop(
+    stop: Interruption,
+    has_panic_terminator: bool,
+    reasons: &mut Vec<FlowStateIncompleteReason>,
+) {
+    match stop {
+        Interruption::Cancelled => reasons.push(FlowStateIncompleteReason::Cancelled),
+        Interruption::Budget(exceeded) => {
+            let axes: &[FlowStateAxis] = if has_panic_terminator {
+                &[
+                    FlowStateAxis::DominanceRelation,
+                    FlowStateAxis::ReachingRelation,
+                    FlowStateAxis::PropertyReachingRelation,
+                    FlowStateAxis::PropertyDominanceRelation,
+                ]
+            } else {
+                &[FlowStateAxis::DominanceRelation]
+            };
+            let detail = exceeded.to_string();
+            reasons.extend(
+                axes.iter()
+                    .map(|&axis| FlowStateIncompleteReason::BudgetExhausted {
+                        axis,
+                        detail: detail.clone(),
+                    }),
+            );
         }
     }
 }
@@ -10631,16 +10655,19 @@ where
     let dominance = match dominators(graph, entry, &mut algorithm_request) {
         Ok(dominance) => dominance,
         Err(error) => {
-            push_algorithm_reason(error, FlowStateAxis::DominanceRelation, reasons);
-            reasons.push(FlowStateIncompleteReason::AxisUnsupported(
-                FlowStateAxis::ReachingRelation,
-            ));
-            reasons.push(FlowStateIncompleteReason::AxisUnsupported(
-                FlowStateAxis::PropertyReachingRelation,
-            ));
-            reasons.push(FlowStateIncompleteReason::AxisUnsupported(
-                FlowStateAxis::PropertyDominanceRelation,
-            ));
+            match error {
+                CfgAlgorithmError::ExceededBudget(_) => {
+                    for axis in [
+                        FlowStateAxis::DominanceRelation,
+                        FlowStateAxis::ReachingRelation,
+                        FlowStateAxis::PropertyReachingRelation,
+                        FlowStateAxis::PropertyDominanceRelation,
+                    ] {
+                        push_algorithm_reason(error, axis, reasons);
+                    }
+                }
+                _ => push_algorithm_reason(error, FlowStateAxis::DominanceRelation, reasons),
+            }
             return (relations, None, None);
         }
     };
@@ -23528,6 +23555,62 @@ function copyAndLoad() {
     }
 
     #[test]
+    #[hardwon("#21567: r1 review: property dominance depends on property reaching pairs")]
+    fn property_dominance_publishes_reaching_pair_budget_gap() {
+        let fixture = Fixture::new(
+            Language::JavaScript,
+            &[("src/main.js", JS_READ_AFTER_ESTABLISHMENT)],
+        );
+        let state = fixture.state(0);
+        let original = procedure_containing(&state, |event| {
+            event.event_class == StateEventClass::Read
+                && matches!(event.subject, FlowSubject::Property { .. })
+        });
+        let procedure = fixture.procedure(0, original.procedure);
+        let live = CancellationToken::default();
+        let outcome = fixture
+            .workspace
+            .semantic_oracle_provider()
+            .procedure_relations(
+                &procedure,
+                &OracleCallContext::empty(),
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &live),
+            )
+            .expect("property snapshot");
+        let snapshot = outcome.available_value().expect("available snapshot");
+        let limited = brokk_bifrost_analysis::analyzer::semantic::derive_property_reaching(
+            snapshot,
+            PropertyReachingLimits {
+                max_reaching_pairs: 0,
+                ..PropertyReachingLimits::default()
+            },
+            &live,
+        );
+        let reason = limited
+            .incomplete_reasons()
+            .iter()
+            .find(|reason| {
+                matches!(
+                    reason,
+                    PropertyReachingIncompleteReason::ReachingPairBudgetExceeded { .. }
+                )
+            })
+            .expect("reaching-pair budget must stop this fixture");
+        let gap = FlowStateIncompleteReason::PropertyReaching {
+            reason: Box::new(reason.clone()),
+        };
+        let axes = FlowStateAxisSet::for_selectors(
+            &[FlowSubjectKind::Property],
+            Some(&[FlowRelation::Dominates]),
+        );
+        assert!(!gap.blocks(FlowStateAxis::PropertyDominanceRelation));
+        assert!(
+            axes.iter().any(|axis| gap.blocks(axis)),
+            "dominates-only answer must be incomplete"
+        );
+    }
+
+    #[test]
     #[hardwon(
         "#14370: interrupted selected projection misreported a valid property read as missing"
     )]
@@ -24875,6 +24958,7 @@ end
     }
 
     #[test]
+    #[hardwon("#21567: r3 review: dominator budget stop was labeled an unsupported reaching axis")]
     fn an_exhausted_cfg_budget_reports_the_relation_axes_incomplete() {
         let fixture = Fixture::new(
             Language::JavaScript,
@@ -24904,6 +24988,22 @@ end
                 .completeness
                 .covers(FlowStateAxis::ReachingRelation)
         );
+        // The flow-api selector-axes table omits DominanceRelation from reaching queries; this explicit ReachingRelation block is what makes that sound.
+        assert!(
+            derivation
+                .completeness
+                .reasons()
+                .iter()
+                .any(|reason| matches!(
+                    reason,
+                    FlowStateIncompleteReason::BudgetExhausted {
+                        axis: FlowStateAxis::ReachingRelation,
+                        ..
+                    }
+                )),
+            "{:?}",
+            derivation.completeness
+        );
         assert_eq!(
             derivation.relations_of(FlowRelation::Reaching).count()
                 + derivation.relations_of(FlowRelation::Dominates).count(),
@@ -24914,6 +25014,117 @@ end
             !derivation.events.is_empty(),
             "events do not depend on the CFG algorithms"
         );
+    }
+
+    #[test]
+    #[hardwon(
+        "#21567: r3 review sweep: Go panic lookup budget stop labeled only Dominance (latent; current provider never refuses)"
+    )]
+    fn go_panic_lookup_stop_preserves_relation_budget_and_cancellation() {
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            SemanticBudgetDimension, SemanticBudgetExceeded,
+        };
+        let exceeded = SemanticBudgetExceeded::new(SemanticBudgetDimension::NestedEntries, 1, 2);
+        let mut reasons = Vec::new();
+        push_go_assumption_stop(Interruption::Budget(exceeded), true, &mut reasons);
+        for axis in [
+            FlowStateAxis::DominanceRelation,
+            FlowStateAxis::ReachingRelation,
+            FlowStateAxis::PropertyReachingRelation,
+            FlowStateAxis::PropertyDominanceRelation,
+        ] {
+            assert!(reasons.iter().any(|r| matches!(r, FlowStateIncompleteReason::BudgetExhausted { axis: a, detail } if *a == axis && *detail == exceeded.to_string())), "{axis:?}: {reasons:?}");
+        }
+        assert_eq!(reasons.len(), 4);
+        let mut cancelled_reasons = Vec::new();
+        push_go_assumption_stop(Interruption::Cancelled, true, &mut cancelled_reasons);
+        assert_eq!(
+            cancelled_reasons,
+            vec![FlowStateIncompleteReason::Cancelled]
+        );
+        let mut non_panic = Vec::new();
+        push_go_assumption_stop(Interruption::Budget(exceeded), false, &mut non_panic);
+        assert_eq!(
+            non_panic,
+            vec![FlowStateIncompleteReason::BudgetExhausted {
+                axis: FlowStateAxis::DominanceRelation,
+                detail: exceeded.to_string()
+            }]
+        );
+    }
+
+    #[test]
+    #[hardwon("#21567: r3 review sweep: Go panic lookup cancellation must remain operational")]
+    fn go_panic_lookup_real_provider_preserves_cancellation() {
+        let fixture = Fixture::new(
+            Language::Go,
+            &[(
+                "main.go",
+                "package main\nfunc target(x int) int { if x > 0 { panic(x) }; return x }\n",
+            )],
+        );
+        let outcome = fixture.materialized(0);
+        let artifact = outcome.available_value().expect("Go artifact");
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find_map(|p| {
+                (p.locator().declaration().last_segment_name() == Some("target"))
+                    .then(|| artifact.procedure_handle(p.id()).unwrap())
+            })
+            .expect("target procedure");
+        assert!(
+            artifact
+                .go_predeclared_builtin_assumptions()
+                .contains(&brokk_bifrost_analysis::analyzer::semantic::GoPredeclaredBuiltin::Panic)
+        );
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        let mut reasons = Vec::new();
+        let verdict = check_go_predeclared_assumptions(
+            &fixture.workspace,
+            &procedure,
+            &test_request(&cancelled),
+            &mut SemanticBudget::default(),
+            &mut reasons,
+            true,
+        );
+        assert_eq!(verdict, EXECUTION_STOP, "{reasons:?}");
+        assert_eq!(
+            reasons
+                .iter()
+                .filter(|r| matches!(r, FlowStateIncompleteReason::Cancelled))
+                .count(),
+            1,
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#21567: r3 review: dominator budget stop was labeled an unsupported reaching axis")]
+    fn cancelled_dominator_produces_one_cancelled_reason() {
+        let fixture = Fixture::new(
+            Language::JavaScript,
+            &[("src/main.js", JS_READ_AFTER_ESTABLISHMENT)],
+        );
+        let state = fixture.state(0);
+        let derivation = state.procedures.first().expect("procedure");
+        let handle = fixture.procedure(0, derivation.procedure);
+        let cancellation = CancellationToken::default();
+        cancellation.cancel();
+        let mut reasons = Vec::new();
+        derive_relations(
+            handle.semantics(),
+            &ControlEdgeMask::default(),
+            &[],
+            &[],
+            None,
+            &SkippedCopies::default(),
+            0,
+            &mut test_request(&cancellation),
+            &mut reasons,
+        );
+        assert_eq!(reasons, vec![FlowStateIncompleteReason::Cancelled]);
     }
 
     #[test]

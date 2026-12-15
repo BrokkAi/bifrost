@@ -23,3 +23,7 @@
 19036-constructor-preserves-allocation
 19149-php-byvalue-captures-and-magic-constants
 19246-php-inline-closure-calls
+21540-php-file-scope-initializer
+21606-php-closure-this-capture-gap
+21576-binding-gaps-for-skipped-producers
+21619-php-backtick-shell-command

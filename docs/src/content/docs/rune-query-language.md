@@ -259,15 +259,22 @@ Pipeline wrappers transform the result domain. Inner wrappers execute first. The
 (cfg-edge-source (cfg-successor-edges (cfg-entry (procedure-of (function :name "run")))))
 (cfg-edge-target (cfg-successor-edges (cfg-entry (procedure-of (function :name "run")))))
 (target-of (file-of (class :name "Order")))
+(file-target-ownership-of (file-of (class :name "Order")))
 (source-set-of (file-of (class :name "Order")))
 (topology-edges-of (target-of (file-of (class :name "Order"))))
 ```
 
-The three build-topology steps (`target-of`, `source-set-of`, and
-`topology-edges-of`) read Maven `pom.xml` files only. A workspace without a
-readable Maven build, including a Gradle-only workspace, returns a
-`topology_derivation_incomplete` diagnostic. A file that no build file claims
-returns no row.
+Build-topology steps read supported build models, including Composer, Cargo,
+Maven, Gradle Kotlin DSL, and sbt. An unreadable model produces a
+`topology_derivation_incomplete` diagnostic. A file that no complete build
+model claims returns no row.
+
+`file-target-ownership-of` retains the source file as `path`, and exposes the
+required `target_id`, `build_project_id`, and `build_file`. It publishes a row
+only when the owning provider is complete. An unrelated incomplete provider
+still makes the overall result incomplete, but does not hide a proven row.
+`target-of` instead returns build-target rows anchored at the build file and
+retains its existing treatment of incomplete workspace topology.
 
 Typed set forms combine complete compatible pipelines and may themselves be wrapped by another step:
 

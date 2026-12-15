@@ -540,7 +540,7 @@ struct OffsetRow {
     return_ordinal: Option<u32>,
 }
 
-fn corrupt(blob_id: i64, problem: impl std::fmt::Display) -> StoreError {
+pub(super) fn corrupt(blob_id: i64, problem: impl std::fmt::Display) -> StoreError {
     StoreError::corrupt(format!("semantic IR blob {blob_id}: {problem}"))
 }
 
@@ -559,6 +559,38 @@ pub(super) fn read_construction_metadata(tx: &Connection, blob_id: i64) -> Resul
     let bytes = usize::try_from(bytes)
         .map_err(|_| corrupt(blob_id, "decoded reservation size exceeds usize"))?;
     Ok((peak, bytes))
+}
+
+/// Read the summary only after the whole-publication reservation and row decode.
+pub(super) fn read_exceeded_partial_flow_procedures(
+    tx: &Connection,
+    blob_id: i64,
+    procedure_count: usize,
+) -> Result<Box<[u32]>> {
+    let (present, summary): (bool, Option<String>) = tx.query_row(
+        "SELECT exceeded_partial_flow_procedures IS NOT NULL, CASE WHEN exceeded_partial_flow_procedures IS NULL THEN NULL WHEN json_valid(exceeded_partial_flow_procedures, 8) THEN json(exceeded_partial_flow_procedures) ELSE NULL END FROM semantic_ir_publications WHERE blob_id=?1",
+        [blob_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if !present {
+        return Ok(Box::default());
+    }
+    let summary =
+        summary.ok_or_else(|| corrupt(blob_id, "invalid exceeded partial flow summary JSONB"))?;
+    let indices: Vec<u32> = serde_json::from_str(&summary).map_err(|error| {
+        corrupt(
+            blob_id,
+            format!("invalid exceeded partial flow summary: {error}"),
+        )
+    })?;
+    if indices.is_empty()
+        || indices.windows(2).any(|pair| pair[0] >= pair[1])
+        || indices
+            .iter()
+            .any(|&index| index as usize >= procedure_count)
+    {
+        return Err(corrupt(blob_id, "invalid exceeded partial flow indices"));
+    }
+    Ok(indices.into_boxed_slice())
 }
 
 /// Bound materialized JSON text, cell slabs, nested JSON and decoded parts.

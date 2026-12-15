@@ -1407,6 +1407,7 @@ pub struct SelectedResolutionMountInventory<'store> {
     stage_family_occupancy: RefCell<StageFamilyOccupancyMemo>,
     /// Context tokens committed by this operation, whose rows live in its temp database.
     published_context_tokens: RefCell<HashSet<i64>>,
+    published_context_invalidation_epoch: Cell<u64>,
     /// The derive-helper gaps this operation has already decided; see
     /// `resolution_operation::rust_derive_helpers`.
     derive_helper_decisions:
@@ -4954,6 +4955,11 @@ impl SelectedResolutionMountInventory<'_> {
             .contains(&context.get())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn published_context_token_count(&self) -> usize {
+        self.published_context_tokens.borrow().len()
+    }
+
     pub(super) fn record_published_context(&self, context: SelectedContextPathToken) {
         assert!(
             self.published_context_tokens
@@ -4963,13 +4969,24 @@ impl SelectedResolutionMountInventory<'_> {
         );
     }
 
+    pub(super) fn published_context_invalidation_epoch(&self) -> u64 {
+        self.published_context_invalidation_epoch.get()
+    }
+
     pub(super) fn retain_published_context_tokens_at_most(&self, watermark: i64) {
+        let mut tokens = self.published_context_tokens.borrow_mut();
+        let before = tokens.len();
         if watermark == 0 {
-            self.published_context_tokens.borrow_mut().clear();
+            tokens.clear();
         } else {
-            self.published_context_tokens
-                .borrow_mut()
-                .retain(|&token| token <= watermark);
+            tokens.retain(|&token| token <= watermark);
+        }
+        if tokens.len() != before {
+            self.published_context_invalidation_epoch.set(
+                self.published_context_invalidation_epoch
+                    .get()
+                    .wrapping_add(1),
+            );
         }
     }
 
@@ -6251,6 +6268,7 @@ impl AnalyzerStore {
                             operation_change_stamp: None,
                             stage_family_occupancy: RefCell::default(),
                             published_context_tokens: RefCell::default(),
+                            published_context_invalidation_epoch: Cell::new(0),
                             derive_helper_decisions: RefCell::default(),
                             stage_read: Cell::new(false),
                             stage_paused: Cell::new(false),
@@ -6534,6 +6552,7 @@ impl AnalyzerStore {
                         operation_change_stamp: None,
                         stage_family_occupancy: RefCell::default(),
                         published_context_tokens: RefCell::default(),
+                        published_context_invalidation_epoch: Cell::new(0),
                         derive_helper_decisions: RefCell::default(),
                         stage_read: Cell::new(false),
                         stage_paused: Cell::new(false),

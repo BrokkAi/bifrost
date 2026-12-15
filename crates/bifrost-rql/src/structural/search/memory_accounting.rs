@@ -437,6 +437,7 @@ pub(super) fn query_step_heap_bytes(step: &QueryStep) -> usize {
         | GuardsOf
         | LocksHeldAt
         | TargetOf
+        | FileTargetOwnershipOf
         | SourceSetOf
         | TopologyEdgesOf
         | BuildConfigurationOf
@@ -841,6 +842,14 @@ pub(super) fn pipeline_trace_value_heap_bytes(value: &PipelineTraceValue) -> usi
         PipelineTraceValue::PythonRuleFact(_) => size_of::<PythonRuleFactValue>(),
         PipelineTraceValue::Guard(_) => size_of::<GuardValue>(),
         PipelineTraceValue::LockHeld(value) => lock_held_heap_bytes(value),
+        PipelineTraceValue::FileTargetOwnership(value) => {
+            std::mem::size_of::<FileTargetOwnershipValue>()
+                + project_file_heap(&value.file)
+                + value.row.path.capacity()
+                + value.row.target_id.capacity()
+                + value.row.build_project_id.capacity()
+                + value.row.build_file.capacity()
+        }
         PipelineTraceValue::SourceSet(_) | PipelineTraceValue::BuildTarget(_) => {
             size_of::<TopologyEntityValue>()
         }
@@ -1015,6 +1024,14 @@ pub(super) fn pipeline_value_heap_bytes(value: &PipelineValue) -> usize {
         PipelineValue::PythonRuleFact(_) => size_of::<PythonRuleFactValue>(),
         PipelineValue::Guard(_) => size_of::<GuardValue>(),
         PipelineValue::LockHeld(value) => lock_held_heap_bytes(value),
+        PipelineValue::FileTargetOwnership(value) => {
+            std::mem::size_of::<FileTargetOwnershipValue>()
+                + project_file_heap(&value.file)
+                + value.row.path.capacity()
+                + value.row.target_id.capacity()
+                + value.row.build_project_id.capacity()
+                + value.row.build_file.capacity()
+        }
         PipelineValue::SourceSet(_) | PipelineValue::BuildTarget(_) => {
             size_of::<TopologyEntityValue>()
         }
@@ -1184,6 +1201,7 @@ pub(super) fn pipeline_key_bytes(key: &PipelineKey) -> usize {
         PipelineKey::ControlRelation(k) => k.procedure.capacity(),
         PipelineKey::Guard(k) => k.procedure.capacity(),
         PipelineKey::SourceSet(k) | PipelineKey::BuildTarget(k) => k.id.capacity(),
+        PipelineKey::FileTargetOwnership(path, target) => path.capacity() + target.capacity(),
         PipelineKey::TopologyEdge(k) => k.id.capacity(),
         PipelineKey::CrossDomain(k) => size_of_val(k.as_ref()).saturating_add(match k.as_ref() {
             cross_domain::CrossDomainKey::DependencyConfiguration(inner, id) => {
@@ -2720,6 +2738,9 @@ impl HeapBytes for DetailedCodeQueryKey {
             }
             Self::SourceSet { id, name } | Self::BuildTarget { id, name } => {
                 id.heap_bytes() + name.heap_bytes()
+            }
+            Self::FileTargetOwnership { path, target_id } => {
+                path.heap_bytes() + target_id.heap_bytes()
             }
             Self::TopologyEdge {
                 id,

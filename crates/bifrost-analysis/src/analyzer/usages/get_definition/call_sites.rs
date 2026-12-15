@@ -118,11 +118,17 @@ pub fn call_reference_range_for_call(
 }
 
 #[doc(hidden)]
-pub fn exact_call_reference_for_call(
-    tree: &Tree,
+pub struct ExactCall<'tree> {
+    pub node: Node<'tree>,
+    pub reference: ExactCallReference,
+}
+
+#[doc(hidden)]
+pub fn exact_call_for_call<'tree>(
+    tree: &'tree Tree,
     language: Language,
     call_span: &Range,
-) -> Option<ExactCallReference> {
+) -> Option<ExactCall<'tree>> {
     if call_span.start_byte >= call_span.end_byte {
         return None;
     }
@@ -138,7 +144,10 @@ pub fn exact_call_reference_for_call(
             // locals. Legacy outgoing discovery keeps its narrower structural
             // classification for body-statement bare calls.
             if language == Language::Ruby && ruby_exact_bare_call_identifier(node) {
-                return Some(ExactCallReference::Resolvable(node_range(node)));
+                return Some(ExactCall {
+                    node,
+                    reference: ExactCallReference::Resolvable(node_range(node)),
+                });
             }
             // A Scala parameterless application or a Kotlin property read of
             // a Java getter has no argument-list node either: its whole
@@ -146,13 +155,19 @@ pub fn exact_call_reference_for_call(
             // emits the call site there. Resolution decides whether it applies
             // anything; its dispatch reference is the member leaf.
             if let Some(member) = resolution_decided_application(node, language) {
-                return Some(ExactCallReference::Resolvable(node_range(member)));
+                return Some(ExactCall {
+                    node,
+                    reference: ExactCallReference::Resolvable(node_range(member)),
+                });
             }
             if is_call_expression_node(node, language) {
                 if language == Language::Ruby && ruby_callable_object_call(node) {
-                    return Some(ExactCallReference::Unsupported(
-                        ExactCallReferenceGap::RubyCallableObject,
-                    ));
+                    return Some(ExactCall {
+                        node,
+                        reference: ExactCallReference::Unsupported(
+                            ExactCallReferenceGap::RubyCallableObject,
+                        ),
+                    });
                 }
                 let callee = callee_node_for_call(node, language)?;
                 let callee = if language == Language::Cpp {
@@ -160,7 +175,7 @@ pub fn exact_call_reference_for_call(
                 } else {
                     callee
                 };
-                return Some(match call_reference_leaf(callee, language) {
+                let reference = match call_reference_leaf(callee, language) {
                     Some(leaf) => ExactCallReference::Resolvable(node_range(leaf)),
                     None if matches!(
                         language,
@@ -170,7 +185,8 @@ pub fn exact_call_reference_for_call(
                         return None;
                     }
                     None => ExactCallReference::Unsupported(ExactCallReferenceGap::CallOfValue),
-                });
+                };
+                return Some(ExactCall { node, reference });
             }
         }
         let parent = node.parent()?;
@@ -179,6 +195,15 @@ pub fn exact_call_reference_for_call(
         }
         node = parent;
     }
+}
+
+#[doc(hidden)]
+pub fn exact_call_reference_for_call(
+    tree: &Tree,
+    language: Language,
+    call_span: &Range,
+) -> Option<ExactCallReference> {
+    exact_call_for_call(tree, language, call_span).map(|call| call.reference)
 }
 
 /// Map a reverse site's whole-call span or exact callee span to the same

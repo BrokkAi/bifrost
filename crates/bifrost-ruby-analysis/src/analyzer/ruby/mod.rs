@@ -1031,6 +1031,27 @@ impl brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse
     }
 }
 
+const RUBY_FILE_INITIALIZER_BARRIERS:
+    brokk_bifrost_analysis::analyzer::languages::FileInitializerCallBarriers =
+    brokk_bifrost_analysis::analyzer::languages::FileInitializerCallBarriers {
+        kinds: &[
+            "method",
+            "singleton_method",
+            "lambda",
+            "block",
+            "do_block",
+            "class",
+            "singleton_class",
+            "module",
+            "begin_block",
+            "end_block",
+        ],
+        additional_boundary: None,
+        allow_anonymous_class_arguments: false,
+        reject_first_class_callable: false,
+        reject_defined_operands: true,
+    };
+
 impl LanguageSupport for RubySupport {
     fn directory_link_entry_requires_coverage(&self, file: &ProjectFile) -> bool {
         self.default_reads_directory_link_entry(file)
@@ -1404,6 +1425,28 @@ impl LanguageSupport for RubySupport {
             operation,
             cancellation,
             go_session,
+        )
+    }
+
+    fn allows_file_scope_caller_enclosing(&self, file: &ProjectFile, enclosing: &CodeUnit) -> bool {
+        enclosing.source() == file
+            && (enclosing.is_file_scope() || enclosing.is_module() || enclosing.is_field())
+    }
+
+    fn call_node_is_file_initializer_owned(
+        &self,
+        tree: &tree_sitter::Tree,
+        call_range: Range,
+        callee_range: Range,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    ) -> bool {
+        brokk_bifrost_analysis::analyzer::languages::file_initializer_call_node_is_owned(
+            Language::Ruby,
+            tree,
+            call_range,
+            callee_range,
+            RUBY_FILE_INITIALIZER_BARRIERS,
+            cancellation,
         )
     }
 

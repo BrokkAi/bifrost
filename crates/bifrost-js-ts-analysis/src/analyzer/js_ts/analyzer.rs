@@ -489,7 +489,9 @@ impl<A: JsTsAdapterKind> CodeUnitIndex for JsTsAnalyzer<A> {
     fn declarations_for_files_answer(
         &self,
         files: &[ProjectFile],
-    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<Vec<CodeUnit>> {
+    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<
+        brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory,
+    > {
         self.inner.declarations_for_files_answer(files)
     }
 

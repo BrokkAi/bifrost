@@ -15823,3 +15823,108 @@ fn branch_relations_with_missing_imports_are_open() {
         "{result:?}"
     );
 }
+
+#[test]
+#[hardwon("#21001: repeated ancestor descendant scans exhaust the fact budget")]
+fn containment_memo_thousand_calls() {
+    for positive in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut source = "f()\n".repeat(1000);
+        if positive {
+            source.push_str("zzz = 1\n");
+        }
+        ProjectFile::new(root.clone(), "app.py")
+            .write(&source)
+            .unwrap();
+        let analyzer = PythonAnalyzer::from_project(TestProject::new(root, Language::Python));
+        let mut query = CodeQuery::from_sexp(
+            r#"(language python (inside (module (has (text/regex "zzz"))) (call)))"#,
+        )
+        .unwrap();
+        query.limit = 2000;
+        let result = execute_internal(
+            &analyzer,
+            None,
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            result.result.completion(),
+            CodeQueryCompletion::Complete,
+            "{:#?}",
+            result.result
+        );
+        assert_eq!(result.result.results.len(), if positive { 1000 } else { 0 });
+        assert_eq!(result.work.fact_nodes, if positive { 5005 } else { 5001 });
+    }
+}
+
+#[test]
+fn containment_memo_keeps_loop_frequency_candidate_specific() {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("app.py", "for x in header():\n    body()\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp(
+        "(result-detail full (language python (inside-iteration (loop) (call))))",
+    )
+    .unwrap();
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    assert_eq!(
+        result.completion(),
+        CodeQueryCompletion::Complete,
+        "{result:#?}"
+    );
+    assert_eq!(result.results.len(), 1, "{result:#?}");
+    let CodeQueryResultValue::StructuralMatch { value } = &result.results[0].value else {
+        panic!("expected match")
+    };
+    assert_eq!(value.text, "body()");
+}
+
+#[test]
+#[hardwon("#21001: a full containment memo excluded later common ancestors")]
+fn containment_memo_keeps_module_after_many_function_ancestors() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut source = String::new();
+    for index in 0..4200 {
+        source.push_str(&format!("def f{index}():\n    call()\n"));
+    }
+    source.push_str(&"call()\n".repeat(1000));
+    ProjectFile::new(root.clone(), "app.py")
+        .write(&source)
+        .unwrap();
+    let analyzer = PythonAnalyzer::from_project(TestProject::new(root, Language::Python));
+    let mut query = CodeQuery::from_sexp(r#"(language python (not-inside (or (function) (module (has (text/regex "zzz")))) (call)))"#).unwrap();
+    query.limit = 6000;
+    let result = execute_internal(
+        &analyzer,
+        None,
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        None,
+        false,
+    );
+    assert_eq!(
+        result.result.completion(),
+        CodeQueryCompletion::Complete,
+        "{:#?}",
+        result.result
+    );
+    assert_eq!(result.result.results.len(), 1000);
+    assert!(
+        result.work.fact_nodes < 2_000_000,
+        "{}",
+        result.work.fact_nodes
+    );
+}

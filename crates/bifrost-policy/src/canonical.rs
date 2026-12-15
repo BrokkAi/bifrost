@@ -1349,7 +1349,7 @@ pub(crate) fn resolved_locator_to_json(locator: &ResolvedPolicyLocator) -> Value
 }
 
 fn row_assertion_to_json(assertion: &RowAssertion) -> Value {
-    json!({
+    let mut value = json!({
         "id": assertion.id.as_str(),
         "group": assertion.group.as_str(),
         "aggregate": assertion.aggregate.as_str(),
@@ -1357,7 +1357,17 @@ fn row_assertion_to_json(assertion: &RowAssertion) -> Value {
             "kind": assertion.cardinality.label(),
             "count": assertion.cardinality.count(),
         },
-    })
+    });
+    if let Some(reason) = &assertion.declared_inconclusive {
+        value
+            .as_object_mut()
+            .expect("assertion is an object")
+            .insert(
+                "on_violation".to_owned(),
+                json!({"type": "inconclusive", "reason": reason}),
+            );
+    }
+    value
 }
 
 fn row_field_ref_to_json(field: &RowFieldRef) -> Value {
@@ -4006,6 +4016,23 @@ mod tests {
     /// Every new construct is a semantic difference, so each one must move the
     /// hash. A construct that did not would let two policies that mean
     /// different things share one identity, one baseline and one suppression.
+    #[test]
+    fn declared_inconclusive_reason_is_part_of_canonical_identity() {
+        let source = relational_policy(LEGACY_PLAN);
+        assert_eq!(
+            canonical_semantic_sha256(&source.replacen("(policy", "(policy :schema-version 1", 1)),
+            "10ecdf3ee9638a40adfe8d9d243512c31f7dbb5a98105eeb193e6de39748d2a5"
+        );
+        let declared = source.replace(
+            ":cardinality (exactly 1)",
+            ":cardinality (exactly 1) :on-violation (inconclusive :reason \"first\")",
+        );
+        assert_ne!(
+            canonical_semantic_sha256(&declared),
+            canonical_semantic_sha256(&declared.replace("first", "second"))
+        );
+    }
+
     #[test]
     fn each_new_relational_construct_changes_the_semantic_hash() {
         let base = canonical_semantic_sha256(&relational_policy(LEGACY_PLAN));

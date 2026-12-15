@@ -536,7 +536,7 @@ fn populate_lexical_capture_specs<'tree>(
                             .and_then(|argument| argument.keyword)
                             .is_some_and(|keyword| keyword.id() == node.id()))
             });
-            if node.kind() == "simple_identifier"
+            if is_identifier_read(node.kind())
                 && !names_no_local
                 && !binders.contains(&node.start_byte())
                 && let Some(name) = node_text(source, node)

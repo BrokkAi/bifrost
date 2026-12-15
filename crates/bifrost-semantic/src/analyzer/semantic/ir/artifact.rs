@@ -3041,6 +3041,7 @@ pub struct ArtifactBase {
     /// decoded from in one snapshot. `None` when the rows were lowered from
     /// source or built by a test: such a base is never reused for a child.
     publication: Option<StableDigest>,
+    exceeded_partial_flow_procedures: Box<[u32]>,
     /// Keeps this container's own budget charge, its weight under
     /// `artifact_base_retained_bytes` and nothing else, until the last holder of
     /// the container drops. A holder's own charge covers only what it holds
@@ -3055,6 +3056,11 @@ impl ArtifactBase {
     /// The stored publication these rows are bound to, if any.
     pub fn publication(&self) -> Option<StableDigest> {
         self.publication
+    }
+
+    /// Sorted base procedure indices stopped by the stored producer.
+    pub fn exceeded_partial_flow_procedures(&self) -> &[u32] {
+        &self.exceeded_partial_flow_procedures
     }
 
     /// The container's weight, computed by `compute` on first use.
@@ -4071,6 +4077,7 @@ impl SemanticArtifact {
                 lexical_children,
                 call_source_extents,
                 publication: None,
+                exceeded_partial_flow_procedures: Box::default(),
                 pin: std::sync::OnceLock::new(),
                 weight: std::sync::OnceLock::new(),
             })),
@@ -4307,6 +4314,7 @@ impl SemanticArtifact {
                 lexical_children,
                 call_source_extents: extents,
                 publication: None,
+                exceeded_partial_flow_procedures: Box::default(),
                 pin: std::sync::OnceLock::new(),
                 weight: std::sync::OnceLock::new(),
             })),
@@ -4723,7 +4731,11 @@ impl SemanticArtifact {
     /// Record the stored publication this artifact's base rows were decoded
     /// from, in the same snapshot. Call before the artifact is shared.
     #[doc(hidden)]
-    pub fn bind_base_publication(&mut self, row_digest: StableDigest) {
+    pub fn bind_base_publication(
+        &mut self,
+        row_digest: StableDigest,
+        exceeded_partial_flow_procedures: Box<[u32]>,
+    ) {
         let base = self
             .base
             .as_mut()
@@ -4731,6 +4743,7 @@ impl SemanticArtifact {
             .expect("a base binds its publication before it is shared");
         assert!(base.publication.is_none(), "a base binds one publication");
         base.publication = Some(row_digest);
+        base.exceeded_partial_flow_procedures = exceeded_partial_flow_procedures;
     }
 
     /// Hand the base container the pin of its own charge, so the container
@@ -4761,6 +4774,25 @@ impl SemanticArtifact {
             return None;
         }
         self.base.as_ref().and_then(|base| base.publication)
+    }
+
+    /// Whether the stored base publication stopped this procedure.
+    #[doc(hidden)]
+    pub fn base_exceeded_partial_flow_procedure(&self, index: u32) -> bool {
+        let mut artifact = self;
+        while let Some(base) = artifact.shared_ownership_base() {
+            artifact = base;
+        }
+        artifact.base.as_ref().is_some_and(|base| {
+            base.exceeded_partial_flow_procedures
+                .binary_search(&index)
+                .is_ok()
+        })
+    }
+
+    /// Whether the producer's fixed traversal limit stopped this base procedure.
+    pub fn stored_producer_exceeded_partial_flow(&self, procedure: ProcedureId) -> bool {
+        self.base_exceeded_partial_flow_procedure(procedure.get())
     }
 
     /// Bytes of the shared base container under the census weights; 0 for a projection.

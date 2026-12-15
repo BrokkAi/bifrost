@@ -540,6 +540,9 @@ pub fn code_query_result_fixtures_json() -> Value {
         CodeQueryResultValue::BuildTarget {
             value: Default::default(),
         },
+        CodeQueryResultValue::FileTargetOwnership {
+            value: Default::default(),
+        },
         CodeQueryResultValue::TopologyEdge {
             value: Default::default(),
         },

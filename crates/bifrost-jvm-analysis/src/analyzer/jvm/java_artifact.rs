@@ -799,10 +799,30 @@ impl JavaJarPackProducer {
             let mut index_incomplete = false;
             let mut index_unavailable = false;
             for (_, source) in &source_entries {
-                let Some(index) = source_declaration_index_bounded(
+                let Some(tree) = parse_tree(source) else {
+                    index_unavailable = true;
+                    continue;
+                };
+                let body_only_recovery = source_body_recovery(tree.root_node(), cancellation);
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return ArtifactProduction::failed(
+                        ProducerDiagnostic {
+                            severity: ProducerDiagnosticSeverity::Error,
+                            source_entry: None,
+                            code: "artifact.cancelled".to_owned(),
+                            location: None,
+                            declaration: None,
+                            message: "Java source production was cancelled".to_owned(),
+                        },
+                        limits,
+                    );
+                }
+                let Some(index) = source_declaration_index_from_root(
+                    tree.root_node(),
                     source,
                     &mut index_remaining,
                     &mut index_limit_hit,
+                    body_only_recovery,
                 ) else {
                     index_unavailable = true;
                     continue;
@@ -868,7 +888,21 @@ impl JavaJarPackProducer {
                     SourceEmissionMode::All,
                     None,
                     Some(&mut source_loss_budget),
+                    cancellation,
                 );
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return ArtifactProduction::failed(
+                        ProducerDiagnostic {
+                            severity: ProducerDiagnosticSeverity::Error,
+                            source_entry: None,
+                            code: "artifact.cancelled".to_owned(),
+                            location: None,
+                            declaration: None,
+                            message: "Java source production was cancelled".to_owned(),
+                        },
+                        limits,
+                    );
+                }
                 // A published sources jar is not the compiler input of its
                 // class jar: an annotation processor such as Lombok adds
                 // overloads the source never declares. The class jar
@@ -1351,6 +1385,11 @@ pub(crate) fn source_api_types(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static CANCEL_FINAL_SOURCE_ENTRY: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) enum SourceEmissionMode<'a> {
     All,
     HierarchyOnly {
@@ -1450,6 +1489,7 @@ pub(crate) fn source_api_types_in_mode_with_witnesses(
         emission_mode,
         witnesses,
         None,
+        None,
     )
 }
 
@@ -1468,6 +1508,7 @@ pub(crate) fn source_api_types_in_mode_with_budget(
     mut emission_mode: SourceEmissionMode<'_>,
     mut witnesses: Option<&mut Vec<SourceVerifiedLossWitness>>,
     mut budget: Option<&mut SourceLossBudget>,
+    cancellation: Option<&CancellationToken>,
 ) -> Vec<JavaApiType> {
     if source_loss_exhausted(&budget) {
         return Vec::new();
@@ -1485,7 +1526,24 @@ pub(crate) fn source_api_types_in_mode_with_budget(
         );
         return Vec::new();
     };
-    if tree.root_node().has_error() {
+    #[cfg(test)]
+    CANCEL_FINAL_SOURCE_ENTRY.with(|state| {
+        let expected_mode = match emission_mode {
+            SourceEmissionMode::All => 1,
+            SourceEmissionMode::Selected(_) => 2,
+            SourceEmissionMode::HierarchyOnly { .. } => 0,
+        };
+        if source_path.ends_with("ZLast.java") && expected_mode != 0 && state.get() == expected_mode
+        {
+            state.set(3);
+            cancellation
+                .expect("test supplies a cancellation token")
+                .cancel();
+        }
+    });
+    let body_only_recovery = source_body_recovery(tree.root_node(), cancellation);
+    let cancelled = cancellation.is_some_and(CancellationToken::is_cancelled);
+    if cancelled || declaration_has_recovered_syntax(tree.root_node(), body_only_recovery) {
         source_open_loss_with_context(
             &mut loss_report,
             &mut budget,
@@ -1497,7 +1555,7 @@ pub(crate) fn source_api_types_in_mode_with_budget(
             "Java source entry contains parse errors",
         );
     }
-    if source_loss_exhausted(&budget) {
+    if cancelled || source_loss_exhausted(&budget) {
         return Vec::new();
     }
     let root = tree.root_node();
@@ -1508,6 +1566,7 @@ pub(crate) fn source_api_types_in_mode_with_budget(
         package_name.clone(),
         known_types,
         hierarchy_inventory,
+        body_only_recovery,
     );
     let mut result = Vec::new();
     let mut stack = Vec::new();
@@ -1576,7 +1635,7 @@ pub(crate) fn source_api_types_in_mode_with_budget(
         let visibility = restrict_visibility(declared_visibility, parent_visibility);
         let type_kind = source_type_kind(node.kind()).expect("stack holds Java types");
         let type_parameters = source_type_parameters(node, source);
-        if node.has_error()
+        if (declaration_has_recovered_syntax(node, body_only_recovery))
             || !source_type_parameters_complete(node, source)
             || parent_is_interface
             || java_modifier_keywords(node).any(|modifier| modifier == "static")
@@ -1601,7 +1660,9 @@ pub(crate) fn source_api_types_in_mode_with_budget(
                         chain,
                         visibility,
                         matches!(type_kind, TypeKind::Interface | TypeKind::Annotation),
-                        if node.has_error() || !source_type_parameters_complete(node, source) {
+                        if (declaration_has_recovered_syntax(node, body_only_recovery))
+                            || !source_type_parameters_complete(node, source)
+                        {
                             Vec::new()
                         } else {
                             scope_parameters.clone()
@@ -1663,7 +1724,8 @@ pub(crate) fn source_api_types_in_mode_with_budget(
                 &resolution,
                 &name,
                 "unsupported type parameter bound",
-                source_bound_limit_or_malformed(node, max_depth) || node.has_error(),
+                source_bound_limit_or_malformed(node, max_depth)
+                    || (declaration_has_recovered_syntax(node, body_only_recovery)),
                 &mut witnesses,
                 source_path,
                 None,
@@ -1800,8 +1862,8 @@ pub(crate) fn source_api_types_in_mode_with_budget(
         let implicit_object_class = type_kind == TypeKind::Class
             && node.kind() == "class_declaration"
             && enclosing.is_empty()
-            && !root.has_error()
-            && !node.has_error()
+            && !(declaration_has_recovered_syntax(root, body_only_recovery))
+            && !(declaration_has_recovered_syntax(node, body_only_recovery))
             && node.child_by_field_name("superclass").is_none();
         let implicit_object_edge =
             implicit_object_class && name != "java.lang.Object" && certified_object;
@@ -1855,7 +1917,7 @@ pub(crate) fn source_api_types_in_mode_with_budget(
             // Error recovery can swallow a declaration, and the class-file
             // producer likewise leaves families open for an unresolved
             // hierarchy.
-            if root.has_error() || !hierarchy_complete {
+            if (declaration_has_recovered_syntax(root, body_only_recovery)) || !hierarchy_complete {
                 callable_families.mark_owner_incomplete();
             }
             callable_families.certify(&mut members, *record_limit_hit);
@@ -1864,7 +1926,7 @@ pub(crate) fn source_api_types_in_mode_with_budget(
             // reduce the retained count and cannot silently license absence.
             let callable_surface_complete = !header_only
                 && matches!(type_kind, TypeKind::Interface | TypeKind::Class)
-                && !root.has_error()
+                && !(declaration_has_recovered_syntax(root, body_only_recovery))
                 && hierarchy_complete
                 && !*record_limit_hit
                 && node.child_by_field_name("body").is_some_and(|body| {
@@ -1920,8 +1982,10 @@ pub(crate) fn source_api_types_in_mode_with_budget(
                 hierarchy_unknown_candidates,
                 hierarchy_unknown_unbounded,
                 hierarchy_unknown_truncated,
-                source_hierarchy_complete: !root.has_error()
-                    && !*record_limit_hit
+                source_hierarchy_complete: !(declaration_has_recovered_syntax(
+                    root,
+                    body_only_recovery,
+                )) && !*record_limit_hit
                     && enclosing.is_empty()
                     && hierarchy_complete
                     && (type_kind == TypeKind::Interface
@@ -1933,7 +1997,10 @@ pub(crate) fn source_api_types_in_mode_with_budget(
                 is_abstract: modifiers.contains(&"abstract")
                     || enum_abstract
                     || matches!(type_kind, TypeKind::Interface | TypeKind::Annotation),
-                is_final: if node.has_error() || node.is_error() || node.is_missing() {
+                is_final: if (declaration_has_recovered_syntax(node, body_only_recovery))
+                    || node.is_error()
+                    || node.is_missing()
+                {
                     None
                 } else {
                     match type_kind {
@@ -1954,8 +2021,10 @@ pub(crate) fn source_api_types_in_mode_with_budget(
                                 callables_complete: false,
                                 values_complete: false,
                                 types_complete: false,
-                                supertypes_complete: !root.has_error()
-                                    && !*record_limit_hit
+                                supertypes_complete: !(declaration_has_recovered_syntax(
+                                    root,
+                                    body_only_recovery,
+                                )) && !*record_limit_hit
                                     && enclosing.is_empty()
                                     && hierarchy_complete
                                     && (type_kind == TypeKind::Interface
@@ -2126,7 +2195,7 @@ fn source_members(
                 let name = if constructor { "<init>" } else { declared_name };
                 let verified_family = (node.kind() == "method_declaration"
                     && name_node.kind() == "identifier"
-                    && !node.has_error()
+                    && !declaration_has_recovered_syntax(node, resolution.body_only_recovery)
                     && source_parameters_shape_valid(node, source))
                 .then_some(name);
                 let type_parameters = source_type_parameters(node, source);
@@ -2155,7 +2224,11 @@ fn source_members(
                         resolution,
                         owner_name,
                         "unsupported method type parameter bound",
-                        source_bound_limit_or_malformed(node, max_depth) || node.has_error(),
+                        source_bound_limit_or_malformed(node, max_depth)
+                            || declaration_has_recovered_syntax(
+                                node,
+                                resolution.body_only_recovery,
+                            ),
                         witnesses,
                         source_path,
                         verified_family,
@@ -2274,7 +2347,10 @@ fn source_members(
                         "unsupported return type",
                         node.child_by_field_name("type")
                             .is_none_or(|n| source_depth_exceeds(n, max_depth))
-                            || node.has_error(),
+                            || declaration_has_recovered_syntax(
+                                node,
+                                resolution.body_only_recovery,
+                            ),
                         witnesses,
                         source_path,
                         verified_family,
@@ -3784,6 +3860,7 @@ struct SourceTypeResolution<'a> {
     compilation_unit_types: HashSet<String>,
     uncertain_single_imports: bool,
     uncertain_imports: bool,
+    body_only_recovery: bool,
 }
 
 impl<'a> SourceTypeResolution<'a> {
@@ -3793,6 +3870,7 @@ impl<'a> SourceTypeResolution<'a> {
         package_name: String,
         known_types: &'a HashSet<String>,
         hierarchy_inventory: Option<&'a SourceHierarchyInventory<'a>>,
+        body_only_recovery: bool,
     ) -> Self {
         let mut explicit_imports = HashMap::default();
         let mut single_static_imports = HashMap::<String, Vec<String>>::default();
@@ -3885,6 +3963,7 @@ impl<'a> SourceTypeResolution<'a> {
             compilation_unit_types,
             uncertain_single_imports,
             uncertain_imports,
+            body_only_recovery,
         }
     }
 
@@ -3950,7 +4029,7 @@ impl<'a> SourceTypeResolution<'a> {
     // A direct member of the innermost containing type hides inherited
     // members of that name. A miss supplies no evidence about inheritance.
     fn direct_innermost_member(&self, node: Node<'_>, source: &str, name: &str) -> Option<String> {
-        if name.contains('.') || node.has_error() {
+        if name.contains('.') || declaration_has_recovered_syntax(node, self.body_only_recovery) {
             return None;
         }
         let mut current = node.parent();
@@ -4147,7 +4226,9 @@ impl<'a> SourceTypeResolution<'a> {
         max_depth: usize,
     ) -> Option<String> {
         let inventory = self.hierarchy_inventory?;
-        if !inventory.complete || declaration.has_error() {
+        if !inventory.complete
+            || (declaration_has_recovered_syntax(declaration, self.body_only_recovery))
+        {
             return None;
         }
         if let Some(graph) = inventory.graph {
@@ -4315,7 +4396,9 @@ impl<'a> SourceTypeResolution<'a> {
         let Some(inventory) = self.hierarchy_inventory else {
             return (Vec::new(), true, true);
         };
-        if !inventory.complete || declaration.has_error() {
+        if !inventory.complete
+            || (declaration_has_recovered_syntax(declaration, self.body_only_recovery))
+        {
             return (Vec::new(), true, true);
         }
         if self.uncertain_imports {
@@ -4555,7 +4638,8 @@ impl<'a> SourceTypeResolution<'a> {
         method_parameters: &[String],
     ) -> Option<String> {
         let inventory = self.hierarchy_inventory?;
-        if !inventory.complete || owner.has_error() {
+        if !inventory.complete || (declaration_has_recovered_syntax(owner, self.body_only_recovery))
+        {
             return None;
         }
         let base = if r#type.kind() == "generic_type" {
@@ -4977,7 +5061,14 @@ pub(super) fn local_type_references_stay_open_for_test(
     let tree = parse_tree(source).expect("Java fixture parses");
     let root = tree.root_node();
     let known = HashSet::default();
-    let resolver = SourceTypeResolution::new(root, source, "b".to_owned(), &known, Some(inventory));
+    let resolver = SourceTypeResolution::new(
+        root,
+        source,
+        "b".to_owned(),
+        &known,
+        Some(inventory),
+        source_body_only_recovery(root),
+    );
     let mut pending = vec![root];
     let mut result = Vec::new();
     while let Some(node) = pending.pop() {
@@ -5059,13 +5150,113 @@ pub(crate) fn source_declaration_index(source: &str) -> Option<JavaSourceDeclara
     source_declaration_index_bounded(source, &mut remaining, &mut limit_hit)
 }
 
+#[cfg(test)]
 pub(crate) fn source_declaration_index_bounded(
     source: &str,
     remaining: &mut usize,
     limit_hit: &mut bool,
 ) -> Option<JavaSourceDeclarationIndex> {
     let tree = parse_tree(source)?;
-    source_declaration_index_from_root(tree.root_node(), source, remaining, limit_hit)
+    source_declaration_index_from_root(
+        tree.root_node(),
+        source,
+        remaining,
+        limit_hit,
+        source_body_only_recovery(tree.root_node()),
+    )
+}
+
+// Parsing is uncancellable; callers without a token classify at the same
+// boundary as the existing AST census. The stack carries body ownership, so
+// classification never calls Node::parent(), whose cost depends on depth.
+pub(super) fn source_body_recovery(
+    root: Node<'_>,
+    cancellation: Option<&CancellationToken>,
+) -> bool {
+    source_body_recovery_inner(root, cancellation, &mut 0)
+}
+
+fn source_body_recovery_inner(
+    root: Node<'_>,
+    cancellation: Option<&CancellationToken>,
+    visits: &mut usize,
+) -> bool {
+    if !root.has_error() {
+        return false;
+    }
+    let mut pending = vec![(root, false, false, false)];
+    let mut found = false;
+    while let Some((node, body, inside_body, inside_error)) = pending.pop() {
+        *visits += 1;
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return false;
+        }
+        let inside_body = inside_body || (body && node.has_error());
+        if body && node.has_error() {
+            let mut cursor = node.walk();
+            let mut closed = false;
+            for child in node.children(&mut cursor) {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return false;
+                }
+                closed |= child.kind() == "}" && !child.is_missing();
+            }
+            if !closed {
+                return false;
+            }
+        }
+        if inside_body && (node.kind() == "class_body" || source_type_kind(node.kind()).is_some()) {
+            return false;
+        }
+        let recovery = node.is_error() || node.is_missing();
+        let inside_error = inside_error || recovery;
+        if recovery {
+            if !inside_body {
+                return false;
+            }
+            found = true;
+        }
+        if inside_error
+            && (matches!(
+                node.kind(),
+                "{" | "}"
+                    | "class_body"
+                    | "modifiers"
+                    | "method_declaration"
+                    | "constructor_declaration"
+                    | "compact_constructor_declaration"
+                    | "field_declaration"
+                    | "constant_declaration"
+            ) || source_type_kind(node.kind()).is_some())
+        {
+            return false;
+        }
+        let executable_body = matches!(
+            node.kind(),
+            "method_declaration" | "constructor_declaration" | "compact_constructor_declaration"
+        )
+        .then(|| node.child_by_field_name("body"))
+        .flatten();
+        let initializer = matches!(
+            node.kind(),
+            "static_initializer" | "class_body" | "enum_body"
+        );
+        let mut cursor = node.walk();
+        pending.extend(node.children(&mut cursor).map(|child| {
+            let body = executable_body == Some(child) || (initializer && child.kind() == "block");
+            (child, body, inside_body, inside_error)
+        }));
+    }
+    found
+}
+
+#[cfg(test)]
+pub(super) fn source_body_only_recovery(root: Node<'_>) -> bool {
+    source_body_recovery(root, None)
+}
+
+pub(super) fn declaration_has_recovered_syntax(node: Node<'_>, body_only_recovery: bool) -> bool {
+    node.has_error() && !body_only_recovery
 }
 
 pub(super) fn source_declaration_index_from_root(
@@ -5073,9 +5264,10 @@ pub(super) fn source_declaration_index_from_root(
     source: &str,
     remaining: &mut usize,
     limit_hit: &mut bool,
+    body_only_recovery: bool,
 ) -> Option<JavaSourceDeclarationIndex> {
     let package_name = determine_package_name(root, source);
-    let mut recovered = root.has_error();
+    let mut recovered = declaration_has_recovered_syntax(root, body_only_recovery);
     let mut result = Vec::new();
     let mut type_scopes = Vec::new();
     #[cfg(test)]
@@ -7499,6 +7691,209 @@ mod tests {
         };
     }
 
+    #[test]
+    #[hardwon(
+        "#21444: one body-only parse error in a Java source archive collapsed the whole JDK pack"
+    )]
+    fn body_recovery_visits_many_errors_once() {
+        let statements = "switch (v) { case A _, B _ -> 2; default -> 0; }".repeat(300);
+        let source = format!("class Api {{ void f(Object v) {{ {statements} }} }}");
+        let tree = parse_tree(&source).unwrap();
+        let mut visits = 0;
+        assert!(source_body_recovery_inner(
+            tree.root_node(),
+            None,
+            &mut visits
+        ));
+        assert!(visits <= tree.root_node().descendant_count());
+    }
+
+    #[test]
+    #[hardwon(
+        "#21444: one body-only parse error in a Java source archive collapsed the whole JDK pack"
+    )]
+    fn body_recovery_many_sibling_methods_is_linear() {
+        let methods = "void f() {}".repeat(2000);
+        let source = format!(
+            "class Api {{ {methods} void broken(Object v) {{ switch (v) {{ case A _, B _ -> 2; default -> 0; }} }} }}"
+        );
+        let tree = parse_tree(&source).unwrap();
+        let mut visits = 0;
+        assert!(source_body_recovery_inner(
+            tree.root_node(),
+            None,
+            &mut visits
+        ));
+        assert!(visits <= tree.root_node().descendant_count());
+    }
+
+    #[test]
+    #[hardwon(
+        "#21444: one body-only parse error in a Java source archive collapsed the whole JDK pack"
+    )]
+    fn source_jar_recovery_rebuilds_previous_inventory() {
+        use crate::analyzer::jvm::external::{
+            JvmExternalDeclarationIndex, JvmExternalDeclarations, QueryGapRecorder,
+        };
+        use brokk_bifrost_analysis::analyzer::{Language, TestProject};
+        use brokk_bifrost_core::analyzer::config::JvmExternalArtifact;
+        use brokk_bifrost_store::analyzer::store::{
+            AnalyzerStore,
+            jvm_external_publication::{
+                jvm_external_projection_identity_before_last_token, jvm_external_provider_id,
+                jvm_external_provider_id_for_identity,
+            },
+        };
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().unwrap();
+        let jar = root.path().join("fixture-sources.jar");
+        let source = "package fixture; public class Api { public String trim() { return null; } public void f(Object x) { switch (x) { case A _, B _ -> 2; default -> 0; } } }";
+        let mut zip = zip::ZipWriter::new(fs::File::create(&jar).unwrap());
+        zip.start_file("fixture/Api.java", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(source.as_bytes()).unwrap();
+        zip.finish().unwrap();
+        let production = JavaJarPackProducer.produce_exact_artifact(
+            &request(jar.clone(), ExternalArtifactKind::JavaSourceJar),
+            &ArtifactProducerLimits::default(),
+        );
+        assert_eq!(production.completeness, Completeness::Complete);
+        assert!(
+            production.diagnostics.is_empty(),
+            "{:?}",
+            production.diagnostics
+        );
+        let digest = production.artifact_sha256.unwrap();
+        let old_identity = jvm_external_projection_identity_before_last_token();
+        let old_provider = jvm_external_provider_id_for_identity(&digest, &old_identity);
+        let new_provider = jvm_external_provider_id(&digest);
+        assert_ne!(old_provider, new_provider);
+        let warm_store = AnalyzerStore::open_ephemeral().unwrap();
+        let old = old_provider.clone();
+        let hash = digest.clone();
+        warm_store.conn.execute_fixture(move |conn| -> brokk_bifrost_store::analyzer::store::Result<()> {
+            conn.execute("INSERT INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state) VALUES(?1,?2,'',?3,'uncertified')", rusqlite::params![old, hash, old_identity])?;
+            conn.execute("INSERT INTO jvm_external_owners VALUES(?1,'fixture.Api',0,0,0,0,NULL)", [&old])?;
+            Ok(())
+        }).unwrap();
+        assert!(
+            warm_store
+                .jvm_inventory_provider_exists(&old_provider)
+                .unwrap()
+        );
+        assert!(
+            !warm_store
+                .jvm_inventory_provider_exists(&new_provider)
+                .unwrap()
+        );
+        let project = Arc::new(TestProject::new(root.path(), Language::Java));
+        let analyzer = crate::analyzer::java::JavaAnalyzer::new(project.clone());
+        let mut config = brokk_bifrost_analysis::test_support::hermetic_jvm_config().jvm;
+        config
+            .external_dependencies
+            .artifact_paths
+            .push(JvmExternalArtifact {
+                artifact_path: jar,
+                ..Default::default()
+            });
+        let warm = JvmExternalDeclarationIndex::build_for_project_with_inventory(
+            &config,
+            project.as_ref(),
+            &warm_store,
+            &analyzer,
+        )
+        .unwrap();
+        assert!(warm.get("fixture.Api").is_some());
+        assert_eq!(warm.production_diagnostic_count(), 0);
+        assert!(
+            warm_store
+                .jvm_inventory_provider_exists(&new_provider)
+                .unwrap()
+        );
+        let cold_store = AnalyzerStore::open_ephemeral().unwrap();
+        let cold = JvmExternalDeclarationIndex::build_for_project_with_inventory(
+            &config,
+            project.as_ref(),
+            &cold_store,
+            &analyzer,
+        )
+        .unwrap();
+        assert!(cold.get("fixture.Api").is_some());
+        assert_eq!(
+            cold.production_diagnostic_count(),
+            warm.production_diagnostic_count()
+        );
+        let warm_surface = JvmExternalDeclarations::new(warm.as_ref(), None);
+        let recorder = QueryGapRecorder::new(&analyzer);
+        assert!(warm_surface.get(&recorder, "fixture.Api").is_some());
+        assert!(warm_surface.carries_no_gaps());
+        let rows = |store: &AnalyzerStore| {
+            let mut rows = Vec::new();
+            store
+                .visit_jvm_inventory_snapshot(std::slice::from_ref(&new_provider), |row| {
+                    rows.push((
+                        row.owner.to_owned(),
+                        row.name.to_owned(),
+                        row.ordinal,
+                        row.is_static,
+                        row.parameters_json.to_owned(),
+                    ));
+                    Ok(())
+                })
+                .unwrap();
+            rows
+        };
+        let warm_rows = rows(&warm_store);
+        assert!(warm_rows.iter().any(|row| row.1 == "trim"));
+        assert_eq!(warm_rows, rows(&cold_store));
+        assert_eq!(
+            warm_store
+                .jvm_external_provider_inventory_digest(&new_provider)
+                .unwrap(),
+            cold_store
+                .jvm_external_provider_inventory_digest(&new_provider)
+                .unwrap()
+        );
+
+        let bad_jar = root.path().join("header-sources.jar");
+        let mut bad_zip = zip::ZipWriter::new(fs::File::create(&bad_jar).unwrap());
+        bad_zip
+            .start_file("fixture/Bad.java", SimpleFileOptions::default())
+            .unwrap();
+        bad_zip
+            .write_all(b"package fixture; public class Bad extends { }")
+            .unwrap();
+        bad_zip.finish().unwrap();
+        let bad = JavaJarPackProducer.produce_exact_artifact(
+            &request(bad_jar.clone(), ExternalArtifactKind::JavaSourceJar),
+            &ArtifactProducerLimits::default(),
+        );
+        assert_eq!(bad.completeness, Completeness::Partial);
+        assert!(
+            bad.diagnostics
+                .iter()
+                .any(|d| d.code == "java.source.parse")
+        );
+        let mut bad_config = config.clone();
+        bad_config.external_dependencies.artifact_paths = vec![JvmExternalArtifact {
+            artifact_path: bad_jar,
+            ..Default::default()
+        }];
+        let bad_store = AnalyzerStore::open_ephemeral().unwrap();
+        let bad_index = JvmExternalDeclarationIndex::build_for_project_with_inventory(
+            &bad_config,
+            project.as_ref(),
+            &bad_store,
+            &analyzer,
+        )
+        .unwrap();
+        assert!(bad_index.production_diagnostic_count() > 0);
+        let bad_surface = JvmExternalDeclarations::new(bad_index.as_ref(), None);
+        assert!(bad_surface.get(&recorder, "fixture.Bad").is_some());
+        assert!(!bad_surface.carries_no_gaps());
+    }
+
     fn request(path: PathBuf, artifact_kind: ExternalArtifactKind) -> ArtifactProductionRequest {
         brokk_bifrost_analysis::test_support::artifact_production_request(
             path,
@@ -7524,6 +7919,79 @@ mod tests {
     /// `org.owasp.esapi.Encoder.encodeForHTML` from 577 to 0 -- with no test
     /// failing, because #2454's own fixtures declare their types through an
     /// activated pack rather than through a jar.
+    #[test]
+    #[hardwon(
+        "#21444: one body-only parse error in a Java source archive collapsed the whole JDK pack; final-entry cancellation must not certify it"
+    )]
+    fn cancellation_during_final_recovered_source_entry_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let source = "package java.lang; public class ZLast { public void f(Object v) { switch (v) { case A _, B _ -> 2; default -> 0; } } }";
+        for mode in [1, 2] {
+            let path = root.path().join(format!("fixture-{mode}.zip"));
+            let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+            if mode == 2 {
+                zip.start_file("java.base/module-info.java", SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(b"module java.base { exports java.lang; }")
+                    .unwrap();
+                zip.start_file(
+                    "java.base/java/lang/Object.java",
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+                zip.write_all(b"package java.lang; public class Object {}")
+                    .unwrap();
+            }
+            let entry = if mode == 2 {
+                "java.base/java/lang/ZLast.java"
+            } else {
+                "java/lang/ZLast.java"
+            };
+            zip.start_file(entry, SimpleFileOptions::default()).unwrap();
+            zip.write_all(source.as_bytes()).unwrap();
+            zip.finish().unwrap();
+            let token = CancellationToken::new();
+            CANCEL_FINAL_SOURCE_ENTRY.with(|state| state.set(mode));
+            let limits = ArtifactProducerLimits::default();
+            let production = if mode == 1 {
+                JavaJarPackProducer.produce(
+                    &request(path, ExternalArtifactKind::JavaSourceJar),
+                    &limits,
+                    Some(&token),
+                )
+            } else {
+                let request = crate::analyzer::jvm::jdk_artifact_request(
+                    path,
+                    ExternalArtifactKind::JdkSourceZip,
+                    "21.0.2",
+                    Vec::new(),
+                );
+                let artifact = brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_artifact(&request.path, &limits).unwrap();
+                super::super::jdk_artifact::JdkSourceArchivePackProducer::new(
+                    super::super::jdk_artifact::JdkSourceArchiveLayout::ModulePrefixed,
+                )
+                .produce_loaded_artifact(
+                    &request,
+                    &limits,
+                    Some(&token),
+                    &artifact,
+                )
+            };
+            CANCEL_FINAL_SOURCE_ENTRY.with(|state| {
+                assert_eq!(state.replace(0), 3, "final source extraction must run");
+            });
+            assert_ne!(production.completeness, Completeness::Complete);
+            assert!(
+                production
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "artifact.cancelled"),
+                "{:?}",
+                production.diagnostics
+            );
+        }
+    }
+
     #[test]
     #[hardwon(
         "#2454: Checks class-file return types survive the bounded surface used by external receiver resolution"
@@ -8993,6 +9461,7 @@ mod tests {
                     mode,
                     Some(&mut witnesses),
                     Some(&mut budget),
+                    None,
                 );
                 assert!(!budget.exhausted);
                 assert!(!witnesses.is_empty());
@@ -9027,6 +9496,7 @@ mod tests {
             SourceEmissionMode::All,
             Some(&mut witnesses),
             Some(&mut budget),
+            None,
         );
         assert!(budget.exhausted);
         assert_eq!(report.losses.len(), 2);
@@ -10051,6 +10521,7 @@ mod tests {
             "p".to_owned(),
             &names,
             Some(&inventory),
+            source_body_only_recovery(tree.root_node()),
         );
         let mut nodes = vec![tree.root_node()];
         let mut found = Vec::new();
@@ -10205,6 +10676,7 @@ mod tests {
             "p".to_owned(),
             &names,
             Some(&inventory),
+            source_body_only_recovery(tree.root_node()),
         );
         let mut pending = vec![tree.root_node()];
         let mut declarations = HashMap::default();

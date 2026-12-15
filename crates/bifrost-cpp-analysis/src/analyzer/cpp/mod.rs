@@ -3001,7 +3001,9 @@ impl CodeUnitIndex for CppAnalyzer {
     fn declarations_for_files_answer(
         &self,
         files: &[ProjectFile],
-    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<Vec<CodeUnit>> {
+    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<
+        brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory,
+    > {
         use brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome;
         brokk_bifrost_analysis::analyzer::i_analyzer::capture_lookup_answer(self, || {
             // Both cpp and cpp:c readings are header-blob owned (adapter's
@@ -3009,9 +3011,13 @@ impl CodeUnitIndex for CppAnalyzer {
             // Macro-composed fields additionally depend on this owner's include
             // closure, even when the caller subsequently excludes field units.
             match self.inner.declarations_for_files_answer(files) {
-                LookupOutcome::Found(mut units) => {
+                LookupOutcome::Found(mut inventory) => {
+                    let refused_paths: std::collections::HashSet<&std::path::Path> =
+                        inventory.refused.iter().map(|entry| entry.path()).collect();
                     for file in files {
-                        if self.inner.live_snapshot().oid_for_path(file).is_none() {
+                        if refused_paths.contains(file.rel_path())
+                            || self.inner.live_snapshot().oid_for_path(file).is_none()
+                        {
                             continue;
                         }
                         let Some(dependencies) = self.macro_field_dependency_files(file) else {
@@ -3019,28 +3025,39 @@ impl CodeUnitIndex for CppAnalyzer {
                         };
                         // Macro donors must have selected complete products too;
                         // do not let native-source recovery hide a missing publication.
-                        if let LookupOutcome::Incomplete(reason) =
-                            self.inner.declarations_for_files_answer(&dependencies)
-                        {
-                            return LookupOutcome::Incomplete(reason);
+                        match self.inner.declarations_for_files_answer(&dependencies) {
+                            LookupOutcome::Found(dependencies) => {
+                                if let Err(reason) = dependencies.into_complete_units() {
+                                    return LookupOutcome::Incomplete(reason);
+                                }
+                            }
+                            LookupOutcome::Incomplete(reason) => {
+                                return LookupOutcome::Incomplete(reason);
+                            }
+                            LookupOutcome::NotFound => {
+                                unreachable!("an inventory always has a set answer")
+                            }
                         }
                         // Use the indexed owner units already read above. The legacy
                         // macro memo obtains owners through untyped declarations(file),
                         // whose missing-state recovery is outside this strict API.
-                        let owners = units
+                        let owners = inventory
+                            .units
                             .iter()
                             .filter(|unit| unit.source() == file)
                             .cloned()
                             .collect::<Vec<_>>();
-                        units.extend(
+                        inventory.units.extend(
                             self.compose_macro_fields(file, || owners)
                                 .into_iter()
                                 .map(|field| field.unit),
                         );
                     }
-                    units.sort();
-                    units.dedup();
-                    LookupOutcome::Found(units)
+                    inventory.units.sort();
+                    inventory.units.dedup();
+                    inventory.refused.sort();
+                    inventory.refused.dedup();
+                    LookupOutcome::Found(inventory)
                 }
                 outcome => outcome,
             }

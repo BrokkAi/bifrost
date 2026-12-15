@@ -965,6 +965,10 @@ impl GoFamilyInterface {
 #[doc(hidden)]
 pub struct GoMethodFamily {
     #[doc(hidden)]
+    pub family_incomplete: bool,
+    #[doc(hidden)]
+    pub include_tests: bool,
+    #[doc(hidden)]
     pub interfaces: Vec<GoFamilyInterface>,
 }
 
@@ -991,6 +995,12 @@ impl GoMethodFamily {
 
     #[doc(hidden)]
     pub fn rename_refusal(&self) -> Option<(&'static str, String)> {
+        if self.family_incomplete {
+            return Some((
+                "incomplete_interface_method_family",
+                "native Go rename cannot establish the complete interface method family".to_owned(),
+            ));
+        }
         if self.interfaces.is_empty() {
             return None;
         }

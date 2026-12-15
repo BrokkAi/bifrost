@@ -136,8 +136,18 @@ pub(super) fn push_rust_toolchain_evidence(
                 conditions.push(condition("rust.stdlib_build_mode", "unknown"))
             }
         }
+        let Some(entity) = member_entity(directory) else {
+            gap(
+                result,
+                &manifest_path,
+                0..0,
+                DependencyEvidenceGapKind::Unresolved,
+                "project identity path is not a valid workspace-relative UTF-8 path",
+            );
+            continue;
+        };
         let owner = Owner {
-            id: member_entity(directory).id(),
+            id: entity.id().to_string(),
             conditions,
         };
         if let Some(workspace) = workspace.as_deref() {

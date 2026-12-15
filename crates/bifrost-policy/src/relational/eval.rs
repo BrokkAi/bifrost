@@ -121,6 +121,21 @@ pub(super) struct SharedCertaintyReason {
     _reservation: MemoryReservation,
 }
 
+#[derive(Debug)]
+pub(super) struct SharedWitnessGap {
+    id: u64,
+    coverage: RelationCoverage,
+    _reservation: MemoryReservation,
+}
+
+impl std::ops::Deref for SharedWitnessGap {
+    type Target = RelationCoverage;
+
+    fn deref(&self) -> &Self::Target {
+        &self.coverage
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct ViolationReasonReservation {
     _reservation: Option<Arc<MemoryReservation>>,
@@ -196,7 +211,7 @@ use crate::definition::{
 use crate::finding::{CertaintyReason, FindingCertainty, PolicyIncompleteReason};
 
 use super::coverage::{
-    CoveragePartition, FilePartitionedCoverage, FilePartitionedInput,
+    CoverageExtent, CoveragePartition, FilePartitionedCoverage, FilePartitionedInput,
     MAX_RETAINED_RELATIONAL_OBLIGATIONS, RelationCoverage, RelationalInput, RelationalObligation,
     RelationalObligationKind, row_file,
 };
@@ -378,7 +393,7 @@ struct EvalTuple {
     /// Whether this tuple's presence is established. See `coverage`.
     witness_sound: bool,
     /// The local evidence that blocked this tuple's witness.
-    witness_gap: Option<Arc<RelationCoverage>>,
+    witness_gap: Option<Arc<SharedWitnessGap>>,
     // Independent of coverage and kept across every operator, including rows
     // omitted from the bounded representative list.
     may_evidence: MayEvidence,
@@ -500,15 +515,370 @@ fn field_unavailable_coverage() -> RelationCoverage {
     RelationCoverage::incomplete(vec![PolicyIncompleteReason::CapabilityIncomplete])
 }
 
-fn meet_witness_gap(
-    left: Option<Arc<RelationCoverage>>,
-    right: Option<Arc<RelationCoverage>>,
-) -> Option<Arc<RelationCoverage>> {
-    match (left, right) {
-        (Some(left), Some(right)) => {
-            Some(Arc::new(left.as_ref().clone().meet(right.as_ref().clone())))
+#[derive(Debug)]
+pub(super) enum WitnessGapError {
+    Memory,
+    Cancelled,
+}
+
+impl From<MemoryBudgetExceeded> for WitnessGapError {
+    fn from(_error: MemoryBudgetExceeded) -> Self {
+        Self::Memory
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct LocalCoverageKey<'a>(&'a RelationCoverage);
+
+impl std::hash::Hash for LocalCoverageKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self.0.extent() {
+            CoverageExtent::Exhaustive => 0u8.hash(state),
+            CoverageExtent::ProvenSubset => 1u8.hash(state),
+            CoverageExtent::Incomplete { reasons } => {
+                2u8.hash(state);
+                reasons.hash(state);
+            }
+            CoverageExtent::Unsupported { capability } => {
+                3u8.hash(state);
+                capability.hash(state);
+            }
         }
-        (left, right) => left.or(right),
+        self.0.partition().truncated().hash(state);
+        for root in self.0.partition().roots() {
+            root.family.label().hash(state);
+            root.root.hash(state);
+        }
+    }
+}
+
+fn hash_table_bytes<K, V>(buckets: usize) -> usize {
+    // Hashbrown allocates aligned buckets followed by one control byte per
+    // bucket and a 16-byte control tail.
+    if buckets == 0 {
+        return 0;
+    }
+    let alignment = std::mem::align_of::<(K, V)>().max(16);
+    let entries = buckets.saturating_mul(size_of::<(K, V)>());
+    let control_offset = entries.saturating_add(alignment - 1) & !(alignment - 1);
+    control_offset.saturating_add(buckets).saturating_add(16)
+}
+
+fn insert_reserved_map<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    reservation: &mut MemoryReservation,
+    key: K,
+    value: V,
+) -> Result<(), MemoryBudgetExceeded> {
+    let buckets = |capacity: usize| {
+        if capacity == 0 {
+            0
+        } else {
+            capacity.saturating_add(1).next_power_of_two()
+        }
+    };
+    if map.len() >= map.capacity() {
+        let old = buckets(map.capacity());
+        let next = if old == 0 { 4 } else { old.saturating_mul(2) };
+        reservation.reserve(hash_table_bytes::<K, V>(next))?;
+    }
+    map.insert(key, value);
+    let actual = hash_table_bytes::<K, V>(buckets(map.capacity()));
+    debug_assert!(
+        actual <= reservation.bytes(),
+        "hash table grew beyond its reservation"
+    );
+    if actual > reservation.bytes() {
+        reservation.reserve(actual - reservation.bytes())?;
+    } else {
+        reservation.release(reservation.bytes() - actual);
+    }
+    Ok(())
+}
+
+pub(super) enum GapInput<'a> {
+    Shared(&'a Arc<SharedWitnessGap>),
+    Borrowed(&'a RelationCoverage),
+}
+
+impl GapInput<'_> {
+    fn coverage(&self) -> &RelationCoverage {
+        match self {
+            Self::Shared(gap) => &gap.coverage,
+            Self::Borrowed(coverage) => coverage,
+        }
+    }
+}
+
+enum FoldAcc {
+    Empty,
+    Shared(Arc<SharedWitnessGap>),
+    Owned(RelationCoverage),
+}
+
+impl FoldAcc {
+    fn coverage(&self) -> Option<&RelationCoverage> {
+        match self {
+            Self::Empty => None,
+            Self::Shared(gap) => Some(&gap.coverage),
+            Self::Owned(coverage) => Some(coverage),
+        }
+    }
+}
+
+pub(super) struct WitnessGapMemo<'a> {
+    budget: Arc<ExecutionMemoryBudget>,
+    pairs_reservation: MemoryReservation,
+    locals_reservation: MemoryReservation,
+    pub(super) pairs: HashMap<(u64, u64), Arc<SharedWitnessGap>>,
+    global: Option<Arc<SharedWitnessGap>>,
+    unknown: Option<Arc<SharedWitnessGap>>,
+    pub(super) locals: HashMap<LocalCoverageKey<'a>, Arc<SharedWitnessGap>>,
+    coverage_ptr: Option<*const FilePartitionedCoverage>,
+}
+
+impl<'a> WitnessGapMemo<'a> {
+    pub(super) fn new(budget: &Arc<ExecutionMemoryBudget>) -> Self {
+        Self {
+            budget: Arc::clone(budget),
+            pairs_reservation: MemoryReservation::new(Arc::clone(budget)),
+            locals_reservation: MemoryReservation::new(Arc::clone(budget)),
+            pairs: HashMap::new(),
+            global: None,
+            unknown: None,
+            locals: HashMap::new(),
+            coverage_ptr: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn allocate(
+        &self,
+        coverage: RelationCoverage,
+    ) -> Result<Arc<SharedWitnessGap>, MemoryBudgetExceeded> {
+        let heap_bytes = coverage.retained_heap_bytes();
+        self.allocate_with(heap_bytes, || coverage)
+    }
+
+    fn allocate_with(
+        &self,
+        heap_bound: usize,
+        build: impl FnOnce() -> RelationCoverage,
+    ) -> Result<Arc<SharedWitnessGap>, MemoryBudgetExceeded> {
+        let header = ARC_INNER_HEADER_BYTES + size_of::<SharedWitnessGap>();
+        let mut reservation = MemoryReservation::new(Arc::clone(&self.budget));
+        reservation.reserve(header.saturating_add(heap_bound))?;
+        let coverage = build();
+        self.wrap_reserved(coverage, reservation)
+    }
+
+    fn wrap_reserved(
+        &self,
+        coverage: RelationCoverage,
+        mut reservation: MemoryReservation,
+    ) -> Result<Arc<SharedWitnessGap>, MemoryBudgetExceeded> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let actual =
+            ARC_INNER_HEADER_BYTES + size_of::<SharedWitnessGap>() + coverage.retained_heap_bytes();
+        if actual > reservation.bytes() {
+            reservation.reserve(actual - reservation.bytes())?;
+        } else {
+            reservation.release(reservation.bytes() - actual);
+        }
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(id, u64::MAX, "witness gap identity exhausted");
+        Ok(Arc::new(SharedWitnessGap {
+            id,
+            coverage,
+            _reservation: reservation,
+        }))
+    }
+
+    pub(super) fn meet(
+        &mut self,
+        left: Option<Arc<SharedWitnessGap>>,
+        right: Option<Arc<SharedWitnessGap>>,
+    ) -> Result<Option<Arc<SharedWitnessGap>>, MemoryBudgetExceeded> {
+        let (left, right) = match (left, right) {
+            (Some(left), Some(right)) => (left, right),
+            (left, right) => return Ok(left.or(right)),
+        };
+        if Arc::ptr_eq(&left, &right) || left.coverage.absorbs(&right.coverage) {
+            return Ok(Some(left));
+        }
+        if right.coverage.absorbs(&left.coverage) {
+            return Ok(Some(right));
+        }
+        let key = (left.id.min(right.id), left.id.max(right.id));
+        if let Some(gap) = self.pairs.get(&key) {
+            return Ok(Some(Arc::clone(gap)));
+        }
+        let bound = left.coverage.meet_heap_bound(&right.coverage);
+        let gap =
+            self.allocate_with(bound, || left.coverage.clone().meet(right.coverage.clone()))?;
+        insert_reserved_map(
+            &mut self.pairs,
+            &mut self.pairs_reservation,
+            key,
+            Arc::clone(&gap),
+        )?;
+        Ok(Some(gap))
+    }
+
+    pub(super) fn fold_uncached<'b>(
+        &self,
+        first: Option<Arc<SharedWitnessGap>>,
+        inputs: impl IntoIterator<Item = Option<GapInput<'b>>>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Option<Arc<SharedWitnessGap>>, WitnessGapError> {
+        let mut accumulator = first.map_or(FoldAcc::Empty, FoldAcc::Shared);
+        let mut scratch = MemoryReservation::new(Arc::clone(&self.budget));
+        let header = ARC_INNER_HEADER_BYTES + size_of::<SharedWitnessGap>();
+        for next in inputs {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(WitnessGapError::Cancelled);
+            }
+            let Some(next) = next else { continue };
+            let Some(current) = accumulator.coverage() else {
+                match next {
+                    GapInput::Shared(gap) => {
+                        accumulator = FoldAcc::Shared(Arc::clone(gap));
+                    }
+                    GapInput::Borrowed(coverage) => {
+                        scratch.reserve(header.saturating_add(coverage.retained_heap_bytes()))?;
+                        accumulator = FoldAcc::Owned(coverage.clone());
+                    }
+                }
+                continue;
+            };
+            if current.absorbs(next.coverage()) {
+                continue;
+            }
+            if next.coverage().absorbs(current) {
+                match next {
+                    GapInput::Shared(gap) => {
+                        drop(accumulator);
+                        scratch.release_all();
+                        accumulator = FoldAcc::Shared(Arc::clone(gap));
+                    }
+                    GapInput::Borrowed(coverage) => {
+                        drop(accumulator);
+                        let retained = header.saturating_add(coverage.retained_heap_bytes());
+                        if retained > scratch.bytes() {
+                            scratch.reserve(retained - scratch.bytes())?;
+                        }
+                        let coverage = coverage.clone();
+                        scratch.release(scratch.bytes() - retained);
+                        accumulator = FoldAcc::Owned(coverage);
+                    }
+                }
+                continue;
+            }
+            let bound = header.saturating_add(current.meet_heap_bound(next.coverage()));
+            if bound > scratch.bytes() {
+                scratch.reserve(bound - scratch.bytes())?;
+            }
+            let left = match std::mem::replace(&mut accumulator, FoldAcc::Empty) {
+                FoldAcc::Shared(gap) => gap.coverage.clone(),
+                FoldAcc::Owned(coverage) => coverage,
+                FoldAcc::Empty => unreachable!("current coverage exists"),
+            };
+            let merged = left.meet(next.coverage().clone());
+            let retained = header.saturating_add(merged.retained_heap_bytes());
+            if retained > scratch.bytes() {
+                scratch.reserve(retained - scratch.bytes())?;
+            } else {
+                scratch.release(scratch.bytes() - retained);
+            }
+            accumulator = FoldAcc::Owned(merged);
+        }
+        match accumulator {
+            FoldAcc::Empty => Ok(None),
+            FoldAcc::Shared(gap) => Ok(Some(gap)),
+            FoldAcc::Owned(coverage) => Ok(Some(self.wrap_reserved(coverage, scratch)?)),
+        }
+    }
+
+    pub(super) fn effective(
+        &mut self,
+        coverage: &'a FilePartitionedCoverage,
+        file: Option<&str>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Arc<SharedWitnessGap>, WitnessGapError> {
+        let coverage_ptr = std::ptr::from_ref(coverage);
+        if let Some(expected) = self.coverage_ptr {
+            debug_assert_eq!(
+                expected, coverage_ptr,
+                "one witness gap memo cannot mix file coverage owners"
+            );
+        } else {
+            self.coverage_ptr = Some(coverage_ptr);
+        }
+        if let Some(file) = file {
+            if let Some(local) = coverage.local_for_file(file) {
+                let global = coverage.global();
+                if !global.absorbs(local) {
+                    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(WitnessGapError::Cancelled);
+                    }
+                    if let Some(gap) = self.locals.get(&LocalCoverageKey(local)) {
+                        return Ok(Arc::clone(gap));
+                    }
+                    let local_absorbs = local.absorbs(global);
+                    let bound = if local_absorbs {
+                        local.retained_heap_bytes()
+                    } else {
+                        global.meet_heap_bound(local)
+                    };
+                    let gap = self.allocate_with(bound, || {
+                        if local_absorbs {
+                            local.clone()
+                        } else {
+                            global.clone().meet(local.clone())
+                        }
+                    })?;
+                    insert_reserved_map(
+                        &mut self.locals,
+                        &mut self.locals_reservation,
+                        LocalCoverageKey(local),
+                        Arc::clone(&gap),
+                    )?;
+                    return Ok(gap);
+                }
+            }
+            if let Some(gap) = &self.global {
+                return Ok(Arc::clone(gap));
+            }
+            let gap = self.allocate_with(coverage.global().retained_heap_bytes(), || {
+                coverage.global().clone()
+            })?;
+            self.global = Some(Arc::clone(&gap));
+            return Ok(gap);
+        }
+        if let Some(gap) = &self.unknown {
+            return Ok(Arc::clone(gap));
+        }
+        let global = if let Some(gap) = &self.global {
+            Arc::clone(gap)
+        } else {
+            let gap = self.allocate_with(coverage.global().retained_heap_bytes(), || {
+                coverage.global().clone()
+            })?;
+            self.global = Some(Arc::clone(&gap));
+            gap
+        };
+        let gap = self
+            .fold_uncached(
+                Some(global),
+                coverage
+                    .local_coverages()
+                    .map(|local| Some(GapInput::Borrowed(local))),
+                cancellation,
+            )?
+            .expect("global coverage exists");
+        self.unknown = Some(Arc::clone(&gap));
+        Ok(gap)
     }
 }
 
@@ -894,6 +1264,9 @@ fn evaluate_plan(
                 match verdict {
                     DefiniteLowerBoundVerdict::Satisfied => continue,
                     DefiniteLowerBoundVerdict::Violated(definite_actual) => {
+                        if publish_declared_obligation(&mut obligations, assertion, &key, true) {
+                            continue;
+                        }
                         let (_, representatives) =
                             definite_lower.expect("lower bound present when verdict resolved");
                         violations.push(RelationalAssertionViolation {
@@ -946,6 +1319,9 @@ fn evaluate_plan(
                     )
                 };
                 let (mut reasons, partition) = match kind {
+                    RelationalObligationKind::DeclaredInconclusive => {
+                        unreachable!("declarations are published after settlement")
+                    }
                     RelationalObligationKind::VerdictRequiresWitnessedRows => {
                         (witness_reasons, witness_partition)
                     }
@@ -982,6 +1358,14 @@ fn evaluate_plan(
                 continue;
             }
             if satisfied {
+                continue;
+            }
+            if publish_declared_obligation(
+                &mut obligations,
+                assertion,
+                &key,
+                may_reasons.is_definite(),
+            ) {
                 continue;
             }
             let certainty = if may_reasons.is_definite() {
@@ -1123,6 +1507,32 @@ const fn exceeds_upper_bound(cardinality: AssertCardinality, actual: u64) -> boo
         }
         AssertCardinality::AtLeast(_) => false,
     }
+}
+
+fn publish_declared_obligation(
+    obligations: &mut Obligations,
+    assertion: &super::ir::IrAssertion,
+    key: &[Option<RowScalar>],
+    definite: bool,
+) -> bool {
+    if assertion.declared_inconclusive.is_none() {
+        return false;
+    }
+    let mut obligation = RelationalObligation::new(
+        assertion.id.clone(),
+        RelationalObligationKind::DeclaredInconclusive,
+        assertion.group.clone(),
+        key.to_vec(),
+        CoveragePartition::query_scope(),
+        vec![PolicyIncompleteReason::DeclaredInconclusive],
+    );
+    obligation.declared_certainty = Some(if definite {
+        brokk_bifrost_policy_api::PolicyObligationCertainty::Definite
+    } else {
+        brokk_bifrost_policy_api::PolicyObligationCertainty::Possible
+    });
+    obligations.push(obligation);
+    true
 }
 
 #[derive(Debug, Default)]
@@ -1857,6 +2267,8 @@ fn evaluate_join(
     let mut joined_reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
     let mut join_scratch_reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
     let mut joined = Vec::new();
+    let mut gap_memo = WitnessGapMemo::new(&state.memory_budget);
+    let mut owner_gaps: [Option<Arc<SharedWitnessGap>>; 4] = [None, None, None, None];
     'left: for tuple in &left.tuples {
         state.check_cancelled()?;
         if left_has_site && left_missing(tuple) {
@@ -1911,6 +2323,12 @@ fn evaluate_join(
                     break 'left;
                 };
                 let may_reasons_reserved = candidate_reservation.bytes();
+                let Ok(witness_gap) =
+                    gap_memo.meet(tuple.witness_gap.clone(), right_tuple.witness_gap.clone())
+                else {
+                    coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                    break 'left;
+                };
                 let joined_tuple = EvalTuple {
                     row_file: (tuple.row_file == right_tuple.row_file)
                         .then(|| tuple.row_file.clone())
@@ -1919,10 +2337,7 @@ fn evaluate_join(
                     scopes,
                     contributors: vec![rows],
                     witness_sound: tuple.witness_sound && right_tuple.witness_sound,
-                    witness_gap: meet_witness_gap(
-                        tuple.witness_gap.clone(),
-                        right_tuple.witness_gap.clone(),
-                    ),
+                    witness_gap,
                     may_evidence: may_reasons,
                     owner_exhaustive: None,
                 };
@@ -1972,30 +2387,75 @@ fn evaluate_join(
                         )
                     {
                         witness_sound = false;
-                        let mut gap = if right_unknown.is_empty() {
-                            right_coverage.clone()
+                        let owner_gap_index = usize::from(state.relation_wide_limit_exceeded)
+                            | (usize::from(state.memory_budget_refused) << 1);
+                        let shared = if let Some(gap) = &owner_gaps[owner_gap_index] {
+                            Arc::clone(gap)
                         } else {
-                            right_coverage.clone().meet(field_unavailable_coverage())
+                            let extras = usize::from(!right_unknown.is_empty())
+                                + usize::from(state.relation_wide_limit_exceeded)
+                                + usize::from(state.memory_budget_refused);
+                            let bound = if extras == 0 {
+                                right_coverage.retained_heap_bytes()
+                            } else {
+                                right_coverage.meet_reasons_heap_bound(extras)
+                            };
+                            let Ok(gap) = gap_memo.allocate_with(bound, || {
+                                let mut gap = if right_unknown.is_empty() {
+                                    right_coverage.clone()
+                                } else {
+                                    right_coverage.clone().meet(field_unavailable_coverage())
+                                };
+                                if state.relation_wide_limit_exceeded {
+                                    gap = gap.meet(RelationCoverage::row_budget());
+                                }
+                                if state.memory_budget_refused {
+                                    gap = gap.meet(RelationCoverage::memory_budget());
+                                }
+                                gap
+                            }) else {
+                                coverage = state
+                                    .truncate_relation_for_memory(coverage, &mut file_partitioned);
+                                break 'left;
+                            };
+                            owner_gaps[owner_gap_index] = Some(Arc::clone(&gap));
+                            gap
                         };
-                        if state.relation_wide_limit_exceeded {
-                            gap = gap.meet(RelationCoverage::row_budget());
-                        }
-                        if state.memory_budget_refused {
-                            gap = gap.meet(RelationCoverage::memory_budget());
-                        }
-                        witness_gap = meet_witness_gap(witness_gap, Some(Arc::new(gap)));
+                        let Ok(merged) = gap_memo.meet(witness_gap, Some(shared)) else {
+                            coverage =
+                                state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                            break 'left;
+                        };
+                        witness_gap = merged;
                     }
-                } else if let Some(coverage) = right_partitioned
+                } else if let Some(right_file_coverage) = right_partitioned
                     .as_ref()
                     .and_then(|partitioned| partitioned.file_coverage.as_ref())
                 {
                     let file = tuple.row_file.as_deref();
-                    if !coverage.file_is_exhaustive(file) {
+                    if !right_file_coverage.file_is_exhaustive(file) {
                         witness_sound = false;
-                        witness_gap = meet_witness_gap(
-                            witness_gap,
-                            Some(Arc::new(coverage.effective_for_file(file))),
-                        );
+                        let shared =
+                            match gap_memo.effective(right_file_coverage, file, state.cancellation)
+                            {
+                                Ok(shared) => shared,
+                                Err(WitnessGapError::Memory) => {
+                                    coverage = state.truncate_relation_for_memory(
+                                        coverage,
+                                        &mut file_partitioned,
+                                    );
+                                    break 'left;
+                                }
+                                Err(WitnessGapError::Cancelled) => {
+                                    return Err(RelationalAssertionEvaluationError::Cancelled);
+                                }
+                            };
+                        let Ok(merged) = gap_memo.meet(witness_gap, Some(shared)) else {
+                            coverage =
+                                state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                            break 'left;
+                        };
+                        witness_gap = merged;
                     }
                 } else {
                     witness_sound &= right_is_exhaustive;
@@ -2291,6 +2751,8 @@ fn evaluate_group(
     let mut reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
     let mut tuples = Vec::new();
     let mut aggregate_evidence = Vec::new();
+    let mut gap_memo = WitnessGapMemo::new(&state.memory_budget);
+    let mut extra_gaps: [Option<Arc<SharedWitnessGap>>; 4] = [None, None, None, None];
     'groups: for (key, rows) in grouped {
         state.check_cancelled()?;
         let mut group_reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
@@ -2519,16 +2981,58 @@ fn evaluate_group(
             && !rows.truncated
             && rows.tuples.iter().all(|tuple| tuple.witness_sound);
         let witness_gap = if file_partitioned.is_some() && !witness_sound {
-            let mut gap = rows.tuples.iter().fold(None, |gap, tuple| {
-                meet_witness_gap(gap, tuple.witness_gap.clone())
-            });
-            if has_unknown_inputs || has_unproved_file {
-                gap = meet_witness_gap(gap, Some(Arc::new(field_unavailable_coverage())));
+            let tuple_gap = match gap_memo.fold_uncached(
+                None,
+                rows.tuples
+                    .iter()
+                    .filter_map(|tuple| tuple.witness_gap.as_ref().map(GapInput::Shared))
+                    .map(Some),
+                state.cancellation,
+            ) {
+                Ok(gap) => gap,
+                Err(WitnessGapError::Memory) => {
+                    coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                    break 'groups;
+                }
+                Err(WitnessGapError::Cancelled) => {
+                    return Err(RelationalAssertionEvaluationError::Cancelled);
+                }
+            };
+            let extra_index = usize::from(has_unknown_inputs || has_unproved_file)
+                | (usize::from(rows.truncated) << 1);
+            if extra_index == 0 {
+                tuple_gap
+            } else {
+                let extra_gap = if let Some(gap) = &extra_gaps[extra_index] {
+                    Arc::clone(gap)
+                } else {
+                    let bound = match extra_index {
+                        1 | 2 => size_of::<PolicyIncompleteReason>(),
+                        3 => RelationCoverage::single_reasons_meet_heap_bound(),
+                        _ => unreachable!("two extra gap bits form an index below four"),
+                    };
+                    let Ok(gap) = gap_memo.allocate_with(bound, || match extra_index {
+                        1 => field_unavailable_coverage(),
+                        2 => RelationCoverage::row_budget(),
+                        3 => field_unavailable_coverage().meet(RelationCoverage::row_budget()),
+                        _ => unreachable!("two extra gap bits form an index below four"),
+                    }) else {
+                        coverage =
+                            state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                        break 'groups;
+                    };
+                    extra_gaps[extra_index] = Some(Arc::clone(&gap));
+                    gap
+                };
+                match gap_memo.meet(tuple_gap, Some(extra_gap)) {
+                    Ok(gap) => gap,
+                    Err(_) => {
+                        coverage =
+                            state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                        break 'groups;
+                    }
+                }
             }
-            if rows.truncated {
-                gap = meet_witness_gap(gap, Some(Arc::new(RelationCoverage::row_budget())));
-            }
-            gap
         } else {
             None
         };

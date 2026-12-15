@@ -865,6 +865,10 @@ pub(in crate::analyzer::kotlin::semantic) fn typed_expression_value_kind(
     expression_value_kind(node)
 }
 
+pub(in crate::analyzer::kotlin::semantic) fn is_identifier_read(kind: &str) -> bool {
+    matches!(kind, "simple_identifier" | "interpolated_identifier")
+}
+
 /// Leaves with no further runtime structure to schedule.
 pub(in crate::analyzer::kotlin::semantic) fn is_runtime_leaf(kind: &str) -> bool {
     matches!(

@@ -62,6 +62,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for Typescrip
     }
 }
 
+mod file_initializer;
 #[cfg(test)]
 mod receiver_analysis_tests;
 pub(crate) mod receiver_facts;
@@ -1144,6 +1145,26 @@ impl LanguageSupport for JavascriptSupport {
         )
     }
 
+    fn allows_file_scope_caller_enclosing(&self, file: &ProjectFile, enclosing: &CodeUnit) -> bool {
+        file_initializer::allows_enclosing(file, enclosing)
+    }
+
+    fn call_node_is_file_initializer_owned(
+        &self,
+        tree: &tree_sitter::Tree,
+        call_range: Range,
+        callee_range: Range,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    ) -> bool {
+        file_initializer::call_is_owned(
+            Language::JavaScript,
+            tree,
+            call_range,
+            callee_range,
+            cancellation,
+        )
+    }
+
     fn definition_call_reference_candidate(&self, node: tree_sitter::Node<'_>) -> bool {
         crate::analyzer::usages::get_definition::js_ts::jsts_call_reference_candidate(node)
     }
@@ -1466,6 +1487,26 @@ impl LanguageSupport for TypescriptSupport {
         index
             .import_bindings(file, leading)
             .any(|binding| evidence.declares_module_path(&binding.module_specifier))
+    }
+
+    fn allows_file_scope_caller_enclosing(&self, file: &ProjectFile, enclosing: &CodeUnit) -> bool {
+        file_initializer::allows_enclosing(file, enclosing)
+    }
+
+    fn call_node_is_file_initializer_owned(
+        &self,
+        tree: &tree_sitter::Tree,
+        call_range: Range,
+        callee_range: Range,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    ) -> bool {
+        file_initializer::call_is_owned(
+            Language::TypeScript,
+            tree,
+            call_range,
+            callee_range,
+            cancellation,
+        )
     }
 
     fn definition_call_reference_candidate(&self, node: tree_sitter::Node<'_>) -> bool {

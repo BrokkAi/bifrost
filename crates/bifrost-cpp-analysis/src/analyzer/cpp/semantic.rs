@@ -750,6 +750,7 @@ struct ProcedureSpec<'tree> {
     properties: ProcedureProperties,
     has_implicit_object_context: bool,
     has_raii_boundaries: bool,
+    raii_declarations: Vec<usize>,
     has_vla_boundaries: bool,
     has_preprocessing: bool,
     has_syntax_errors: bool,
@@ -1927,6 +1928,7 @@ struct ProcedureEnumerationFrame<'tree> {
 struct CallablePreflight {
     work: SemanticWork,
     has_raii_boundaries: bool,
+    raii_declarations: Vec<usize>,
     has_vla_boundaries: bool,
     has_preprocessing: bool,
     has_syntax_errors: bool,
@@ -2124,6 +2126,7 @@ fn enumerate_procedures<'tree>(
                 properties,
                 has_implicit_object_context,
                 has_raii_boundaries: scan.has_raii_boundaries,
+                raii_declarations: scan.raii_declarations,
                 has_vla_boundaries: scan.has_vla_boundaries,
                 has_preprocessing: scan.has_preprocessing,
                 has_syntax_errors: scan.has_syntax_errors,
@@ -2375,14 +2378,19 @@ fn callable_preflight(
             // A call expression can materialize a class-typed temporary that
             // is destroyed at the end of the full expression, unless the
             // per-file index proves this exact call temporary-free (#1984).
-            result.has_raii_boundaries |= (declaration_may_construct_object(node)
-                && !trivial_types.declaration_is_trivial(source, node))
-                || matches!(
-                    node.kind(),
-                    "new_expression" | "compound_literal_expression"
-                )
-                || (node.kind() == "call_expression"
-                    && !index.call_is_provably_temporary_free(node));
+            if declaration_may_construct_object(node)
+                && !trivial_types.declaration_is_trivial(source, node)
+            {
+                result.raii_declarations.push(node.id());
+            }
+            // Range-for introduces hidden range and iterator objects. Their
+            // destruction is not proved trivial, even when the written loop
+            // binding and every ordinary local have fundamental types.
+            result.has_raii_boundaries |= matches!(
+                node.kind(),
+                "new_expression" | "compound_literal_expression" | "for_range_loop"
+            ) || (node.kind() == "call_expression"
+                && !index.call_is_provably_temporary_free(node));
         }
         stack.extend(named_children(node));
     }
@@ -2660,12 +2668,20 @@ struct LoweringContext<'tree, 'targets> {
     expression_values: HashMap<usize, ValueId>,
     parameters: HashMap<Box<str>, ValueId>,
     locals: HashMap<Box<str>, Vec<LocalBinding>>,
+    /// Declarations not represented by locals still hide outer bindings when
+    /// proving a plain auto's initializer type.
+    proof_shadows: HashMap<Box<str>, Vec<ProofShadow>>,
+    proof_unknown_shadows: Vec<ProofShadow>,
     identity_bindings: HashSet<ValueId>,
     /// Bindings whose declared type is fundamental, so every built-in operator
     /// written over them is the built-in operator (`cpp_binding_is_fundamental`).
     fundamental_bindings: HashSet<ValueId>,
     /// Arithmetic bindings, excluding enums which may overload operator&.
     arithmetic_bindings: HashSet<ValueId>,
+    /// Autos proven arithmetic only for subsequent initializer proofs.
+    deduced_arithmetic_bindings: HashSet<ValueId>,
+    /// Autos whose locally proved initializer also has an integral type.
+    deduced_integral_bindings: HashSet<ValueId>,
     /// Data members declared anywhere in this file, so a store and a load of
     /// one member anchor to that member's declaration rather than to
     /// themselves (#2666).
@@ -2699,6 +2715,8 @@ struct LoweringContext<'tree, 'targets> {
     /// declarator wraps it in. This answers the identity question for an
     /// element write, whose target type is the array's element type.
     fundamental_storage_bindings: HashSet<ValueId>,
+    /// Declarations whose every object is proved a plain fundamental auto.
+    fundamental_auto_declarations: HashSet<usize>,
     /// The declared type name of a bound object, when its declaration named a
     /// type by name. This is what lets `holder.tainted` find the `Holder`
     /// declaration that owns `tainted`.
@@ -2842,6 +2860,13 @@ struct LocalBinding {
     value: ValueId,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ProofShadow {
+    visible_from: usize,
+    scope_start: usize,
+    scope_end: usize,
+}
+
 #[derive(Debug, Clone)]
 struct ExactModeledTransfer {
     source: ValueId,
@@ -2951,9 +2976,13 @@ fn lower_procedure<'tree, 'targets>(
         expression_values: HashMap::default(),
         parameters: HashMap::default(),
         locals: HashMap::default(),
+        proof_shadows: HashMap::default(),
+        proof_unknown_shadows: Vec::new(),
         identity_bindings: HashSet::default(),
         fundamental_bindings: HashSet::default(),
         arithmetic_bindings: HashSet::default(),
+        deduced_arithmetic_bindings: HashSet::default(),
+        deduced_integral_bindings: HashSet::default(),
         member_declarations,
         file_names,
         trivial_types,
@@ -2966,6 +2995,7 @@ fn lower_procedure<'tree, 'targets>(
         variably_modified: false,
         shadowed_file_names: HashSet::default(),
         fundamental_storage_bindings: HashSet::default(),
+        fundamental_auto_declarations: HashSet::default(),
         binding_type_names: HashMap::default(),
         binding_type_identities: HashMap::default(),
         binding_model_type_ids: HashMap::default(),
@@ -3020,6 +3050,10 @@ fn lower_procedure<'tree, 'targets>(
         context.emit_local_bindings(&mut builder, spec.body)?;
         context.derive_stable_function_pointer_targets(spec.body)?;
     }
+    context.raii_possible |= spec
+        .raii_declarations
+        .iter()
+        .any(|id| !context.fundamental_auto_declarations.contains(id));
     context.collect_shadowed_file_names(spec.body);
     context.variably_modified = context.procedure_has_variably_modified_declarator(spec.callable);
     context.register_labels(&mut builder, spec.body)?;
@@ -3190,7 +3224,7 @@ fn lower_procedure<'tree, 'targets>(
         }
     }
 
-    if spec.has_raii_boundaries {
+    if context.raii_possible {
         context.add_raii_gaps(
             &mut builder,
             normal_exit,
@@ -3492,6 +3526,23 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             if node.id() != body.id() && cpp_nested_execution_boundary(node) {
                 return Ok(WalkControl::SkipChildren);
             }
+            if matches!(
+                node.kind(),
+                "for_range_loop"
+                    | "using_declaration"
+                    | "type_definition"
+                    | "alias_declaration"
+                    | "namespace_alias_definition"
+                    | "class_specifier"
+                    | "struct_specifier"
+                    | "union_specifier"
+                    | "enum_specifier"
+                    | "structured_binding_declarator"
+                    | "enumerator"
+                    | "ERROR"
+            ) {
+                self.record_skipped_proof_declaration(node, body);
+            }
             // A catch clause's parameter binds the in-flight exception object.
             // It is deliberately bound without an allocation and without any
             // producing effect: an undefined local read under a handler entry
@@ -3534,20 +3585,27 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     });
                 return Ok(WalkControl::SkipChildren);
             }
-            if node.kind() != "declaration"
-                || has_storage_class(self.source, node, "extern")
-                || cpp_declaration_is_function(node)
-            {
+            if node.kind() != "declaration" {
+                return Ok(WalkControl::Continue);
+            }
+            if has_storage_class(self.source, node, "extern") || cpp_declaration_is_function(node) {
+                self.record_skipped_proof_declaration(node, body);
                 return Ok(WalkControl::Continue);
             }
             let Some((scope_start, scope_end)) = cpp_local_scope(node, body) else {
                 return Ok(WalkControl::Continue);
             };
-            for declarator in cpp_local_declarators(node) {
+            let declarators = cpp_local_declarators(node);
+            let mut all_fundamental_auto = !declarators.is_empty();
+            for declarator in declarators {
                 let Some(name_node) = declarator_name_node(declarator) else {
+                    self.record_skipped_proof_declaration(declarator, body);
+                    all_fundamental_auto = false;
                     continue;
                 };
                 let Some(name) = nonempty_node_text(self.source, name_node) else {
+                    self.record_skipped_proof_declaration(declarator, body);
+                    all_fundamental_auto = false;
                     continue;
                 };
                 let metadata = self.session.add_value_mapping(builder, name_node)?;
@@ -3607,9 +3665,287 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         scope_end,
                         value,
                     });
+                let fundamental_auto = self.plain_auto_fundamental_initializer(node, declarator);
+                all_fundamental_auto &= fundamental_auto;
+                if fundamental_auto {
+                    if declarator
+                        .child_by_field_name("value")
+                        .is_some_and(|initializer| self.expression_is_builtin_integral(initializer))
+                    {
+                        self.deduced_integral_bindings.insert(value);
+                    }
+                    self.deduced_arithmetic_bindings.insert(value);
+                }
+            }
+            if all_fundamental_auto {
+                self.fundamental_auto_declarations.insert(node.id());
             }
             Ok(WalkControl::Continue)
         })
+    }
+
+    /// Prove the value type of a plain auto object without changing reference
+    /// or class initialization. Register the binding first: its name is in
+    /// scope in its own initializer and may shadow an outer binding or function.
+    fn plain_auto_fundamental_initializer(
+        &self,
+        declaration: Node<'tree>,
+        declarator: Node<'tree>,
+    ) -> bool {
+        let Some(ty) = declaration.child_by_field_name("type") else {
+            return false;
+        };
+        if ty.kind() != "placeholder_type_specifier"
+            || ty.child_by_field_name("constraint").is_some()
+            || ty.named_child_count() != 1
+            || ty.named_child(0).is_none_or(|child| child.kind() != "auto")
+            // Lowering currently evaluates every initializer before publishing
+            // any declaration transfer. A later initializer can read an
+            // earlier declarator, so this order cannot prove a complete flow.
+            || declaration.children(&mut declaration.walk()).any(|child| {
+                child.id() != ty.id()
+                    && child.id() != declarator.id()
+                    && !matches!(child.kind(), "comment" | ";")
+            })
+            || declarator.kind() != "init_declarator"
+            || declarator
+                .child_by_field_name("declarator")
+                .is_none_or(|name| name.kind() != "identifier")
+        {
+            return false;
+        }
+        let Some(initializer) = declarator.child_by_field_name("value") else {
+            return false;
+        };
+        match initializer.kind() {
+            "identifier" => self.expression_is_arithmetic_binding(initializer),
+            "subscript_expression" if matches!(cpp_subscript_indices(initializer).as_slice(), [index] if self.expression_is_builtin_integral(*index)) => initializer
+                .child_by_field_name("argument")
+                .filter(|base| base.kind() == "identifier")
+                .and_then(|base| {
+                    let name = nonempty_node_text(self.source, base)?;
+                    let binding = self.proof_binding_value(name, base.start_byte())?;
+                    self.binding_type_identities.get(&binding)
+                })
+                .is_some_and(|identity| {
+                    matches!(identity.view(identity.root_id()), Some(StructuredTypeNodeView::Array(element)) if cpp_structured_builtin_fundamental(identity.view(element)))
+                }),
+            "binary_expression"
+                if initializer
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "+") =>
+            {
+                ["left", "right"].into_iter().all(|field| {
+                    initializer
+                        .child_by_field_name(field)
+                        .is_some_and(|operand| match operand.kind() {
+                            "identifier" => self.expression_is_arithmetic_binding(operand),
+                            "number_literal" | "char_literal" | "true" | "false" => true,
+                            _ => false,
+                        })
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn expression_is_arithmetic_binding(&self, node: Node<'tree>) -> bool {
+        nonempty_node_text(self.source, node)
+            .and_then(|name| self.proof_binding_value(name, node.start_byte()))
+            .is_some_and(|value| {
+                self.arithmetic_bindings.contains(&value)
+                    || self.deduced_arithmetic_bindings.contains(&value)
+            })
+    }
+
+    /// A built-in subscript must not hide an index conversion or overloaded
+    /// arithmetic. Unknown, class, pointer, floating and scoped-enum types
+    /// remain open rather than being treated as integral.
+    fn expression_is_builtin_integral(&self, node: Node<'tree>) -> bool {
+        let mut pending = vec![node];
+        while let Some(current) = pending.pop() {
+            match current.kind() {
+                "number_literal" => {
+                    if nonempty_node_text(self.source, current)
+                        .and_then(cpp_integer_literal_digits)
+                        .is_none()
+                    {
+                        return false;
+                    }
+                }
+                "char_literal" | "true" | "false" => {}
+                "identifier" => {
+                    let Some(value) = nonempty_node_text(self.source, current)
+                        .and_then(|name| self.proof_binding_value(name, current.start_byte()))
+                    else {
+                        return false;
+                    };
+                    if self.deduced_integral_bindings.contains(&value) {
+                        continue;
+                    }
+                    let Some(identity) = self.binding_type_identities.get(&value) else {
+                        return false;
+                    };
+                    let mut ty = identity.view(identity.root_id());
+                    if let Some(
+                        StructuredTypeNodeView::Reference(inner)
+                        | StructuredTypeNodeView::RvalueReference(inner),
+                    ) = ty
+                    {
+                        ty = identity.view(inner);
+                    }
+                    if !cpp_structured_builtin_integral(ty) {
+                        return false;
+                    }
+                }
+                "parenthesized_expression" => {
+                    let Some(inner) = first_runtime_named_child(current) else {
+                        return false;
+                    };
+                    pending.push(inner);
+                }
+                "binary_expression" => {
+                    if !current
+                        .child_by_field_name("operator")
+                        .is_some_and(|operator| {
+                            matches!(
+                                operator.kind(),
+                                "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | "&" | "|" | "^"
+                            )
+                        })
+                    {
+                        return false;
+                    }
+                    let (Some(left), Some(right)) = (
+                        current.child_by_field_name("left"),
+                        current.child_by_field_name("right"),
+                    ) else {
+                        return false;
+                    };
+                    pending.push(left);
+                    pending.push(right);
+                }
+                "unary_expression" => {
+                    if !current
+                        .child_by_field_name("operator")
+                        .is_some_and(|operator| matches!(operator.kind(), "+" | "-" | "~" | "!"))
+                    {
+                        return false;
+                    }
+                    let Some(argument) = current.child_by_field_name("argument") else {
+                        return false;
+                    };
+                    pending.push(argument);
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Compare tracked and skipped declarations in the same lexical ordering.
+    /// A skipped declaration wins ties, so recovery never proves an outer type.
+    fn proof_binding_value(&self, name: &str, byte: usize) -> Option<ValueId> {
+        let tracked = self.locals.get(name).into_iter().flatten().map(|binding| {
+            (
+                binding.visible_from,
+                binding.scope_start,
+                binding.scope_end,
+                Some(binding.value),
+            )
+        });
+        let skipped = self
+            .proof_shadows
+            .get(name)
+            .into_iter()
+            .flatten()
+            .chain(self.proof_unknown_shadows.iter())
+            .map(|shadow| {
+                (
+                    shadow.visible_from,
+                    shadow.scope_start,
+                    shadow.scope_end,
+                    None,
+                )
+            });
+        let nearest = tracked
+            .chain(skipped)
+            .filter(|(visible, start, end, _)| *visible <= byte && *start <= byte && byte < *end)
+            .min_by_key(|(visible, start, end, value)| {
+                (
+                    end.saturating_sub(*start),
+                    std::cmp::Reverse(*visible),
+                    value.is_some(),
+                )
+            });
+        match nearest {
+            Some((_, _, _, value)) => value,
+            None => self.parameters.get(name).copied(),
+        }
+    }
+
+    /// Keep names of declarations this lowering does not bind as scoped
+    /// shadows. An unnameable declaration conservatively shadows every name.
+    fn record_skipped_proof_declaration(&mut self, node: Node<'tree>, body: Node<'tree>) {
+        let Some((scope_start, scope_end)) = (if node.kind() == "for_range_loop" {
+            Some((node.start_byte(), node.end_byte()))
+        } else {
+            cpp_local_scope(node, body)
+        }) else {
+            return;
+        };
+        let mut roots = match node.kind() {
+            "declaration" | "type_definition" => cpp_local_declarators(node),
+            "for_range_loop" => node.child_by_field_name("declarator").into_iter().collect(),
+            "alias_declaration"
+            | "namespace_alias_definition"
+            | "enumerator"
+            | "class_specifier"
+            | "struct_specifier"
+            | "union_specifier"
+            | "enum_specifier" => node.child_by_field_name("name").into_iter().collect(),
+            _ => named_children(node),
+        };
+        let mut names = Vec::new();
+        while let Some(root) = roots.pop() {
+            if let Some(name) = declarator_name_node(root) {
+                names.push(name);
+            } else if matches!(root.kind(), "identifier" | "type_identifier") {
+                names.push(root);
+            } else {
+                roots.extend(named_children(root));
+            }
+        }
+        let unknown = names.is_empty()
+            || node.kind() == "ERROR"
+            || (node.kind() == "using_declaration"
+                && (has_direct_token(node, "namespace") || has_direct_token(node, "enum")));
+        if unknown {
+            self.proof_unknown_shadows.push(ProofShadow {
+                visible_from: node.start_byte(),
+                scope_start,
+                scope_end,
+            });
+        }
+        for name in names {
+            let Some(text) = nonempty_node_text(self.source, name) else {
+                continue;
+            };
+            let visible_from = if node.kind() == "for_range_loop" {
+                node.child_by_field_name("body")
+                    .map_or(name.end_byte(), |body| body.start_byte())
+            } else {
+                name.end_byte()
+            };
+            self.proof_shadows
+                .entry(text.into())
+                .or_default()
+                .push(ProofShadow {
+                    visible_from,
+                    scope_start,
+                    scope_end,
+                });
+        }
     }
 
     /// Bind a catch clause's parameter as a local of the handler's scope.
@@ -5994,7 +6330,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 }
                 continue;
             };
-            if self.identity_bindings.contains(&target) {
+            if self.identity_bindings.contains(&target)
+                || self
+                    .fundamental_auto_declarations
+                    .contains(&declaration.id())
+            {
                 if let Some(initializer) = initializer {
                     let source = self.expression_value(
                         builder,
@@ -6352,7 +6692,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     node.kind() == "compound_statement" && node.id() != self.root_body_id;
                 let has_raii_cleanup = nested_scope
                     && !self.is_c_source
-                    && block_has_automatic_object(self.source, self.trivial_types, node);
+                    && block_has_automatic_object(
+                        self.source,
+                        self.trivial_types,
+                        &self.fundamental_auto_declarations,
+                        node,
+                    );
                 let has_vla_cleanup =
                     nested_scope && self.is_c_source && block_has_potential_vla(node);
                 if has_raii_cleanup || has_vla_cleanup {
@@ -6834,8 +7179,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     ) -> Result<(), CppLoweringError> {
         let condition = required_field(node, "condition")?;
         let completion = if !self.is_c_source
-            && syntax_has_automatic_object(self.source, self.trivial_types, condition)
-        {
+            && syntax_has_automatic_object(
+                self.source,
+                self.trivial_types,
+                &self.fundamental_auto_declarations,
+                condition,
+            ) {
             EdgeTarget::normal(self.normal_cleanup_boundary(
                 builder,
                 condition,
@@ -6889,7 +7238,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     ) -> Result<(EdgeTarget, EdgeTarget), CppLoweringError> {
         let Some(condition) = condition.filter(|condition| {
             !self.is_c_source
-                && syntax_has_automatic_object(self.source, self.trivial_types, *condition)
+                && syntax_has_automatic_object(
+                    self.source,
+                    self.trivial_types,
+                    &self.fundamental_auto_declarations,
+                    *condition,
+                )
         }) else {
             return Ok((exit, iteration));
         };
@@ -7025,7 +7379,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .transpose()?;
         let initializer_declares_object = !self.is_c_source
             && initializer.is_some_and(|initializer| {
-                syntax_has_automatic_object(self.source, self.trivial_types, initializer)
+                syntax_has_automatic_object(
+                    self.source,
+                    self.trivial_types,
+                    &self.fundamental_auto_declarations,
+                    initializer,
+                )
             });
         let initializer_exit = if initializer_declares_object {
             EdgeTarget::normal(self.normal_cleanup_boundary(
@@ -7238,8 +7597,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )?;
         }
         let completion = if !self.is_c_source
-            && syntax_has_automatic_object(self.source, self.trivial_types, condition)
-        {
+            && syntax_has_automatic_object(
+                self.source,
+                self.trivial_types,
+                &self.fundamental_auto_declarations,
+                condition,
+            ) {
             EdgeTarget::normal(self.normal_cleanup_boundary(
                 builder,
                 condition,
@@ -8111,15 +8474,19 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     )?;
                 } else if let Some((left, target, flow_kind)) = fundamental_compound {
                     let old = self.expression_value(builder, left, SemanticValueKind::Temporary)?;
+                    let right = self.expression_value(
+                        builder,
+                        right,
+                        cpp_expression_value_kind(self.source, right),
+                    )?;
                     let computed = self.value(builder, assignment, SemanticValueKind::Temporary)?;
-                    self.append_effect(
+                    compute_language_defined_compound_assignment(
+                        &self.session,
                         builder,
                         assignment,
-                        SemanticEffect::ValueFlow {
-                            kind: ValueFlowKind::LanguageDefined,
-                            source: old,
-                            target: computed,
-                        },
+                        old,
+                        right,
+                        computed,
                     )?;
                     self.append_effect(
                         builder,
@@ -9170,6 +9537,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     /// a C++ object of a proved-trivial type has none either.
     fn declaration_runs_lifetime_code(&self, node: Node<'tree>) -> bool {
         !self.is_c_source
+            && !self.fundamental_auto_declarations.contains(&node.id())
             && declaration_may_construct_object(node)
             && !self.trivial_types.declaration_is_trivial(self.source, node)
     }
@@ -9929,6 +10297,18 @@ fn locator_is_c_source(locator: &SemanticLocator) -> bool {
         == Some("c")
 }
 
+fn cpp_structured_builtin_integral(ty: Option<StructuredTypeNodeView<'_>>) -> bool {
+    matches!(ty, Some(StructuredTypeNodeView::Named(name))
+        if matches!(name.path(), [name] if matches!(name.as_str(),
+            "bool" | "_Bool" | "char" | "char8_t" | "char16_t" | "char32_t" | "wchar_t" | "short" | "int" | "long" | "signed" | "unsigned" | "__int8" | "__int16" | "__int32" | "__int64")))
+}
+
+fn cpp_structured_builtin_fundamental(ty: Option<StructuredTypeNodeView<'_>>) -> bool {
+    matches!(ty, Some(StructuredTypeNodeView::Named(name))
+        if matches!(name.path(), [name] if matches!(name.as_str(),
+            "bool" | "char" | "char8_t" | "char16_t" | "char32_t" | "wchar_t" | "short" | "int" | "long" | "float" | "double")))
+}
+
 /// Whether a value transfer into the object `declarator` binds reproduces the
 /// transferred value exactly: the bound object is the very object its
 /// initializer, assigned expression, or returned expression denotes, with no
@@ -10514,7 +10894,12 @@ fn condition_value_declaration(condition: Node<'_>) -> Option<Node<'_>> {
     (value.kind() == "declaration").then_some(value)
 }
 
-fn syntax_has_automatic_object(source: &str, trivial: &TrivialTypeIndex, root: Node<'_>) -> bool {
+fn syntax_has_automatic_object(
+    source: &str,
+    trivial: &TrivialTypeIndex,
+    fundamental_auto: &HashSet<usize>,
+    root: Node<'_>,
+) -> bool {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.id() != root.id()
@@ -10522,7 +10907,7 @@ fn syntax_has_automatic_object(source: &str, trivial: &TrivialTypeIndex, root: N
         {
             continue;
         }
-        if declaration_is_automatic_object(source, trivial, node) {
+        if declaration_is_automatic_object(source, trivial, fundamental_auto, node) {
             return true;
         }
         stack.extend(named_children(node));
@@ -10530,10 +10915,15 @@ fn syntax_has_automatic_object(source: &str, trivial: &TrivialTypeIndex, root: N
     false
 }
 
-fn block_has_automatic_object(source: &str, trivial: &TrivialTypeIndex, block: Node<'_>) -> bool {
+fn block_has_automatic_object(
+    source: &str,
+    trivial: &TrivialTypeIndex,
+    fundamental_auto: &HashSet<usize>,
+    block: Node<'_>,
+) -> bool {
     let mut stack = named_children(block);
     while let Some(node) = stack.pop() {
-        if declaration_is_automatic_object(source, trivial, node) {
+        if declaration_is_automatic_object(source, trivial, fundamental_auto, node) {
             return true;
         }
         if matches!(
@@ -10550,9 +10940,11 @@ fn block_has_automatic_object(source: &str, trivial: &TrivialTypeIndex, block: N
 fn declaration_is_automatic_object(
     source: &str,
     trivial: &TrivialTypeIndex,
+    fundamental_auto: &HashSet<usize>,
     declaration: Node<'_>,
 ) -> bool {
-    matches!(declaration.kind(), "declaration" | "field_declaration")
+    !fundamental_auto.contains(&declaration.id())
+        && matches!(declaration.kind(), "declaration" | "field_declaration")
         && declaration_may_construct_object(declaration)
         && !trivial.declaration_is_trivial(source, declaration)
         && !["static", "extern", "thread_local"]

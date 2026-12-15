@@ -941,6 +941,7 @@ impl PrefixBackendExt for IntersectPrefixProduct {
                     | PipelineValue::LockHeld(_)
                     | PipelineValue::SourceSet(_)
                     | PipelineValue::BuildTarget(_)
+                    | PipelineValue::FileTargetOwnership(_)
                     | PipelineValue::TopologyEdge(_)
                     | PipelineValue::BuildConfiguration(_)
                     | PipelineValue::RewritePath(_)
@@ -1779,6 +1780,7 @@ fn encode_trace_value(
         | PipelineTraceValue::LockHeld(_)
         | PipelineTraceValue::SourceSet(_)
         | PipelineTraceValue::BuildTarget(_)
+        | PipelineTraceValue::FileTargetOwnership(_)
         | PipelineTraceValue::TopologyEdge(_)
         | PipelineTraceValue::BuildConfiguration(_)
         | PipelineTraceValue::RewritePath(_)
@@ -1795,7 +1797,8 @@ fn encode_trace_via(
 ) -> Result<IntersectTraceViaIdentity, CorruptIntersectProduct> {
     match via {
         PipelineVia::CallSite(value)
-            if value.1 == CallBindingStatus::Unavailable
+            if !value.0.caller.is_file_scope()
+                && value.1 == CallBindingStatus::Unavailable
                 && value.3.is_none()
                 && value.4.is_none()
                 && value.5 == CallSiteIdentityFacts::default() =>
@@ -4196,6 +4199,10 @@ pub(super) fn unit_row_key(key_value: &PipelineKey) -> UnitRowKey {
             .finish(),
         PipelineKey::SourceSet(entity) => key("source_set").text(&entity.id).finish(),
         PipelineKey::BuildTarget(entity) => key("build_target").text(&entity.id).finish(),
+        PipelineKey::FileTargetOwnership(path, target) => key("file_target_ownership")
+            .text(path)
+            .text(target)
+            .finish(),
         PipelineKey::TopologyEdge(edge) => key("topology_edge").text(&edge.id).finish(),
         PipelineKey::BuildConfiguration(id) => key("build_configuration").text(id).finish(),
         PipelineKey::ClassSetRow(id) => key("class_set_row").text(id).finish(),

@@ -694,6 +694,8 @@ fn why_joins_the_runs_unmet_obligations_for_the_same_assertion() {
         Vec::new(),
         false,
         vec![PolicyIncompleteReason::PipelineRowBudget],
+        None,
+        None,
     )
     .expect("a valid obligation");
     let other = PolicyObligation::try_new(
@@ -704,6 +706,8 @@ fn why_joins_the_runs_unmet_obligations_for_the_same_assertion() {
         Vec::new(),
         false,
         vec![PolicyIncompleteReason::PartialDiscovery],
+        None,
+        None,
     )
     .expect("a valid obligation");
     run.set_obligations(&[mine, other], false, 0, &PolicyBudget::default())
@@ -4021,3 +4025,189 @@ mod why_not_identity_contract_tests;
 
 #[path = "why_not_completion_contract_tests.rs"]
 mod why_not_completion_contract_tests;
+
+#[test]
+fn why_not_reports_a_declared_violation_without_relation_coverage() {
+    let fixture = relational_fixture();
+    let policy = FORBID_READS_RELATIONAL.replace(
+        ":cardinality (exactly 0)",
+        ":cardinality (exactly 0) :on-violation (inconclusive :reason \"module cannot be checked\")",
+    );
+    let explanation = relational_why_not(
+        &fixture,
+        &policy,
+        &relational_candidate("render;"),
+        &ExplanationLimits::default(),
+    );
+    assert_eq!(
+        explanation.outcome(),
+        ExplanationOutcome::Unknown,
+        "{explanation:#?}"
+    );
+    let text = serde_json::to_string(&explanation).unwrap();
+    assert!(text.contains("declared_inconclusive"), "{text}");
+    assert!(text.contains("module cannot be checked"), "{text}");
+    assert!(!text.contains("relation_coverage"), "{text}");
+    assert!(!text.contains("capability_incomplete"), "{text}");
+}
+
+#[test]
+fn why_not_retains_declared_reason_before_a_long_composite_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let path = format!(
+        "{}/{}/{}/app.ts",
+        "a".repeat(190),
+        "b".repeat(190),
+        "c".repeat(190)
+    );
+    std::fs::create_dir_all(root.join(&path).parent().unwrap()).unwrap();
+    ProjectFile::new(root.clone(), &path)
+        .write(RELATIONAL_FIXTURE)
+        .unwrap();
+    let fixture = Fixture {
+        _temp: temp,
+        analyzer: TypescriptAnalyzer::from_project(TestProject::new(root, Language::TypeScript)),
+        flow_state: brokk_bifrost_flow::FlowWorkspaceState::new(),
+    };
+    let policy = FORBID_READS_RELATIONAL
+        .replace(
+            ":by (read.ast_id)",
+            ":by (read.ast_id read.id)",
+        )
+        .replace(
+            ":cardinality (exactly 0)",
+            ":cardinality (exactly 0) :on-violation (inconclusive :reason \"module cannot be checked\")",
+        );
+    let explanation = relational_why_not(
+        &fixture,
+        &policy,
+        &ExplanationCandidate::at_offset(&path, RELATIONAL_FIXTURE.find("render;").unwrap() as u64)
+            .unwrap(),
+        &ExplanationLimits::default(),
+    );
+    assert_eq!(
+        explanation.outcome(),
+        ExplanationOutcome::Unknown,
+        "{explanation:#?}"
+    );
+    let node = explanation
+        .nodes()
+        .into_iter()
+        .find(|node| {
+            node.reasons()
+                .contains(&PolicyIncompleteReason::DeclaredInconclusive)
+        })
+        .expect("declared replay observation");
+    let actual = node.actual().expect("observation detail");
+    assert!(actual.starts_with("module cannot be checked;"), "{actual}");
+    assert!(
+        explanation.truncation().text_truncated(),
+        "{explanation:#?}"
+    );
+}
+
+#[test]
+fn why_not_prefers_publishing_assertion_over_a_declared_violation() {
+    let fixture = relational_fixture();
+    let policy = FORBID_READS_RELATIONAL.replace(
+        "(assert :group by-read :value reads :cardinality (exactly 0))",
+        "(assert :id declared :group by-read :value reads :cardinality (exactly 0) :on-violation (inconclusive :reason \"module cannot be checked\"))\n    (assert :id published :group by-read :value reads :cardinality (exactly 0))",
+    );
+    let explanation = relational_why_not(
+        &fixture,
+        &policy,
+        &relational_candidate("render;"),
+        &ExplanationLimits::default(),
+    );
+    assert_eq!(
+        explanation.outcome(),
+        ExplanationOutcome::Satisfied,
+        "{explanation:#?}"
+    );
+    let summary = explanation.root().actual().expect("root summary");
+    assert!(summary.contains("assertion `published`"), "{summary}");
+    let text = explanation.to_json();
+    assert!(text.contains("module cannot be checked"), "{text}");
+    assert!(text.contains("declared_inconclusive"), "{text}");
+
+    let legacy = relational_why_not(
+        &fixture,
+        FORBID_READS_RELATIONAL,
+        &relational_candidate("render;"),
+        &ExplanationLimits::default(),
+    );
+    assert_eq!(legacy.outcome(), ExplanationOutcome::Satisfied);
+    assert_eq!(
+        legacy.root().actual(),
+        Some("the candidate reaches a witnessed violated group")
+    );
+}
+
+#[test]
+fn why_distinguishes_declared_obligations_by_group_key() {
+    let budget = PolicyBudget::builder()
+        .with_query_limits(CodeQueryExecutionLimits {
+            max_pipeline_rows: 1,
+            ..CodeQueryExecutionLimits::default()
+        })
+        .unwrap()
+        .build()
+        .unwrap();
+    let fixture = Fixture::with_source(RELATIONAL_TWO_READS);
+    let mut run = fixture.run_with_budget(FORBID_READS_RELATIONAL, budget);
+    let finding = run.findings()[0].clone();
+    let PolicyFindingEvidence::Assertion { evidence } = finding.evidence() else {
+        panic!("expected assertion evidence");
+    };
+    let assert_id = evidence.anchor().assert_id().to_string();
+    let long_key = "k".repeat(512);
+    let obligations = ["key-one", "key-two", long_key.as_str()].map(|key| {
+        PolicyObligation::try_new(
+            &assert_id,
+            PolicyObligationKind::DeclaredInconclusive,
+            "by-read",
+            Some(key),
+            Vec::new(),
+            false,
+            vec![PolicyIncompleteReason::DeclaredInconclusive],
+            Some("module cannot be checked"),
+            Some(brokk_bifrost_policy_api::PolicyObligationCertainty::Definite),
+        )
+        .unwrap()
+    });
+    run.set_obligations(&obligations, false, 0, &PolicyBudget::default())
+        .unwrap();
+    let explanation = explain_finding(
+        &run,
+        &finding.id(),
+        NO_MODELS,
+        &ExplanationLimits::default(),
+    )
+    .unwrap();
+    let nodes = explanation
+        .root()
+        .children()
+        .iter()
+        .filter(|node| node.label() == "declared_inconclusive")
+        .collect::<Vec<_>>();
+    assert_eq!(nodes.len(), 3, "{explanation:#?}");
+    for key in ["key-one", "key-two"] {
+        assert!(
+            nodes.iter().any(|node| node.actual().is_some_and(|actual| {
+                actual.contains(key) && actual.contains("module cannot be checked")
+            })),
+            "{nodes:#?}"
+        );
+    }
+    let long_node = nodes
+        .iter()
+        .find(|node| {
+            node.actual()
+                .is_some_and(|actual| actual.contains(&"k".repeat(100)))
+        })
+        .expect("long-key obligation");
+    let actual = long_node.actual().expect("obligation detail");
+    assert!(actual.starts_with("module cannot be checked;"), "{actual}");
+    assert!(actual.len() == 512 && explanation.truncation().text_truncated());
+}

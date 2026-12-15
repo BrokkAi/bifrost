@@ -21,3 +21,5 @@
 6402-cpp-commented-declarator-name
 6398-cpp-recovery-include-guard
 19553-cpp-unknown-arity-compatible
+21735-cpp-auto-declaration
+21734-cpp-compound-operand

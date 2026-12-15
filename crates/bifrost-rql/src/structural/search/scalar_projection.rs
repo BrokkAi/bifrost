@@ -1664,6 +1664,7 @@ fn project_selector_binding(
     );
     SelectorCallBindingFacts {
         has_source_target: value.site.target.is_some(),
+        workspace_declaration_proven: value.site.workspace_declaration_proven,
         id: row.id.clone(),
         site_id: row.site_id.clone(),
         site_ast_id: report.site_ast_id.clone(),

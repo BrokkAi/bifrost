@@ -4309,7 +4309,7 @@ impl PolicyReportDocument {
     // scripts/policy_oracle_report.py EXPECTED_REPORT_SCHEMA_VERSION must match.
     // #18519: schema 33 adds optional diagnostic_causes[].origins / origins_truncated.
     // #16266: schema 34 adds the execution-memory budget reason and diagnostic.
-    pub const SCHEMA_VERSION: u32 = 34;
+    pub const SCHEMA_VERSION: u32 = 35;
 
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]

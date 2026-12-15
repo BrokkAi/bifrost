@@ -110,6 +110,11 @@ impl CoveragePartition {
         }
     }
 
+    pub(super) fn retained_heap_bytes(&self) -> usize {
+        self.roots.capacity() * std::mem::size_of::<CoverageRoot>()
+            + self.roots.iter().map(|root| root.root.len()).sum::<usize>()
+    }
+
     pub fn roots(&self) -> &[CoverageRoot] {
         &self.roots
     }
@@ -123,6 +128,18 @@ impl CoveragePartition {
     /// named analysis roots.
     pub const fn is_query_scope(&self) -> bool {
         self.roots.is_empty() && !self.truncated
+    }
+
+    pub fn absorbs(&self, other: &Self) -> bool {
+        if other.truncated && !self.truncated {
+            return false;
+        }
+        other.roots.iter().all(|root| {
+            self.roots.contains(root)
+                || (self.truncated
+                    && self.roots.len() == MAX_COVERAGE_PARTITION_ROOTS
+                    && self.roots.last().is_some_and(|last| root > last))
+        })
     }
 
     /// The partition a statement about both operands is about: both scopes.
@@ -265,6 +282,18 @@ impl FilePartitionedCoverage {
             self.restrict(Some(file.clone()), coverage.clone());
         }
         self
+    }
+
+    pub(super) fn global(&self) -> &RelationCoverage {
+        &self.global
+    }
+
+    pub(super) fn local_for_file(&self, file: &str) -> Option<&RelationCoverage> {
+        self.by_file.get(file)
+    }
+
+    pub(super) fn local_coverages(&self) -> impl Iterator<Item = &RelationCoverage> {
+        self.by_file.values()
     }
 
     pub(super) fn effective_for_file(&self, file: Option<&str>) -> RelationCoverage {
@@ -487,6 +516,30 @@ impl RelationCoverage {
         matches!(self.extent, CoverageExtent::Exhaustive)
     }
 
+    pub fn absorbs(&self, other: &Self) -> bool {
+        match self.extent.rank().cmp(&other.extent.rank()) {
+            std::cmp::Ordering::Less => return true,
+            std::cmp::Ordering::Greater => return false,
+            std::cmp::Ordering::Equal => {}
+        }
+        let extent = match (&self.extent, &other.extent) {
+            (CoverageExtent::Exhaustive, CoverageExtent::Exhaustive)
+            | (CoverageExtent::ProvenSubset, CoverageExtent::ProvenSubset) => true,
+            (
+                CoverageExtent::Incomplete { reasons: left },
+                CoverageExtent::Incomplete { reasons: right },
+            ) => right
+                .iter()
+                .all(|reason| left.binary_search(reason).is_ok()),
+            (
+                CoverageExtent::Unsupported { capability: left },
+                CoverageExtent::Unsupported { capability: right },
+            ) => left <= right,
+            _ => unreachable!("equal coverage ranks have equal extent variants"),
+        };
+        extent && self.partition.absorbs(&other.partition)
+    }
+
     /// The greatest lower bound of two coverages: a derivation reading both is
     /// no more trustworthy than the weaker one. `Exhaustive` is the identity of
     /// the extent, `Unsupported` dominates, and two incomplete inputs keep both
@@ -531,6 +584,124 @@ impl RelationCoverage {
         Self { extent, partition }
     }
 
+    pub(super) fn meet_heap_bound(&self, other: &Self) -> usize {
+        use crate::retained::RetainedSize;
+        let other_reasons = match &other.extent {
+            CoverageExtent::Incomplete { reasons } => reasons.len(),
+            _ => 0,
+        };
+        let other_capability = match &other.extent {
+            CoverageExtent::Unsupported { capability } => capability
+                .retained_size()
+                .saturating_sub(std::mem::size_of::<PolicyCapability>()),
+            _ => 0,
+        };
+        self.meet_heap_bound_for(
+            &other.partition.roots,
+            other_reasons,
+            other_capability,
+            other.retained_heap_bytes(),
+        )
+    }
+
+    fn meet_heap_bound_for(
+        &self,
+        other_roots: &[CoverageRoot],
+        other_reasons: usize,
+        other_capability: usize,
+        other_retained: usize,
+    ) -> usize {
+        use crate::retained::RetainedSize;
+        fn vec_bound<T>(left: usize, right: usize) -> usize {
+            let count = left.saturating_add(right);
+            if count == 0 {
+                return 0;
+            }
+            let minimum = if std::mem::size_of::<T>() == 1 {
+                8
+            } else if std::mem::size_of::<T>() <= 1024 {
+                4
+            } else {
+                1
+            };
+            left.saturating_mul(2)
+                .max(count)
+                .max(minimum)
+                .saturating_mul(std::mem::size_of::<T>())
+        }
+        let roots = vec_bound::<CoverageRoot>(self.partition.roots.len(), other_roots.len());
+        let strings = self
+            .partition
+            .roots
+            .iter()
+            .chain(other_roots)
+            .map(|root| root.root.len())
+            .fold(0usize, usize::saturating_add);
+        let reasons = match &self.extent {
+            CoverageExtent::Incomplete { reasons } => reasons.len(),
+            _ => 0,
+        };
+        let capability = match &self.extent {
+            CoverageExtent::Unsupported { capability } => capability
+                .retained_size()
+                .saturating_sub(std::mem::size_of::<PolicyCapability>()),
+            _ => 0,
+        };
+        roots
+            .saturating_add(
+                self.partition
+                    .roots
+                    .len()
+                    .saturating_add(other_roots.len())
+                    .saturating_mul(std::mem::size_of::<CoverageRoot>()),
+            )
+            .saturating_add(strings)
+            .saturating_add(vec_bound::<PolicyIncompleteReason>(reasons, other_reasons))
+            .saturating_add(capability.max(other_capability))
+            .saturating_add(self.retained_heap_bytes())
+            .saturating_add(other_retained)
+    }
+
+    pub(super) fn meet_reasons_heap_bound(&self, extras: usize) -> usize {
+        // Sequential meets with `extras` single-reason coverages can double the
+        // reason vector up to `2 * (reasons + extras)` while retaining the
+        // previous buffer and temporary single-reason operand.
+        let base_reasons = match &self.extent {
+            CoverageExtent::Incomplete { reasons } => reasons.len(),
+            _ => 0,
+        };
+        let reason_growth = base_reasons
+            .saturating_add(extras)
+            .saturating_mul(2)
+            .max(8)
+            .saturating_mul(std::mem::size_of::<PolicyIncompleteReason>());
+        self.meet_heap_bound_for(
+            &[],
+            extras,
+            0,
+            extras.saturating_mul(std::mem::size_of::<PolicyIncompleteReason>()),
+        )
+        .saturating_add(reason_growth)
+    }
+
+    pub(super) fn single_reasons_meet_heap_bound() -> usize {
+        Self::exhaustive().meet_reasons_heap_bound(2)
+    }
+
+    pub(super) fn retained_heap_bytes(&self) -> usize {
+        use crate::retained::RetainedSize;
+        let extent = match &self.extent {
+            CoverageExtent::Incomplete { reasons } => {
+                reasons.capacity() * std::mem::size_of::<PolicyIncompleteReason>()
+            }
+            CoverageExtent::Unsupported { capability } => capability
+                .retained_size()
+                .saturating_sub(std::mem::size_of::<PolicyCapability>()),
+            CoverageExtent::Exhaustive | CoverageExtent::ProvenSubset => 0,
+        };
+        self.partition.retained_heap_bytes().saturating_add(extent)
+    }
+
     /// The typed run-level reasons this coverage contributes when an assertion
     /// needed a completeness it does not have. Exhaustive coverage contributes
     /// nothing, because it blocks nothing.
@@ -566,6 +737,7 @@ pub enum RelationalObligationKind {
     /// The contributing rows are not witness-sound, so the aggregate value
     /// itself is not established and neither verdict may be published.
     VerdictRequiresWitnessedRows,
+    DeclaredInconclusive,
 }
 
 impl RelationalObligationKind {
@@ -573,6 +745,7 @@ impl RelationalObligationKind {
         match self {
             Self::AbsenceRequiresExhaustiveCoverage => "absence-requires-exhaustive-coverage",
             Self::VerdictRequiresWitnessedRows => "verdict-requires-witnessed-rows",
+            Self::DeclaredInconclusive => "declared-inconclusive",
         }
     }
 }
@@ -601,6 +774,7 @@ pub struct RelationalObligation {
     /// only explicit `may` evidence under an `on-unknown` verdict other than
     /// `treat-may-as-finding` (#20974).
     pub withheld_may_evidence: bool,
+    pub declared_certainty: Option<brokk_bifrost_policy_api::PolicyObligationCertainty>,
 }
 
 impl RelationalObligation {
@@ -621,6 +795,7 @@ impl RelationalObligation {
             partition,
             reasons: canonical_reasons(reasons),
             withheld_may_evidence: false,
+            declared_certainty: None,
         }
     }
 
@@ -640,6 +815,7 @@ pub use brokk_bifrost_policy_api::MAX_RETAINED_RELATIONAL_OBLIGATIONS;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brokk_bifrost_test_macros::hardwon;
 
     fn incomplete(reason: PolicyIncompleteReason) -> RelationCoverage {
         RelationCoverage::incomplete(vec![reason])
@@ -812,5 +988,74 @@ mod tests {
             RelationCoverage::incomplete(Vec::new()),
             incomplete(PolicyIncompleteReason::PartialDiscovery)
         );
+    }
+
+    #[test]
+    #[hardwon("#21535: absorption shortcuts must exactly preserve coverage meet identity")]
+    fn relation_coverage_absorbs_matches_meet_identity() {
+        fn partition(count: usize, truncated: bool) -> CoveragePartition {
+            let partition = (0..count)
+                .map(|index| {
+                    CoveragePartition::of_root(CoverageRoot {
+                        family: DetailedCodeQueryDomain::FlowEndpoint,
+                        root: format!("root-{index}").into_boxed_str(),
+                    })
+                })
+                .reduce(CoveragePartition::union)
+                .unwrap_or_else(CoveragePartition::query_scope);
+            CoveragePartition {
+                roots: partition.roots,
+                truncated: partition.truncated || truncated,
+            }
+        }
+
+        let mut partitions = (0..=9)
+            .flat_map(|count| [false, true].map(move |truncated| (count, truncated)))
+            .map(|(count, truncated)| partition(count, truncated))
+            .collect::<Vec<_>>();
+        for name in ["aaa-earlier", "zzz-later"] {
+            partitions.push(root(DetailedCodeQueryDomain::FlowEndpoint, name));
+        }
+        let full = partition(MAX_COVERAGE_PARTITION_ROOTS, true);
+        assert!(!full.absorbs(&partitions[partitions.len() - 2]));
+        assert!(full.absorbs(&partitions[partitions.len() - 1]));
+
+        let unsupported = |name| RelationCoverage {
+            extent: CoverageExtent::Unsupported {
+                capability: PolicyCapability::query_feature("relational", name).unwrap(),
+            },
+            partition: CoveragePartition::query_scope(),
+        };
+        let extents = [
+            RelationCoverage::exhaustive(),
+            RelationCoverage::proven_subset(),
+            RelationCoverage::incomplete(Vec::new()),
+            incomplete(PolicyIncompleteReason::Cancelled),
+            incomplete(PolicyIncompleteReason::PipelineRowBudget),
+            RelationCoverage::incomplete(vec![
+                PolicyIncompleteReason::Cancelled,
+                PolicyIncompleteReason::PipelineRowBudget,
+            ]),
+            unsupported("capability-a"),
+            unsupported("capability-b"),
+        ];
+        let coverages = extents
+            .iter()
+            .flat_map(|extent| {
+                partitions
+                    .iter()
+                    .cloned()
+                    .map(|partition| extent.clone().in_partition(partition))
+            })
+            .collect::<Vec<_>>();
+        for a in &coverages {
+            for b in &coverages {
+                assert_eq!(
+                    a.absorbs(b),
+                    a.clone().meet(b.clone()) == *a,
+                    "{a:?} absorbs {b:?}"
+                );
+            }
+        }
     }
 }

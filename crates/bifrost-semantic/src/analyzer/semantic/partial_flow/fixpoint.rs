@@ -163,6 +163,26 @@ pub const MAX_CROSSED_CLASSES: usize = 16;
 // ten times the corpus maximum (3,000,173,770), rounded up with headroom.
 const MAX_PARTIAL_FLOW_FACT_VISITS: usize = 3_500_000_000;
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static FIXPOINT_LIMIT_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_PARTIAL_FLOW_FACT_VISITS) };
+}
+
+/// Temporarily lower the fixed traversal limit for a producer regression.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn with_fixed_limit_for_test<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FIXPOINT_LIMIT_FOR_TEST.with(|current| current.set(self.0));
+        }
+    }
+    let old = FIXPOINT_LIMIT_FOR_TEST.with(|current| current.replace(limit));
+    let _restore = Restore(old);
+    run()
+}
+
 /// The union of two flows' crossed-call sets, reduced to the sets that no
 /// other set is a subset of, for one flow that two derivations reach. More
 /// than [`MAX_CROSSED_CLASSES`] sets become their union.
@@ -483,16 +503,24 @@ pub struct ExtendedPartialFlows {
 struct SolvedPartialFlows {
     result: ExtendedPartialFlows,
     reusable: bool,
+    fixed_limit_stop: bool,
 }
 
 impl SolvedPartialFlows {
-    fn stopped() -> Self {
+    fn stopped_by_query_budget() -> Self {
         Self {
             result: ExtendedPartialFlows {
                 partial: ProcedurePartialFlows::without_flows(PartialFlowOutcome::ExceededBudget),
                 flows: Vec::new(),
             },
             reusable: false,
+            fixed_limit_stop: false,
+        }
+    }
+    fn stopped_by_fixed_limit() -> Self {
+        Self {
+            fixed_limit_stop: true,
+            ..Self::stopped_by_query_budget()
         }
     }
 }
@@ -722,6 +750,8 @@ pub struct FixpointTestMetrics {
     pub transfers: Vec<(ProgramPointId, usize, bool)>,
     pub stale_heap_entries: usize,
     pub fact_visits: usize,
+    pub callee_budget_stops: usize,
+    pub fixed_limit_after_callee_stop: usize,
 }
 
 #[cfg(feature = "test-support")]
@@ -1906,7 +1936,11 @@ fn compute_partial_flows_filtered_impl<
             && !snapshot.gap_is_discharged(gap.key())
     });
     let point_count = semantics.points().len();
-    let traversal = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
+    #[cfg(any(test, feature = "test-support"))]
+    let fixed_limit = FIXPOINT_LIMIT_FOR_TEST.with(|limit| limit.get());
+    #[cfg(not(any(test, feature = "test-support")))]
+    let fixed_limit = MAX_PARTIAL_FLOW_FACT_VISITS;
+    let traversal = SemanticExecutionBudget::for_fixpoint(fixed_limit);
     // Refuse before the uninterruptible CFG ordering and relation indexing.
     let ownership_work = if semantics.points().iter().any(|point| {
         point
@@ -1935,13 +1969,15 @@ fn compute_partial_flows_filtered_impl<
     if !ownership_admitted
         || request.cancellation.is_cancelled()
         || !request.charge_execution_traversal(preflight)
-        || !traversal.charge_traversal(preflight)
     {
-        return Ok(SolvedPartialFlows::stopped());
+        return Ok(SolvedPartialFlows::stopped_by_query_budget());
+    }
+    if !traversal.charge_traversal(preflight) {
+        return Ok(SolvedPartialFlows::stopped_by_fixed_limit());
     }
     let feasibility = ProcedureFeasibility::new(semantics);
     if request.cancellation.is_cancelled() {
-        return Ok(SolvedPartialFlows::stopped());
+        return Ok(SolvedPartialFlows::stopped_by_query_budget());
     }
     // Discovery precedes the fixpoint, but shares its traversal allowance.
     // Index the member reads of a local object by the object's unique binding
@@ -1950,11 +1986,11 @@ fn compute_partial_flows_filtered_impl<
     let binding_origins = BindingOriginIndex::new(procedure);
     let mut origin_reads: HashMap<ValueId, Vec<(ProgramPointId, usize)>> = HashMap::new();
     for (relation_index, relation) in snapshot.relations().iter().enumerate() {
-        if request.cancellation.is_cancelled()
-            || !request.charge_execution_traversal(1)
-            || !traversal.charge_traversal(1)
-        {
-            return Ok(SolvedPartialFlows::stopped());
+        if request.cancellation.is_cancelled() || !request.charge_execution_traversal(1) {
+            return Ok(SolvedPartialFlows::stopped_by_query_budget());
+        }
+        if !traversal.charge_traversal(1) {
+            return Ok(SolvedPartialFlows::stopped_by_fixed_limit());
         }
         let ValueFlowEndpoint::Location(_) = &relation.source else {
             continue;
@@ -2177,6 +2213,7 @@ fn compute_partial_flows_filtered_impl<
     }
     let mut post_call_storage_unknown = false;
     let mut reusable = true;
+    let mut callee_budget_or_cancelled = false;
     // An open snapshot has open gaps, which the head reports in `open`; only a
     // truncated snapshot is missing relations.
     // A call continuation the IR does not resolve leaves the procedure open.
@@ -2256,6 +2293,18 @@ fn compute_partial_flows_filtered_impl<
                                 &OracleCallContext::empty(),
                                 request,
                             );
+                            let callee_stopped = matches!(
+                                &outcome,
+                                Ok(SemanticOutcome::ExceededBudget { .. }
+                                    | SemanticOutcome::Cancelled { .. })
+                            );
+                            callee_budget_or_cancelled |= callee_stopped;
+                            #[cfg(feature = "test-support")]
+                            if callee_stopped {
+                                record_fixpoint_test_metrics(|metrics| {
+                                    metrics.callee_budget_stops += 1
+                                });
+                            }
                             reusable &= flow_projection_reusable(&outcome);
                             // This producer has no error channel. A failed projection
                             // cannot certify absence of writes, so retain the open path.
@@ -2364,17 +2413,51 @@ fn compute_partial_flows_filtered_impl<
                             while let Some(next) = pending.pop() {
                                 if request.cancellation.is_cancelled()
                                     || !request.charge_execution_traversal(1)
-                                    || !traversal.charge_traversal(1)
                                 {
-                                    return Ok(SolvedPartialFlows::stopped());
+                                    return Ok(SolvedPartialFlows::stopped_by_query_budget());
+                                }
+                                if !traversal.charge_traversal(1) {
+                                    #[cfg(feature = "test-support")]
+                                    if callee_budget_or_cancelled {
+                                        record_fixpoint_test_metrics(|metrics| {
+                                            metrics.fixed_limit_after_callee_stop += 1
+                                        });
+                                    }
+                                    return Ok(
+                                        if callee_budget_or_cancelled
+                                            || request.cancellation.is_cancelled()
+                                        {
+                                            SolvedPartialFlows::stopped_by_query_budget()
+                                        } else {
+                                            SolvedPartialFlows::stopped_by_fixed_limit()
+                                        },
+                                    );
                                 }
                                 if live.insert(next) {
                                     for (_, edge) in semantics.successor_edges(next) {
                                         if request.cancellation.is_cancelled()
                                             || !request.charge_execution_traversal(1)
-                                            || !traversal.charge_traversal(1)
                                         {
-                                            return Ok(SolvedPartialFlows::stopped());
+                                            return Ok(
+                                                SolvedPartialFlows::stopped_by_query_budget(),
+                                            );
+                                        }
+                                        if !traversal.charge_traversal(1) {
+                                            #[cfg(feature = "test-support")]
+                                            if callee_budget_or_cancelled {
+                                                record_fixpoint_test_metrics(|metrics| {
+                                                    metrics.fixed_limit_after_callee_stop += 1
+                                                });
+                                            }
+                                            return Ok(
+                                                if callee_budget_or_cancelled
+                                                    || request.cancellation.is_cancelled()
+                                                {
+                                                    SolvedPartialFlows::stopped_by_query_budget()
+                                                } else {
+                                                    SolvedPartialFlows::stopped_by_fixed_limit()
+                                                },
+                                            );
                                         }
                                         pending.push(edge.target_point);
                                     }
@@ -2389,9 +2472,25 @@ fn compute_partial_flows_filtered_impl<
                         for (_, relation_index, read_origin) in reads {
                             if request.cancellation.is_cancelled()
                                 || !request.charge_execution_traversal(1)
-                                || !traversal.charge_traversal(1)
                             {
-                                return Ok(SolvedPartialFlows::stopped());
+                                return Ok(SolvedPartialFlows::stopped_by_query_budget());
+                            }
+                            if !traversal.charge_traversal(1) {
+                                #[cfg(feature = "test-support")]
+                                if callee_budget_or_cancelled {
+                                    record_fixpoint_test_metrics(|metrics| {
+                                        metrics.fixed_limit_after_callee_stop += 1
+                                    });
+                                }
+                                return Ok(
+                                    if callee_budget_or_cancelled
+                                        || request.cancellation.is_cancelled()
+                                    {
+                                        SolvedPartialFlows::stopped_by_query_budget()
+                                    } else {
+                                        SolvedPartialFlows::stopped_by_fixed_limit()
+                                    },
+                                );
                             }
                             let relation = &snapshot.relations()[relation_index];
                             let ValueFlowEndpoint::Location(location) = &relation.source else {
@@ -2776,7 +2875,7 @@ fn compute_partial_flows_filtered_impl<
             &feasibility,
             request.cancellation,
         ) else {
-            return Ok(SolvedPartialFlows::stopped());
+            return Ok(SolvedPartialFlows::stopped_by_query_budget());
         };
         Some(lifetime)
     } else {
@@ -2929,6 +3028,9 @@ fn compute_partial_flows_filtered_impl<
             #[cfg(feature = "test-support")]
             record_fixpoint_test_metrics(|metrics| {
                 metrics.fact_visits = fixpoint.traversal.work().traversal_steps;
+                if callee_budget_or_cancelled && fixpoint.traversal.work().exhausted {
+                    metrics.fixed_limit_after_callee_stop += 1;
+                }
             });
             brokk_bifrost_core::profiling::note_with(|| {
                 format!(
@@ -2937,7 +3039,16 @@ fn compute_partial_flows_filtered_impl<
                     procedure.semantics().locator(),
                 )
             });
-            return Ok(SolvedPartialFlows::stopped());
+            return Ok(
+                if fixpoint.traversal.work().exhausted
+                    && !callee_budget_or_cancelled
+                    && !fixpoint.request.cancellation.is_cancelled()
+                {
+                    SolvedPartialFlows::stopped_by_fixed_limit()
+                } else {
+                    SolvedPartialFlows::stopped_by_query_budget()
+                },
+            );
         }
     }
 
@@ -3429,6 +3540,7 @@ fn compute_partial_flows_filtered_impl<
             flows: extra_flows,
         },
         reusable,
+        fixed_limit_stop: false,
     })
 }
 
@@ -4227,6 +4339,14 @@ pub fn parse_time_partial_flows_with_limits(
     limits: OracleLimits,
 ) -> Option<Vec<ProcedurePartialFlows>> {
     parse_time_partial_flows_impl::<false>(artifact, syntax, cancellation, limits, None)
+        .map(|result| result.flows)
+}
+
+/// Parse-time rows and indices whose own fixed traversal limit was exhausted.
+#[doc(hidden)]
+pub struct ParseTimePartialFlows {
+    pub flows: Vec<ProcedurePartialFlows>,
+    pub fixed_limit_exceeded: Box<[u32]>,
 }
 
 /// Produce the partial-flow rows for an ordinary parse-time publication.
@@ -4235,7 +4355,7 @@ pub fn produce_parse_time_partial_flows(
     artifact: &Arc<SemanticArtifact>,
     syntax: &PreparedSyntaxTree,
     cancellation: &CancellationToken,
-) -> Option<Vec<ProcedurePartialFlows>> {
+) -> Option<ParseTimePartialFlows> {
     parse_time_partial_flows_impl::<true>(
         artifact,
         syntax,
@@ -4256,7 +4376,7 @@ pub fn parse_time_partial_flows_cached(
     ir_digests: &[Option<StableDigest>],
     file_anchor: SourceAnchor,
     cache: &ParseTimePartialFlowCache,
-) -> Option<Vec<ProcedurePartialFlows>> {
+) -> Option<ParseTimePartialFlows> {
     debug_assert_eq!(
         artifact.key().language().language(),
         brokk_bifrost_core::analyzer::model::Language::Rust,
@@ -4279,13 +4399,13 @@ fn parse_time_partial_flows_impl<const RETIRE_LOCAL_CARRIERS: bool>(
     cancellation: &CancellationToken,
     limits: OracleLimits,
     cache: Option<(&ParseTimePartialFlowCache, ParseTimeFlowInputs)>,
-) -> Option<Vec<ProcedurePartialFlows>> {
+) -> Option<ParseTimePartialFlows> {
     let handles = artifact.procedures().iter().map(|procedure| {
         artifact
             .procedure_handle(procedure.id())
             .expect("validated procedure")
     });
-    let flows = solve_parse_time_handles::<RETIRE_LOCAL_CARRIERS>(
+    let (flows, fixed_limit_exceeded) = solve_parse_time_handles::<RETIRE_LOCAL_CARRIERS>(
         handles,
         syntax,
         cancellation,
@@ -4309,7 +4429,10 @@ fn parse_time_partial_flows_impl<const RETIRE_LOCAL_CARRIERS: bool>(
             .collect::<Vec<_>>();
         format!("partial_flows.heads exceeded_budget={exceeded:?} truncated={truncated:?}")
     });
-    Some(flows)
+    Some(ParseTimePartialFlows {
+        flows,
+        fixed_limit_exceeded,
+    })
 }
 
 /// Isolated, unadmitted alternate results. The procedure handle and flows must
@@ -4370,7 +4493,7 @@ pub fn candidate_macro_partial_flows_with_limits(
                 .expect("validated alternate")
         })
         .collect::<Vec<_>>();
-    let flows = solve_parse_time_handles::<false>(
+    let (flows, _) = solve_parse_time_handles::<false>(
         handles.iter().cloned(),
         syntax,
         cancellation,
@@ -4397,7 +4520,7 @@ pub fn candidate_alternate_partial_flows(
     cancellation: &CancellationToken,
 ) -> Option<ProcedurePartialFlows> {
     assert!(alternate.is_candidate_alternate());
-    let mut flows = solve_parse_time_handles::<false>(
+    let (mut flows, _) = solve_parse_time_handles::<false>(
         std::iter::once(alternate.clone()),
         syntax,
         cancellation,
@@ -4628,7 +4751,7 @@ fn solve_parse_time_handles<const RETIRE_LOCAL_CARRIERS: bool>(
     cancellation: &CancellationToken,
     limits: OracleLimits,
     cached: Option<(&ParseTimePartialFlowCache, ParseTimeFlowInputs)>,
-) -> Option<Vec<ProcedurePartialFlows>> {
+) -> Option<(Vec<ProcedurePartialFlows>, Box<[u32]>)> {
     let profile = profiling::enabled();
     let mut verify_elapsed = Duration::ZERO;
     let mut solve_elapsed = Duration::ZERO;
@@ -4643,6 +4766,7 @@ fn solve_parse_time_handles<const RETIRE_LOCAL_CARRIERS: bool>(
     };
     let context = OracleCallContext::empty();
     let mut flows = Vec::new();
+    let mut fixed_limit_exceeded = Vec::new();
     for handle in handles {
         if cancellation.is_cancelled() {
             return None;
@@ -4680,30 +4804,36 @@ fn solve_parse_time_handles<const RETIRE_LOCAL_CARRIERS: bool>(
         let mut request = SemanticRequest::new(&mut budget, cancellation);
         let solve = |request: &mut SemanticRequest<'_>| {
             let projected = project_procedure_relations(&host, &handle, &context, limits, request);
-            let execution = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
-            let mut fixpoint_request = request.staged_with_execution_budget(&execution);
             project_partial_flows::<RETIRE_LOCAL_CARRIERS>(
                 &handle,
                 projected,
                 GuardProjectionMode::LegacyAutomatic,
                 CallProjectionMasks::default(),
-                &mut fixpoint_request,
+                request,
             )
         };
         let solved = if leader.is_some() {
             let judged = request.judged(solve);
-            judged
-                .value
-                .map(|(result, reusable)| (result, reusable && judged.reuse.is_content()))
+            judged.value.map(|(result, reusable, fixed)| {
+                (result, reusable && judged.reuse.is_content(), fixed)
+            })
         } else {
             solve(&mut request)
         };
-        let Some((mut result, reusable)) = solved else {
+        let Some((mut result, reusable, fixed_limit_stop)) = solved else {
             if let Some((_, _, permit)) = leader {
                 permit.publish_rejected();
             }
             return None;
         };
+        if fixed_limit_stop
+            && result.outcome == PartialFlowOutcome::ExceededBudget
+            && request.budget.refusal_count() == 0
+            && !cancellation.is_cancelled()
+        {
+            fixed_limit_exceeded
+                .push(u32::try_from(flows.len()).expect("a procedure index fits u32"));
+        }
         if let Some(started) = started {
             solve_elapsed += started.elapsed();
         }
@@ -4750,7 +4880,7 @@ fn solve_parse_time_handles<const RETIRE_LOCAL_CARRIERS: bool>(
             )
         });
     }
-    Some(flows)
+    Some((flows, fixed_limit_exceeded.into_boxed_slice()))
 }
 
 /// Common status-preserving flow solve for both stored publication and query fallback.
@@ -4798,7 +4928,7 @@ pub fn partial_flows_from_projection_in_mode_with_call_masks(
     request: &mut SemanticRequest<'_>,
 ) -> Option<ProcedurePartialFlows> {
     project_partial_flows::<false>(handle, projected, guard_mode, call_masks, request)
-        .map(|(flows, _)| flows)
+        .map(|(flows, _, _)| flows)
 }
 
 fn project_partial_flows<const RETIRE_LOCAL_CARRIERS: bool>(
@@ -4807,8 +4937,9 @@ fn project_partial_flows<const RETIRE_LOCAL_CARRIERS: bool>(
     guard_mode: GuardProjectionMode,
     call_masks: CallProjectionMasks<'_>,
     request: &mut SemanticRequest<'_>,
-) -> Option<(ProcedurePartialFlows, bool)> {
+) -> Option<(ProcedurePartialFlows, bool, bool)> {
     let mut reusable = flow_projection_reusable(&projected);
+    let mut fixed_limit_stop = false;
     let mut project = |snapshot: &ValueFlowSnapshot, request: &mut SemanticRequest<'_>| {
         match compute_partial_flows_filtered_impl::<PassThrough, false, RETIRE_LOCAL_CARRIERS>(
             handle,
@@ -4825,6 +4956,7 @@ fn project_partial_flows<const RETIRE_LOCAL_CARRIERS: bool>(
         ) {
             Ok(flows) => {
                 reusable &= flows.reusable;
+                fixed_limit_stop = flows.fixed_limit_stop;
                 flows.result.partial
             }
             Err(never) => match never {},
@@ -4866,7 +4998,24 @@ fn project_partial_flows<const RETIRE_LOCAL_CARRIERS: bool>(
         Err(error) => ProcedurePartialFlows::failed(error.to_string()),
     };
     reusable &= flows.outcome == PartialFlowOutcome::Complete && !request.stop_observed();
-    Some((flows, reusable))
+    Some((flows, reusable, fixed_limit_stop))
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn project_partial_flows_with_stop_cause_for_test(
+    handle: &ProcedureHandle,
+    projected: Result<SemanticOutcome<ValueFlowSnapshot>, SemanticProviderError>,
+    request: &mut SemanticRequest<'_>,
+) -> Option<(ProcedurePartialFlows, bool)> {
+    project_partial_flows::<true>(
+        handle,
+        projected,
+        GuardProjectionMode::LegacyAutomatic,
+        CallProjectionMasks::default(),
+        request,
+    )
+    .map(|(flows, _, fixed)| (flows, fixed))
 }
 
 fn flow_projection_reusable(
@@ -4891,6 +5040,177 @@ mod return_boundary_tests {
         SemanticEvent, SourceMappingId, StableDigest,
     };
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    fn fixed_limit_attribution_excludes_projection_and_request_refusals() {
+        use crate::analyzer::semantic::cfg::ProcedureCfgBuilder;
+        use crate::analyzer::semantic::*;
+        use brokk_bifrost_core::analyzer::model::LanguageDialect as SemanticLanguage;
+
+        let anchor = SourceAnchor::new(
+            SourceSpan::new(SourcePosition::new(0, 0, 0), SourcePosition::new(1, 0, 1)).unwrap(),
+            0,
+        );
+        let declaration = DeclarationLocator::new(vec![
+            DeclarationSegment::named(DeclarationSegmentKind::Function, "fixture", anchor, 0)
+                .unwrap(),
+        ])
+        .unwrap();
+        let mount = WorkspaceMountId::hash_bytes(b"fixed-limit-test");
+        let path = WorkspaceRelativePath::new("fixture.rs").unwrap();
+        let language =
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust);
+        let locator = SemanticLocator::new(
+            mount,
+            path.clone(),
+            language,
+            declaration,
+            SemanticRole::Procedure,
+            anchor,
+        );
+        let (source, evidence) = (SourceMappingId::new(0), EvidenceId::new(0));
+        let mut parts = ProcedureSemanticsParts::new(
+            ProcedureId::new(0),
+            locator.clone(),
+            ProcedureKind::Function,
+            source,
+            evidence,
+            ProcedureSemanticsParts::may_replace_properties(),
+        );
+        parts.source_mappings.push(SourceMapping {
+            id: source,
+            locator,
+            kind: SourceMappingKind::Exact,
+            ast_identity: None,
+        });
+        parts.evidence_rows.push(Evidence {
+            id: evidence,
+            proof: ProofStatus::Proven,
+            completeness: EvidenceCompleteness::Complete,
+            sources: Box::new([source]),
+        });
+        let mut builder = ProcedureCfgBuilder::new(parts, &SemanticBudget::default()).unwrap();
+        let mut point = |effect| {
+            builder
+                .add_point(
+                    vec![SemanticEvent::new(effect, source, evidence)],
+                    source,
+                    evidence,
+                )
+                .unwrap()
+        };
+        let entry = point(SemanticEffect::Entry);
+        let interference = point(SemanticEffect::MemoryInterference);
+        let normal = point(SemanticEffect::NormalExit);
+        let exceptional = point(SemanticEffect::ExceptionalExit);
+        for (from, to, kind) in [
+            (entry, interference, ControlEdgeKind::Normal),
+            (interference, normal, ControlEdgeKind::Normal),
+            (interference, exceptional, ControlEdgeKind::Exceptional),
+        ] {
+            builder
+                .add_edge(ControlEdge {
+                    source_point: from,
+                    target_point: to,
+                    kind,
+                    source,
+                    evidence,
+                })
+                .unwrap();
+        }
+        let parts = builder
+            .finish_with_work(&CancellationToken::new())
+            .unwrap()
+            .0;
+        let key = SemanticArtifactKey::new(
+            mount,
+            path,
+            language,
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"fixed-limit"),
+            },
+            AdapterSemanticsVersion::new("test", StableDigest::sha256(b"test")).unwrap(),
+            SemanticIrVersion::from_digest(StableDigest::sha256(b"test")),
+            ConfigurationFingerprint::hash_bytes(b"test"),
+            DependencyFingerprint::hash_bytes(b"test"),
+        );
+        let artifact = Arc::new(
+            SemanticArtifact::try_new(key, tree_sitter_adapter_capabilities().build(), vec![parts])
+                .unwrap(),
+        );
+        let handle = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+        let snapshot = ValueFlowSnapshot::new(
+            handle.clone(),
+            OracleCallContext::empty(),
+            vec![],
+            CandidateCoverage::Exhaustive,
+            OracleLimits::default(),
+        )
+        .unwrap();
+        let cancellation = CancellationToken::new();
+        let mut budget = SemanticBudget::producer();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let refusal = SemanticBudgetExceeded::new(SemanticBudgetDimension::Values, 1, 2);
+        let (flows, _, fixed) = project_partial_flows::<false>(
+            &handle,
+            Ok(SemanticOutcome::ExceededBudget {
+                partial: None,
+                exceeded: refusal,
+                work: SemanticWork::default(),
+            }),
+            GuardProjectionMode::LegacyAutomatic,
+            CallProjectionMasks::default(),
+            &mut request,
+        )
+        .unwrap();
+        assert_eq!(flows.outcome, PartialFlowOutcome::ExceededBudget);
+        assert!(!fixed);
+        let execution = SemanticExecutionBudget::for_fixpoint(1);
+        let mut budget = SemanticBudget::producer();
+        let mut request =
+            SemanticRequest::with_execution_budget(&mut budget, &cancellation, &execution);
+        let solve = |request: &mut SemanticRequest<'_>| {
+            compute_partial_flows_filtered_impl::<PassThrough, false, false>(
+                &handle,
+                &snapshot,
+                &[],
+                &[],
+                false,
+                &[],
+                &[],
+                GuardProjectionMode::LegacyAutomatic,
+                CallProjectionMasks::default(),
+                &mut PassThrough,
+                request,
+            )
+            .unwrap()
+        };
+        let mut small_budget = SemanticBudget::new(SemanticWork::uniform(1)).unwrap();
+        let mut small_request = SemanticRequest::new(&mut small_budget, &cancellation);
+        let ownership_stop = solve(&mut small_request);
+        assert_eq!(
+            ownership_stop.result.partial.outcome,
+            PartialFlowOutcome::ExceededBudget
+        );
+        assert!(!ownership_stop.fixed_limit_stop);
+        assert!(small_budget.refusal_count() > 0);
+        let query_stop = solve(&mut request);
+        assert_eq!(
+            query_stop.result.partial.outcome,
+            PartialFlowOutcome::ExceededBudget
+        );
+        assert!(!query_stop.fixed_limit_stop);
+        FIXPOINT_LIMIT_FOR_TEST.with(|limit| limit.set(1));
+        let mut budget = SemanticBudget::producer();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let fixed_stop = solve(&mut request);
+        FIXPOINT_LIMIT_FOR_TEST.with(|limit| limit.set(MAX_PARTIAL_FLOW_FACT_VISITS));
+        assert_eq!(
+            fixed_stop.result.partial.outcome,
+            PartialFlowOutcome::ExceededBudget
+        );
+        assert!(fixed_stop.fixed_limit_stop);
+    }
 
     #[test]
     #[hardwon("#12250: one selected return arm must not certify another arm without a replacement")]

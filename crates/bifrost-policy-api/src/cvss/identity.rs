@@ -138,6 +138,7 @@ const fn incomplete_reason_label(reason: super::PolicyIncompleteReason) -> &'sta
         R::OrganizationalRiskOverlayBudget => b"organizational-risk-overlay-budget",
         R::RuleDeadlineExceeded => b"rule-deadline-exceeded",
         R::StaleWorkspaceMembership => b"stale-workspace-membership",
+        R::DeclaredInconclusive => b"declared-inconclusive",
     }
 }
 

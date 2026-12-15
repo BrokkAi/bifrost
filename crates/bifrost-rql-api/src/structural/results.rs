@@ -551,6 +551,7 @@ query_result_value! {
     ValueTransfer: Box<CodeQueryValueTransfer>,
     Pair: Box<CodeQueryPair>,
     Directive: Box<CodeQueryDirective>,
+    FileTargetOwnership: Box<CodeQueryFileTargetOwnership>,
 }
 
 /// Generic structural relationships carried by a full-detail match row.

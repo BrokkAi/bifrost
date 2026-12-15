@@ -728,6 +728,7 @@ pub fn lower_relational_assertion_plan(
             });
         }
         assertions.push(IrAssertion {
+            declared_inconclusive: assertion.declared_inconclusive.clone(),
             id: assertion.id.clone(),
             relation,
             group: assertion.group.clone(),

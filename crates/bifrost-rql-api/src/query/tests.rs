@@ -1941,6 +1941,30 @@ fn detached_task_transfer_steps_parse_and_lower_from_both_frontends() {
     assert_eq!(rql.to_canonical_json(), query.to_canonical_json());
 }
 
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21011: file target ownership preserves its file input across query frontends"
+)]
+fn file_target_ownership_steps_parse_and_lower_from_both_frontends() {
+    let query = parse_ok(json!({
+        "schema_version": 1,
+        "match": { "kind": "class", "name": "Order" },
+        "steps": [{ "op": "file_of" }, { "op": "file_target_ownership_of" }]
+    }));
+    let rql = CodeQuery::from_sexp("(file-target-ownership-of (file-of (class :name \"Order\")))")
+        .unwrap();
+    assert_eq!(
+        rql.plan.steps,
+        vec![QueryStep::FileOf, QueryStep::FileTargetOwnershipOf]
+    );
+    assert_eq!(
+        rql.validate_steps().unwrap(),
+        QueryValueKind::FileTargetOwnership
+    );
+    assert_eq!(rql.to_canonical_json(), query.to_canonical_json());
+    assert!(CodeQuery::from_sexp("(file-target-ownership-of (class))").is_err());
+}
+
 /// The three project-topology steps (#2448) parse from both frontends, lower
 /// to the same typed steps, and type their pipeline end to end.
 ///
@@ -5371,4 +5395,76 @@ fn envelope_path_preserves_set_schemas_and_relational_projection() {
     let projected = projected.validate_relational_row_fields().unwrap().1;
     assert_eq!(projected.len(), 1);
     assert_eq!(projected[0].0, "source_path");
+}
+
+#[test]
+fn cached_regex_preserves_invalid_and_oversized_diagnostics() {
+    let expected_invalid =
+        "invalid regex: regex parse error:\n    [\n    ^\nerror: unclosed character class";
+    let invalid_source = r#"(call :text/regex "[")"#;
+    let invalid_start = invalid_source.find("\"[\"").unwrap();
+    reset_regex_compilation_count_for_tests();
+    let _cache = regex_cache_scope();
+
+    let first = validate_query_source(invalid_source);
+    let second = validate_query_source(invalid_source);
+    assert_eq!(first, second);
+    assert_eq!(regex_compilation_count_for_tests(), 2);
+    assert_eq!(first.len(), 1);
+    let diagnostic = &first[0];
+    assert_eq!(diagnostic.code, "invalid-query");
+    assert_eq!(diagnostic.message, expected_invalid);
+    assert_eq!(diagnostic.range, invalid_start..invalid_start + 3);
+
+    let oversized = "x".repeat(MAX_STRING_PREDICATE_LENGTH + 1);
+    let oversized_source = format!(r#"(call :text/regex "{oversized}")"#);
+    let oversized_start = oversized_source.find(&oversized).unwrap();
+    let first = validate_query_source(&oversized_source);
+    let second = validate_query_source(&oversized_source);
+    assert_eq!(first, second);
+    assert_eq!(regex_compilation_count_for_tests(), 2);
+    assert_eq!(first.len(), 1);
+    let diagnostic = &first[0];
+    assert_eq!(diagnostic.code, "invalid-query");
+    assert_eq!(
+        diagnostic.message,
+        format!("regex must be at most {MAX_STRING_PREDICATE_LENGTH} bytes")
+    );
+    assert_eq!(
+        diagnostic.range,
+        oversized_start - 1..oversized_start + oversized.len() + 1
+    );
+}
+
+#[test]
+fn nested_regex_cache_scopes_share_entries_and_release_them() {
+    reset_regex_compilation_count_for_tests();
+    let outer = regex_cache_scope();
+    compile_regex_retained("nested-a").unwrap();
+    let inner = regex_cache_scope();
+    compile_regex_retained("nested-a").unwrap();
+    compile_regex_retained("nested-b").unwrap();
+    drop(outer);
+    compile_regex_retained("nested-b").unwrap();
+    assert_eq!(regex_compilation_count_for_tests(), 2);
+    drop(inner);
+    compile_regex_retained("nested-a").unwrap();
+    assert_eq!(regex_compilation_count_for_tests(), 3);
+}
+
+#[test]
+fn row_validation_does_not_retain_regex_but_decoded_predicate_does() {
+    reset_regex_compilation_count_for_tests();
+    let _cache = regex_cache_scope();
+    let source = r#"(filter :where ((path regex "^row-only$")) (file-of (function :name/regex "^retained$")))"#;
+    let query = CodeQuery::from_sexp(source).unwrap();
+    assert!(cached_regex("^row-only$").is_none());
+    assert!(cached_regex("^retained$").is_some());
+    let count = regex_compilation_count_for_tests();
+    check_regex("^retained$").unwrap();
+    assert_eq!(regex_compilation_count_for_tests(), count);
+    check_regex("^row-only$").unwrap();
+    assert_eq!(regex_compilation_count_for_tests(), count + 1);
+    assert!(cached_regex("^row-only$").is_none());
+    drop(query);
 }

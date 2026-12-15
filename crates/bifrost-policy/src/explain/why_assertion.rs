@@ -361,15 +361,26 @@ fn obligation_node(obligation: &PolicyObligation) -> RawNode {
         obligation.assertion(),
         obligation.group()
     ))
-    .with_actual(match obligation.group_key() {
-        Some(key) => format!(
-            "no verdict was published at group key `{key}`{}",
-            obligation_partition(obligation)
-        ),
-        None => format!(
-            "no verdict was published for the group relation{}",
-            obligation_partition(obligation)
-        ),
+    .with_actual(if let Some(reason) = obligation.declared_reason() {
+        // The reason leads: the explanation text bound keeps a prefix, and a
+        // long group key must not push the policy's explanation out of it.
+        match obligation.group_key() {
+            Some(key) => {
+                format!("{reason}; violation declared inconclusive at group key `{key}`")
+            }
+            None => format!("{reason}; violation declared inconclusive"),
+        }
+    } else {
+        match obligation.group_key() {
+            Some(key) => format!(
+                "no verdict was published at group key `{key}`{}",
+                obligation_partition(obligation)
+            ),
+            None => format!(
+                "no verdict was published for the group relation{}",
+                obligation_partition(obligation)
+            ),
+        }
     })
     .with_reasons(obligation.reasons().to_vec())
 }

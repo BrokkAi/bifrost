@@ -39,18 +39,17 @@ fn select_member_declaration(
         .map(|record| record.into_record())
 }
 
-fn comparison_operands(
+pub(super) fn comparison_operands(
     guard: &GuardFact,
     definition: &TaintGuardBarrierSpec,
-) -> Option<Vec<ValueId>> {
+) -> Option<(Vec<ValueId>, bool)> {
     let TaintGuardPredicate::Comparison(comparison) = &definition.predicate else {
         return None;
     };
-    let equality = |negated: bool| {
-        matches!(
-            (comparison.relation, negated),
-            (TaintGuardRelation::Equality, false) | (TaintGuardRelation::Inequality, true)
-        )
+    let equality = |negated: bool| match comparison.relation {
+        TaintGuardRelation::Equality => Some(negated),
+        TaintGuardRelation::Inequality => Some(!negated),
+        TaintGuardRelation::Ordering => None,
     };
     let ordered = |left, right, relation| {
         if comparison.relation != TaintGuardRelation::Ordering {
@@ -65,17 +64,16 @@ fn comparison_operands(
             TaintGuardOperand::Greater => !left_lesser,
             TaintGuardOperand::Either => return None,
         };
-        Some(vec![if choose_left { left } else { right }])
+        Some((vec![if choose_left { left } else { right }], false))
     };
     match guard.predicate {
         GuardPredicate::ValueEquality {
             left,
             right,
             negated,
-        } if equality(negated) => Some(vec![left, right]),
-        GuardPredicate::ConstantEquality { negated, .. } if equality(negated) => {
-            guard.subject.map(|subject| vec![subject])
-        }
+        } => equality(negated).map(|inverted| (vec![left, right], inverted)),
+        GuardPredicate::ConstantEquality { negated, .. } => equality(negated)
+            .and_then(|inverted| guard.subject.map(|subject| (vec![subject], inverted))),
         GuardPredicate::ValueOrdering {
             left,
             right,
@@ -89,7 +87,7 @@ fn comparison_operands(
                 IntegerComparison::LessThan | IntegerComparison::LessThanOrEqual
             );
             (matches!(comparison.operand, TaintGuardOperand::Lesser) == subject_lesser)
-                .then(|| guard.subject.map(|subject| vec![subject]))
+                .then(|| guard.subject.map(|subject| (vec![subject], false)))
                 .flatten()
         }
         _ => None,
@@ -310,6 +308,123 @@ fn summary_has_pure_identity_transfer(
         saw_identity = true;
     }
     saw_identity
+}
+
+fn certify_workspace_by_value_actual(
+    context: &dyn ValueTypeBarrierContext,
+    actual_obs: &BarrierObservation,
+    language: Option<Language>,
+    request: &mut SemanticRequest<'_>,
+) -> Result<(), GuardBindingReason> {
+    let is_copy_scalar = match context.guard_by_value_actual_isolated(actual_obs, request) {
+        Some(Ok(isolated)) => isolated,
+        Some(Err(reason)) => return Err(reason),
+        None => {
+            let observed_actual = context
+                .observed_type(actual_obs, request)
+                .map_err(|_| operational_or(request, GuardBindingReason::UnknownBorrow))?;
+            match observed_actual {
+                ObservedValueType::Named { ref canonical } => canonical != "&str"
+                    && language.and_then(brokk_bifrost_analysis::analyzer::semantic::languages::language_knowledge)
+                        .is_some_and(|k| k.declared_type_is_referent_immutable(canonical)),
+                ObservedValueType::Undecided(brokk_bifrost_analysis::analyzer::semantic::ValueTypeBarrierReason::Cancelled) => return Err(GuardBindingReason::Cancelled),
+                ObservedValueType::Undecided(brokk_bifrost_analysis::analyzer::semantic::ValueTypeBarrierReason::OperationalStop { cause }) => return Err(GuardBindingReason::GuardSelectorOperational(cause)),
+                ObservedValueType::NonNamed(_) | ObservedValueType::Undecided(_) => false,
+            }
+        }
+    };
+    if is_copy_scalar {
+        Ok(())
+    } else {
+        Err(GuardBindingReason::UnknownBorrow)
+    }
+}
+
+struct ExternalByValueParameter<'a> {
+    parameter: &'a brokk_bifrost_analysis::analyzer::semantic_model::Parameter,
+    signature: Option<&'a brokk_bifrost_analysis::analyzer::semantic_model::Signature>,
+    summary: Option<&'a CompiledProcedureSummary>,
+    ordinal: usize,
+    call_use: GuardSliceCallUse,
+}
+
+fn certify_external_by_value_parameter(
+    input: ExternalByValueParameter<'_>,
+    context: &dyn ValueTypeBarrierContext,
+    actual_observation: impl FnOnce() -> BarrierObservation,
+    request: &mut SemanticRequest<'_>,
+) -> Result<(), GuardBindingReason> {
+    let terminal_no_escape = input.call_use.is_terminal_sink
+        && !input.call_use.result_propagates
+        && input.summary.is_some_and(summary_rules_out_effect_escape);
+    match &input.parameter.r#type {
+        TypeRef::Pointer { .. } => Err(GuardBindingReason::RawAlias),
+        TypeRef::ByRef { .. } | TypeRef::TypeParameter { .. } => {
+            if terminal_no_escape {
+                Ok(())
+            } else {
+                Err(GuardBindingReason::UnknownBorrow)
+            }
+        }
+        other => {
+            if terminal_no_escape {
+                return Ok(());
+            }
+            if context.guard_allows_isolated_external_predicate_call()
+                && input.call_use.is_selected_predicate_call
+                && !input.call_use.result_propagates
+                && !input.parameter.variadic
+                && !matches!(input.parameter.passing_mode, brokk_bifrost_analysis::analyzer::semantic_model::ParameterPassingMode::NamedOnly)
+                && input.summary.is_some_and(summary_rules_out_effect_escape)
+            {
+                match context.guard_by_value_actual_isolated(&actual_observation(), request) {
+                    Some(Ok(true)) => return Ok(()),
+                    Some(Err(reason)) => return Err(reason),
+                    Some(Ok(false)) | None => {}
+                }
+            }
+            let pure_identity = input.summary.is_some_and(|summary| {
+                summary_has_pure_identity_transfer(
+                    summary,
+                    &CompiledSummaryInput::Parameter {
+                        ordinal: input.ordinal as u32,
+                        path: None,
+                    },
+                )
+            });
+            if !pure_identity {
+                return Err(GuardBindingReason::UnknownBorrow);
+            }
+            match context.guard_type_ref_storage_exclusivity(other, request) {
+                GuardStorageExclusivity::Exclusive => {}
+                GuardStorageExclusivity::NotExclusive => {
+                    return Err(operational_or(
+                        request,
+                        GuardBindingReason::StorageNotExclusive,
+                    ));
+                }
+                GuardStorageExclusivity::Unknown => {
+                    return Err(operational_or(request, GuardBindingReason::UnknownBorrow));
+                }
+            }
+            match context.guard_type_ref_interior_mutability(other, request) {
+                GuardInteriorMutability::Absent => {}
+                GuardInteriorMutability::Present => {
+                    return Err(operational_or(
+                        request,
+                        GuardBindingReason::InteriorMutabilityPresent,
+                    ));
+                }
+                GuardInteriorMutability::Unknown => {
+                    return Err(operational_or(
+                        request,
+                        GuardBindingReason::InteriorMutabilityUnknown,
+                    ));
+                }
+            }
+            certify_external_owned_return(input.signature, context, request)
+        }
+    }
 }
 
 /// Certify that a non-terminal external owned-value conversion (such as
@@ -786,7 +901,8 @@ impl TaintPolicyCompiler<'_> {
                                 reason: GuardBindingReason::OpaqueGuard,
                             });
                         }
-                        let Some(operands) = comparison_operands(guard, definition) else {
+                        let Some((operands, inverted)) = comparison_operands(guard, definition)
+                        else {
                             continue;
                         };
                         let admission = context
@@ -800,6 +916,15 @@ impl TaintPolicyCompiler<'_> {
                                 )
                             });
                         if let Err(reason) = admission {
+                            if inverted
+                                && matches!(
+                                    reason,
+                                    GuardBindingReason::UnprovenComparisonSemantics
+                                        | GuardBindingReason::MissingCapability
+                                )
+                            {
+                                continue;
+                            }
                             compiled.declines.push(GuardBindingDecline {
                                 id: definition.id.as_str().into(),
                                 procedure: procedure.clone(),
@@ -823,7 +948,7 @@ impl TaintPolicyCompiler<'_> {
                                 call: None,
                                 operand,
                                 read_point: guard.point,
-                                accepts: definition.clean_when,
+                                accepts: definition.clean_when ^ inverted,
                             });
                         }
                     }
@@ -1480,34 +1605,7 @@ impl TaintPolicyCompiler<'_> {
                                 argument.value,
                                 ObservationPhase::BeforeEffects,
                             );
-                            let observed_actual = context
-                                .observed_type(&actual_obs, request)
-                                .map_err(|_| {
-                                    operational_or(request, GuardBindingReason::UnknownBorrow)
-                                })?;
-                            let is_copy_scalar = match observed_actual {
-                                ObservedValueType::Named { ref canonical } => {
-                                    canonical != "&str"
-                                        && language
-                                            .and_then(
-                                                brokk_bifrost_analysis::analyzer::semantic::languages::language_knowledge,
-                                            )
-                                            .is_some_and(|k| {
-                                                k.declared_type_is_referent_immutable(canonical)
-                                            })
-                                }
-                                ObservedValueType::Undecided(
-                                    brokk_bifrost_analysis::analyzer::semantic::ValueTypeBarrierReason::Cancelled,
-                                ) => return Err(GuardBindingReason::Cancelled),
-                                ObservedValueType::Undecided(
-                                    brokk_bifrost_analysis::analyzer::semantic::ValueTypeBarrierReason::OperationalStop { cause },
-                                ) => return Err(GuardBindingReason::GuardSelectorOperational(cause)),
-                                ObservedValueType::NonNamed(_)
-                                | ObservedValueType::Undecided(_) => false,
-                            };
-                            if !is_copy_scalar {
-                                return Err(GuardBindingReason::UnknownBorrow);
-                            }
+                            certify_workspace_by_value_actual(context, &actual_obs, language, request)?;
                             for target in targets.candidates() {
                                 let callee = target.target();
                                 if request.cancellation.is_cancelled() {
@@ -1548,81 +1646,22 @@ impl TaintPolicyCompiler<'_> {
                                 .as_ref()
                                 .and_then(|sig| sig.parameters.get(index))
                                 .ok_or(GuardBindingReason::UnknownBorrow)?;
-                            let terminal_no_escape = call_use.is_terminal_sink
-                                && !call_use.result_propagates
-                                && summary
-                                    .as_deref()
-                                    .is_some_and(summary_rules_out_effect_escape);
-                            match &param.r#type {
-                                TypeRef::Pointer { .. } => {
-                                    return Err(GuardBindingReason::RawAlias);
-                                }
-                                TypeRef::ByRef { .. } => {
-                                    if !terminal_no_escape {
-                                        return Err(GuardBindingReason::UnknownBorrow);
-                                    }
-                                }
-                                TypeRef::TypeParameter { .. } => {
-                                    if !terminal_no_escape {
-                                        return Err(GuardBindingReason::UnknownBorrow);
-                                    }
-                                }
-                                other => {
-                                    if terminal_no_escape {
-                                        continue;
-                                    }
-                                    let pure_identity = summary.as_deref().is_some_and(|summary| {
-                                        summary_has_pure_identity_transfer(
-                                            summary,
-                                            &CompiledSummaryInput::Parameter {
-                                                ordinal: index as u32,
-                                                path: None,
-                                            },
-                                        )
-                                    });
-                                    if !pure_identity {
-                                        return Err(GuardBindingReason::UnknownBorrow);
-                                    }
-                                    match context.guard_type_ref_storage_exclusivity(other, request)
-                                    {
-                                        GuardStorageExclusivity::Exclusive => {}
-                                        GuardStorageExclusivity::NotExclusive => {
-                                            return Err(operational_or(
-                                                request,
-                                                GuardBindingReason::StorageNotExclusive,
-                                            ));
-                                        }
-                                        GuardStorageExclusivity::Unknown => {
-                                            return Err(operational_or(
-                                                request,
-                                                GuardBindingReason::UnknownBorrow,
-                                            ));
-                                        }
-                                    }
-                                    match context
-                                        .guard_type_ref_interior_mutability(other, request)
-                                    {
-                                        GuardInteriorMutability::Absent => {}
-                                        GuardInteriorMutability::Present => {
-                                            return Err(operational_or(
-                                                request,
-                                                GuardBindingReason::InteriorMutabilityPresent,
-                                            ));
-                                        }
-                                        GuardInteriorMutability::Unknown => {
-                                            return Err(operational_or(
-                                                request,
-                                                GuardBindingReason::InteriorMutabilityUnknown,
-                                            ));
-                                        }
-                                    }
-                                    certify_external_owned_return(
-                                        member.signature.as_ref(),
-                                        context,
-                                        request,
-                                    )?;
-                                }
-                            }
+                            certify_external_by_value_parameter(
+                                ExternalByValueParameter {
+                                    parameter: param,
+                                    signature: member.signature.as_ref(),
+                                    summary: summary.as_deref(),
+                                    ordinal: index,
+                                    call_use,
+                                },
+                                context,
+                                || BarrierObservation::new(
+                                    procedure.point_handle(site.point).expect("slice call actual point"),
+                                    argument.value,
+                                    ObservationPhase::BeforeEffects,
+                                ),
+                                request,
+                            )?;
                         }
                         continue;
                     }
@@ -1993,5 +2032,383 @@ mod issue_16311_tests {
             .unwrap()
             .set_rust_member_applicability(RustExternalMemberApplicability::Applies);
         assert!(supported_external_boundary(&boundary).is_some());
+    }
+}
+
+#[cfg(test)]
+mod by_value_tests {
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::semantic::{
+        CancellationToken, SemanticBudget, SemanticProviderError, SemanticWork,
+        ValueTypeBarrierDecision, ValueTypePredicate,
+    };
+    use brokk_bifrost_analysis::analyzer::semantic_model::{Parameter, ParameterPassingMode};
+    use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+
+    struct TestContext {
+        opt_in: bool,
+        isolation: Option<Result<bool, GuardBindingReason>>,
+        observed: &'static str,
+    }
+    impl ValueTypeBarrierContext for TestContext {
+        fn guard_allows_isolated_external_predicate_call(&self) -> bool {
+            self.opt_in
+        }
+        fn guard_by_value_actual_isolated(
+            &self,
+            _: &BarrierObservation,
+            _: &mut SemanticRequest<'_>,
+        ) -> Option<Result<bool, GuardBindingReason>> {
+            self.isolation
+        }
+        fn observed_type(
+            &self,
+            _: &BarrierObservation,
+            _: &mut SemanticRequest<'_>,
+        ) -> Result<ObservedValueType, SemanticProviderError> {
+            Ok(ObservedValueType::Named {
+                canonical: self.observed.into(),
+            })
+        }
+        fn classify(
+            &self,
+            _: &BarrierObservation,
+            _: ValueTypePredicate,
+            _: &mut SemanticRequest<'_>,
+        ) -> Result<ValueTypeBarrierDecision, SemanticProviderError> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn match_comparison_guard_uses_inverted_polarity() {
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::{
+            GuardRemovalToken, GuardRemovalVocabulary,
+        };
+        struct Vocab;
+        impl GuardRemovalVocabulary for Vocab {
+            fn producer_id(&self) -> &'static str {
+                "rust-pointer-findings"
+            }
+            fn resolve(&self, name: &str) -> Option<GuardRemovalToken> {
+                (name == "alias").then(|| GuardRemovalToken::new(self.producer_id(), ()))
+            }
+            fn names(&self) -> Vec<&'static str> {
+                vec!["alias"]
+            }
+        }
+        let source = r#"(policy :id "test.match-inverted" :name "guard" :message "pointer" :severity warning
+            :analysis (analysis :type match
+                :selector (rql (rust-pointer-findings (procedure-of (language rust (function)))))
+                :guard-barriers [(guard-barrier :id checked :predicate (comparison-guard :relation equality :operand either) :clean-when true :removes [alias])]))"#;
+        let mut registry = crate::PolicyRegistry::new_without_workspace(
+            Arc::new(crate::TaintCatalogRegistry::new_without_workspace(
+                Default::default(),
+            )),
+            Default::default(),
+        )
+        .with_guard_vocabulary(Arc::new(Vocab));
+        let policy = registry
+            .register_policy_bytes(
+                crate::PolicySourceIdentity::new("test:match-inverted"),
+                source.as_bytes(),
+            )
+            .unwrap();
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("Cargo.toml", "[package]\nname=\"guard_fixture\"\nversion=\"0.1.0\"\nedition=\"2021\"\n")
+            .file("src/lib.rs", "pub fn run(n: i32) { if n != 0 { return; } let _ = n; } pub fn pointer() { let p: *const usize; { let x: usize = 42; p = &x; } unsafe { *p; } }")
+            .build();
+        let workspace = project.workspace_analyzer(Default::default());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(&project.file("src/lib.rs"), &mut request)
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|p| {
+                p.locator()
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|s| s.name())
+                    == Some("run")
+            })
+            .and_then(|p| artifact.procedure_handle(p.id()))
+            .unwrap();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let bindings = bind_match_guard_barriers_in(
+            &workspace,
+            &(&flow).into(),
+            CodeQueryExecutionLimits::default(),
+            64,
+            &cancellation,
+            policy.match_guards(),
+            policy.resolved_selectors(),
+            &procedure,
+        )
+        .unwrap();
+        assert!(bindings.declines.is_empty(), "{:?}", bindings.declines);
+        assert_eq!(bindings.bindings.len(), 1, "{bindings:?}");
+        assert!(!bindings.bindings[0].binding.accepts, "{bindings:?}");
+        let evaluated = crate::evaluator::evaluate_match_policy_candidates(
+            policy,
+            &flow,
+            workspace.analyzer(),
+            Some(&workspace),
+            &crate::PolicyBudget::default(),
+            None,
+        );
+        assert!(!evaluated.candidates.is_empty(), "{evaluated:#?}");
+    }
+
+    #[test]
+    fn isolated_actual_and_selected_external_predicate_fail_closed() {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", "pub fn run(x: i32) { let _ = x; }")
+            .build();
+        let workspace = project.workspace_analyzer(Default::default());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(&project.file("src/lib.rs"), &mut request)
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let procedure = artifact
+            .procedure_handle(artifact.procedures()[0].id())
+            .unwrap();
+        let value = procedure.semantics().values()[0].id;
+        let observation = BarrierObservation::new(
+            procedure
+                .point_handle(procedure.semantics().entry_point())
+                .unwrap(),
+            value,
+            ObservationPhase::BeforeEffects,
+        );
+        let summary: CompiledProcedureSummary = serde_json::from_value(serde_json::json!({
+            "id":"predicate", "model_id":"test", "contract_version":1, "content_sha256":"x",
+            "target":{"path":"test", "symbol":"predicate", "has_receiver":false, "parameter_count":1},
+            "completeness":"complete", "ordinary_heap_unchanged":true, "no_concurrency_effects":true,
+            "locations":[], "transfers":[], "effects":[]
+        })).unwrap();
+        assert!(summary.transfers.is_empty() && summary_rules_out_effect_escape(&summary));
+        let call_use = GuardSliceCallUse {
+            is_selected_predicate_call: true,
+            is_terminal_sink: false,
+            result_propagates: false,
+            in_accepting_slice: false,
+            single_hop_view_consumer: None,
+        };
+        let param = Parameter {
+            name: None,
+            r#type: TypeRef::Unknown,
+            optional: false,
+            variadic: false,
+            passing_mode: ParameterPassingMode::PositionalOnly,
+            role: None,
+        };
+        let context = TestContext {
+            opt_in: true,
+            isolation: Some(Ok(true)),
+            observed: "i32",
+        };
+        let run = |param: &Parameter,
+                   summary: Option<&CompiledProcedureSummary>,
+                   call_use,
+                   context: &TestContext,
+                   request: &mut SemanticRequest<'_>| {
+            certify_external_by_value_parameter(
+                ExternalByValueParameter {
+                    parameter: param,
+                    signature: None,
+                    summary,
+                    ordinal: 0,
+                    call_use,
+                },
+                context,
+                || observation.clone(),
+                request,
+            )
+        };
+        assert_eq!(
+            run(&param, Some(&summary), call_use, &context, &mut request),
+            Ok(())
+        );
+        let unknown = Err(GuardBindingReason::UnknownBorrow);
+        let mut no_opt = TestContext {
+            opt_in: false,
+            ..context
+        };
+        assert_eq!(
+            run(&param, Some(&summary), call_use, &no_opt, &mut request),
+            unknown
+        );
+        no_opt.opt_in = true;
+        for isolation in [Some(Ok(false)), None] {
+            no_opt.isolation = isolation;
+            assert_eq!(
+                run(&param, Some(&summary), call_use, &no_opt, &mut request),
+                unknown
+            );
+        }
+        for call_use in [
+            GuardSliceCallUse {
+                is_selected_predicate_call: false,
+                ..call_use
+            },
+            GuardSliceCallUse {
+                result_propagates: true,
+                ..call_use
+            },
+        ] {
+            assert_eq!(
+                run(&param, Some(&summary), call_use, &context, &mut request),
+                unknown
+            );
+        }
+        assert_eq!(run(&param, None, call_use, &context, &mut request), unknown);
+        let mut effectful = summary.clone();
+        effectful.ordinary_heap_unchanged = false;
+        assert_eq!(
+            run(&param, Some(&effectful), call_use, &context, &mut request),
+            unknown
+        );
+        for (ty, expected) in [
+            (
+                TypeRef::ByRef {
+                    element: Box::new(TypeRef::Unknown),
+                    reference_kind: Default::default(),
+                },
+                GuardBindingReason::UnknownBorrow,
+            ),
+            (
+                TypeRef::Pointer {
+                    element: Box::new(TypeRef::Unknown),
+                },
+                GuardBindingReason::RawAlias,
+            ),
+            (
+                TypeRef::TypeParameter { name: "T".into() },
+                GuardBindingReason::UnknownBorrow,
+            ),
+        ] {
+            let mut alternate = param.clone();
+            alternate.r#type = ty;
+            assert_eq!(
+                run(&alternate, Some(&summary), call_use, &context, &mut request),
+                Err(expected)
+            );
+        }
+        for alternate in [
+            Parameter {
+                variadic: true,
+                ..param.clone()
+            },
+            Parameter {
+                passing_mode: ParameterPassingMode::NamedOnly,
+                ..param.clone()
+            },
+        ] {
+            assert_eq!(
+                run(&alternate, Some(&summary), call_use, &context, &mut request),
+                unknown
+            );
+        }
+        assert_eq!(
+            certify_workspace_by_value_actual(
+                &context,
+                &observation,
+                Some(Language::Rust),
+                &mut request
+            ),
+            Ok(())
+        );
+        let denied = TestContext {
+            isolation: Some(Ok(false)),
+            ..context
+        };
+        assert_eq!(
+            certify_workspace_by_value_actual(
+                &denied,
+                &observation,
+                Some(Language::Rust),
+                &mut request
+            ),
+            unknown
+        );
+        let fallback = TestContext {
+            isolation: None,
+            ..context
+        };
+        assert_eq!(
+            certify_workspace_by_value_actual(
+                &fallback,
+                &observation,
+                Some(Language::Rust),
+                &mut request
+            ),
+            Ok(())
+        );
+        let fallback_ref = TestContext {
+            observed: "&str",
+            ..fallback
+        };
+        assert_eq!(
+            certify_workspace_by_value_actual(
+                &fallback_ref,
+                &observation,
+                Some(Language::Rust),
+                &mut request
+            ),
+            unknown
+        );
+        let mut stopped = SemanticBudget::uniform(1).unwrap();
+        assert!(
+            stopped
+                .admit(SemanticWork {
+                    program_points: 2,
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        let mut request = SemanticRequest::new(&mut stopped, &cancellation);
+        assert!(request.stop_observed());
+        for reason in [
+            GuardBindingReason::GuardSelectorOperational(DerivationExecutionCause::Snapshot),
+            GuardBindingReason::Cancelled,
+        ] {
+            let stopped_context = TestContext {
+                isolation: Some(Err(reason)),
+                ..context
+            };
+            assert_eq!(
+                certify_workspace_by_value_actual(
+                    &stopped_context,
+                    &observation,
+                    Some(Language::Rust),
+                    &mut request
+                ),
+                Err(reason)
+            );
+            assert_eq!(
+                run(
+                    &param,
+                    Some(&summary),
+                    call_use,
+                    &stopped_context,
+                    &mut request
+                ),
+                Err(reason)
+            );
+        }
     }
 }

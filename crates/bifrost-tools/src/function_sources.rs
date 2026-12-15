@@ -3,6 +3,7 @@
 use brokk_bifrost_analysis::analyzer::i_analyzer::{
     AnalyzerQueryScope, IAnalyzer, QueryReadIncomplete,
 };
+use brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory;
 use brokk_bifrost_core::analyzer::model::{CodeUnit, Language, ProjectFile};
 use brokk_bifrost_core::analyzer::test_paths;
 use brokk_bifrost_core::analyzer::tree_walk::expanded_comment_start;
@@ -51,6 +52,12 @@ pub struct FunctionSource {
     /// Null when the test classification was unavailable; a request that
     /// excludes tests then reports the reason as incompleteness (#11385).
     pub is_test: Option<bool>,
+    /// Normalized syntax tokens in the callable body, excluding signature and
+    /// comments. Formatting, identifier and literal spelling do not affect
+    /// the count. Null means unavailable, including bodyless declarations,
+    /// syntax recovery and languages not yet supported. Counts are approximate
+    /// across languages and are not statement counts or execution costs.
+    pub body_normalized_token_count: Option<u32>,
     /// Exact indexed text, extended backwards to attached comments.
     pub source: String,
 }
@@ -58,6 +65,9 @@ pub struct FunctionSource {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SkippedFunctionSourceFile {
     pub rel_path: String,
+    /// Admission refusals use `source_admission_refused: <code>` (binary,
+    /// proof_rejected, structural_line, budget); read failures use `no indexed source`
+    /// or `no blob OID`.
     pub reason: String,
 }
 
@@ -110,26 +120,33 @@ pub fn list_function_sources(
     )
 }
 
+fn canonical_requested_file(root: &std::path::Path, path: &str) -> Option<ProjectFile> {
+    if std::path::Path::new(path).is_absolute() {
+        return None;
+    }
+    let file = ProjectFile::new(root, path);
+    (path_utils::rel_path_string(&file) == *path).then_some(file)
+}
+
 fn list_function_sources_once(
     analyzer: &dyn IAnalyzer,
     params: ListFunctionSourcesParams,
 ) -> ListFunctionSourcesResult {
     list_function_sources_with_selection(analyzer, params, |paths| match paths {
         // The workspace inventory has no typed answer on master yet; #12226
-        // slice 3 replaces this arm with `all_declarations_answer()`.
+        // slice 3 (and #21632 for whole-workspace refusal skips) replaces this
+        // arm with `all_declarations_answer()`.
         None => brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome::Found(
-            analyzer.all_declarations().collect(),
+            FileDeclarationsInventory {
+                units: analyzer.all_declarations().collect(),
+                refused: Vec::new(),
+            },
         ),
         Some(paths) => {
+            let root = analyzer.project().root();
             let mut files = paths
                 .iter()
-                .filter_map(|path| {
-                    if std::path::Path::new(path).is_absolute() {
-                        return None;
-                    }
-                    let file = ProjectFile::new(analyzer.project().root(), path);
-                    (path_utils::rel_path_string(&file) == *path).then_some(file)
-                })
+                .filter_map(|path| canonical_requested_file(root, path))
                 .collect::<Vec<_>>();
             // `paths` is a hash set; a fixed order names the same failing file every run.
             files.sort();
@@ -163,7 +180,7 @@ fn list_function_sources_with_selection(
     select: impl FnOnce(
         &Option<HashSet<String>>,
     ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<
-        Vec<CodeUnit>,
+        FileDeclarationsInventory,
     >,
 ) -> ListFunctionSourcesResult {
     let scope = if params.paths.is_some() {
@@ -171,6 +188,13 @@ fn list_function_sources_with_selection(
     } else {
         AnalyzerQueryScope::new(analyzer)
     };
+    let root = analyzer.project().root();
+    let requested_files = params.paths.as_ref().map(|paths| {
+        paths
+            .iter()
+            .filter_map(|path| canonical_requested_file(root, path))
+            .collect::<HashSet<_>>()
+    });
     let paths = params
         .paths
         .map(|paths| paths.into_iter().collect::<HashSet<_>>());
@@ -190,8 +214,8 @@ fn list_function_sources_with_selection(
     };
     let mut by_file: HashMap<ProjectFile, Vec<(CodeUnit, Option<bool>)>> = HashMap::new();
     let answer = select(&paths);
-    let mut units = match answer.into_inventory_result() {
-        Ok(units) => units,
+    let mut inventory = match answer.into_inventory_result() {
+        Ok(inventory) => inventory,
         Err(reason) => {
             analyzer.record_query_incomplete(reason);
             return ListFunctionSourcesResult {
@@ -201,7 +225,7 @@ fn list_function_sources_with_selection(
         }
     };
     analyzer.with_batched_route_reads(&mut || {
-        for unit in units.drain(..) {
+        for unit in inventory.units.drain(..) {
             if unit.is_synthetic() || !unit.is_function() {
                 continue;
             }
@@ -239,6 +263,35 @@ fn list_function_sources_with_selection(
                 .push((unit, is_test));
         }
     });
+    use brokk_bifrost_core::analyzer::query_batch::{
+        KnownNonIndexedReason, SourceAdmissionRefusalCode,
+    };
+    let mut refused = Vec::new();
+    for entry in inventory.refused {
+        let KnownNonIndexedReason::SourceAdmissionRefused { blob_oid, code } = entry.reason()
+        else {
+            continue;
+        };
+        let file = ProjectFile::new(root, entry.path());
+        if requested_files
+            .as_ref()
+            .is_some_and(|requested| requested.contains(&file))
+            && !by_file.contains_key(&file)
+            && analyzer.indexed_blob_oid(&file) == Some(*blob_oid)
+        {
+            let rel_path = path_utils::rel_path_string(&file);
+            let code = match code {
+                SourceAdmissionRefusalCode::Binary => "binary",
+                SourceAdmissionRefusalCode::ProofRejected => "proof_rejected",
+                SourceAdmissionRefusalCode::StructuralLine => "structural_line",
+                SourceAdmissionRefusalCode::Budget => "budget",
+            };
+            refused.push(SkippedFunctionSourceFile {
+                rel_path,
+                reason: format!("source_admission_refused: {code}"),
+            });
+        }
+    }
     let mut files: Vec<_> = by_file.into_iter().collect();
     files.sort_by(|(left, _), (right, _)| left.rel_path().cmp(right.rel_path()));
     let mut result = ListFunctionSourcesResult::default();
@@ -273,7 +326,9 @@ fn list_function_sources_with_selection(
                 .map(ToString::to_string)
                 .or_else(|| unit.signature().map(str::to_owned))
                 .unwrap_or_default();
-            for range in analyzer.ranges(&unit) {
+            for (range, body_normalized_token_count) in
+                analyzer.ranges_with_body_normalized_token_counts(&unit)
+            {
                 let comment_start = expanded_comment_start(language, &text, range.start_byte);
                 let source = text
                     .get(comment_start..range.end_byte)
@@ -297,6 +352,7 @@ fn list_function_sources_with_selection(
                     start_byte: range.start_byte,
                     end_byte: range.end_byte,
                     is_test,
+                    body_normalized_token_count,
                     source,
                 });
             }
@@ -319,6 +375,23 @@ fn list_function_sources_with_selection(
                 &right.site_id,
             ))
     });
+    refused.sort_by(|left, right| {
+        (&left.rel_path, &left.reason).cmp(&(&right.rel_path, &right.reason))
+    });
+    let mut skipped_paths: HashSet<String> = result
+        .summary
+        .skipped_files
+        .iter()
+        .map(|item| item.rel_path.clone())
+        .collect();
+    for skipped in refused {
+        if skipped_paths.insert(skipped.rel_path.clone()) {
+            result.summary.skipped_files.push(skipped);
+        }
+    }
+    result.summary.skipped_files.sort_by(|left, right| {
+        (&left.rel_path, &left.reason).cmp(&(&right.rel_path, &right.reason))
+    });
     result.incomplete = incomplete();
     result.summary.record_count = result.records.len();
     result
@@ -330,13 +403,153 @@ mod tests {
     use brokk_bifrost_analysis::{AnalyzerConfig, inline_project::InlineTestProject};
     use git2::{ObjectType, Oid};
 
+    #[test]
+    fn function_sources_reports_go_body_counts_and_other_languages_null() {
+        let project = InlineTestProject::new()
+            .file("sample.go", "package sample\nfunc empty() {}\nfunc work(x int) int { return x + 1 }\nfunc external(x int) int\n")
+            .file("sample.py", "def f():\n    return 1\n")
+            .file("sample.rs", "fn rust_function() { let _x = 1; }\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let result =
+            list_function_sources(workspace.analyzer(), ListFunctionSourcesParams::default());
+        let find = |name: &str| {
+            result
+                .records
+                .iter()
+                .find(|record| record.name == name)
+                .unwrap()
+        };
+        assert_eq!(find("empty").body_normalized_token_count, Some(0));
+        assert!(
+            find("work")
+                .body_normalized_token_count
+                .is_some_and(|count| count > 0)
+        );
+        assert_eq!(find("external").body_normalized_token_count, None);
+        assert_eq!(find("f").body_normalized_token_count, None);
+        assert_eq!(find("rust_function").body_normalized_token_count, None);
+        let payload = serde_json::to_value(find("external")).unwrap();
+        assert!(
+            payload
+                .get("body_normalized_token_count")
+                .unwrap()
+                .is_null()
+        );
+    }
+
+    #[test]
+    fn function_sources_go_body_counts_survive_reopen_and_update() {
+        use brokk_bifrost_analysis::TreeSitterAnalyzer;
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
+        use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        let project = InlineTestProject::new()
+            .file("go.mod", "module example.com/body\n\ngo 1.22\n")
+            .file(
+                "sample.go",
+                "package body\nfunc f(x int) int { return x + 1 }\n",
+            )
+            .build();
+        let database = tempfile::tempdir().unwrap();
+        let db = database.path().join("analyzer.db");
+        let build = || {
+            let project = project.project_dyn();
+            let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+            let context = store_context_from_store(
+                project.as_ref(),
+                crate::engine_tests::shared_store_for_test(store),
+                false,
+            );
+            TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+                project,
+                GoAdapter::default(),
+                AnalyzerConfig::default(),
+                context,
+                None,
+            )
+            .unwrap()
+        };
+        let read = |analyzer: &TreeSitterAnalyzer<GoAdapter>| {
+            let result = list_function_sources(analyzer, ListFunctionSourcesParams::default());
+            result
+                .records
+                .iter()
+                .find(|record| record.name == "f")
+                .unwrap()
+                .body_normalized_token_count
+                .unwrap()
+        };
+        let analyzer = build();
+        let before = read(&analyzer);
+        assert!(before > 0);
+        drop(analyzer);
+        let analyzer = build();
+        analyzer.reset_prepared_syntax_parse_counts_for_test();
+        assert_eq!(read(&analyzer), before);
+        let file = project.file("sample.go");
+        assert_eq!(analyzer.prepared_syntax_parse_count_for_test(&file), 0);
+        drop(analyzer);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let old_generation: i64 = conn
+            .query_row(
+                "SELECT generation FROM analysis_epochs WHERE lang='go'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(conn.execute("UPDATE unit_ranges SET body_normalized_token_count=NULL WHERE body_normalized_token_count IS NOT NULL", []).unwrap() > 0);
+        assert_eq!(
+            conn.execute(
+                "UPDATE analysis_epochs SET epoch='old-go-body-count-epoch' WHERE lang='go'",
+                []
+            )
+            .unwrap(),
+            1
+        );
+        drop(conn);
+        let analyzer = build();
+        assert_eq!(read(&analyzer), before);
+        drop(analyzer);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let new_generation: i64 = conn
+            .query_row(
+                "SELECT generation FROM analysis_epochs WHERE lang='go'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_ne!(old_generation, new_generation);
+        drop(conn);
+        let analyzer = build();
+        file.write(
+            "package body\nfunc f(longName int) int {\n // comment\n return longName + 1234\n}\n",
+        )
+        .unwrap();
+        let updated = analyzer.update(&BTreeSet::from([file]));
+        assert_eq!(read(&updated), before);
+        drop(updated);
+        assert_eq!(read(&build()), before);
+    }
+
     /// Master's workspace inventory, captured as a typed answer.
     fn full_inventory(
         analyzer: &dyn IAnalyzer,
-    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<Vec<CodeUnit>> {
+    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<FileDeclarationsInventory>
+    {
         brokk_bifrost_analysis::analyzer::i_analyzer::capture_lookup_answer(analyzer, || {
             brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome::Found(
-                analyzer.all_declarations().collect(),
+                FileDeclarationsInventory {
+                    units: analyzer.all_declarations().collect(),
+                    refused: analyzer
+                        .known_refused_sources()
+                        .into_iter()
+                        .map(|(_, entry)| entry)
+                        .collect(),
+                },
             )
         })
     }
@@ -425,6 +638,343 @@ mod tests {
         assert_eq!(hydrated[0], hydrated[1], "{hydrated:?}");
     }
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#21537: one refused file discarded a function inventory")]
+    fn refused_function_sources_are_reported_per_file() {
+        use brokk_bifrost_analysis::{CodeUnitIndex, TreeSitterAnalyzer};
+        use brokk_bifrost_js_ts_analysis::analyzer::javascript::JavascriptAdapter;
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        let minified = (0..900)
+            .map(|n| format!("function f{n}(a,b){{return a*{n}+b}}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let project = InlineTestProject::new()
+            .file("a.js", "export function alpha(x) { return x + 1; }\n")
+            .file("dist/b-min.js", &minified)
+            .build();
+        let analyzer = TreeSitterAnalyzer::new(project.project_dyn(), JavascriptAdapter);
+        let request = |analyzer: &TreeSitterAnalyzer<JavascriptAdapter>,
+                       paths: Option<Vec<&str>>| {
+            list_function_sources(
+                analyzer,
+                ListFunctionSourcesParams {
+                    paths: paths.map(|p| p.into_iter().map(str::to_owned).collect()),
+                    include_tests: true,
+                },
+            )
+        };
+        for (paths, records, skips, incomplete) in [
+            (Some(vec!["a.js"]), 1, 0, false),
+            (Some(vec!["dist/b-min.js"]), 0, 1, false),
+            (Some(vec!["a.js", "dist/b-min.js"]), 1, 1, false),
+            (None, 1, 0, false),
+            (
+                Some(vec!["a.js", "dist/b-min.js", "missing.js"]),
+                1,
+                1,
+                true,
+            ),
+        ] {
+            let result = request(&analyzer, paths);
+            assert_eq!(result.records.len(), records, "{result:?}");
+            assert_eq!(result.summary.skipped_files.len(), skips, "{result:?}");
+            assert_eq!(!result.incomplete.is_empty(), incomplete, "{result:?}");
+            if skips != 0 {
+                assert_eq!(result.summary.skipped_files[0].rel_path, "dist/b-min.js");
+                assert_eq!(
+                    result.summary.skipped_files[0].reason,
+                    "source_admission_refused: structural_line"
+                );
+            }
+        }
+        let file = project.file("dist/b-min.js");
+        file.write("export function recovered() {}\n").unwrap();
+        let updated = analyzer.update(&BTreeSet::from([file]));
+        let result = request(&updated, Some(vec!["a.js", "dist/b-min.js"]));
+        assert_eq!(result.records.len(), 2, "{result:?}");
+        assert!(result.summary.skipped_files.is_empty(), "{result:?}");
+        let file = project.file("a.js");
+        file.write(&minified).unwrap();
+        let updated = updated.update(&BTreeSet::from([file]));
+        let result = request(&updated, Some(vec!["a.js", "dist/b-min.js"]));
+        assert_eq!(result.records.len(), 1, "{result:?}");
+        assert_eq!(result.summary.skipped_files[0].rel_path, "a.js");
+        updated
+            .relational_workspace_snapshots
+            .store(Arc::new(Default::default()));
+        assert!(
+            updated
+                .declarations_for_files_answer(&[project.file("a.js")])
+                .into_inventory_result()
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21537: selected refusal must survive reopen and reject missing or corrupt evidence"
+    )]
+    fn refused_function_sources_reopen_and_fail_closed() {
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
+        use brokk_bifrost_analysis::{CodeUnitIndex, TreeSitterAnalyzer};
+        use brokk_bifrost_js_ts_analysis::analyzer::javascript::JavascriptAdapter;
+        use brokk_bifrost_store::analyzer::store::{AnalyzerStore, liveness::LivePathEntry};
+        use std::sync::Arc;
+
+        let minified = (0..900)
+            .map(|n| format!("function f{n}(a,b){{return a*{n}+b}}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let project = InlineTestProject::new()
+            .file("a.js", "export function alpha(x) { return x + 1; }\n")
+            .file("dist/b-min.js", &minified)
+            .build();
+        let database = tempfile::tempdir().unwrap();
+        let db = database.path().join("analyzer.db");
+        let build = || {
+            let project = project.project_dyn();
+            let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+            let shared = crate::engine_tests::shared_store_for_test(store);
+            let context = store_context_from_store(project.as_ref(), shared, false);
+            TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+                project,
+                JavascriptAdapter,
+                AnalyzerConfig::default(),
+                context,
+                None,
+            )
+            .unwrap()
+        };
+        let check = |analyzer: &TreeSitterAnalyzer<JavascriptAdapter>| {
+            for (paths, records, skips, incomplete) in [
+                (Some(vec!["a.js"]), 1, 0, false),
+                (Some(vec!["dist/b-min.js"]), 0, 1, false),
+                (Some(vec!["a.js", "dist/b-min.js"]), 1, 1, false),
+                (None, 1, 0, false),
+                (
+                    Some(vec!["a.js", "dist/b-min.js", "missing.js"]),
+                    1,
+                    1,
+                    true,
+                ),
+            ] {
+                let result = list_function_sources(
+                    analyzer,
+                    ListFunctionSourcesParams {
+                        paths: paths.map(|paths| paths.into_iter().map(str::to_owned).collect()),
+                        include_tests: true,
+                    },
+                );
+                assert_eq!(result.records.len(), records, "{result:?}");
+                assert_eq!(result.summary.skipped_files.len(), skips, "{result:?}");
+                assert_eq!(!result.incomplete.is_empty(), incomplete, "{result:?}");
+                if skips != 0 {
+                    assert_eq!(result.summary.skipped_files[0].rel_path, "dist/b-min.js");
+                    assert_eq!(
+                        result.summary.skipped_files[0].reason,
+                        "source_admission_refused: structural_line"
+                    );
+                }
+            }
+        };
+        let analyzer = build();
+        check(&analyzer);
+        drop(analyzer);
+        let analyzer = build();
+        check(&analyzer);
+        let refused = project.file("dist/b-min.js");
+        let different = Oid::hash_object(ObjectType::Blob, b"different source").unwrap();
+        analyzer
+            .store_context
+            .live_paths
+            .refresh([LivePathEntry::overlay(refused.clone(), different)]);
+        assert!(
+            analyzer
+                .declarations_for_files_answer(std::slice::from_ref(&refused))
+                .into_inventory_result()
+                .is_err()
+        );
+        drop(analyzer);
+        let mut analyzer = build();
+        let missing = project.file("unpublished.js");
+        let oid = Oid::hash_object(ObjectType::Blob, b"function healthy() {}\n").unwrap();
+        analyzer
+            .store_context
+            .live_paths
+            .refresh([LivePathEntry::overlay(missing.clone(), oid)]);
+        analyzer.indexed_live_snapshot = analyzer.store_context.live_paths.snapshot();
+        assert!(
+            analyzer
+                .declarations_for_files_answer(&[missing])
+                .into_inventory_result()
+                .is_err()
+        );
+        drop(analyzer);
+        let analyzer = build();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        assert_eq!(conn.execute("UPDATE workspace_source_refusals SET reason = jsonb('{\"code\":\"invalid\"}') WHERE rel_path = 'dist/b-min.js' AND valid_until IS NULL", []).unwrap(), 1);
+        drop(conn);
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        assert!(
+            analyzer
+                .declarations_for_files_answer(&[refused])
+                .into_inventory_result()
+                .is_err()
+        );
+        assert!(scope.store_error().is_some_and(|error| error.is_corrupt()));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21537: unrelated corrupt refusal row must not fail selected function_sources batch (r2 review 8d44377d/a531e940)"
+    )]
+    fn unrelated_corrupt_refusal_does_not_block_selected_sources() {
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
+        use brokk_bifrost_analysis::{CodeUnitIndex, TreeSitterAnalyzer};
+        use brokk_bifrost_js_ts_analysis::analyzer::javascript::JavascriptAdapter;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        use std::sync::Arc;
+        let minified = (0..900)
+            .map(|n| format!("function f{n}(a,b){{return a*{n}+b}}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let project = InlineTestProject::new()
+            .file("a.js", "export function alpha(x) { return x + 1; }\n")
+            .file("dist/b-min.js", &minified)
+            .file("dist/other-min.js", &minified)
+            .build();
+        let database = tempfile::tempdir().unwrap();
+        let db = database.path().join("analyzer.db");
+        let project_dyn = project.project_dyn();
+        let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+        let shared = crate::engine_tests::shared_store_for_test(store);
+        let context = store_context_from_store(project_dyn.as_ref(), shared, false);
+        let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+            project_dyn,
+            JavascriptAdapter,
+            AnalyzerConfig::default(),
+            context,
+            None,
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        assert_eq!(conn.execute("UPDATE workspace_source_refusals SET reason=jsonb('{\"code\":\"invalid\"}') WHERE rel_path='dist/other-min.js' AND valid_until IS NULL", []).unwrap(), 1);
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let result = list_function_sources(
+            &analyzer,
+            ListFunctionSourcesParams {
+                paths: Some(vec!["a.js".into(), "dist/b-min.js".into()]),
+                include_tests: true,
+            },
+        );
+        assert!(scope.store_error().is_none(), "{:?}", scope.store_error());
+        assert!(result.incomplete.is_empty(), "{result:?}");
+        assert_eq!(result.records.len(), 1, "{result:?}");
+        assert_eq!(result.records[0].name, "alpha");
+        assert_eq!(result.summary.skipped_files.len(), 1, "{result:?}");
+        assert_eq!(result.summary.skipped_files[0].rel_path, "dist/b-min.js");
+        assert_eq!(
+            result.summary.skipped_files[0].reason,
+            "source_admission_refused: structural_line"
+        );
+        assert_eq!(conn.execute("UPDATE workspace_source_refusals SET reason=jsonb('{\"code\":\"invalid\"}') WHERE rel_path='dist/b-min.js' AND valid_until IS NULL", []).unwrap(), 1);
+        assert!(
+            analyzer
+                .declarations_for_files_answer(&[project.file("dist/b-min.js")])
+                .into_inventory_result()
+                .is_err()
+        );
+        assert!(scope.store_error().is_some_and(|error| error.is_corrupt()));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21537: C++ declarations_for_files_answer must fail closed when a macro-field dependency header was refused admission (r1 review c7690b75)"
+    )]
+    fn refused_macro_dependency_makes_owner_incomplete() {
+        use brokk_bifrost_analysis::CodeUnitIndex;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome;
+        use brokk_bifrost_cpp_analysis::analyzer::cpp::CppAnalyzer;
+        let donor = format!("#define FIELDS int member;\nint {};\n", "x".repeat(20_000));
+        let project = InlineTestProject::new()
+            .file("donor.h", &donor)
+            .file(
+                "owner.cpp",
+                "#include \"donor.h\"\nstruct Owner { FIELDS };\nvoid work() {}\n",
+            )
+            .build();
+        let analyzer = CppAnalyzer::new(project.project_dyn());
+        let owner = analyzer.declarations_for_files_answer(&[project.file("owner.cpp")]);
+        assert!(matches!(owner, LookupOutcome::Incomplete(_)), "{owner:?}");
+        let params = |path: &str| ListFunctionSourcesParams {
+            paths: Some(vec![path.into()]),
+            include_tests: true,
+        };
+        let result = list_function_sources(&analyzer, params("owner.cpp"));
+        assert!(!result.incomplete.is_empty(), "{result:?}");
+        let donor = analyzer
+            .declarations_for_files_answer(&[project.file("donor.h")])
+            .into_inventory_result()
+            .unwrap();
+        assert!(donor.units.is_empty(), "{donor:?}");
+        assert_eq!(donor.refused.len(), 1, "{donor:?}");
+        assert_eq!(donor.refused[0].path(), std::path::Path::new("donor.h"));
+        let result = list_function_sources(&analyzer, params("donor.h"));
+        assert!(result.incomplete.is_empty(), "{result:?}");
+        assert_eq!(result.summary.skipped_files[0].rel_path, "donor.h");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21537: refusal paths must retain native identity across rendered path collisions"
+    )]
+    fn refused_backslash_path_does_not_alias_requested_path() {
+        use brokk_bifrost_analysis::TreeSitterAnalyzer;
+        use brokk_bifrost_js_ts_analysis::analyzer::javascript::JavascriptAdapter;
+        let bundle = format!("function {}() {{}}", "x".repeat(20_000));
+        let project = InlineTestProject::new()
+            .file("src/bundle.js", "function healthy() {}\n")
+            .file(r"src\bundle.js", &bundle)
+            .build();
+        let analyzer = TreeSitterAnalyzer::new(project.project_dyn(), JavascriptAdapter);
+        let params = || ListFunctionSourcesParams {
+            paths: Some(vec!["src/bundle.js".into()]),
+            include_tests: true,
+        };
+        let reference = list_function_sources_with_selection(&analyzer, params(), |_| {
+            full_inventory(&analyzer)
+        });
+        assert!(reference.summary.skipped_files.is_empty(), "{reference:?}");
+        assert!(
+            reference
+                .records
+                .iter()
+                .any(|record| record.name == "healthy"),
+            "{reference:?}"
+        );
+        let result = list_function_sources(&analyzer, params());
+        assert!(!result.incomplete.is_empty(), "{result:?}");
+        assert!(result.summary.skipped_files.is_empty(), "{result:?}");
+        let workspace = list_function_sources(
+            &analyzer,
+            ListFunctionSourcesParams {
+                paths: None,
+                include_tests: true,
+            },
+        );
+        assert!(workspace.summary.skipped_files.is_empty(), "{workspace:?}");
+        assert!(
+            workspace
+                .records
+                .iter()
+                .any(|record| record.name == "healthy"),
+            "{workspace:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn direct_declarations_reject_absolute_rendered_identity() {
@@ -443,6 +993,8 @@ mod tests {
         let healthy = analyzer
             .declarations_for_files_answer(&[project.file("healthy.py")])
             .into_inventory_result()
+            .unwrap()
+            .into_complete_units()
             .unwrap();
         let functions = healthy
             .iter()
@@ -688,12 +1240,16 @@ mod tests {
         let mut expected = full_inventory(analyzer)
             .into_inventory_result()
             .unwrap()
+            .into_complete_units()
+            .unwrap()
             .into_iter()
             .filter(|unit| files.contains(unit.source()))
             .collect::<Vec<_>>();
         let mut actual = analyzer
             .declarations_for_files_answer(&files)
             .into_inventory_result()
+            .unwrap()
+            .into_complete_units()
             .unwrap();
         assert!(
             expected
@@ -727,12 +1283,16 @@ mod tests {
         let expected = full_inventory(&analyzer)
             .into_inventory_result()
             .unwrap()
+            .into_complete_units()
+            .unwrap()
             .into_iter()
             .filter(|unit| files.contains(unit.source()))
             .collect::<Vec<_>>();
         let actual = analyzer
             .declarations_for_files_answer(&files)
             .into_inventory_result()
+            .unwrap()
+            .into_complete_units()
             .unwrap();
         assert_eq!(
             expected, actual,

@@ -1831,7 +1831,9 @@ impl CodeUnitIndex for PythonAnalyzer {
     fn declarations_for_files_answer(
         &self,
         files: &[ProjectFile],
-    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<Vec<CodeUnit>> {
+    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<
+        brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory,
+    > {
         self.inner.declarations_for_files_answer(files)
     }
 
@@ -2791,6 +2793,26 @@ fn python_imports_ctypes(
         .any(|binding| matches!(binding.module_specifier.as_str(), "ctypes" | "ctypes.util"))
 }
 
+const PYTHON_FILE_INITIALIZER_BARRIERS:
+    brokk_bifrost_analysis::analyzer::languages::FileInitializerCallBarriers =
+    brokk_bifrost_analysis::analyzer::languages::FileInitializerCallBarriers {
+        kinds: &[
+            "function_definition",
+            "lambda",
+            "class_definition",
+            "type_alias_statement",
+            "type_parameter",
+            "type",
+            "decorator",
+            "decorated_definition",
+            "generator_expression",
+        ],
+        additional_boundary: None,
+        allow_anonymous_class_arguments: false,
+        reject_first_class_callable: false,
+        reject_defined_operands: false,
+    };
+
 impl LanguageSupport for PythonSupport {
     fn directory_link_entry_requires_coverage(&self, file: &ProjectFile) -> bool {
         self.default_reads_directory_link_entry(file)
@@ -3317,6 +3339,28 @@ impl LanguageSupport for PythonSupport {
         >,
     > {
         crate::analyzer::usages::get_definition::python::definition_batch_resolver(analyzer)
+    }
+
+    fn allows_file_scope_caller_enclosing(&self, file: &ProjectFile, enclosing: &CodeUnit) -> bool {
+        enclosing.source() == file
+            && (enclosing.is_file_scope() || enclosing.is_module() || enclosing.is_field())
+    }
+
+    fn call_node_is_file_initializer_owned(
+        &self,
+        tree: &tree_sitter::Tree,
+        call_range: Range,
+        callee_range: Range,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    ) -> bool {
+        brokk_bifrost_analysis::analyzer::languages::file_initializer_call_node_is_owned(
+            Language::Python,
+            tree,
+            call_range,
+            callee_range,
+            PYTHON_FILE_INITIALIZER_BARRIERS,
+            cancellation,
+        )
     }
 
     fn definition_call_reference_candidate(&self, node: tree_sitter::Node<'_>) -> bool {

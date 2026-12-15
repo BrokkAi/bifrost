@@ -5945,33 +5945,71 @@ pub trait Marker {}
                 |row| row.get(0),
             )
             .unwrap();
-        let query = |requester| {
+        let query = |requester, module, namespace| {
             conn.prepare(PUBLISHED_OPEN_INVENTORY)
                 .unwrap()
                 .query_map(
-                    params![a, "crate", "macro", "shout", requester, "crate"],
+                    params![a, module, namespace, "shout", requester, "crate"],
                     |row| row.get::<_, String>(0),
                 )
                 .unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap()
         };
+        conn.execute(
+            "INSERT INTO selected_resolution_transient_placements VALUES(99999,?1,'',0,0)",
+            [a],
+        )
+        .unwrap();
         for requester in [a, b] {
-            assert!(query(requester).is_empty());
+            for namespace in ["macro", ""] {
+                assert!(query(requester, "crate", namespace).is_empty());
+            }
         }
         let edited: i64 = conn.query_row("SELECT blob.id FROM selected_workspace_file_versions file JOIN blobs blob ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid AND blob.parse_variant=x'' WHERE file.lang='rust' AND file.rel_path='a/src/overlay.rs'", [], |row| row.get(0)).unwrap();
         conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) VALUES(0,?1,'rust','rust','a/src/lib.rs')", [edited]).unwrap();
         conn.execute("INSERT INTO selected_resolution_overlay_masks(storage_language,persisted_relative_path,intent) VALUES('rust','a/src/lib.rs','replacement')", []).unwrap();
         conn.execute_batch(SELECTED_MODULE_PLACEMENTS_FILL_SQL)
             .unwrap();
+        conn.execute(
+            "INSERT INTO selected_resolution_transient_placements VALUES(99999,?1,'',0,0)",
+            [a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO selected_rust_unplaced_placements VALUES(?1,'',0,'crate','a/src/lib.rs')",
+            [a],
+        )
+        .unwrap();
         for requester in [a, b] {
-            let details = query(requester);
-            assert!(
-                details
-                    .iter()
-                    .any(|detail| detail.contains("UnloweredDeclaration")),
-                "selected root macro inventory must be incomplete: {details:?}"
-            );
+            for namespace in ["macro", ""] {
+                let details = query(requester, "crate", namespace);
+                assert!(
+                    !details
+                        .iter()
+                        .any(|detail| detail.contains("UnloweredDeclaration")),
+                    "unplaced changed mount must not produce declaration evidence: {details:?}"
+                );
+            }
+        }
+        conn.execute("DELETE FROM selected_rust_unplaced_placements WHERE summary_id=?1 AND container_path='' AND member_ordinal=0", [a]).unwrap();
+        for requester in [a, b] {
+            for namespace in ["macro", ""] {
+                let details = query(requester, "crate", namespace);
+                assert!(
+                    details
+                        .iter()
+                        .any(|detail| detail.contains("UnloweredDeclaration")),
+                    "selected root macro inventory must be incomplete: {details:?}"
+                );
+                let non_root = query(requester, "crate::missing", namespace);
+                assert!(
+                    !non_root
+                        .iter()
+                        .any(|detail| detail.contains("UnloweredDeclaration")),
+                    "{non_root:?}"
+                );
+            }
         }
         assert_eq!(
             before,

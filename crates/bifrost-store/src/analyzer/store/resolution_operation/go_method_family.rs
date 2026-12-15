@@ -2,14 +2,17 @@
 use super::*;
 use crate::analyzer::resolution::{GoInterfaceSatisfaction, GoMethodSatisfaction};
 use crate::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction;
-use rusqlite::{OptionalExtension, params};
+use crate::analyzer::store::selected_read::queries::go::{
+    GoContextHasSelectedTestFiles, GoFamilyDeclaration, GoFamilyIdentity, GoFamilyProductionMounts,
+    MethodIdentityKey, MethodKey, ProductionMountsKey,
+};
+use rusqlite::params;
 
 pub use brokk_bifrost_resolution::operation::go::GoFamilyInterface;
 
 pub use brokk_bifrost_resolution::operation::go::GoMethodFamily;
 
 impl SelectedResolutionOperation<'_, '_> {
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub(crate) fn go_method_identity(
         &self,
         context_id: i64,
@@ -21,16 +24,34 @@ impl SelectedResolutionOperation<'_, '_> {
         let Some(key) = method.local_key() else {
             return Ok(None);
         };
-        self.ready
-            .inventory
-            .connection()
-            .query_row(
-                GO_INTERVAL_GO_METHOD_IDENTITY_0_SQL.as_str(),
-                params![mount, key, context_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(Into::into)
+        let identities =
+            self.ready
+                .recorded_read()
+                .selection::<GoFamilyIdentity>(&MethodIdentityKey {
+                    method: MethodKey { mount, key },
+                    context: context_id,
+                })?;
+        Ok(match identities.as_slice() {
+            [(name, package, true)] => Some((name.clone(), *package)),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn go_method_declaration_name(
+        &self,
+        semantic: SemanticId,
+    ) -> Result<Option<String>> {
+        let (Some(mount), Some(key)) = (semantic.ordinal(), semantic.local_key()) else {
+            return Ok(None);
+        };
+        let rows = self
+            .ready
+            .recorded_read()
+            .selection::<GoFamilyDeclaration>(&MethodKey { mount, key })?;
+        Ok(match rows.as_slice() {
+            [(name, true)] => Some(name.clone()),
+            _ => None,
+        })
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -39,10 +60,43 @@ impl SelectedResolutionOperation<'_, '_> {
         context_id: i64,
         target: &CodeUnit,
         semantic: SemanticId,
+        include_tests: bool,
         cancellation: &CancellationToken,
     ) -> Result<GoMethodFamily> {
-        if !target.is_function() || self.go_method_identity(context_id, semantic)?.is_none() {
+        if cancellation.is_cancelled() {
+            return Err(StoreError::new("Go method family was cancelled"));
+        }
+        if !target.is_function() {
             return Ok(GoMethodFamily::default());
+        }
+        let declaration = match (semantic.ordinal(), semantic.local_key()) {
+            (Some(mount), Some(key)) => self
+                .ready
+                .recorded_read()
+                .selection::<GoFamilyDeclaration>(&MethodKey { mount, key })?,
+            _ => Vec::new(),
+        };
+        if matches!(declaration.as_slice(), [(_, false)]) {
+            return Ok(GoMethodFamily::default());
+        }
+        let identity = self.go_method_identity(context_id, semantic)?;
+        let mut family_incomplete =
+            !matches!(declaration.as_slice(), [(_, true)]) || identity.is_none();
+        if family_incomplete {
+            return Ok(GoMethodFamily {
+                family_incomplete,
+                include_tests,
+                interfaces: Vec::new(),
+            });
+        }
+        if include_tests {
+            // Until multi-world Go test-package solving lands (#21396), any
+            // selected test/xtest file or incomplete workspace ForTest variant
+            // in the context leaves a production method's interface family open.
+            family_incomplete |= self
+                .ready
+                .recorded_read()
+                .selection::<GoContextHasSelectedTestFiles>(&context_id)?;
         }
         let connection = self.ready.inventory.connection();
         // A union/type-set term does not introduce a declared interface method.
@@ -51,7 +105,7 @@ impl SelectedResolutionOperation<'_, '_> {
         // Keep the selected mount before packages and declarations: the package-first
         // plan repeats the file-scope declaration inventory for every package.
         let mut statement = connection.prepare_cached(&GO_INTERVAL_GO_METHOD_FAMILY_1_SQL)?;
-        let interfaces = statement
+        let mut interfaces = statement
             .query_map(params![context_id, target.identifier()], |row| {
                 Ok((
                     SemanticId::local(row.get(0)?, row.get::<_, u32>(1)?),
@@ -67,8 +121,43 @@ impl SelectedResolutionOperation<'_, '_> {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
+        // GoContextHasSelectedTestFiles has already recorded incompleteness when tests
+        // are included, and GoFamilyIdentity recorded the Go scope dependency.
+        // Filtering an empty interface inventory cannot change the result.
         if interfaces.is_empty() {
-            return Ok(GoMethodFamily::default());
+            return Ok(GoMethodFamily {
+                family_incomplete,
+                include_tests,
+                interfaces: Vec::new(),
+            });
+        }
+        let mut mounts: Vec<u32> = interfaces
+            .iter()
+            .filter_map(|interface| interface.0.ordinal())
+            .collect();
+        mounts.sort_unstable();
+        mounts.dedup();
+        let production_mounts = self
+            .ready
+            .recorded_read()
+            .selection::<GoFamilyProductionMounts>(&ProductionMountsKey {
+                context: context_id,
+                mounts,
+            })?
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        interfaces.retain(|interface| {
+            interface
+                .0
+                .ordinal()
+                .is_some_and(|ordinal| production_mounts.contains(&ordinal))
+        });
+        if interfaces.is_empty() {
+            return Ok(GoMethodFamily {
+                family_incomplete,
+                include_tests,
+                interfaces: Vec::new(),
+            });
         }
         let path = crate::path_utils::rel_path_string(target.source());
         let source_role = self
@@ -151,57 +240,38 @@ impl SelectedResolutionOperation<'_, '_> {
                 })
             },
         )?;
-        let interfaces = outcomes
-            .into_iter()
-            .filter_map(
-                |GoInterfaceSatisfaction {
-                     owner,
-                     methods,
-                     outcome,
-                     ..
-                 }| {
-                    if outcome == GoMethodSatisfaction::DoesNotSatisfy {
-                        return None;
-                    }
-                    let (_, package_id, name, declares_target) = interfaces
-                        .iter()
-                        .find(|interface| interface.0 == owner)
-                        .expect("checked interface belongs to the selected inventory");
-                    Some(GoFamilyInterface {
-                        owner,
-                        name: name.clone(),
-                        package_id: *package_id,
-                        methods,
-                        declares_target: *declares_target,
-                        outcome,
-                    })
-                },
-            )
-            .collect();
-        Ok(GoMethodFamily { interfaces })
+        let mut checked = Vec::new();
+        for GoInterfaceSatisfaction {
+            owner,
+            methods,
+            outcome,
+            ..
+        } in outcomes
+        {
+            if outcome == GoMethodSatisfaction::DoesNotSatisfy {
+                continue;
+            }
+            for (_, package_id, name, declares_target) in
+                interfaces.iter().filter(|interface| interface.0 == owner)
+            {
+                checked.push(GoFamilyInterface {
+                    owner,
+                    name: name.clone(),
+                    package_id: *package_id,
+                    methods: methods.clone(),
+                    declares_target: *declares_target,
+                    outcome: outcome.clone(),
+                });
+            }
+        }
+        let interfaces = checked;
+        Ok(GoMethodFamily {
+            interfaces,
+            family_incomplete,
+            include_tests,
+        })
     }
 }
-
-pub(crate) static GO_INTERVAL_GO_METHOD_IDENTITY_0_SQL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
-        format!(
-            r#"SELECT callable.name,package.package_id
-             FROM temp.selected_resolution_mounts AS mount
-             JOIN main.resolution_semantic_sites AS semantic ON semantic.blob_id=mount.blob_id
-              AND semantic.semantic_key=?2 AND semantic.semantic_role='definition'
-             JOIN main.source_native_declaration_bridges AS bridge ON bridge.blob_id=semantic.blob_id
-              AND bridge.source_site=semantic.source_site
-             JOIN main.source_go_callables AS callable ON callable.blob_id=bridge.blob_id
-              AND callable.declaration_id=bridge.declaration_id AND callable.is_method=1
-             JOIN ({}) AS file ON file.file_version_id=coalesce(mount.file_version_id,
-               (SELECT placement.file_version_id FROM temp.selected_go_transient_placements AS placement
-                WHERE placement.mount_ordinal=mount.mount_ordinal)) AND file.source_role<>'ignored'
-             JOIN main.go_package_instances AS package ON package.package_id=file.package_id
-              AND package.context_id=?3 AND package.for_test=''
-             WHERE mount.mount_ordinal=?1 LIMIT 1"#,
-            super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str()
-        )
-    });
 
 pub(crate) static GO_INTERVAL_GO_METHOD_FAMILY_1_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {

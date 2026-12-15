@@ -1546,6 +1546,45 @@ fn executed_workspace_call_argument_proof(plan: &CodeQueryPlan) -> bool {
         && filter.identities_are_resolved())
 }
 
+fn executed_workspace_exact_call_binding_plan(plan: &CodeQueryPlan) -> bool {
+    let mut pending = vec![plan];
+    while let Some(plan) = pending.pop() {
+        match &plan.source {
+            CodeQueryPlanSource::Seed(_) => {
+                let filter = match plan.steps.as_slice() {
+                    [
+                        QueryStep::CallShape,
+                        QueryStep::CallBindings,
+                        QueryStep::ResolvedCall(filter),
+                    ]
+                    | [
+                        QueryStep::CallShape,
+                        QueryStep::CallBindings,
+                        QueryStep::ResolvedCall(filter),
+                        QueryStep::CallArgument(
+                            CallArgumentSelector::FormalIndex(_)
+                            | CallArgumentSelector::FormalName(_),
+                        ),
+                    ] => filter,
+                    _ => return false,
+                };
+                if filter.proof != ResolvedCallProof::Exact
+                    || !filter.resolves_to.is_resolved_workspace_declaration()
+                    || !filter.identities_are_resolved()
+                {
+                    return false;
+                }
+            }
+            CodeQueryPlanSource::Set {
+                op: brokk_bifrost_rql_api::query::SetOperator::Union,
+                branches,
+            } if plan.steps.is_empty() && !branches.is_empty() => pending.extend(branches),
+            _ => return false,
+        }
+    }
+    true
+}
+
 #[derive(Clone, Copy, Default)]
 struct TaintBindingProof {
     existing: Option<&'static str>,
@@ -1644,17 +1683,28 @@ fn retains_content_gapped_sites(result: &CodeQueryResult) -> bool {
             .all(|diagnostic| !diagnostic.undecided_call_sites.lost_sites)
 }
 
-/// Whether a retained content-gapped query's own call-binding row proves its
-/// site exactly, for `resolved_call_filter_matches`' exact-selector arm.
-///
-/// The query's declaration proof already validated the row's mapping and
-/// coverage. The row keeps a proven, complete site only when the selector fact
-/// itself is exact and dispatch resolved exhaustively; anything less is a
-/// possible site from incomplete discovery.
-fn content_gapped_call_binding_row_is_exact(value: &CodeQueryCallBinding) -> bool {
-    value.selector_exact
+/// A retained content-gapped row is exact with exhaustive dispatch, or with
+/// an executed workspace-exact plan and a complete producer declaration proof.
+fn content_gapped_call_binding_row_is_exact(
+    value: &CodeQueryCallBinding,
+    executed_workspace_exact: bool,
+) -> bool {
+    let dispatch_exact = value.selector_exact
         && value.dispatch_outcome == "resolved"
-        && value.dispatch_coverage == "exhaustive"
+        && value.dispatch_coverage == "exhaustive";
+    let workspace_declaration_exact = executed_workspace_exact
+        && value.workspace_declaration_proven
+        && value.has_source_target
+        && value.declared_target_id.is_some()
+        && value.target_origin == Some("source")
+        && value.formal_layout_id.is_some()
+        && value.signature_id.is_some()
+        && value.mapping == "exact"
+        && value.coverage == "exhaustive"
+        && ((!value.terminal
+            && (value.argument_id.is_some() || value.binding_kind == Some("receiver")))
+            || (value.terminal && value.actual_count == 0 && value.bound_count == 0));
+    dispatch_exact || workspace_declaration_exact
 }
 
 impl From<DetailedCodeQueryDecoratedParameterEvidence> for PolicyDecoratedParameterSelection {
@@ -5603,6 +5653,9 @@ use brokk_bifrost_rql_api::structural::results::Incompleteness;
         (Vec<PolicySelectedSite>, Option<SemanticArtifactLeaseCharge>),
         PolicySelectorSessionError,
     > {
+        let executed_workspace_exact = selector
+            .as_query()
+            .is_some_and(|(_, query)| executed_workspace_exact_call_binding_plan(&query.plan));
         let result_contract_subset = detailed.retained_incomplete_result_contracts;
         let taint_subset = detailed.retained_incomplete_taint_rows;
         let content_gap_subset = detailed.retained_incomplete_content_gap_sites;
@@ -5788,7 +5841,7 @@ use brokk_bifrost_rql_api::structural::results::Incompleteness;
                 // gap touched into a definite site.
                 let (proof, completeness) = if content_gap_subset
                     && matches!(&item.value, CodeQueryResultValue::CallBinding { value }
-                        if !content_gapped_call_binding_row_is_exact(value))
+                        if !content_gapped_call_binding_row_is_exact(value, executed_workspace_exact))
                 {
                     (
                         ProofStatus::Unproven("selector discovery was incomplete".into()),
@@ -6727,7 +6780,7 @@ use brokk_bifrost_rql_api::structural::results::Incompleteness;
                     .saturating_add(execution.traversal_steps),
             ),
             (
-                "semantic_source_bytes",
+                brokk_bifrost_policy_api::SEMANTIC_SOURCE_BYTES,
                 PolicyWorkUnit::Bytes,
                 self.retired_source_bytes
                     .saturating_add(self.semantic_budget.performed().source_bytes),
@@ -8481,6 +8534,10 @@ pub(super) fn selected_site_quality(
                 ProofStatus::Proven,
                 topology_completeness(value.completeness),
             ),
+            CodeQueryResultValue::FileTargetOwnership { .. } => (
+                ProofStatus::Proven,
+                EvidenceCompleteness::Complete,
+            ),
             CodeQueryResultValue::TopologyEdge { value } => (
                 ProofStatus::Proven,
                 topology_completeness(value.completeness),
@@ -9094,6 +9151,263 @@ pub(crate) mod tests {
     use super::*;
 
     mod workspace_argument_proof;
+
+    #[test]
+    #[hardwon("#20807: an unrelated interface call must not weaken a proven workspace declaration")]
+    fn workspace_exact_content_gap_proofs_are_row_local() {
+        let source = r#"(policy :schema-version 1 :id "test.workspace-exact" :name "Workspace exact"
+          :message "protocol" :severity error
+          :analysis (analysis :type typestate :mode may
+            :uncertainty (uncertainty :escape inconclusive)
+            :subjects (subject-set :entries [(subject :id transfer :subject return-value
+              :selector (rql :schema-version 1 (language java (resolved-call :resolves-to "com.acme.ledger.Ledger.openTransfer" :proof exact (call-bindings (call-shape (call :callee (name "openTransfer"))))))))])
+            :automaton (automaton :states [opened violated] :initial opened :accepting-states [opened] :error-states [violated]
+              :events [(event :id post :calls (calls :selector (rql :schema-version 1 (language java (resolved-call :resolves-to "com.acme.ledger.Transfer.post" :proof exact :receiver-type (assignable-to "com.acme.ledger.Transfer") (call-bindings (call-shape (call :callee (name "post"))))))) :subject receiver :phase after-normal-return))]
+              :transitions [(transition :from opened :on post :to violated)] :terminal-expectations [])))"#;
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("com/acme/ledger/Transfer.java", "package com.acme.ledger; public interface Transfer { void reserve(); void post(); void release(); }\n")
+            .file("com/acme/ledger/Ledger.java", "package com.acme.ledger; public interface Ledger { Transfer openTransfer(String a, String b, long c); }\n")
+            .file("Good.java", "import com.acme.ledger.Transfer; class Good { void run(Transfer t) { t.post(); } }\n")
+            .file("Audit.java", "interface AuditLog { void post(); } class Audit { void run(AuditLog a) { a.post(); } }\n")
+            .file("policy.rqlp", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let catalogs = Arc::new(crate::catalog::TaintCatalogRegistry::new_without_workspace(
+            Default::default(),
+        ));
+        let mut registry = crate::registry::PolicyRegistry::new_for_workspace(
+            project.root().to_path_buf(),
+            catalogs,
+            Default::default(),
+        )
+        .unwrap();
+        let policy = registry
+            .load_policy_path_with_analyzer("policy.rqlp", workspace.analyzer())
+            .unwrap();
+        let selector = policy
+            .resolved_selectors()
+            .iter()
+            .find(|selector| selector.path.to_string().contains("/events/post/selector"))
+            .expect("post selector");
+        let (_, query) = selector.as_query().unwrap();
+        assert!(executed_workspace_exact_call_binding_plan(&query.plan));
+        let cancellation = CancellationToken::default();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let mut session = PolicySelectorSession::new(
+            &workspace,
+            &flow,
+            "typestate",
+            PolicyBudget::default().query_limits(),
+            128,
+            &cancellation,
+            CodeQueryExecutionScope::whole_workspace(),
+        )
+        .with_content_gap_retention();
+        let (detailed, _) = session
+            .execute_selector_query_core(query, CodeQueryExecutionScope::whole_workspace())
+            .unwrap();
+        let clean = detailed
+            .result
+            .results
+            .iter()
+            .find_map(|item| match &item.value {
+                CodeQueryResultValue::CallBinding { value }
+                    if value.path.ends_with("Good.java") && value.workspace_declaration_proven =>
+                {
+                    Some(value.as_ref().clone())
+                }
+                _ => None,
+            })
+            .expect("clean workspace source call has a producer proof");
+        assert!(content_gapped_call_binding_row_is_exact(&clean, true));
+        for (name, mutate) in [
+            (
+                "missing producer proof",
+                (|v: &mut CodeQueryCallBinding| v.workspace_declaration_proven = false)
+                    as fn(&mut CodeQueryCallBinding),
+            ),
+            ("defaulted row", |v: &mut CodeQueryCallBinding| {
+                v.terminal = false;
+                v.argument_id = None;
+                v.binding_kind = Some("defaulted");
+            }),
+            ("non-empty terminal", |v: &mut CodeQueryCallBinding| {
+                v.terminal = true;
+                v.actual_count = 1;
+                v.bound_count = 0;
+            }),
+            ("partial coverage", |v: &mut CodeQueryCallBinding| {
+                v.coverage = "incomplete"
+            }),
+        ] {
+            let mut row = clean.clone();
+            row.selector_exact = false;
+            row.dispatch_coverage = "open";
+            mutate(&mut row);
+            assert!(
+                !content_gapped_call_binding_row_is_exact(&row, true),
+                "{name}"
+            );
+        }
+        let selected = session
+            .select_for_binding(selector, true)
+            .expect("content gap retains sites");
+        assert!(
+            !session
+                .take_retained_incomplete_content_gap_selectors()
+                .is_empty()
+        );
+        assert!(
+            selected
+                .iter()
+                .any(|site| site.file.rel_path().ends_with("Good.java")
+                    && matches!(site.proof, ProofStatus::Proven)
+                    && matches!(site.completeness, EvidenceCompleteness::Complete))
+        );
+        assert!(
+            !selected
+                .iter()
+                .any(|site| site.file.rel_path().ends_with("Audit.java"))
+        );
+
+        let gapped_project = InlineTestProject::with_language(Language::Java)
+            .file("com/acme/ledger/Transfer.java", "package com.acme.ledger; public interface Transfer { void reserve(); void post(); void release(); }\n")
+            .file("com/acme/ledger/Ledger.java", "package com.acme.ledger; public interface Ledger { Transfer openTransfer(String a, String b, long c); }\n")
+            .file("Gapped.java", "import com.acme.ledger.Transfer; class Gapped implements org.missing.Deserializer { void run(Transfer t) { t.post(); } }\n")
+            .file("policy.rqlp", source).build();
+        let gapped_workspace = gapped_project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let catalogs = Arc::new(crate::catalog::TaintCatalogRegistry::new_without_workspace(
+            Default::default(),
+        ));
+        let mut registry = crate::registry::PolicyRegistry::new_for_workspace(
+            gapped_project.root().to_path_buf(),
+            catalogs,
+            Default::default(),
+        )
+        .unwrap();
+        let policy = registry
+            .load_policy_path_with_analyzer("policy.rqlp", gapped_workspace.analyzer())
+            .unwrap();
+        let gapped_selector = policy
+            .resolved_selectors()
+            .iter()
+            .find(|selector| selector.path.to_string().contains("/events/post/selector"))
+            .unwrap();
+        let mut gapped_session = PolicySelectorSession::new(
+            &gapped_workspace,
+            &flow,
+            "typestate",
+            PolicyBudget::default().query_limits(),
+            128,
+            &cancellation,
+            CodeQueryExecutionScope::whole_workspace(),
+        )
+        .with_content_gap_retention();
+        let (_, gapped_query) = gapped_selector.as_query().unwrap();
+        let (gapped_result, _) = gapped_session
+            .execute_selector_query_core(gapped_query, CodeQueryExecutionScope::whole_workspace())
+            .unwrap();
+        assert!(
+            gapped_result
+                .result
+                .results
+                .iter()
+                .all(|item| match &item.value {
+                    CodeQueryResultValue::CallBinding { value } =>
+                        !value.workspace_declaration_proven,
+                    _ => true,
+                })
+        );
+        match gapped_session.select_for_binding(gapped_selector, true) {
+            Ok(sites) => {
+                assert!(
+                    !sites
+                        .iter()
+                        .any(|site| site.file.rel_path().ends_with("Gapped.java")
+                            && matches!(site.proof, ProofStatus::Proven)
+                            && matches!(site.completeness, EvidenceCompleteness::Complete))
+                )
+            }
+            Err(PolicySelectorSessionError::Incomplete { detail, .. }) => {
+                assert!(detail.contains("Gapped"), "{detail}")
+            }
+            Err(error) => panic!("unexpected selector failure: {error:?}"),
+        }
+
+        let plan = query.plan.clone();
+        let mut projected = plan.clone();
+        projected.steps.push(
+            CodeQuery::from_source("(project :columns [id] (call :callee (name \"post\")))")
+                .unwrap()
+                .plan
+                .steps
+                .pop()
+                .unwrap(),
+        );
+        assert!(!executed_workspace_exact_call_binding_plan(&projected));
+        let mut annotation = plan.clone();
+        annotation.steps.push(QueryStep::CallArgument(
+            CallArgumentSelector::FormalAnnotationType("Example".into()),
+        ));
+        assert!(!executed_workspace_exact_call_binding_plan(&annotation));
+        let mut external = plan.clone();
+        let filter = external
+            .steps
+            .iter_mut()
+            .find_map(|step| match step {
+                QueryStep::ResolvedCall(filter) => Some(filter),
+                _ => None,
+            })
+            .unwrap();
+        let brokk_bifrost_rql_api::query::CallIdentity::Qualified {
+            resolved: Some(identity),
+            ..
+        } = &mut filter.resolves_to
+        else {
+            panic!("resolved workspace locator")
+        };
+        identity.kind = brokk_bifrost_rql_api::query::ResolvedCallIdentityKind::ActiveSemanticModel;
+        let mut external_union = plan.clone();
+        external_union.source = CodeQueryPlanSource::Set {
+            op: brokk_bifrost_rql_api::query::SetOperator::Union,
+            branches: vec![plan.clone(), external],
+        };
+        external_union.steps.clear();
+        assert!(!executed_workspace_exact_call_binding_plan(&external_union));
+        let mut mixed = plan.clone();
+        mixed.source = CodeQueryPlanSource::Set {
+            op: brokk_bifrost_rql_api::query::SetOperator::Union,
+            branches: vec![plan.clone(), projected],
+        };
+        mixed.steps.clear();
+        assert!(!executed_workspace_exact_call_binding_plan(&mixed));
+        let mut union = plan.clone();
+        union.source = CodeQueryPlanSource::Set {
+            op: brokk_bifrost_rql_api::query::SetOperator::Union,
+            branches: vec![plan.clone(), plan.clone()],
+        };
+        union.steps.clear();
+        assert!(executed_workspace_exact_call_binding_plan(&union));
+        for operator in [
+            brokk_bifrost_rql_api::query::SetOperator::Except,
+            brokk_bifrost_rql_api::query::SetOperator::Intersect,
+        ] {
+            let mut excluded = union.clone();
+            if let CodeQueryPlanSource::Set { op, .. } = &mut excluded.source {
+                *op = operator;
+            }
+            assert!(!executed_workspace_exact_call_binding_plan(&excluded));
+        }
+        let mut outer_steps = union;
+        outer_steps.steps.push(plan.steps[0].clone());
+        assert!(!executed_workspace_exact_call_binding_plan(&outer_steps));
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(

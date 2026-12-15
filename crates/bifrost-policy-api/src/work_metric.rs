@@ -6,6 +6,56 @@ use crate::{
 };
 use serde::Serialize;
 
+/// Suffixes of rendered SourceBytes metrics that count physical work.
+pub const SEMANTIC_CUMULATIVE_SOURCE_BYTES: &str = "semantic_cumulative_source_bytes";
+pub const SEMANTIC_ROOT_WORK_PEAK_SOURCE_BYTES: &str = "semantic_root_work_peak_source_bytes";
+pub const SEMANTIC_SOURCE_BYTES: &str = "semantic_source_bytes";
+pub const EVALUATION_SEMANTIC_SOURCE_BYTES: &str = "evaluation_semantic_source_bytes";
+
+/// Whether a namespaced metric records schedule-dependent physical source work.
+pub fn is_physical_source_work_metric(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(family, suffix)| {
+        !family.is_empty()
+            && matches!(
+                suffix,
+                SEMANTIC_CUMULATIVE_SOURCE_BYTES
+                    | SEMANTIC_ROOT_WORK_PEAK_SOURCE_BYTES
+                    | SEMANTIC_SOURCE_BYTES
+                    | EVALUATION_SEMANTIC_SOURCE_BYTES
+            )
+    })
+}
+
+#[cfg(test)]
+mod physical_source_work_tests {
+    use super::*;
+
+    #[test]
+    fn physical_source_work_metric_families() {
+        for family in ["query", "taint", "typestate"] {
+            for suffix in [
+                SEMANTIC_CUMULATIVE_SOURCE_BYTES,
+                SEMANTIC_ROOT_WORK_PEAK_SOURCE_BYTES,
+                SEMANTIC_SOURCE_BYTES,
+                EVALUATION_SEMANTIC_SOURCE_BYTES,
+            ] {
+                assert!(is_physical_source_work_metric(&format!(
+                    "{family}.{suffix}"
+                )));
+            }
+            for suffix in [
+                "semantic_resident_peak_source_bytes",
+                "peak_tracked_bytes",
+                "semantic_root_work_peak_tracked_bytes",
+            ] {
+                assert!(!is_physical_source_work_metric(&format!(
+                    "{family}.{suffix}"
+                )));
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PolicyWorkMetric {
     name: String,

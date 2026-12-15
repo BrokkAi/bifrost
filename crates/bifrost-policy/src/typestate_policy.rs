@@ -1621,11 +1621,15 @@ fn typestate_work_report(
         // leased artifact reuses its rows, but may or may not re-read its
         // source depending on cache residency, so this metric is bounded
         // rather than exact across an eviction (#2877).
-        typestate_work_metric(
-            "typestate.evaluation_semantic_source_bytes",
+        PolicyWorkMetric::try_new(
+            format!(
+                "typestate.{}",
+                brokk_bifrost_policy_api::EVALUATION_SEMANTIC_SOURCE_BYTES
+            ),
             PolicyWorkUnit::Bytes,
             count(measured.semantic_evaluation_work.source_bytes),
-        ),
+        )
+        .expect("the fixed typestate work-metric schema is valid"),
         typestate_work_metric(
             "typestate.evaluation_semantic_procedures",
             PolicyWorkUnit::Rows,
@@ -1653,8 +1657,11 @@ fn typestate_work_report(
             PolicyWorkUnit::Rows,
             count(measured.semantic_evaluation_work.nested_entries),
         ),
-        typestate_work_metric(
-            "typestate.semantic_source_bytes",
+        PolicyWorkMetric::try_new(
+            format!(
+                "typestate.{}",
+                brokk_bifrost_policy_api::SEMANTIC_SOURCE_BYTES
+            ),
             PolicyWorkUnit::Bytes,
             count(
                 compiled
@@ -1662,7 +1669,8 @@ fn typestate_work_report(
                     .source_bytes
                     .saturating_add(measured.semantic_evaluation_work.source_bytes),
             ),
-        ),
+        )
+        .expect("the fixed typestate work-metric schema is valid"),
         typestate_work_metric(
             "typestate.semantic_procedures",
             PolicyWorkUnit::Rows,

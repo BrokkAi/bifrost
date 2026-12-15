@@ -22,6 +22,7 @@ fn scalar_definition_memo_eviction_releases_source_and_refusal_recomputes() {
             let source: Arc<str> = Arc::from("fn target() {} fn run() { target(); }");
             let allocation = Arc::downgrade(&source);
             let memo = ScalarDefinitionMemo {
+                lineage: 1,
                 reads: None,
                 language_state: HashMap::default(),
                 sources: HashMap::from_iter([(file.clone(), Ok(source))]),
@@ -58,6 +59,7 @@ fn scalar_definition_rollback_drops_state_without_allocating_a_region() {
     session.retain_completed_memo(
         file.clone(),
         Some(ScalarDefinitionMemo {
+            lineage: 1,
             reads: None,
             language_state: HashMap::default(),
             sources: HashMap::from_iter([(file, Ok(source))]),

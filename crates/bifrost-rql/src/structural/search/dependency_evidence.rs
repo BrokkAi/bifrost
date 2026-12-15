@@ -329,7 +329,10 @@ pub(super) fn execute_dependency_evidence_seed(
         .iter()
         .map(|range| version_range(&seed.filter.ecosystems[0], range))
         .collect::<Vec<_>>();
-    let evidence = match state.analyzer.dependency_file_evidence() {
+    let evidence = match state
+        .analyzer
+        .dependency_file_evidence_for_ecosystems(&seed.filter.ecosystems)
+    {
         Ok(evidence) => evidence,
         Err(error) => {
             brokk_bifrost_core::profiling::note_with(|| {
@@ -378,7 +381,10 @@ pub(super) fn execute_dependency_evidence_seed(
     for gap in &evidence.gaps {
         diagnostics.push(dependency_gap_diagnostic(gap));
     }
-    let locations = match state.analyzer.dependency_file_locations() {
+    let locations = match state
+        .analyzer
+        .dependency_file_locations_for_ecosystems(&seed.filter.ecosystems)
+    {
         Ok(locations) => locations.into_iter().collect::<HashMap<_, _>>(),
         Err(error) => {
             incomplete = true;
@@ -575,6 +581,33 @@ pub(super) fn evidence_key(value: &DependencyEvidenceValue) -> DetailedCodeQuery
 mod diagnostic_prose_tests {
     use super::*;
     use brokk_bifrost_analysis::analyzer::semantic_model::DependencyEvidenceGapKind;
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21506: dependency ecosystem vocabulary must map to publishing languages"
+    )]
+    fn dependency_evidence_21506_vocabulary() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::dependency_evidence_languages_for_ecosystems as languages;
+        for ecosystem in [
+            "cargo",
+            brokk_bifrost_rust::ecosystem::RUST_TOOLCHAIN_ECOSYSTEM,
+            NPM_ECOSYSTEM,
+            "npm-toolchain",
+            NUGET_ECOSYSTEM,
+            brokk_bifrost_go::version::GO_MODULE_ECOSYSTEM,
+            brokk_bifrost_go::version::GO_TOOLCHAIN_ECOSYSTEM,
+            brokk_bifrost_ruby::version::RUBYGEMS_ECOSYSTEM,
+            brokk_bifrost_ruby::version::RUBY_TOOLCHAIN_ECOSYSTEM,
+            brokk_bifrost_php::version::COMPOSER_ECOSYSTEM,
+            brokk_bifrost_php::version::PHP_TOOLCHAIN_ECOSYSTEM,
+            brokk_bifrost_jvm::version::MAVEN_ECOSYSTEM,
+            brokk_bifrost_jvm::version::JVM_TOOLCHAIN_ECOSYSTEM,
+        ] {
+            assert!(languages(&[ecosystem.to_owned()]).is_some(), "{ecosystem}");
+        }
+        assert!(languages(&[]).is_none());
+        assert!(languages(&["cargo".into(), "unknown".into()]).is_none());
+        assert!(languages(&["Cargo".into()]).is_none());
+    }
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#12527: a forwarded dependency gap can carry an upstream collection beyond the prose bound"

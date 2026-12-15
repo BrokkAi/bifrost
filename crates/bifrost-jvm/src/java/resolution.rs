@@ -2608,13 +2608,17 @@ impl<'source> JavaResolutionBuilder<'source> {
 
         // A MISSING identifier segment has no spelling: the route is as
         // unreadable as a malformed one.
-        let resolved = syntax.segments.as_ref().and_then(|segments| {
-            let names = segments
-                .iter()
-                .map(|(_, spelling)| self.intern_name(spelling))
-                .collect::<Option<Vec<_>>>()?;
-            Some((segments, names))
-        });
+        let resolved = (super::imports::classify_package_header(Some(syntax))
+            == super::imports::JavaPackageHeader::Valid)
+            .then_some(())
+            .and(syntax.segments.as_ref())
+            .and_then(|segments| {
+                let names = segments
+                    .iter()
+                    .map(|(_, spelling)| self.intern_name(spelling))
+                    .collect::<Option<Vec<_>>>()?;
+                Some((segments, names))
+            });
         let Some((segments, package_names)) = resolved else {
             self.facts
                 .add_route_gap(declaration, ResolutionRouteGap::UnknownPlacement);
@@ -3660,7 +3664,17 @@ impl<'source> JavaResolutionBuilder<'source> {
         );
         let source_declaration = self.record_declaration_source(node, name, declaration);
         if is_local_type {
+            let visibility = super::declarations::java_type_visibility(
+                node,
+                is_local_type,
+                self.source_visibility_for(node),
+            );
+            assert_eq!(visibility, DeclaredVisibility::Unknown);
             self.record_scoped_visibility(declaration);
+            if modifiers.explicit_visibility.is_some() {
+                self.add_gap(declaration, ResolutionGapKind::MalformedSyntax);
+                self.add_reference_enumeration_gap(declaration, ResolutionGapKind::MalformedSyntax);
+            }
         } else {
             self.add_declaration_visibility(declaration, node, source_declaration);
         }
@@ -7741,6 +7755,11 @@ impl<'source> JavaResolutionBuilder<'source> {
             captured_declaration, source_declaration,
             "Java native visibility must use the exact source declaration identity"
         );
+        let visibility = if self.site(declaration).kind == ResolutionSiteKind::TypeDeclaration {
+            super::declarations::java_type_visibility(node, false, visibility)
+        } else {
+            visibility
+        };
         self.record_declaration_visibility(declaration, visibility);
     }
 
@@ -8433,6 +8452,106 @@ mod tests {
                     && name(&facts, identifier.name) == "CONSTANT"
             }),
             "CONSTANT publishes no reference row"
+        );
+    }
+
+    #[test]
+    #[hardwon("#21770: illegal local visibility aborted the workspace backfill")]
+    fn local_type_visibility_agrees_across_producers() {
+        for source in [
+            "class Outer { void f() { public class W {} new W(); } }",
+            "class Outer { void f() { class W {} new W(); } }",
+            "package ${package}.x; public class W {}",
+        ] {
+            let parsed = parse_file(source);
+            let facts = &parsed.resolution_facts;
+            let declaration = facts
+                .identifiers
+                .iter()
+                .find(|identifier| {
+                    identifier.role == ResolutionIdentifierRole::Declaration
+                        && name(facts, identifier.name) == "W"
+                        && site(facts, identifier.site).kind == ResolutionSiteKind::TypeDeclaration
+                })
+                .expect("native W declaration")
+                .site;
+            assert_eq!(
+                facts
+                    .declaration_visibilities
+                    .iter()
+                    .find(|row| row.declaration == declaration)
+                    .unwrap()
+                    .visibility,
+                DeclaredVisibility::Unknown
+            );
+            let source_facts = parsed.source_facts.as_ref().expect("source facts");
+            let source_declaration = source_facts
+                .native_declaration_sources
+                .iter()
+                .find(|(native, _)| *native == declaration)
+                .expect("W source bridge")
+                .1;
+            assert_eq!(
+                source_facts
+                    .declaration_visibilities
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row.declaration == source_declaration)
+                    .unwrap()
+                    .visibility,
+                DeclaredVisibility::Unknown
+            );
+            if source.contains("public class W") && source.contains("void f") {
+                assert!(
+                    facts.gaps.iter().any(|gap| gap.site == declaration
+                        && gap.kind == ResolutionGapKind::MalformedSyntax)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#21770: recovered scopes gave source and native classes different visibility")]
+    fn nested_type_in_recovered_scope_is_unknown() {
+        let parsed = parse_file("package ${package}.x; public class W { public class N {} }");
+        let facts = &parsed.resolution_facts;
+        let nested = facts
+            .identifiers
+            .iter()
+            .find(|id| {
+                id.role == ResolutionIdentifierRole::Declaration
+                    && name(facts, id.name) == "N"
+                    && site(facts, id.site).kind == ResolutionSiteKind::TypeDeclaration
+            })
+            .unwrap()
+            .site;
+        assert_eq!(
+            facts
+                .declaration_visibilities
+                .iter()
+                .find(|row| row.declaration == nested)
+                .unwrap()
+                .visibility,
+            DeclaredVisibility::Unknown
+        );
+        let source = parsed.source_facts.as_ref().unwrap();
+        let declaration = source
+            .native_declaration_sources
+            .iter()
+            .find(|(site, _)| *site == nested)
+            .unwrap()
+            .1;
+        assert_eq!(
+            source
+                .declaration_visibilities
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|row| row.declaration == declaration)
+                .unwrap()
+                .visibility,
+            DeclaredVisibility::Unknown
         );
     }
 

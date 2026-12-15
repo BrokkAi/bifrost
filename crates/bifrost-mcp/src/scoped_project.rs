@@ -21,7 +21,6 @@ use crate::analyzer::{
     SourceIngestionKind, ingest_source_bytes, semantic::WorkspaceRelativePath,
 };
 use crate::git_file::{PinnedRevisionTree, RevisionEntryMode, RevisionTreeEntry};
-use crate::mcp_common::contains_glob_syntax;
 use crate::tool_arguments::GitHistoryOverlay;
 use brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext;
 use brokk_bifrost_analysis::analyzer::source_admission::MAX_SOURCE_BYTES;
@@ -102,12 +101,12 @@ pub fn prepare_policy_source_request(
             if source.is_empty() {
                 return Ok(String::new());
             }
-            if selector_has_glob_syntax(source) {
-                normalize_source_pattern(source, root)
-            } else {
-                normalize_live_literal_source_path(source, root)
-                    .map(|path| path_to_source_string(&path))
-            }
+            // Normalize live literals first so real paths containing glob
+            // metacharacters get literal containment and reserved-name checks,
+            // while absent absolute globs still fall through to
+            // `canonical_relative_glob`.
+            normalize_live_literal_source_path(source, root)
+                .map(|path| path_to_source_string(&path))
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok((
@@ -691,9 +690,48 @@ pub(crate) fn resolve_sources_in_files(
             continue;
         }
 
-        // A glob is a pattern over the listing, never a literal path. Do not
-        // probe it as a path: Windows cannot name a file `src/*.java`, so the
-        // probe fails and the view reports `Indeterminate` before expansion.
+        let rel = normalize_live_literal_source_path(trimmed, root)?;
+        match brokk_bifrost_core::analyzer::project_reads::workspace_path_kind(root, &rel) {
+            WorkspacePathKind::File => {
+                selected.insert(rel);
+                continue;
+            }
+            WorkspacePathKind::Directory => {
+                let mut matched_any = false;
+                for workspace_rel in &workspace_rel_paths {
+                    if workspace_rel.starts_with(&rel) {
+                        matched_any = true;
+                        selected.insert(workspace_rel.clone());
+                    }
+                }
+                if !matched_any {
+                    return Err(format!(
+                        "source directory `{trimmed}` contains no analyzer-visible files"
+                    ));
+                }
+                continue;
+            }
+            WorkspacePathKind::Refused => {
+                return Err(format!(
+                    "source path resolves outside the workspace; it was refused: {trimmed}"
+                ));
+            }
+            // An indeterminate probe stops before the glob or missing fallback:
+            // the view cannot certify what this coordinate is (Windows invalid
+            // wildcard names already classify as `Absent` via
+            // `is_absent_entry_error`).
+            WorkspacePathKind::Indeterminate => {
+                return Err(format!(
+                    "source path `{trimmed}` is unavailable: the workspace cannot determine whether it exists"
+                ));
+            }
+            // A known nonregular leaf is terminal for a file literal.
+            WorkspacePathKind::Other => {
+                return Err(format!("source path is not a regular file: {trimmed}"));
+            }
+            WorkspacePathKind::Absent => {}
+        }
+
         if selector_has_glob_syntax(trimmed) {
             let pattern = normalize_source_pattern(trimmed, root)?;
             let glob = Pattern::new(&pattern)
@@ -709,44 +747,6 @@ pub(crate) fn resolve_sources_in_files(
                 return Err(format!("source glob `{trimmed}` matched no files"));
             }
             continue;
-        }
-
-        let rel = normalize_live_literal_source_path(trimmed, root)?;
-        let kind = brokk_bifrost_core::analyzer::project_reads::workspace_path_kind(root, &rel);
-        if kind == brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File {
-            selected.insert(rel);
-            continue;
-        }
-        if kind == brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Directory {
-            let mut matched_any = false;
-            for workspace_rel in &workspace_rel_paths {
-                if workspace_rel.starts_with(&rel) {
-                    matched_any = true;
-                    selected.insert(workspace_rel.clone());
-                }
-            }
-            if !matched_any {
-                return Err(format!(
-                    "source directory `{trimmed}` contains no analyzer-visible files"
-                ));
-            }
-            continue;
-        }
-        if kind == brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Refused {
-            return Err(format!(
-                "source path resolves outside the workspace; it was refused: {trimmed}"
-            ));
-        }
-        // An indeterminate literal stops before the missing fallback: the view
-        // cannot certify what this coordinate is.
-        if kind == WorkspacePathKind::Indeterminate {
-            return Err(format!(
-                "source path `{trimmed}` is unavailable: the workspace cannot determine whether it exists"
-            ));
-        }
-        // A known nonregular leaf is terminal for a file literal.
-        if kind == WorkspacePathKind::Other {
-            return Err(format!("source path is not a regular file: {trimmed}"));
         }
 
         return Err(format!("source path does not exist: {trimmed}"));
@@ -786,7 +786,7 @@ pub(crate) fn resident_source_members(
     if !directory.is_empty() {
         return Ok(directory);
     }
-    if contains_glob_syntax(input) {
+    if selector_has_glob_syntax(input) {
         let pattern = normalize_source_pattern(input, root)?;
         let glob = Pattern::new(&pattern).map_err(|error| error.to_string())?;
         return Ok(paths
@@ -1370,7 +1370,7 @@ fn resolve_sources_from_rel_paths(
             WorkspacePathKind::Absent => {}
         }
 
-        if contains_glob_syntax(trimmed) {
+        if selector_has_glob_syntax(trimmed) {
             let pattern = normalize_historical_pattern(trimmed, root)?;
             let glob = Pattern::new(&pattern)
                 .map_err(|err| format!("Invalid source glob `{trimmed}`: {err}"))?;

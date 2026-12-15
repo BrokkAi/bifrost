@@ -692,6 +692,8 @@ fn native_path_is_lossy(file: &ProjectFile) -> bool {
 
 pub struct LivePathMap {
     revalidate_filesystem: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    revalidate_delegates_for_test: bool,
     state: Mutex<LivePathMapState>,
 }
 
@@ -713,15 +715,35 @@ impl Default for LivePathMap {
     fn default() -> Self {
         Self {
             revalidate_filesystem: true,
+            #[cfg(any(test, feature = "test-support"))]
+            revalidate_delegates_for_test: false,
             state: Mutex::new(LivePathMapState::default()),
         }
     }
 }
 
 impl LivePathMap {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn revalidate_delegates_for_test() -> Self {
+        Self {
+            revalidate_filesystem: true,
+            revalidate_delegates_for_test: true,
+            state: Mutex::new(LivePathMapState::default()),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn revalidates_delegates_for_test(&self) -> bool {
+        self.revalidate_delegates_for_test
+    }
+
     pub fn trust_filesystem_generation() -> Self {
         Self {
             revalidate_filesystem: false,
+            #[cfg(any(test, feature = "test-support"))]
+            revalidate_delegates_for_test: false,
             state: Mutex::new(LivePathMapState::default()),
         }
     }
@@ -730,6 +752,8 @@ impl LivePathMap {
         let guard = self.state.lock().expect("live path map mutex poisoned");
         Self {
             revalidate_filesystem: self.revalidate_filesystem,
+            #[cfg(any(test, feature = "test-support"))]
+            revalidate_delegates_for_test: self.revalidate_delegates_for_test,
             state: Mutex::new(LivePathMapState {
                 generation: guard.generation,
                 ever_lossy_native_path: guard.ever_lossy_native_path,
@@ -749,6 +773,8 @@ impl LivePathMap {
     pub fn fork_from_snapshot(&self, snapshot: Arc<LiveSnapshot>) -> Self {
         Self {
             revalidate_filesystem: self.revalidate_filesystem,
+            #[cfg(any(test, feature = "test-support"))]
+            revalidate_delegates_for_test: self.revalidate_delegates_for_test,
             state: Mutex::new(LivePathMapState {
                 generation: 0,
                 ever_lossy_native_path: snapshot.may_have_lossy_native_path,

@@ -2124,6 +2124,7 @@ mod tests {
             cpp_template_metadata: HashMap::default(),
             ruby_method_dispatch_modes: HashMap::default(),
             ranges: HashMap::default(),
+            body_normalized_token_counts: HashMap::default(),
             children: Default::default(),
             scala_traits: HashSet::default(),
             type_aliases: HashSet::default(),
@@ -10004,6 +10005,8 @@ mod tests {
         let actual = analyzer
             .declarations_for_files_answer(std::slice::from_ref(&file))
             .into_inventory_result()
+            .unwrap()
+            .into_complete_units()
             .unwrap();
         assert_eq!(expected, actual);
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -10029,6 +10032,8 @@ mod tests {
             !analyzer
                 .declarations_for_files_answer(std::slice::from_ref(&file))
                 .into_inventory_result()
+                .unwrap()
+                .into_complete_units()
                 .unwrap()
                 .is_empty()
         );
@@ -10079,6 +10084,8 @@ mod tests {
             let actual = analyzer
                 .declarations_for_files_answer(&[file])
                 .into_inventory_result()
+                .unwrap()
+                .into_complete_units()
                 .unwrap();
             assert_eq!(
                 analyzer
@@ -10129,6 +10136,8 @@ mod tests {
             let units = analyzer
                 .declarations_for_files_answer(&[fixture.file("target.ts")])
                 .into_inventory_result()
+                .unwrap()
+                .into_complete_units()
                 .unwrap();
             assert!(units.iter().any(|unit| unit.is_module()));
             assert_eq!(
@@ -10208,6 +10217,8 @@ mod tests {
             let mut units = analyzer
                 .declarations_for_files_answer(std::slice::from_ref(&file))
                 .into_inventory_result()
+                .unwrap()
+                .into_complete_units()
                 .unwrap();
             units.sort();
             units

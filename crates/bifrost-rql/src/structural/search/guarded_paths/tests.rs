@@ -2645,6 +2645,61 @@ fn incomplete_caller_inventory_is_reported_with_and_without_rows() {
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21540: missing file-initializer callers made filtered incoming paths look complete"
+)]
+fn file_initializer_caller_boundary_stays_open() {
+    let source = "<?php\nfunction hit() {}\nfunction seed() { hit(); }\nseed();\n";
+    let file = run(
+        Language::Php,
+        "m.php",
+        source,
+        r#"(guarded-paths :direction incoming :event call :depth 1 (procedure-of (call :callee (name "seed"))))"#,
+    );
+    assert!(file.rows.is_empty(), "{:?}", file.rows);
+    assert!(is_incomplete(&file), "{:?}", file.diagnostics);
+    assert!(
+        file.diagnostics
+            .iter()
+            .any(|(_, message)| message.contains("IncompleteCallers")),
+        "{:?}",
+        file.diagnostics
+    );
+    assert!(has_code(
+        &file,
+        CodeQueryDiagnosticCode::CallRelationCandidatesOmitted
+    ));
+
+    let query = r#"(guarded-paths :direction incoming :event call :depth 2 (procedure-of (function :name "seed")))"#;
+    let named = run(Language::Php, "m.php", source, query);
+    assert!(
+        named.rows.iter().any(|row| row.entry.name == "<file>"
+            && opens(row).contains(&GuardedPathOpenKind::IncompleteCallers)),
+        "{:?} {:?}",
+        named.rows,
+        named.diagnostics
+    );
+    assert!(is_incomplete(&named), "{:?}", named.diagnostics);
+    assert!(has_code(
+        &named,
+        CodeQueryDiagnosticCode::CallRelationCandidatesOmitted
+    ));
+
+    let filtered = run(
+        Language::Php,
+        "m.php",
+        source,
+        r#"(filter :where ((event_kind eq return)) (guarded-paths :direction incoming :event call :depth 2 (procedure-of (function :name "seed"))))"#,
+    );
+    assert!(filtered.rows.is_empty(), "{:?}", filtered.rows);
+    assert!(is_incomplete(&filtered), "{:?}", filtered.diagnostics);
+    assert!(has_code(
+        &filtered,
+        CodeQueryDiagnosticCode::CallRelationCandidatesOmitted
+    ));
+}
+
+#[test]
 fn caller_chains_compose_frames_root_first() {
     let source = "fn seed() {\n    hit();\n}\nfn middle(m: bool) {\n    if m {\n        seed();\n    }\n}\nfn root(r: bool) {\n    if !r {\n        middle(r);\n    }\n}\n";
     let run = rust_at(source, "seed", "incoming", "call", 2);

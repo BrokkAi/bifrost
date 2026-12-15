@@ -959,6 +959,8 @@ impl SelectedResolutionOperation<'_, '_> {
                 session: &session,
                 artifacts: None,
                 language_demand: super::NativeLanguageDemand::Go {
+                    blueprint: prepared.blueprint,
+                    package_inventory: Box::new(prepared.package_inventory),
                     demand: Box::new(prepared.demand),
                     receiver_overlay: None,
                 },
@@ -1106,6 +1108,8 @@ impl SelectedResolutionOperation<'_, '_> {
             session: &session,
             artifacts: None,
             language_demand: super::NativeLanguageDemand::Go {
+                blueprint: prepared.blueprint,
+                package_inventory: Box::new(prepared.package_inventory),
                 demand: Box::new(prepared.demand),
                 receiver_overlay: None,
             },
@@ -1659,6 +1663,8 @@ impl SelectedResolutionOperation<'_, '_> {
             session: &session,
             artifacts: Some(artifacts),
             language_demand: super::NativeLanguageDemand::Go {
+                blueprint: prepared.blueprint,
+                package_inventory: Box::new(prepared.package_inventory),
                 demand: Box::new(prepared.demand),
                 receiver_overlay: selected_receiver_override,
             },
@@ -1942,6 +1948,8 @@ impl SelectedResolutionOperation<'_, '_> {
                 session: &session,
                 artifacts: Some(artifacts),
                 language_demand: super::NativeLanguageDemand::Go {
+                    blueprint: prepared.blueprint,
+                    package_inventory: Box::new(prepared.package_inventory),
                     demand: Box::new(prepared.demand),
                     receiver_overlay: selected_receiver_override,
                 },

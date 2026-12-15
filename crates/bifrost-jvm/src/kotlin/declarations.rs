@@ -554,6 +554,10 @@ impl<'a> KotlinVisitor<'a> {
         // reporting "nobody looked" (#3453); the same gate is why JavaScript,
         // TypeScript (#2597), PHP, Ruby (#2912) and Python (#3451) record it.
         let metadata = kotlin_callable_signature_metadata(signature, facts, node, self.source)
+            .with_declaration_only(
+                kotlin_has_modifier(node, "external")
+                    && first_named_child(node, "function_body").is_none(),
+            )
             .with_callable_modifiers(
                 parent.is_some_and(|owner| self.singleton_owners.contains(owner)),
                 false,

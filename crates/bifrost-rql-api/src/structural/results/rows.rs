@@ -4510,6 +4510,18 @@ fn project_code_query_row_field<'a>(
         (CodeQueryResultValue::SourceSet { value }, "completeness") => {
             Some(Scalar::ConstrainedEnum(value.completeness))
         }
+        (CodeQueryResultValue::FileTargetOwnership { value }, "path") => {
+            Some(Scalar::String(&value.path))
+        }
+        (CodeQueryResultValue::FileTargetOwnership { value }, "target_id") => {
+            Some(Scalar::StableId(&value.target_id))
+        }
+        (CodeQueryResultValue::FileTargetOwnership { value }, "build_project_id") => {
+            Some(Scalar::StableId(&value.build_project_id))
+        }
+        (CodeQueryResultValue::FileTargetOwnership { value }, "build_file") => {
+            Some(Scalar::String(&value.build_file))
+        }
         (CodeQueryResultValue::BuildTarget { value }, "id") => Some(Scalar::StableId(&value.id)),
         (CodeQueryResultValue::BuildTarget { value }, "name") => Some(Scalar::String(&value.name)),
         (CodeQueryResultValue::BuildTarget { value }, "build_project_id") => {
@@ -5160,6 +5172,10 @@ pub enum DetailedCodeQueryKey {
         id: String,
         configuration_id: String,
     },
+    FileTargetOwnership {
+        path: String,
+        target_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5642,6 +5658,7 @@ fn detailed_semantic_identity(
         | CodeQueryResultValue::LockHeld { .. }
         | CodeQueryResultValue::SourceSet { .. }
         | CodeQueryResultValue::BuildTarget { .. }
+        | CodeQueryResultValue::FileTargetOwnership { .. }
         | CodeQueryResultValue::TopologyEdge { .. }
         | CodeQueryResultValue::BuildConfiguration { .. }
         | CodeQueryResultValue::RewritePath { .. } => None,
@@ -5776,6 +5793,7 @@ fn semantic_wire_id(key: &DetailedCodeQueryKey) -> Option<&str> {
         | DetailedCodeQueryKey::LockHeld { .. }
         | DetailedCodeQueryKey::SourceSet { .. }
         | DetailedCodeQueryKey::BuildTarget { .. }
+        | DetailedCodeQueryKey::FileTargetOwnership { .. }
         | DetailedCodeQueryKey::TopologyEdge { .. }
         | DetailedCodeQueryKey::BuildConfiguration { .. }
         | DetailedCodeQueryKey::RewritePath { .. } => None,

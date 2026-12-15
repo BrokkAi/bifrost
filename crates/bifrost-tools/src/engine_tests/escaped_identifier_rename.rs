@@ -262,7 +262,26 @@ fn scala_value_apply_rename_updates_spelled_references() {
             replacement,
         )
     };
-    let result = rename(source.find("val apply").unwrap() + 4, "renamed").unwrap();
+    let error = rename(source.find("val apply").unwrap() + 4, "renamed").unwrap_err();
+    assert_eq!(error.kind, "incomplete_analysis");
+    assert!(error.message.contains("scala-apply"), "{error:?}");
+
+    let source = source
+        .replace("val apply =", "val applier =")
+        .replace("= apply(0)", "= applier(0)")
+        .replace("= -apply", "= -applier");
+    let fixture = InlineTestProject::with_language(Language::Scala)
+        .file("Main.scala", &source)
+        .build();
+    let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    let result = crate::symbol_rename::rename_symbol(
+        workspace.analyzer(),
+        fixture.project(),
+        fixture.file("Main.scala"),
+        RenameSelection::ByteOffset(source.find("val applier").unwrap() + 4),
+        "renamed",
+    )
+    .unwrap();
     let mut actual = source.to_owned();
     for edit in result.files[0].edits.iter().rev() {
         actual.replace_range(edit.start_byte..edit.end_byte, &edit.new_text);
@@ -270,8 +289,8 @@ fn scala_value_apply_rename_updates_spelled_references() {
     assert_eq!(
         actual,
         source
-            .replace("val apply =", "val renamed =")
-            .replace("= apply(0)", "= renamed(0)")
-            .replace("= -apply", "= -renamed")
+            .replace("val applier =", "val renamed =")
+            .replace("= applier(0)", "= renamed(0)")
+            .replace("= -applier", "= -renamed")
     );
 }

@@ -740,6 +740,7 @@ pub enum QueryValueKind {
     CrossDomain,
     DependencyEvidence,
     File,
+    FileTargetOwnership,
 }
 
 /// The value kinds `file_of` accepts. Its transition arm, its validator
@@ -980,6 +981,7 @@ impl QueryValueKind {
             | Self::LockHeld
             | Self::SourceSet
             | Self::BuildTarget
+            | Self::FileTargetOwnership
             | Self::TopologyEdge
             | Self::BuildConfiguration
             | Self::RewritePath
@@ -1077,6 +1079,7 @@ impl QueryValueKind {
             Self::LockHeld => "lock_held",
             Self::SourceSet => "source_set",
             Self::BuildTarget => "build_target",
+            Self::FileTargetOwnership => "file_target_ownership",
             Self::TopologyEdge => "topology_edge",
             Self::BuildConfiguration => "build_configuration",
             Self::RewritePath => "rewrite_path",
@@ -1453,10 +1456,9 @@ pub struct EdgeFilter {
 
 /// Constrained-value filter over flow-sensitive state-event rows (#1480).
 ///
-/// Both axes are enumerations the author writes, so an empty axis means "every
-/// value", never "no value". A filter never turns an incomplete derivation into
-/// a complete one: the diagnostics the derivation reports are emitted whether or
-/// not a filter drops the row that would have carried them.
+/// Empty selectors mean every value. A filter never hides a reason that
+/// blocks an axis the filtered answer publishes; subject and relation selectors
+/// choose those axes; class, read-cause and certainty do not.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StateEventFilter {
     pub classes: Vec<StateEventClass>,
@@ -2399,6 +2401,7 @@ pub enum QueryStep {
     ImplementationOf,
     StubsOf,
     ExportTarget,
+    FileTargetOwnershipOf,
 }
 
 /// Constrained-value filter over lexical scope rows.
@@ -3014,6 +3017,7 @@ impl QueryStep {
             Self::GuardsOf => QueryStepOp::GuardsOf,
             Self::LocksHeldAt => QueryStepOp::LocksHeldAt,
             Self::TargetOf => QueryStepOp::TargetOf,
+            Self::FileTargetOwnershipOf => QueryStepOp::FileTargetOwnershipOf,
             Self::SourceSetOf => QueryStepOp::SourceSetOf,
             Self::TopologyEdgesOf => QueryStepOp::TopologyEdgesOf,
             Self::BuildConfigurationOf => QueryStepOp::BuildConfigurationOf,
@@ -3235,6 +3239,7 @@ impl QueryStep {
             QueryStepOp::FlowSource => Some(Self::FlowSource),
             QueryStepOp::FlowTarget => Some(Self::FlowTarget),
             QueryStepOp::TargetOf => Some(Self::TargetOf),
+            QueryStepOp::FileTargetOwnershipOf => Some(Self::FileTargetOwnershipOf),
             QueryStepOp::SourceSetOf => Some(Self::SourceSetOf),
             QueryStepOp::TopologyEdgesOf => Some(Self::TopologyEdgesOf),
             QueryStepOp::BuildConfigurationOf => Some(Self::BuildConfigurationOf),
@@ -3751,6 +3756,9 @@ impl QueryStep {
             // file, and the dependency step is seeded from the target whose
             // declared dependencies it returns.
             (Self::TargetOf, QueryValueKind::File) => Some(QueryValueKind::BuildTarget),
+            (Self::FileTargetOwnershipOf, QueryValueKind::File) => {
+                Some(QueryValueKind::FileTargetOwnership)
+            }
             (Self::SourceSetOf, QueryValueKind::File) => Some(QueryValueKind::SourceSet),
             (Self::TopologyEdgesOf, QueryValueKind::BuildTarget) => {
                 Some(QueryValueKind::TopologyEdge)
@@ -4269,9 +4277,10 @@ fn validate_query_steps(
             QueryStep::RustMarkerImplsOf => "declaration or structural_match",
             QueryStep::GuardsOf => "procedure",
             QueryStep::LocksHeldAt => "call_site",
-            QueryStep::TargetOf | QueryStep::SourceSetOf | QueryStep::BuildConfigurationOf => {
-                "file"
-            }
+            QueryStep::TargetOf
+            | QueryStep::FileTargetOwnershipOf
+            | QueryStep::SourceSetOf
+            | QueryStep::BuildConfigurationOf => "file",
             QueryStep::TopologyEdgesOf => "build_target",
             QueryStep::RewritePathsOf(_) => "file",
             QueryStep::SegmentsOf(_) => "qualified_path",
@@ -4418,7 +4427,7 @@ fn validate_row_predicates(
                         ),
                     ));
                 }
-                regex::Regex::new(pattern).map_err(|error| {
+                super::check_regex(pattern).map_err(|error| {
                     QueryError::new(
                         format!("{predicate_path}.value"),
                         format!("invalid regex: {error}"),

@@ -1157,14 +1157,41 @@
 7509-go-scoped-method-count
 # #20646: a Rust usage site bound to an accessible target ignores a refused same-FQN decoy, and a refused target stays a conclusive negative.
 20646-access-denial-survivor-discharge
+
+# #21267: topology identity and dependency evidence owner joins.
+21267-topology-entity-identity
 21150-reader-typed-hierarchy
 20613-java-record-header-member-inventory
 9654-model-owner-gap-attachments
 5658-r3b-type-checking-open
 21117-occurrence-target-diagnostic-sites
 20886-java-lang-default-import-self-competition
+21386-go-fortest-method-family-fail-closed
+21267-prb1-gradle-fail-closed
+21280-python-rebound-receiver-fields
 21121-rust-ancestors-generated-surface
 # #21283: Kotlin recovered constructor property gaps.
 21283-kotlin-header-recovery
 21006-open-hierarchy-assertion-uncertainty
 21251-php-fixed-string-values
+21468-jvm-cross-language-member-unresolved
+20443-jvm-convention-usage-incomplete
+# #20378: Java qualified calls retain affirmative access denials when final selection is empty.
+20378-access-denial-evidence
+21506-dependency-evidence-ecosystem-scope
+21517-java-scala-subclass-receiver-coverage
+20807-workspace-exact-content-gap-rows
+21527-trait-ancestors-fail-closed
+21524-jvm-extractor-convention-arity
+21549-assert-on-violation-inconclusive
+21535-shared-witness-gap
+21567-flow-relations-axis-scope
+21599-callee-outcomes-retained-bytes
+21563-python-mro-class-dict-group
+21539-guard-polarity-and-predicate-hooks
+21617-jvm-summary-bind-guard
+21588-modeled-callback-not-followed
+21592-callable-formal-marker
+21540-executable-file-initializer-callers
+21624-modeled-unknown-call
+21725-operator-name-from-token

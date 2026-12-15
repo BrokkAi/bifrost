@@ -64,6 +64,8 @@ pub struct ParsedFile {
     pub scala_traits: HashSet<CodeUnit>,
     pub type_aliases: HashSet<CodeUnit>,
     pub ranges: HashMap<CodeUnit, Vec<Range>>,
+    /// Body token counts keyed by the physical declaration range.
+    pub body_normalized_token_counts: HashMap<(CodeUnit, Range), u32>,
     /// Physical declaration occurrences retained only for request-time navigation.
     ///
     /// Unlike `ranges`, this collection is not persisted or exposed through
@@ -724,6 +726,7 @@ impl ParsedFile {
             scala_traits: HashSet::default(),
             type_aliases: HashSet::default(),
             ranges: HashMap::default(),
+            body_normalized_token_counts: HashMap::default(),
             navigation_ranges: HashMap::default(),
             navigation_ranges_truncated: HashSet::default(),
             children: HashMap::default(),

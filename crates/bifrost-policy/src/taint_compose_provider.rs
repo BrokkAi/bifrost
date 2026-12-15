@@ -4455,6 +4455,7 @@ impl PolicyCompositionProvider<'_> {
             },
             handle,
             snapshot,
+            PartialFlowOrigin::Workspace,
             seeds,
             observations,
             witnesses,
@@ -4855,6 +4856,21 @@ impl PolicyCompositionProvider<'_> {
                     self.discovery
                         .require_outcome(&bypass, "barrier projection bypass")?;
                     let workspace_origin = bypass.available_value().copied().unwrap_or(false);
+                    if !workspace_origin
+                        && self.inputs.barriers.is_empty()
+                        && LocalTransferDiscovery::stored_producer_exceeded_budget(
+                            &self.discovery,
+                            &handle,
+                        )
+                    {
+                        return Ok::<_, SelectedFlowError>((
+                            Arc::new(ProcedurePartialFlows::without_flows(
+                                PartialFlowOutcome::ExceededBudget,
+                            )),
+                            PartialFlowOrigin::FileLocal,
+                            handle.exact_identity(),
+                        ));
+                    }
                     let outcome = if workspace_origin {
                         self.discovery.procedure_snapshot(
                             &handle,
@@ -4906,21 +4922,20 @@ impl PolicyCompositionProvider<'_> {
                     .partial;
                     self.overlay_cost.record(overlay_cpu_start);
                     let stored = self.inputs.partial_flows.borrow();
-                    let baseline = stored
-                        .get(&projection_key)
-                        .expect("the chop only names procedures read by the baseline search");
-                    let baseline = &baseline.value().0;
-                    debug_assert!(
-                        filtered
-                            .flows
-                            .iter()
-                            .all(|flow| baseline.flows.iter().any(|original| baseline.ports
-                                [original.from.index()]
-                                == filtered.ports[flow.from.index()]
-                                && baseline.ports[original.to.index()]
-                                    == filtered.ports[flow.to.index()])),
-                        "barrier filtering only removes stored port flows"
-                    );
+                    if let Some(baseline) = stored.get(&projection_key)
+                        && baseline.value().0.outcome == PartialFlowOutcome::Complete
+                    {
+                        let baseline = &baseline.value().0;
+                        debug_assert!(
+                            filtered.flows.iter().all(|flow| baseline.flows.iter().any(
+                                |original| baseline.ports[original.from.index()]
+                                    == filtered.ports[flow.from.index()]
+                                    && baseline.ports[original.to.index()]
+                                        == filtered.ports[flow.to.index()]
+                            )),
+                            "barrier filtering only removes stored port flows"
+                        );
+                    }
                     drop(stored);
                     let filtered = Arc::new(filtered);
                     return Ok::<_, SelectedFlowError>((
@@ -4950,6 +4965,20 @@ impl PolicyCompositionProvider<'_> {
                     self.discovery
                         .require_outcome(&bypass, "policy-proved projection bypass")?;
                     let workspace_origin = bypass.available_value().copied().unwrap_or(false);
+                    if !workspace_origin
+                        && LocalTransferDiscovery::stored_producer_exceeded_budget(
+                            &self.discovery,
+                            &handle,
+                        )
+                    {
+                        return Ok::<_, SelectedFlowError>((
+                            Arc::new(ProcedurePartialFlows::without_flows(
+                                PartialFlowOutcome::ExceededBudget,
+                            )),
+                            PartialFlowOrigin::FileLocal,
+                            handle.exact_identity(),
+                        ));
+                    }
                     let outcome = if workspace_origin {
                         self.discovery.procedure_snapshot(
                             &handle,
@@ -5055,6 +5084,7 @@ impl PolicyCompositionProvider<'_> {
             },
             handle,
             snapshot,
+            PartialFlowOrigin::FileLocal,
             seeds,
             observations,
             witnesses,
@@ -5081,6 +5111,31 @@ impl brokk_bifrost_flow_lib::composition::InteriorProjectionClient
     for PolicyMaskedInterior<'_, '_, '_>
 {
     type Error = TaintPolicyCompileError;
+    fn stored_producer_exceeded_budget(
+        &self,
+        handle: &ProcedureHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<bool, Self::Error> {
+        if self.masks.ordinary.is_some_and(|calls| !calls.is_empty()) {
+            return Ok(false);
+        }
+        if !self.provider.inputs.barriers.is_empty()
+            && (self.provider.plan.value_flow().guard_projection_mode()
+                == GuardProjectionMode::PolicyProvedOnly
+                || self
+                    .provider
+                    .barrier_chop
+                    .borrow()
+                    .contains(&handle.durable_key()))
+        {
+            return Ok(false);
+        }
+        LocalTransferDiscovery::stored_producer_exceeded_without_bypass(
+            &self.provider.discovery,
+            handle,
+            request,
+        )
+    }
     fn selected_entry_workspace(&self) -> &WorkspaceAnalyzer {
         self.provider.workspace
     }
@@ -5183,7 +5238,24 @@ impl brokk_bifrost_flow_lib::composition::InteriorProjectionClient
     for PolicyCompositionProvider<'_>
 {
     type Error = TaintPolicyCompileError;
-
+    fn stored_producer_exceeded_budget(
+        &self,
+        handle: &ProcedureHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<bool, Self::Error> {
+        if !self.inputs.barriers.is_empty()
+            && (self.plan.value_flow().guard_projection_mode()
+                == GuardProjectionMode::PolicyProvedOnly
+                || self.barrier_chop.borrow().contains(&handle.durable_key()))
+        {
+            return Ok(false);
+        }
+        LocalTransferDiscovery::stored_producer_exceeded_without_bypass(
+            &self.discovery,
+            handle,
+            request,
+        )
+    }
     fn selected_entry_workspace(&self) -> &WorkspaceAnalyzer {
         self.workspace
     }
@@ -6740,15 +6812,44 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
             PartitionSnapshotKind::WorkspaceProcedureSnapshot => PartialFlowOrigin::Workspace,
             PartitionSnapshotKind::FileLocalRelations => PartialFlowOrigin::FileLocal,
         };
-        let outcome = self.acquire_partition_snapshot(&handle, kind, &mut staged)?;
-        self.discovery
-            .require_outcome(&outcome, "call frontier partial flows")?;
-        let snapshot = outcome.available_value().ok_or_else(|| {
-            TaintPolicyCompileError::SemanticUnavailable(
-                "call frontier snapshot unavailable".into(),
-            )
-        })?;
-        let run = |kills: &[GuardEdgeKill], request: &mut SemanticRequest<'_>| {
+        let barrier_filter_active = !self.inputs.barriers.is_empty()
+            && (self.barrier_chop.borrow().contains(procedure)
+                || self.plan.value_flow().guard_projection_mode()
+                    == GuardProjectionMode::PolicyProvedOnly);
+        let skip_baseline_fixpoint = kind == PartitionSnapshotKind::FileLocalRelations
+            && !barrier_filter_active
+            && LocalTransferDiscovery::stored_producer_exceeded_budget(&self.discovery, &handle);
+        let has_partitions = self.binder.borrow().has_conditional_sanitizers()
+            || self.binder.borrow().has_guard_barriers();
+        let mut output = FrontierProjections::default();
+        if skip_baseline_fixpoint && !has_partitions {
+            let head = Arc::new(ProcedurePartialFlows::without_flows(
+                PartialFlowOutcome::ExceededBudget,
+            ));
+            if !output.hold(self, &head) {
+                return Ok(output);
+            }
+            output.baseline = Some(head.clone());
+            let receipt = self.retain_head_witness_selection(&served, origin, None, Some(masks));
+            output.partitions.push((None, head, origin, receipt));
+            return Ok(output);
+        }
+        let has_values_gap = handle
+            .semantics()
+            .logical_gaps()
+            .any(|gap| gap.base.capability == SemanticCapability::Values);
+        let mut outcome = if !skip_baseline_fixpoint || has_values_gap {
+            Some(self.acquire_partition_snapshot(&handle, kind, &mut staged)?)
+        } else {
+            None
+        };
+        if let Some(value) = outcome.as_ref() {
+            self.discovery
+                .require_outcome(value, "call frontier partial flows")?;
+        }
+        let run = |snapshot: &brokk_bifrost_analysis::analyzer::semantic::ValueFlowSnapshot,
+                   kills: &[GuardEdgeKill],
+                   request: &mut SemanticRequest<'_>| {
             compute_partial_flows_in_mode_with_call_masks(
                 &handle,
                 snapshot,
@@ -6773,15 +6874,26 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
             )
             .map(|flows| Arc::new(flows.partial))
         };
-        let baseline = run(&[], &mut staged)?;
-        let mut output = FrontierProjections::default();
+        let baseline = if skip_baseline_fixpoint {
+            Arc::new(ProcedurePartialFlows::without_flows(
+                PartialFlowOutcome::ExceededBudget,
+            ))
+        } else {
+            let value = outcome.as_ref().expect("snapshot was acquired");
+            self.discovery
+                .require_outcome(value, "call frontier partial flows")?;
+            let snapshot = value.available_value().ok_or_else(|| {
+                TaintPolicyCompileError::SemanticUnavailable(
+                    "call frontier snapshot unavailable".into(),
+                )
+            })?;
+            run(snapshot, &[], &mut staged)?
+        };
         if !output.hold(self, &baseline) {
             return Ok(output);
         }
         output.baseline = Some(baseline.clone());
-        if !self.binder.borrow().has_conditional_sanitizers()
-            && !self.binder.borrow().has_guard_barriers()
-        {
+        if !has_partitions {
             let receipt = self.retain_head_witness_selection(&served, origin, None, Some(masks));
             output.partitions.push((None, baseline, origin, receipt));
             return Ok(output);
@@ -6790,7 +6902,7 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
             &handle,
             digest,
             kind,
-            Some(&outcome),
+            outcome.as_ref(),
             &mut staged,
         )?;
         if partitions.groups.is_empty() {
@@ -6798,6 +6910,17 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
             output.partitions.push((None, baseline, origin, receipt));
             return Ok(output);
         }
+        if outcome.is_none() {
+            outcome = Some(self.acquire_partition_snapshot(&handle, kind, &mut staged)?);
+        }
+        let outcome = outcome.as_ref().expect("snapshot was acquired");
+        self.discovery
+            .require_outcome(outcome, "call frontier partial flows")?;
+        let snapshot = outcome.available_value().ok_or_else(|| {
+            TaintPolicyCompileError::SemanticUnavailable(
+                "call frontier snapshot unavailable".into(),
+            )
+        })?;
         let partition_count = partitions
             .groups
             .len()
@@ -6817,7 +6940,7 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
                 .push((Some(function), baseline, origin, receipt));
         }
         for (function, kills) in partitions.groups {
-            let head = run(&kills, &mut staged)?;
+            let head = run(snapshot, &kills, &mut staged)?;
             if !output.hold(self, &head) {
                 return Ok(output);
             }
@@ -7126,6 +7249,7 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
                 },
                 handle,
                 snapshot,
+                origin,
                 seeds,
                 observations,
                 true,
@@ -7815,6 +7939,12 @@ impl PolicyCompositionProvider<'_> {
                     },
                     handle.clone(),
                     snapshot,
+                    match kind {
+                        PartitionSnapshotKind::WorkspaceProcedureSnapshot => {
+                            PartialFlowOrigin::Workspace
+                        }
+                        PartitionSnapshotKind::FileLocalRelations => PartialFlowOrigin::FileLocal,
+                    },
                     seeds,
                     observations,
                     witnesses,
@@ -7941,6 +8071,12 @@ impl PolicyCompositionProvider<'_> {
                     },
                     handle.clone(),
                     snapshot,
+                    match kind {
+                        PartitionSnapshotKind::WorkspaceProcedureSnapshot => {
+                            PartialFlowOrigin::Workspace
+                        }
+                        PartitionSnapshotKind::FileLocalRelations => PartialFlowOrigin::FileLocal,
+                    },
                     seeds,
                     observations,
                     witnesses,
@@ -8969,6 +9105,480 @@ mod partition_memo_tests {
     use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason;
     use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
     use brokk_bifrost_flow_lib::taint::compose::{BudgetLane, IncompleteCause, OperationalCause};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21453: policy projections reran a stored producer budget stop"
+    )]
+    fn stored_producer_exceeded_budget_short_circuits_all_policy_query_paths_with_zero_visits() {
+        use crate::inline_project::InlineTestProject;
+        use crate::registry::test_registry_for_workspace;
+        use crate::taint_policy::TaintPolicyCompiler;
+        use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::file_local_procedure_relations;
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::fixpoint::with_fixpoint_test_metrics;
+        use brokk_bifrost_analysis::analyzer::semantic::{CancellationToken, SemanticBudget};
+        use brokk_bifrost_flow_lib::taint::compose::CompositionProvider;
+        use brokk_bifrost_flow_lib::taint::{SourceClassId, TaintAnalysisPlan, TaintUniverse};
+        use brokk_bifrost_flow_lib::value_flow::ValueFlowPlan;
+        use brokk_bifrost_policy_api::PolicySourceIdentity;
+        use brokk_bifrost_rql::CodeQueryExecutionLimits;
+
+        let source = concat!(
+            "fn source() -> i32 { 1 }\n",
+            "fn is_safe(_x: i32) -> bool { true }\n",
+            "fn sink(_x: i32) {}\n",
+            "pub fn callee(_x: i32) -> i32 { let x: i32 = source(); if x == 0 { sink(x); } x }\n",
+            "pub fn mixed(_x: i32) -> i32 { let x: i32 = source(); if x == 0 { sink(x); } x }\n",
+            "pub fn caller() -> i32 { let v = source(); let r = callee(v); sink(r); r }\n",
+        );
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname=\"stored-exceeded-policy\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+            )
+            .file("src/lib.rs", source)
+            .build();
+        let file = project.file("src/lib.rs");
+        let cancellation = CancellationToken::default();
+
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let artifact = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let find_proc = |name: &str| {
+            artifact
+                .procedures()
+                .iter()
+                .find(|p| {
+                    p.locator()
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|s| s.name())
+                        == Some(name)
+                })
+                .and_then(|p| artifact.procedure_handle(p.id()))
+                .unwrap()
+        };
+        let callee = find_proc("callee");
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        brokk_bifrost_analysis::analyzer::store::semantic_ir::mark_procedure_exceeded_partial_flow_for_test(store, u32::try_from(callee.id().index()).unwrap(), true).unwrap();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let callee = artifact.procedure_handle(callee.id()).unwrap();
+        assert!(
+            artifact
+                .base_exceeded_partial_flow_procedure(u32::try_from(callee.id().index()).unwrap())
+        );
+        let callee_key = callee.durable_key();
+
+        // Guard-barrier policy exercises PolicyProvedOnly AND conditional partitions.
+        let guard_policy_text = r#"(policy :schema-version 1 :id "test.stored-exceeded-guard" :name "stored exceeded guard" :message "observed" :severity warning
+          :analysis (analysis :type taint :mode may :call-modeling (call-modeling :unmodeled optimistic)
+            :guard-barriers [(guard-barrier :id checked :predicate (comparison-guard :relation equality :operand either) :clean-when true :removes [untrusted])]
+            :sources (endpoint-set :entries [(source :id input :display-name "input" :categories [input.test] :selector (rql :schema-version 1 (language rust (call :callee (name "source")))) :bind return-value :labels [untrusted other])])
+            :sinks (endpoint-set :entries [(sink :id output :display-name "output" :categories [data.test] :selector (rql :schema-version 1 (language rust (call :callee (name "sink")))) :dangerous-operand (argument :index 0) :accepts [untrusted other])])))"#;
+        let mut registry = test_registry_for_workspace(project.root());
+        let policy = registry
+            .register_policy_bytes(
+                PolicySourceIdentity::new("test:stored-exceeded-guard.rqlp"),
+                guard_policy_text.as_bytes(),
+            )
+            .unwrap();
+        let spec = policy.resolved_taint().unwrap();
+        let state = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let universe = TaintUniverse::new(vec![
+            SourceClassId::new("untrusted").unwrap(),
+            SourceClassId::new("other").unwrap(),
+        ])
+        .unwrap();
+        let value_flow = ValueFlowPlan::try_new(
+            callee.clone(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap()
+        .with_guard_projection_mode(GuardProjectionMode::PolicyProvedOnly);
+        let plan = TaintAnalysisPlan::new(
+            value_flow,
+            universe,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.value_flow().guard_projection_mode(),
+            GuardProjectionMode::PolicyProvedOnly
+        );
+
+        let make_binder = || {
+            crate::taint_policy::FrontierEndpointBinder::new(
+                TaintPolicyCompiler::new(
+                    &workspace,
+                    &state,
+                    None,
+                    CodeQueryExecutionLimits::default(),
+                    64,
+                    &cancellation,
+                ),
+                policy,
+                spec,
+                plan.universe().clone(),
+            )
+        };
+        let fresh_cache = DiscoveryMaterializationCache::default();
+        let fresh_memo = CompositionMemo::default();
+        let mut plain_registry = test_registry_for_workspace(project.root());
+        let plain_text = guard_policy_text.replace(":guard-barriers [(guard-barrier :id checked :predicate (comparison-guard :relation equality :operand either) :clean-when true :removes [untrusted])]", "");
+        let plain_policy = plain_registry
+            .register_policy_bytes(
+                PolicySourceIdentity::new("test:stored-exceeded-plain.rqlp"),
+                plain_text.as_bytes(),
+            )
+            .unwrap();
+        let plain_spec = plain_policy.resolved_taint().unwrap();
+        let plain_cache = DiscoveryMaterializationCache::default();
+        let plain_memo = CompositionMemo::default();
+        let plain_binder = crate::taint_policy::FrontierEndpointBinder::new(
+            TaintPolicyCompiler::new(
+                &workspace,
+                &state,
+                None,
+                CodeQueryExecutionLimits::default(),
+                64,
+                &cancellation,
+            ),
+            plain_policy,
+            plain_spec,
+            plan.universe().clone(),
+        );
+        let plain_provider = PolicyCompositionProvider::new(
+            &workspace,
+            SemanticExecutionBudget::new(usize::MAX),
+            &plain_cache,
+            &plan,
+            &[],
+            64,
+            plain_binder,
+            &plain_memo,
+        );
+        let cache = DiscoveryMaterializationCache::default();
+        let memo = CompositionMemo::default();
+        let mut provider = PolicyCompositionProvider::new(
+            &workspace,
+            SemanticExecutionBudget::new(usize::MAX),
+            &cache,
+            &plan,
+            &[],
+            64,
+            make_binder(),
+            &memo,
+        );
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+
+        // Path class 5 (PolicyProvedOnly): `checked_partial_flow_product`.
+        let (proved_product, proved_metrics) = with_fixpoint_test_metrics(|| {
+            provider
+                .checked_partial_flow_product(&callee_key, None, &mut request)
+                .ok()
+                .expect("PolicyProvedOnly product")
+        });
+        assert_eq!(proved_product.0.outcome, PartialFlowOutcome::ExceededBudget);
+        assert_eq!(proved_metrics.fact_visits, 0);
+
+        // Killed guard partitions may complete even when the unfiltered producer stopped.
+        let (partitions, part_metrics) = with_fixpoint_test_metrics(|| {
+            provider
+                .checked_projected_partial_flows(&callee_key, None, &mut request)
+                .ok()
+                .expect("conditional partitions")
+        });
+        assert!(
+            partitions
+                .iter()
+                .any(|entry| entry.1.outcome == PartialFlowOutcome::ExceededBudget)
+        );
+        assert!(
+            partitions
+                .iter()
+                .any(|entry| entry.1.outcome == PartialFlowOutcome::Complete)
+        );
+        assert!(part_metrics.fact_visits > 0);
+
+        // A fresh barrier-chop provider must not depend on a primed baseline memo.
+        let fresh_provider = PolicyCompositionProvider::new(
+            &workspace,
+            SemanticExecutionBudget::new(usize::MAX),
+            &fresh_cache,
+            &plan,
+            &[],
+            64,
+            make_binder(),
+            &fresh_memo,
+        );
+        assert!(fresh_provider.inputs.partial_flows.borrow().is_empty());
+        fresh_provider
+            .barrier_chop
+            .borrow_mut()
+            .insert(callee_key.clone());
+        let (chop_product, chop_metrics) = with_fixpoint_test_metrics(|| {
+            fresh_provider
+                .checked_partial_flow_product(&callee_key, None, &mut request)
+                .ok()
+                .expect("fresh barrier-chop product")
+        });
+        assert_eq!(chop_product.0.outcome, PartialFlowOutcome::ExceededBudget);
+        assert_eq!(chop_metrics.fact_visits, 0);
+
+        // Path class 8 (interior fixpoint): `PolicyMaskedInterior::run_interior_fixpoint`.
+        let callee_snapshot =
+            file_local_procedure_relations(&callee, &OracleCallContext::empty(), &mut request)
+                .unwrap()
+                .available_value()
+                .cloned()
+                .unwrap();
+        let masked_interior = PolicyMaskedInterior {
+            provider: &provider,
+            masks: CallProjectionMasks::default(),
+        };
+        let execution = SemanticExecutionBudget::new(usize::MAX);
+        {
+            let client = &masked_interior;
+            let (interior, metrics) = with_fixpoint_test_metrics(|| {
+                brokk_bifrost_flow_lib::composition::interior_from_snapshot(
+                    client,
+                    callee.clone(),
+                    &callee_snapshot,
+                    PartialFlowOrigin::FileLocal,
+                    &[],
+                    &[],
+                    false,
+                    &[],
+                    &execution,
+                    &mut request,
+                )
+                .unwrap()
+            });
+            assert!(matches!(
+                interior.completeness,
+                Completeness::Incomplete {
+                    cause: brokk_bifrost_flow_lib::taint::compose::IncompleteCause::Operational(
+                        brokk_bifrost_flow_lib::taint::compose::OperationalCause::Budget(_)
+                    ),
+                    ..
+                }
+            ));
+            assert_eq!(metrics.fact_visits, 0);
+        }
+        let (interior, metrics) = with_fixpoint_test_metrics(|| {
+            brokk_bifrost_flow_lib::composition::interior_from_snapshot(
+                &provider,
+                callee.clone(),
+                &callee_snapshot,
+                PartialFlowOrigin::FileLocal,
+                &[],
+                &[],
+                false,
+                &[],
+                &execution,
+                &mut request,
+            )
+            .unwrap()
+        });
+        assert!(matches!(
+            interior.completeness,
+            Completeness::Incomplete {
+                cause: brokk_bifrost_flow_lib::taint::compose::IncompleteCause::Operational(
+                    brokk_bifrost_flow_lib::taint::compose::OperationalCause::Budget(_)
+                ),
+                ..
+            }
+        ));
+        assert_eq!(metrics.fact_visits, 0);
+
+        let (_, workspace_metrics) = with_fixpoint_test_metrics(|| {
+            brokk_bifrost_flow_lib::composition::interior_from_snapshot(
+                &provider,
+                callee.clone(),
+                &callee_snapshot,
+                PartialFlowOrigin::Workspace,
+                &[],
+                &[],
+                false,
+                &[],
+                &execution,
+                &mut request,
+            )
+            .unwrap()
+        });
+        assert!(workspace_metrics.fact_visits > 0);
+        let kills =
+            brokk_bifrost_analysis::analyzer::semantic::partial_flow::rules::guard_edge_kills(
+                &callee,
+            );
+        assert!(!kills.is_empty(), "fixture must provide a real guard edge");
+        let (_, kills_metrics) = with_fixpoint_test_metrics(|| {
+            brokk_bifrost_flow_lib::composition::interior_from_snapshot(
+                &provider,
+                callee.clone(),
+                &callee_snapshot,
+                PartialFlowOrigin::FileLocal,
+                &[],
+                &[],
+                false,
+                &kills,
+                &execution,
+                &mut request,
+            )
+            .unwrap()
+        });
+        assert!(kills_metrics.fact_visits > 0);
+
+        let ordinary_calls: HashSet<CallSiteId> = callee
+            .semantics()
+            .call_sites()
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        assert!(!ordinary_calls.is_empty());
+        let masked_interior = PolicyMaskedInterior {
+            provider: &provider,
+            masks: CallProjectionMasks {
+                ordinary: Some(&ordinary_calls),
+            },
+        };
+        let (_, masked_metrics) = with_fixpoint_test_metrics(|| {
+            brokk_bifrost_flow_lib::composition::interior_from_snapshot(
+                &masked_interior,
+                callee.clone(),
+                &callee_snapshot,
+                PartialFlowOrigin::FileLocal,
+                &[],
+                &[],
+                false,
+                &[],
+                &execution,
+                &mut request,
+            )
+            .unwrap()
+        });
+        assert!(masked_metrics.fact_visits > 0);
+
+        let (local, local_metrics) = with_fixpoint_test_metrics(|| {
+            provider
+                .projected_partial_flows_for_calls(
+                    &callee_key,
+                    CallProjectionMasks::default(),
+                    &mut request,
+                )
+                .unwrap()
+        });
+        assert_eq!(
+            local.baseline.as_ref().unwrap().outcome,
+            PartialFlowOutcome::ExceededBudget
+        );
+        assert!(
+            local
+                .partitions
+                .iter()
+                .any(|entry| entry.1.outcome == PartialFlowOutcome::Complete)
+        );
+        assert!(local_metrics.fact_visits > 0);
+        let (plain, plain_metrics) = with_fixpoint_test_metrics(|| {
+            plain_provider
+                .projected_partial_flows_for_calls(
+                    &callee_key,
+                    CallProjectionMasks::default(),
+                    &mut request,
+                )
+                .unwrap()
+        });
+        assert_eq!(
+            plain.baseline.as_ref().unwrap().outcome,
+            PartialFlowOutcome::ExceededBudget
+        );
+        assert_eq!(plain_metrics.fact_visits, 0);
+        let (masked, masked_metrics) = with_fixpoint_test_metrics(|| {
+            provider
+                .projected_partial_flows_for_calls(
+                    &callee_key,
+                    CallProjectionMasks {
+                        ordinary: Some(&ordinary_calls),
+                    },
+                    &mut request,
+                )
+                .unwrap()
+        });
+        assert_eq!(
+            masked.baseline.as_ref().unwrap().outcome,
+            PartialFlowOutcome::Complete
+        );
+        assert!(masked_metrics.fact_visits > 0);
+
+        provider
+            .inputs
+            .barriers
+            .push(("test-bool".into(), ValueTypePredicate::IntrinsicBool));
+        provider
+            .barrier_chop
+            .borrow_mut()
+            .insert(callee_key.clone());
+        let (barrier_product, barrier_metrics) = with_fixpoint_test_metrics(|| {
+            provider
+                .checked_partial_flow_product(&callee_key, None, &mut request)
+                .ok()
+                .expect("filtered barrier product")
+        });
+        assert!(barrier_metrics.fact_visits > 0);
+        assert!(
+            !barrier_product.0.flows.is_empty(),
+            "filtered solve must retain at least one flow"
+        );
+        let filtered_interior = PolicyMaskedInterior {
+            provider: &provider,
+            masks: CallProjectionMasks::default(),
+        };
+        let (_, barrier_interior_metrics) = with_fixpoint_test_metrics(|| {
+            brokk_bifrost_flow_lib::composition::interior_from_snapshot(
+                &filtered_interior,
+                callee.clone(),
+                &callee_snapshot,
+                PartialFlowOrigin::FileLocal,
+                &[],
+                &[],
+                false,
+                &[],
+                &execution,
+                &mut request,
+            )
+            .unwrap()
+        });
+        assert!(barrier_interior_metrics.fact_visits > 0);
+    }
 
     #[test]
     fn curated_retained_dispatch_drops_absence_witness() {

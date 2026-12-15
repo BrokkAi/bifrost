@@ -59,7 +59,9 @@ use crate::analyzer::topology::DependencyScope;
 
 use brokk_bifrost_analysis::analyzer::topology::TopologyCompleteness;
 
-use brokk_bifrost_analysis::analyzer::topology::TopologyEntity;
+use brokk_bifrost_analysis::analyzer::topology::{
+    TopologyBuildSystem, TopologyEntity, TopologyEntityAttributes,
+};
 
 use brokk_bifrost_analysis::analyzer::topology::TopologyEntityKind;
 
@@ -598,7 +600,14 @@ fn cargo_file_discovery_rows_with_configuration(
         let membership = workspace.as_deref().is_some_and(|workspace| {
             workspace == directory || explicit_member(root, workspace, directory, &manifests)
         });
-        let owner = member_entity(directory);
+        let Some(owner) = member_entity(directory) else {
+            diagnostics.push(diagnostic(
+                "rust.workspace.invalid_identity",
+                Some(&path),
+                "project identity path is not a valid workspace-relative UTF-8 path".to_owned(),
+            ));
+            continue;
+        };
         let mut declaration_count = 0;
         for (kind, target, table) in cargo_dependency_tables_with_kind(manifest) {
             for (alias, raw) in table {
@@ -845,7 +854,7 @@ fn cargo_file_discovery_rows_with_configuration(
                         RustCargoDependencyKind::Development => DependencyScope::Test,
                         RustCargoDependencyKind::Build => DependencyScope::Unknown,
                     },
-                    declared_by: Some(owner.id()),
+                    declared_by: Some(owner.id().to_string()),
                 };
                 if failed_workspace {
                     row.provenance
@@ -1084,19 +1093,25 @@ fn kind_table(kind: RustCargoDependencyKind) -> &'static str {
         RustCargoDependencyKind::Build => "build-dependencies",
     }
 }
-pub(crate) fn member_entity(directory: &Path) -> TopologyEntity {
-    TopologyEntity {
-        kind: TopologyEntityKind::BuildProject,
-        name: format!("cargo:{}", display(&directory.join("Cargo.toml"))),
-        owner: None,
-        root: Some(directory.to_path_buf()),
-        provenance: vec![TopologyProvenance::new(
-            directory.join("Cargo.toml"),
-            TopologyProvenanceKind::ProjectDeclaration,
-        )],
-        completeness: TopologyCompleteness::Complete,
-    }
+pub(crate) fn member_entity(directory: &Path) -> Option<TopologyEntity> {
+    TopologyEntity::project(
+        TopologyBuildSystem::Cargo,
+        None,
+        "",
+        TopologyEntityAttributes {
+            kind: TopologyEntityKind::BuildProject,
+            name: format!("cargo:{}", display(&directory.join("Cargo.toml"))),
+            owner_id: None,
+            root: Some(directory.to_path_buf()),
+            provenance: vec![TopologyProvenance::new(
+                directory.join("Cargo.toml"),
+                TopologyProvenanceKind::ProjectDeclaration,
+            )],
+            completeness: TopologyCompleteness::Complete,
+        },
+    )
 }
+
 fn source_provenance(
     provenance: &mut Vec<DependencyProvenance>,
     path: &Path,
@@ -3462,7 +3477,7 @@ source = "git+https://git.example/unused#abcdef"
                     values(child, "cargo.inherited_from").next().is_some(),
                     admitted
                 );
-                let child_owner = member_entity(Path::new("child")).id();
+                let child_owner = member_entity(Path::new("child")).unwrap().id().to_string();
                 let shared = shared_file_evidence(
                     &root(),
                     outcome,
@@ -3533,7 +3548,7 @@ source = "git+https://git.example/unused#abcdef"
                 0,
                 &DependencyFileEvidenceLimits::default(),
             );
-            let app_owner = member_entity(Path::new("app")).id();
+            let app_owner = member_entity(Path::new("app")).unwrap().id().to_string();
             assert_eq!(
                 shared
                     .rows
@@ -5008,8 +5023,8 @@ source = "git+https://git.example/unused#abcdef"
             None,
         );
         assert!(result.complete(), "{result:?}");
-        let alpha_owner = member_entity(Path::new("alpha")).id();
-        let beta_owner = member_entity(Path::new("beta")).id();
+        let alpha_owner = member_entity(Path::new("alpha")).unwrap().id().to_string();
+        let beta_owner = member_entity(Path::new("beta")).unwrap().id().to_string();
         // This is the data predicate a synthetic affected-version policy
         // consumes; it makes no runtime/advisory-exploitability claim.
         let affected = result

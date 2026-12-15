@@ -1449,6 +1449,70 @@ impl<P: PreparedContextPayload> PreparedContextSnapshot<P> {
 }
 
 impl SelectedContextIdentities {
+    #[doc(hidden)]
+    pub fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.numbers, &other.numbers)
+            && Arc::ptr_eq(&self.named_reasons, &other.named_reasons)
+            && Arc::ptr_eq(
+                &self.rust_prelude_references,
+                &other.rust_prelude_references,
+            )
+            && Arc::ptr_eq(
+                &self.external_type_import_paths,
+                &other.external_type_import_paths,
+            )
+            && Arc::ptr_eq(
+                &self.java_import_route_gap_reasons,
+                &other.java_import_route_gap_reasons,
+            )
+            && Arc::ptr_eq(
+                &self.java_selected_import_proofs,
+                &other.java_selected_import_proofs,
+            )
+            && Arc::ptr_eq(
+                &self.java_import_member_scopes,
+                &other.java_import_member_scopes,
+            )
+            && Arc::ptr_eq(
+                &self.jvm_external_type_identities,
+                &other.jvm_external_type_identities,
+            )
+            && Arc::ptr_eq(
+                &self.go_external_type_witnesses,
+                &other.go_external_type_witnesses,
+            )
+            && Arc::ptr_eq(
+                &self.jvm_external_type_identities_by_reference,
+                &other.jvm_external_type_identities_by_reference,
+            )
+            && Arc::ptr_eq(
+                &self.jvm_external_type_boundaries,
+                &other.jvm_external_type_boundaries,
+            )
+            && Arc::ptr_eq(&self.jvm_external_owners, &other.jvm_external_owners)
+            && Arc::ptr_eq(&self.model_members, &other.model_members)
+            && Arc::ptr_eq(
+                &self.jvm.jvm_supertype_names,
+                &other.jvm.jvm_supertype_names,
+            )
+            && Arc::ptr_eq(
+                &self.jvm.jvm_external_members,
+                &other.jvm.jvm_external_members,
+            )
+            && Arc::ptr_eq(
+                &self.jvm.java_explicit_import_boundaries,
+                &other.jvm.java_explicit_import_boundaries,
+            )
+            && Arc::ptr_eq(
+                &self.jvm.java_type_name_owners,
+                &other.jvm.java_type_name_owners,
+            )
+            && Arc::ptr_eq(
+                &self.jvm.java_type_name_owner_notices,
+                &other.jvm.java_type_name_owner_notices,
+            )
+    }
+
     /// Heap owned by this identity view, excluding the shared tables retained
     /// and accounted by their context/blueprint owners.
     #[doc(hidden)]
@@ -3266,6 +3330,21 @@ impl SelectedResolutionContextInputs {
 }
 
 impl SelectedResolutionContextSet {
+    #[doc(hidden)]
+    pub fn same_publication_inputs(&self, other: &Self) -> bool {
+        self.declaration_access_source.is_none()
+            && other.declaration_access_source.is_none()
+            && self.mounts == other.mounts
+            && self.selected_mount_count == other.selected_mount_count
+            && self.root_bridges == other.root_bridges
+            && self.callable_import_boundaries == other.callable_import_boundaries
+            && self.package_bridges == other.package_bridges
+            && self.go_import_bindings == other.go_import_bindings
+            && self.root_reverse_inventory_completion == other.root_reverse_inventory_completion
+            && self.context_owned_gap_identities == other.context_owned_gap_identities
+            && self.identities.same_instance(&other.identities)
+    }
+
     /// Publish all authored import binders before lazy member closure begins.
     pub fn with_callable_imports<'a>(
         mut self,
@@ -4068,6 +4147,73 @@ impl SelectedResolutionContextSet {
                 identities,
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod publication_input_tests {
+    use super::*;
+
+    #[test]
+    fn owned_context_census_and_identity_census_equal_full_census() {
+        use brokk_bifrost_store_api::cache_budget::RetainedHeap;
+
+        let identities = SelectedContextIdentities::new();
+        let _path = identities.path([7; 32]);
+        let mut context =
+            SelectedResolutionContextSet::new(identities, Vec::new(), 0, &|_| Ok(None)).unwrap();
+        context.mounts = vec![
+            SelectedResolutionMountContext::new(
+                SelectedResolutionMountOrdinal::new(0),
+                BindingFragmentId::at_ordinal(0),
+                Language::Go,
+                Vec::new(),
+                ResolutionCompletion::Complete,
+            )
+            .unwrap(),
+        ]
+        .into_boxed_slice();
+        context
+            .context_owned_gap_identities
+            .insert(SemanticId::context_local(1));
+        let mut split = RetainedHeap::allocated();
+        context.charge_owned_retained(&mut split);
+        assert!(split.bytes() > 0);
+        context.identities.charge_retained(&mut split);
+        let mut full = RetainedHeap::allocated();
+        context.charge_retained(&mut full);
+        assert_eq!(split.total(), full.total());
+    }
+
+    #[test]
+    fn publication_inputs_require_the_same_structure_and_identity_handles() {
+        let context = SelectedResolutionContextSet::new(
+            SelectedContextIdentities::new(),
+            Vec::<SelectedResolutionMountContext>::new(),
+            0,
+            &|_| Ok(None),
+        )
+        .unwrap();
+        assert!(context.same_publication_inputs(&context.clone()));
+        let mut changed = context.clone();
+        changed.mounts = vec![
+            SelectedResolutionMountContext::new(
+                SelectedResolutionMountOrdinal::new(0),
+                BindingFragmentId::at_ordinal(0),
+                Language::Go,
+                Vec::new(),
+                ResolutionCompletion::Complete,
+            )
+            .unwrap(),
+        ]
+        .into_boxed_slice();
+        assert!(!context.same_publication_inputs(&changed));
+        let mut changed = context.clone();
+        changed.selected_mount_count = 1;
+        assert!(!context.same_publication_inputs(&changed));
+        let mut changed = context.clone();
+        changed.identities = SelectedContextIdentities::new();
+        assert!(!context.same_publication_inputs(&changed));
     }
 }
 
@@ -5719,8 +5865,46 @@ impl SelectedRootBridgeDescriptor {
     }
 }
 
+impl SelectedContextPathPublication {
+    #[doc(hidden)]
+    pub fn charge_owned_retained(
+        &self,
+        heap: &mut brokk_bifrost_store_api::cache_budget::RetainedHeap,
+    ) {
+        heap.slice(&self.callable_static_import_boundaries);
+        self.contextual_reverse_inventory_completion
+            .charge_retained(heap);
+        heap.arc(&self.go_unindexed_imports, |imports, heap| {
+            heap.map(imports);
+            for frontiers in imports.values() {
+                heap.btree_set(frontiers);
+                for frontier in frontiers.iter().flatten() {
+                    frontier.charge_retained(heap);
+                }
+            }
+        });
+        heap.map(&self.go_package_inventory_fragments);
+        if let Some(source) = &self.declaration_access_source {
+            heap.arc(source, |_, _| {});
+        }
+        heap.btree_set(&self.context_owned_gap_identities);
+        heap.slice(&self.shared_semantic_identities);
+        heap.slice(&self.fragment_local_semantic_identities);
+        heap.add(self.identities.owned_heap_bytes());
+    }
+}
+
 impl SelectedResolutionContextSet {
     pub fn charge_retained(&self, heap: &mut brokk_bifrost_store_api::cache_budget::RetainedHeap) {
+        self.charge_owned_retained(heap);
+        self.identities.charge_retained(heap);
+    }
+
+    #[doc(hidden)]
+    pub fn charge_owned_retained(
+        &self,
+        heap: &mut brokk_bifrost_store_api::cache_budget::RetainedHeap,
+    ) {
         // Go contexts carry no declaration-access policy. JVM policies are
         // stateless values shared by every context of one operation, so their
         // inline size is their whole cost.
@@ -5764,7 +5948,6 @@ impl SelectedResolutionContextSet {
         self.root_reverse_inventory_completion.charge_retained(heap);
         heap.btree_set(&self.callable_import_boundaries);
         heap.btree_set(&self.context_owned_gap_identities);
-        self.identities.charge_retained(heap);
     }
 }
 

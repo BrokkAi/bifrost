@@ -276,7 +276,18 @@ Every row is category `effects`, severity `error`, analysis `assertion`, activat
 
 ## RQLP vocabulary
 
-RQLP supports document schema versions `1` through `6`. Version `2` adds projected return ports, version `3` adds certainty reasons, version `4` adds field sink operands, and version `5` adds the `resolved-value` access option, and version `6` adds code-row `path` fields. Omitted document versions are inferred from the constructs used. Nested RQL selectors support version `1`. Unsupported pins fail with `unsupported-policy-schema-version` or `unsupported-rql-schema-version`.
+RQLP supports document schema versions `1` through `7`. Version `2` adds projected return ports, version `3` adds certainty reasons, version `4` adds field sink operands, version `5` adds the `resolved-value` access option, version `6` adds code-row `path` fields, and version `7` adds `file-target-ownership-of`. Omitted document versions are inferred from the constructs used. Nested RQL selectors support version `1`. Unsupported pins fail with `unsupported-policy-schema-version` or `unsupported-rql-schema-version`.
+
+An assertion can join a call to its build owner on the source path, then join
+that owner's `build_project_id` to dependency evidence's `declared_by`:
+
+```lisp
+(bind :name calls :query (rql (call-shape (language php (call)))))
+(bind :name owners :query (rql (file-target-ownership-of (file-of (language php (call))))))
+(bind :name deps :query (rql (dependency-evidence :ecosystem composer)))
+(join :left calls :right owners :on ((path path)))
+(join :left owners :right deps :on ((build_project_id declared_by)))
+```
 
 A `.rqlp` file holds exactly one top-level document: `policy`, `endpoint`,
 `endpoint-set-document`, or `declaration-selection-document`. Only `policy` is
@@ -1418,7 +1429,7 @@ Compute one bounded typed aggregate within a row group. Legal in: policy, `asser
 #### `assert` (relational plan)
 
 ```lisp
-(assert [:id ID] :group NAME :value NAME :cardinality (exactly|at-least|at-most N))
+(assert [:id ID] :group NAME :value NAME :cardinality (exactly|at-least|at-most N) [:on-violation (inconclusive :reason "text")])
 ```
 
 Assert a cardinality over one named aggregate in every row group. Legal in: policy, `assertion`.
@@ -1429,6 +1440,18 @@ Assert a cardinality over one named aggregate in every row group. Legal in: poli
 | `:group` | required | a bounded row binding, group, or aggregate name | `:group NAME`. Name the row group being asserted. |
 | `:value` | required | a bounded row binding, group, or aggregate name | `:value NAME`. Name the aggregate being asserted. |
 | `:cardinality` | required | an exactly, at-least, or at-most cardinality record | `:cardinality (exactly\|at-least\|at-most N)`. Set the expected aggregate cardinality. |
+| `:on-violation` | optional | an inconclusive record with a bounded reason | Record each violating group as an inconclusive obligation rather than a finding. |
+
+`(inconclusive :reason "text")` requires a nonblank single-line reason with no control or bidi characters, at most 512 UTF-8 bytes. The text is preserved exactly. This syntax requires policy schema 8.
+
+
+#### `inconclusive`
+
+```lisp
+(inconclusive :reason "text")
+```
+
+Declare that an assertion violation leaves its group inconclusive. `:reason` is required and describes the policy's limitation.
 
 #### `assert-selected-in-winning-tier`
 
@@ -2567,7 +2590,7 @@ retention, is `run`.
 `report_retention_budget`, `cvss_variant_budget`,
 `projection_scenario_membership_budget`,
 `organizational_risk_overlay_budget`, `rule_deadline_exceeded`,
-`stale_workspace_membership`.
+`stale_workspace_membership`, `declared_inconclusive`.
 
 Until causal attribution is implemented for Match and Assertion (#10189),
 Typestate (#10198), and composed Taint and Flow (#10212),
@@ -2603,6 +2626,12 @@ run stays `inconclusive` until then, and the reason accompanies the broader one
 (`partial_discovery`) rather than replacing it. A policy that reached no summary
 does not carry it.
 
+`declared_inconclusive` means the policy's row assertion declared a violating
+group inconclusive with `:on-violation (inconclusive :reason "...")`. The
+violation is not published as a finding; each violating group remains an unmet
+obligation carrying the authored reason and the certainty of the replaced
+violation.
+
 An empty endpoint role with selector gaps reports `inconclusive` with
 `partial_discovery` and gap sites. The `endpoint_role_unresolved` failure reason
 is retained only to read older reports; current runs do not emit it.
@@ -2624,7 +2653,7 @@ is retained only to read older reports; current runs do not emit it.
 ## Canonical JSON report
 
 `--format json` prints the canonical policy report. MCP `run_policy` returns
-the same document. Its `schema_version` is `34`. The human and SARIF renderers
+the same document. Its `schema_version` is `35`. The human and SARIF renderers
 read the same document, so the three formats agree on finding IDs, hashes,
 locations, severity, certainty, completion, evidence, and classifications.
 
@@ -2672,7 +2701,7 @@ they do not apply.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `schema_version` | integer | Always `34`. |
+| `schema_version` | integer | Always `35`. |
 | `evaluation` | object | The evaluation date and the review file sources. See below. |
 | `execution` | object | Timing and progress metadata. See below. |
 | `rules` | array | One rule descriptor per loaded policy. |
@@ -2747,7 +2776,7 @@ Each `rules[]` entry describes one loaded policy.
 | `diagnostics_truncated` | True when run diagnostics were folded or dropped. A fold keeps one entry per family (`family`, `code`, `severity`, `impact`) with the exact `family_count` and the least `primary` location of the family's diagnostics; the number of families does not grow with repository size. Every fold records the `report_retention_budget` cause with `detail_retention` in `diagnostic_causes`. |
 | `worst_omitted_diagnostic_severity` | Always present: null when no diagnostic was omitted, otherwise the maximum omitted severity (`note`, `warning`, `error`). Missing older metadata is unknown, never proof that no Error was lost. |
 | `diagnostic_causes` | Always-present deduplicated `{code, impact, execution_cause}` entries captured before diagnostic detail retention. Empty proves no causes; missing in older reports is unknown. |
-| `obligations` | Unmet negative-proof obligations of an assertion policy. Each names the `assertion`, the `kind` (`absence_requires_exhaustive_coverage` or `verdict_requires_witnessed_rows`), the `group`, and the `group_key`. |
+| `obligations` | Unmet negative-proof obligations of an assertion policy. Each names the `assertion`, the `kind` (`absence_requires_exhaustive_coverage`, `verdict_requires_witnessed_rows`, or `declared_inconclusive`), the `group`, and the `group_key`. A `declared_inconclusive` obligation also carries `declared_reason` and `certainty` (`definite` or `possible`). |
 | `obligations_truncated`, `omitted_obligations_lower_bound` | Obligation truncation. |
 | `work` | Work counters: `scanned_files`, `scanned_source_bytes`, `fact_nodes`, `pipeline_rows`, `examined_references`, `retained_findings`, `omitted_findings_lower_bound`, `retained_report_bytes`, and `metrics`. `--policy-timings` adds elapsed time to `metrics`. |
 | `authored_arm_closures` | When present, evidence that an authored model closed a dispatch arm. |

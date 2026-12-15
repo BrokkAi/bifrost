@@ -415,8 +415,8 @@ pub struct CodeQueryStateEvent {
     pub value: usize,
     /// `complete` or `partial`, from the derivation's own account.
     pub completeness: &'static str,
-    /// The axes the derivation does not answer for. Empty exactly when
-    /// `completeness` is `complete`.
+    /// Every axis the derivation does not answer, including axes unrelated
+    /// to this row's own `completeness`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(default)]
     pub uncovered_axes: Vec<&'static str>,

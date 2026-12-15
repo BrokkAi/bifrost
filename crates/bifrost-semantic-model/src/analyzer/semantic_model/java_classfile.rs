@@ -1828,12 +1828,41 @@ pub fn method_visibility(flags: &MethodFlags) -> Visibility {
     )
 }
 
+use crate::analyzer::semantic_model::classfile::RawSignatureType;
+
 pub type ParsedMethodSignature = (
     Vec<String>,
     Vec<Vec<TypeRef>>,
     Vec<TypeRef>,
     Option<TypeRef>,
 );
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSignatureType {
+    pub rendered: TypeRef,
+    pub raw: RawSignatureType,
+}
+
+pub type ParsedClassSignatureWithRaw = (Vec<String>, Vec<(HierarchyFact, RawSignatureType)>);
+
+pub type ParsedMethodSignatureWithRaw = (
+    Vec<String>,
+    Vec<Vec<ParsedSignatureType>>,
+    Vec<ParsedSignatureType>,
+    Option<ParsedSignatureType>,
+);
+
+fn semantic_parsed_type(
+    value: (
+        crate::analyzer::semantic_model::classfile::TypeRef,
+        RawSignatureType,
+    ),
+) -> ParsedSignatureType {
+    ParsedSignatureType {
+        rendered: semantic_binary_type(value.0),
+        raw: value.1,
+    }
+}
 
 pub(crate) fn semantic_binary_type(
     value: crate::analyzer::semantic_model::classfile::TypeRef,
@@ -1889,6 +1918,9 @@ impl<'a> SignatureCursor<'a> {
     pub fn parse_type(&mut self, depth: usize) -> Option<TypeRef> {
         self.0.parse_type(depth).map(semantic_binary_type)
     }
+    pub fn parse_type_with_raw(&mut self, depth: usize) -> Option<ParsedSignatureType> {
+        self.0.parse_type_with_raw(depth).map(semantic_parsed_type)
+    }
     pub fn parse_class_signature(&mut self) -> Option<(Vec<String>, Vec<HierarchyFact>)> {
         let (p, h) = self.0.parse_class_signature()?;
         Some((p, h.into_iter().map(semantic_binary_hierarchy).collect()))
@@ -1899,11 +1931,29 @@ impl<'a> SignatureCursor<'a> {
         let (p, h, n) = self.0.parse_class_signature_with_binary_names()?;
         Some((p, h.into_iter().map(semantic_binary_hierarchy).collect(), n))
     }
+    pub fn parse_class_signature_with_raw(&mut self) -> Option<ParsedClassSignatureWithRaw> {
+        let (p, h) = self.0.parse_class_signature_with_raw()?;
+        Some((
+            p,
+            h.into_iter()
+                .map(|(h, raw)| (semantic_binary_hierarchy(h), raw))
+                .collect(),
+        ))
+    }
     pub fn parse_method_descriptor(&mut self) -> Option<(Vec<TypeRef>, Option<TypeRef>)> {
         let (p, r) = self.0.parse_method_descriptor()?;
         Some((
             p.into_iter().map(semantic_binary_type).collect(),
             r.map(semantic_binary_type),
+        ))
+    }
+    pub fn parse_method_descriptor_with_raw(
+        &mut self,
+    ) -> Option<(Vec<ParsedSignatureType>, Option<ParsedSignatureType>)> {
+        let (p, r) = self.0.parse_method_descriptor_with_raw()?;
+        Some((
+            p.into_iter().map(semantic_parsed_type).collect(),
+            r.map(semantic_parsed_type),
         ))
     }
     pub fn parse_method_signature(&mut self) -> Option<ParsedMethodSignature> {
@@ -1915,6 +1965,17 @@ impl<'a> SignatureCursor<'a> {
                 .collect(),
             a.into_iter().map(semantic_binary_type).collect(),
             r.map(semantic_binary_type),
+        ))
+    }
+    pub fn parse_method_signature_with_raw(&mut self) -> Option<ParsedMethodSignatureWithRaw> {
+        let (p, b, a, r) = self.0.parse_method_signature_with_raw()?;
+        Some((
+            p,
+            b.into_iter()
+                .map(|v| v.into_iter().map(semantic_parsed_type).collect())
+                .collect(),
+            a.into_iter().map(semantic_parsed_type).collect(),
+            r.map(semantic_parsed_type),
         ))
     }
 }

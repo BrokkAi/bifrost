@@ -778,6 +778,24 @@ dispatches to. A per-procedure context cap bounds specialization; an edge past
 the cap keeps the context-free node and its caller reports the budget, so a
 limit-dependent answer is never persisted.
 
+### Modeled callbacks in procedure effects (#21588)
+
+Summaries declaring unknown or uncomposed calls also open procedure-effect coverage with `modeled_unknown_call` (#21624).
+
+A selected summary whose concurrency effects can run callback code still
+proves its call target, and its declared effects keep their certainty. But
+the effect closure does not yet follow the callback into the caller's
+effects, so the gap is added on top: procedure effect coverage stays open
+with `modeled_callback_not_followed`. The effects that
+name a callable are `task_spawn`, `once_do`, `subtest_run` and
+`subtest_cleanup`. A `sync_map` `range` runs a visitor that its record does
+not identify. A `timer_reset` can re-run an `AfterFunc` callback, and its
+record cannot tell that timer from a channel timer, so it fails closed. This
+holds for external leaves and for materialized declaration-only endpoints
+on both the native and the legacy route. Other concurrency effects (locks,
+joins, wait groups, channels, other `sync_map` operations, `subtest_parallel`)
+run no callback and do not open coverage.
+
 ## Composed taint over stored partial flows
 
 Rust taint policies can run on a second engine, the composition engine. It

@@ -40,12 +40,13 @@ use super::DerivationExecutionCause;
 use super::EXECUTION_DEPENDENT;
 use super::results::{
     CodeQueryBuildTarget, CodeQueryDiagnostic, CodeQueryDiagnosticCode, CodeQueryDiagnosticImpact,
-    CodeQueryResultRef, CodeQuerySourceSet, CodeQueryTopologyEdge, DetailedCodeQueryKey,
+    CodeQueryFileTargetOwnership, CodeQueryResultRef, CodeQuerySourceSet, CodeQueryTopologyEdge,
+    DetailedCodeQueryKey,
 };
 use crate::analyzer::languages::workspace_topology;
 use crate::analyzer::topology::{
     FileOwnership, FileOwnershipState, TopologyAxis, TopologyCompleteness, TopologyEntity,
-    TopologyEntityKind, WorkspaceTopology,
+    TopologyEntityId, TopologyEntityKind, TopologyProvenanceKind, WorkspaceTopology,
 };
 use crate::analyzer::{IAnalyzer, Language, ProjectFile};
 use crate::hash::HashSet;
@@ -65,13 +66,93 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(super) struct TopologyTraversalCache {
     pub(super) reporting: TopologyReportingState,
-    topology: CaptureScopedMemo<Option<Arc<WorkspaceTopology>>>,
+    topology: CaptureScopedMemo<Option<TopologyMemo>>,
     /// The workspace's `rust-toolchain` evidence rows, read once per query
     /// for Rust build-configuration rows.
     pub(super) rust_toolchain: Option<Result<Arc<[DependencyEvidence]>, String>>,
     /// The execution dependences marked through this cache; the query joins it
     /// into its reuse verdict.
     pub(super) reuse: ReuseVerdict,
+}
+
+struct TopologyMemo {
+    topology: Arc<WorkspaceTopology>,
+    ownership_index: Option<FileOwnershipIndex>,
+}
+
+/// Sorted indices into one request's topology, charged to its query budget.
+struct FileOwnershipIndex {
+    claims: Vec<usize>,
+    entities: Vec<usize>,
+    _reservation: super::MemoryReservation,
+}
+
+impl FileOwnershipIndex {
+    fn new(
+        topology: &WorkspaceTopology,
+        budget: &Arc<super::ExecutionMemoryBudget>,
+        seeds: &mut super::SeedMemo,
+    ) -> Result<Self, super::MemoryBudgetExceeded> {
+        let count = topology.provider_ownership_claim_count();
+        let entity_count = topology.entities().len();
+        let bytes = count
+            .saturating_mul(std::mem::size_of::<usize>())
+            .saturating_add(entity_count.saturating_mul(std::mem::size_of::<usize>()));
+        let mut reservation = super::MemoryReservation::new(Arc::clone(budget));
+        super::reserve_query_bytes(seeds, &mut reservation, bytes)?;
+        let mut claims = Vec::with_capacity(count);
+        topology.push_provider_ownership_claim_indices(&mut claims);
+        claims.sort_unstable_by(|a, b| {
+            let (ap, ar) = topology.provider_ownership_claim(*a).unwrap();
+            let (bp, br) = topology.provider_ownership_claim(*b).unwrap();
+            ar.file.cmp(&br.file).then(ap.cmp(&bp)).then(a.cmp(b))
+        });
+        let mut entities: Vec<usize> = (0..entity_count).collect();
+        entities.sort_unstable_by(|a, b| {
+            topology.entities()[*a]
+                .id()
+                .cmp(topology.entities()[*b].id())
+        });
+        Ok(Self {
+            claims,
+            entities,
+            _reservation: reservation,
+        })
+    }
+
+    fn entity<'a>(
+        &self,
+        topology: &'a WorkspaceTopology,
+        id: &TopologyEntityId,
+    ) -> Option<&'a TopologyEntity> {
+        let index = self
+            .entities
+            .binary_search_by(|index| topology.entities()[*index].id().cmp(id))
+            .ok()?;
+        Some(&topology.entities()[self.entities[index]])
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FileTargetOwnershipValue {
+    pub(super) file: ProjectFile,
+    pub(super) row: CodeQueryFileTargetOwnership,
+}
+
+impl FileTargetOwnershipValue {
+    pub(super) fn detailed_key(&self) -> DetailedCodeQueryKey {
+        DetailedCodeQueryKey::FileTargetOwnership {
+            path: self.row.path.clone(),
+            target_id: self.row.target_id.clone(),
+        }
+    }
+
+    pub(super) fn result_ref(&self) -> CodeQueryResultRef {
+        CodeQueryResultRef::FileTargetOwnership {
+            path: self.row.path.clone(),
+            target_id: self.row.target_id.clone(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -84,11 +165,11 @@ impl TopologyTraversalCache {
     pub(super) fn workspace(&mut self, analyzer: &dyn IAnalyzer) -> Arc<WorkspaceTopology> {
         if let Some(cached) = self.topology.read(&memo_attribution(analyzer), |topology| {
             topology.as_ref().map(|cached| {
-                if cached.provider_failed() {
+                if cached.topology.provider_failed() {
                     analyzer.mark_execution_dependent();
                     self.reuse.join_in(EXECUTION_DEPENDENT);
                 }
-                Arc::clone(cached)
+                Arc::clone(&cached.topology)
             })
         }) {
             return cached;
@@ -96,7 +177,10 @@ impl TopologyTraversalCache {
         let derived = Arc::new(workspace_topology(analyzer));
         self.topology
             .read_mut(&memo_attribution(analyzer), |topology| {
-                *topology = Some(Arc::clone(&derived))
+                *topology = Some(TopologyMemo {
+                    topology: Arc::clone(&derived),
+                    ownership_index: None,
+                })
             });
         derived
     }
@@ -130,6 +214,18 @@ impl TopologyTraversalCache {
                 diagnostics,
             );
             return;
+        }
+        if !topology.identity_collisions().is_empty() {
+            self.report(
+                "workspace",
+                CodeQueryDiagnosticCode::TopologyDerivationIncomplete,
+                "distinct topology entities share an identity",
+                brokk_bifrost_core::bounded_prose!(
+                    "conflicting topology identities {:?} and their dependent rows were withheld",
+                    topology.identity_collisions()
+                ),
+                diagnostics,
+            );
         }
         if !topology.completeness().is_complete() {
             let start = diagnostics.len();
@@ -287,7 +383,7 @@ impl TopologyEntityValue {
 
     pub(super) fn key(&self) -> TopologyEntityKey {
         TopologyEntityKey {
-            id: self.row().id(),
+            id: self.row().id().to_string(),
         }
     }
 }
@@ -349,6 +445,243 @@ fn anchor_file(seed: &ProjectFile, build_file: Option<&std::path::Path>) -> Opti
     build_file.map(|path| seed.with_rel_path(path))
 }
 
+pub(super) fn file_target_ownership_of(
+    cache: &mut TopologyTraversalCache,
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    budget: &Arc<super::ExecutionMemoryBudget>,
+    seeds: &mut super::SeedMemo,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+) -> Result<Vec<FileTargetOwnershipValue>, super::MemoryBudgetExceeded> {
+    let topology = cache.workspace(analyzer);
+    let mut memo = std::mem::take(&mut cache.topology);
+    let result = memo.read_mut(&memo_attribution(analyzer), |slot| {
+        let entry = slot.as_mut().expect("workspace topology was just captured");
+        if entry.ownership_index.is_none() {
+            entry.ownership_index = Some(FileOwnershipIndex::new(&topology, budget, seeds)?);
+        }
+        Ok(file_target_ownership_indexed(
+            cache,
+            &topology,
+            entry.ownership_index.as_ref().expect("index was built"),
+            file,
+            diagnostics,
+        ))
+    });
+    cache.topology = memo;
+    result
+}
+
+fn file_target_ownership_indexed(
+    cache: &mut TopologyTraversalCache,
+    topology: &WorkspaceTopology,
+    index: &FileOwnershipIndex,
+    file: &ProjectFile,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+) -> Vec<FileTargetOwnershipValue> {
+    let providers = topology.provider_contributions();
+    if providers.is_empty() {
+        cache.report_unresolved_ownership(file, "no build-model provider applies", diagnostics);
+        return Vec::new();
+    }
+    if !topology.identity_collisions().is_empty() {
+        let attributed = providers
+            .iter()
+            .any(|provider| provider.has_identity_collision);
+        for provider in providers
+            .iter()
+            .filter(|provider| provider.has_identity_collision || !attributed)
+        {
+            let name = provider.provider.label();
+            cache.report(name, CodeQueryDiagnosticCode::TopologyDerivationIncomplete,
+                "build-model identity collision",
+                brokk_bifrost_core::bounded_prose!("the {name} build model has colliding identities, so ownership absence is incomplete"), diagnostics);
+        }
+    }
+    for provider in providers {
+        let complete = provider.completeness.is_complete()
+            && !provider.provider_failed
+            && [
+                TopologyAxis::FileOwnership,
+                TopologyAxis::Targets,
+                TopologyAxis::BuildProjects,
+            ]
+            .into_iter()
+            .all(|axis| provider.support.is_supported(axis));
+        if !complete {
+            let name = provider.provider.label();
+            cache.report(name, CodeQueryDiagnosticCode::TopologyDerivationIncomplete,
+                "build-model provider incomplete",
+                brokk_bifrost_core::bounded_prose!("the {name} build-model provider is incomplete or does not support file ownership, targets and build projects"), diagnostics);
+        }
+    }
+    let start = index.claims.partition_point(|i| {
+        topology
+            .provider_ownership_claim(*i)
+            .unwrap()
+            .1
+            .file
+            .as_path()
+            < file.rel_path()
+    });
+    let end = index.claims.partition_point(|i| {
+        topology
+            .provider_ownership_claim(*i)
+            .unwrap()
+            .1
+            .file
+            .as_path()
+            <= file.rel_path()
+    });
+    let claims = &index.claims[start..end];
+    let mut owner = None;
+    let mut ambiguous = false;
+    let mut unresolved = false;
+    for &i in claims {
+        let (p, claim) = topology.provider_ownership_claim(i).unwrap();
+        match claim.state {
+            FileOwnershipState::Owned => {
+                if owner.is_some_and(|other| other != p) {
+                    ambiguous = true;
+                }
+                owner = Some(p);
+            }
+            FileOwnershipState::Ambiguous => ambiguous = true,
+            FileOwnershipState::Unresolved => unresolved = true,
+            FileOwnershipState::Unknown => {}
+        }
+    }
+    if ambiguous {
+        cache.report_ambiguous_ownership(file, diagnostics);
+        return Vec::new();
+    }
+    if unresolved {
+        cache.report_unresolved_ownership(
+            file,
+            "the build model cannot establish ownership",
+            diagnostics,
+        );
+        return Vec::new();
+    }
+    let Some(provider_idx) = owner else {
+        return Vec::new();
+    };
+    let provider = &providers[provider_idx];
+    if !provider.completeness.is_complete()
+        || provider.provider_failed
+        || [
+            TopologyAxis::FileOwnership,
+            TopologyAxis::Targets,
+            TopologyAxis::BuildProjects,
+        ]
+        .into_iter()
+        .any(|axis| !provider.support.is_supported(axis))
+    {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    let mut invalid = false;
+    for &i in claims {
+        let (p, claim) = topology.provider_ownership_claim(i).unwrap();
+        if p != provider_idx || claim.state != FileOwnershipState::Owned {
+            continue;
+        }
+        let Some(target) = claim
+            .target_id
+            .as_ref()
+            .and_then(|id| index.entity(topology, id))
+        else {
+            invalid = true;
+            continue;
+        };
+        let Some(project) = target
+            .owner_id
+            .as_ref()
+            .and_then(|id| index.entity(topology, id))
+        else {
+            invalid = true;
+            continue;
+        };
+        if claim
+            .target
+            .as_ref()
+            .is_some_and(|name| name != &target.name)
+        {
+            invalid = true;
+            continue;
+        }
+        if let Some(source_set_id) = &claim.source_set_id {
+            let Some(source_set) = index.entity(topology, source_set_id) else {
+                invalid = true;
+                continue;
+            };
+            if source_set.kind != TopologyEntityKind::SourceSet
+                || source_set.owner_id.as_ref() != Some(target.id())
+                || claim
+                    .source_set
+                    .as_ref()
+                    .is_some_and(|name| name != &source_set.name)
+                || !source_set.completeness.is_complete()
+            {
+                invalid = true;
+                continue;
+            }
+        } else if claim.source_set.is_some() {
+            invalid = true;
+            continue;
+        }
+        let mut files = target
+            .provenance
+            .iter()
+            .filter(|entry| entry.kind == TopologyProvenanceKind::ProjectDeclaration)
+            .map(|entry| &entry.build_file);
+        let Some(build_file) = files.next() else {
+            invalid = true;
+            continue;
+        };
+        if target.kind != TopologyEntityKind::Target
+            || project.kind != TopologyEntityKind::BuildProject
+            || !target.completeness.is_complete()
+            || !project.completeness.is_complete()
+            || files.any(|other| other != build_file)
+        {
+            invalid = true;
+            continue;
+        }
+        let row = CodeQueryFileTargetOwnership {
+            path: rel_path_string(file),
+            target_id: target.id().to_string(),
+            build_project_id: project.id().to_string(),
+            build_file: rel_path_string(&file.with_rel_path(build_file)),
+        };
+        if !rows
+            .iter()
+            .any(|existing: &FileTargetOwnershipValue| existing.row == row)
+        {
+            rows.push(FileTargetOwnershipValue {
+                file: file.clone(),
+                row,
+            });
+        }
+    }
+    if invalid {
+        cache.report_unresolved_ownership(
+            file,
+            "the build owner or its provenance is missing or ambiguous",
+            diagnostics,
+        );
+        return Vec::new();
+    }
+    rows.sort_unstable_by(|a, b| {
+        (&a.row.target_id, &a.row.build_project_id, &a.row.build_file).cmp(&(
+            &b.row.target_id,
+            &b.row.build_project_id,
+            &b.row.build_file,
+        ))
+    });
+    rows
+}
+
 /// The `build_target` rows of one file: the target the build says compiles it.
 ///
 /// At most one row, because the ownership relation names at most one target. A
@@ -366,7 +699,7 @@ pub(super) fn build_targets_of_file(
         file,
         TopologyAxis::Targets,
         TopologyEntityKind::Target,
-        |owner| owner.target,
+        |owner| owner.target_id,
         diagnostics,
     )
 }
@@ -385,7 +718,7 @@ pub(super) fn source_sets_of_file(
         file,
         TopologyAxis::SourceSets,
         TopologyEntityKind::SourceSet,
-        |owner| owner.source_set,
+        |owner| owner.source_set_id,
         diagnostics,
     )
 }
@@ -396,7 +729,7 @@ fn entities_owned_by_file(
     file: &ProjectFile,
     axis: TopologyAxis,
     kind: TopologyEntityKind,
-    select_owner: impl FnOnce(FileOwnership) -> Option<String>,
+    select_owner: impl FnOnce(FileOwnership) -> Option<TopologyEntityId>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Vec<TopologyEntityValue> {
     let topology = cache.workspace(analyzer);
@@ -419,9 +752,9 @@ fn owner_name(
     cache: &mut TopologyTraversalCache,
     file: &ProjectFile,
     ownership: &FileOwnership,
-    axis: impl FnOnce(FileOwnership) -> Option<String>,
+    axis: impl FnOnce(FileOwnership) -> Option<TopologyEntityId>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
-) -> Option<String> {
+) -> Option<TopologyEntityId> {
     match ownership.state {
         FileOwnershipState::Ambiguous => {
             cache.report_ambiguous_ownership(file, diagnostics);
@@ -453,14 +786,14 @@ fn owner_name(
 fn entity_rows(
     topology: &Arc<WorkspaceTopology>,
     kind: TopologyEntityKind,
-    name: String,
+    id: TopologyEntityId,
     seed: &ProjectFile,
 ) -> Vec<TopologyEntityValue> {
     topology
         .entities()
         .iter()
         .enumerate()
-        .filter(|(_, entity)| entity.kind == kind && entity.name == name)
+        .filter(|(_, entity)| entity.kind == kind && entity.id() == &id)
         .filter_map(|(index, entity)| {
             Some(TopologyEntityValue {
                 topology: Arc::clone(topology),
@@ -504,7 +837,7 @@ pub(super) fn topology_edges_of_target(
             .is_supported(TopologyAxis::TargetDependencies)
         {
             cache.report(
-                &target.row().id(),
+                target.row().id().as_str(),
                 CodeQueryDiagnosticCode::TopologyDerivationIncomplete,
                 "the target's build model does not answer this topology axis",
                 brokk_bifrost_core::bounded_prose!(
@@ -516,19 +849,18 @@ pub(super) fn topology_edges_of_target(
         }
         return Vec::new();
     }
-    let from = target.row().name.clone();
     let from_id = target.row().id();
     target
         .topology
         .edges()
         .iter()
         .enumerate()
-        .filter(|(_, edge)| edge.from == from)
+        .filter(|(_, edge)| &edge.from_id == from_id)
         .filter_map(|(index, edge)| {
             Some(TopologyEdgeValue {
                 topology: Arc::clone(&target.topology),
                 edge: index,
-                from_id: from_id.clone(),
+                from_id: from_id.to_string(),
                 build_file: anchor_file(target.file(), edge.anchor())?,
             })
         })
@@ -544,7 +876,7 @@ pub(super) fn public_source_set(value: &TopologyEntityValue) -> CodeQuerySourceS
         "a source_set row projects a source-set entity"
     );
     CodeQuerySourceSet {
-        id: entity.id(),
+        id: entity.id().to_string(),
         name: entity.name.clone(),
         target_id: owner_entity_id(&value.topology, TopologyEntityKind::Target, entity),
         build_file: rel_path_string(value.file()),
@@ -561,7 +893,7 @@ pub(super) fn public_build_target(value: &TopologyEntityValue) -> CodeQueryBuild
         "a build_target row projects a target entity"
     );
     CodeQueryBuildTarget {
-        id: entity.id(),
+        id: entity.id().to_string(),
         name: entity.name.clone(),
         build_project_id: owner_entity_id(
             &value.topology,
@@ -585,8 +917,9 @@ pub(super) fn public_topology_edge(value: &TopologyEdgeValue) -> CodeQueryTopolo
         // joins to no row would be worse than an absent one.
         to_id: value
             .topology
-            .entity(TopologyEntityKind::Target, &edge.to)
-            .map(TopologyEntity::id),
+            .entity_by_id(&edge.to_id)
+            .filter(|entity| entity.kind == TopologyEntityKind::Target)
+            .map(|entity| entity.id().to_string()),
         from_name: edge.from.clone(),
         to_name: edge.to.clone(),
         scope: edge.kind.label(),
@@ -602,14 +935,17 @@ fn owner_entity_id(
     kind: TopologyEntityKind,
     entity: &TopologyEntity,
 ) -> Option<String> {
-    let owner = entity.owner.as_deref()?;
-    topology.entity(kind, owner).map(TopologyEntity::id)
+    let owner = entity.owner_id.as_ref()?;
+    topology
+        .entity_by_id(owner)
+        .filter(|entity| entity.kind == kind)
+        .map(|entity| entity.id().to_string())
 }
 
 pub(super) fn source_set_key(value: &TopologyEntityValue) -> DetailedCodeQueryKey {
     let entity = value.row();
     DetailedCodeQueryKey::SourceSet {
-        id: entity.id(),
+        id: entity.id().to_string(),
         name: entity.name.clone(),
     }
 }
@@ -617,7 +953,7 @@ pub(super) fn source_set_key(value: &TopologyEntityValue) -> DetailedCodeQueryKe
 pub(super) fn build_target_key(value: &TopologyEntityValue) -> DetailedCodeQueryKey {
     let entity = value.row();
     DetailedCodeQueryKey::BuildTarget {
-        id: entity.id(),
+        id: entity.id().to_string(),
         name: entity.name.clone(),
     }
 }
@@ -665,26 +1001,548 @@ pub(super) fn topology_edge_ref(value: &TopologyEdgeValue) -> CodeQueryResultRef
 mod tests {
     use super::*;
     use crate::analyzer::topology::{
-        DependencyScope, TopologyEdge, TopologyProvenance, TopologyProvenanceKind, TopologySupport,
+        DependencyScope, TargetKindTag, TopologyBuildSystem, TopologyDefiningLocation,
+        TopologyEdge, TopologyEntityAttributes, TopologyProvenance, TopologyProvenanceKind,
+        TopologySupport,
     };
     use std::path::PathBuf;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21011: definite multiple owners differ from ambiguous ownership"
+    )]
+    fn file_ownership_keeps_multiple_definite_targets_and_refuses_gaps() {
+        use crate::analyzer::topology::TopologyProvider;
+        let directory = tempfile::tempdir().unwrap();
+        let analyzer = crate::analyzer::JavascriptAnalyzer::from_project(
+            crate::analyzer::TestProject::new(directory.path().to_path_buf(), Language::JavaScript),
+        );
+        let file = seed_file();
+        let project = TopologyEntity::project(
+            TopologyBuildSystem::Maven,
+            None,
+            "project",
+            TopologyEntityAttributes {
+                kind: TopologyEntityKind::BuildProject,
+                name: "project".into(),
+                owner_id: None,
+                root: Some("project".into()),
+                provenance: vec![],
+                completeness: TopologyCompleteness::Complete,
+            },
+        )
+        .unwrap();
+        let make_target = |tag| {
+            TopologyEntity::new(
+                TopologyBuildSystem::Maven,
+                &TopologyDefiningLocation::Target {
+                    project_id: project.id().clone(),
+                    target_kind: tag,
+                },
+                "",
+                TopologyEntityAttributes {
+                    kind: TopologyEntityKind::Target,
+                    name: "project".into(),
+                    owner_id: Some(project.id().clone()),
+                    root: Some("project".into()),
+                    provenance: vec![TopologyProvenance::new(
+                        "pom.xml",
+                        TopologyProvenanceKind::ProjectDeclaration,
+                    )],
+                    completeness: TopologyCompleteness::Complete,
+                },
+            )
+            .unwrap()
+        };
+        let first = make_target(TargetKindTag::Default);
+        let second = target("other", None, TopologyCompleteness::Complete);
+        let other_project = TopologyEntity::project(
+            TopologyBuildSystem::Maven,
+            None,
+            "other",
+            TopologyEntityAttributes {
+                kind: TopologyEntityKind::BuildProject,
+                name: "other".into(),
+                owner_id: None,
+                root: Some("other".into()),
+                provenance: vec![],
+                completeness: TopologyCompleteness::Complete,
+            },
+        )
+        .unwrap();
+        let claim = |target: &TopologyEntity| FileOwnership {
+            file: file.rel_path().to_path_buf(),
+            source_set: None,
+            target: Some(target.name.clone()),
+            source_set_id: None,
+            target_id: Some(target.id().clone()),
+            state: FileOwnershipState::Owned,
+        };
+        let support = TopologySupport::NONE
+            .supported(TopologyAxis::FileOwnership)
+            .supported(TopologyAxis::Targets)
+            .supported(TopologyAxis::BuildProjects);
+        let make = |ownership, entities| {
+            WorkspaceTopology::fold_providers([(
+                TopologyProvider::Jvm,
+                &support,
+                WorkspaceTopology::new(
+                    entities,
+                    vec![],
+                    ownership,
+                    support.clone(),
+                    TopologyCompleteness::Complete,
+                ),
+            )])
+        };
+        let run = |topology, limit| {
+            let mut cache = TopologyTraversalCache::default();
+            cache
+                .topology
+                .read_mut(&memo_attribution(&analyzer), |slot| {
+                    *slot = Some(TopologyMemo {
+                        topology: Arc::new(topology),
+                        ownership_index: None,
+                    })
+                });
+            let mut diagnostics = Vec::new();
+            let budget = super::super::ExecutionMemoryBudget::new(limit, None);
+            let rows = file_target_ownership_of(
+                &mut cache,
+                &analyzer,
+                &file,
+                &budget,
+                &mut super::super::SeedMemo::default(),
+                &mut diagnostics,
+            );
+            if limit == 0 {
+                assert!(matches!(
+                    rows,
+                    Err(super::super::MemoryBudgetExceeded { .. })
+                ));
+                (Vec::new(), diagnostics)
+            } else {
+                (rows.unwrap(), diagnostics)
+            }
+        };
+        let claims = vec![claim(&first), claim(&second)];
+        let entities = vec![
+            project.clone(),
+            first.clone(),
+            other_project.clone(),
+            second.clone(),
+        ];
+        let (rows, diagnostics) = run(make(claims.clone(), entities.clone()), usize::MAX);
+        assert_eq!(rows.len(), 2, "{diagnostics:?}");
+        assert_ne!(rows[0].row.target_id, rows[1].row.target_id);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let ordered: Vec<_> = rows.iter().map(|row| row.row.target_id.clone()).collect();
+        let (reversed, diagnostics) = run(
+            make(claims.iter().cloned().rev().collect(), entities.clone()),
+            usize::MAX,
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(
+            ordered,
+            reversed
+                .iter()
+                .map(|row| row.row.target_id.clone())
+                .collect::<Vec<_>>()
+        );
+        let mut conflicting = claims[0].clone();
+        conflicting.target = Some("wrong target".into());
+        let (rows, diagnostics) = run(
+            make(vec![claims[0].clone(), conflicting], entities.clone()),
+            usize::MAX,
+        );
+        assert!(rows.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == CodeQueryDiagnosticCode::TopologyDerivationIncomplete)
+        );
+        let cross_provider = WorkspaceTopology::fold_providers([
+            (
+                TopologyProvider::Jvm,
+                &support,
+                WorkspaceTopology::new(
+                    vec![project.clone(), first.clone()],
+                    vec![],
+                    vec![claims[0].clone()],
+                    support.clone(),
+                    TopologyCompleteness::Complete,
+                ),
+            ),
+            (
+                TopologyProvider::Composer,
+                &support,
+                WorkspaceTopology::new(
+                    vec![other_project.clone(), second.clone()],
+                    vec![],
+                    vec![claims[1].clone()],
+                    support.clone(),
+                    TopologyCompleteness::Complete,
+                ),
+            ),
+        ]);
+        let (rows, diagnostics) = run(cross_provider, usize::MAX);
+        assert!(rows.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == CodeQueryDiagnosticCode::TopologyOwnershipAmbiguous)
+        );
+        let (rows, diagnostics) = run(
+            make(
+                vec![FileOwnership::unowned(
+                    file.rel_path(),
+                    FileOwnershipState::Ambiguous,
+                )],
+                entities.clone(),
+            ),
+            usize::MAX,
+        );
+        assert!(rows.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == CodeQueryDiagnosticCode::TopologyOwnershipAmbiguous)
+        );
+        let (rows, diagnostics) = run(
+            make(claims.clone(), vec![first.clone(), second.clone()]),
+            usize::MAX,
+        );
+        assert!(rows.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == CodeQueryDiagnosticCode::TopologyDerivationIncomplete)
+        );
+        let (rows, diagnostics) = run(
+            make(vec![claims[0].clone()], vec![project.clone()]),
+            usize::MAX,
+        );
+        assert!(rows.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == CodeQueryDiagnosticCode::TopologyDerivationIncomplete)
+        );
+        let mut missing_provenance = first.clone();
+        missing_provenance.provenance.clear();
+        let (rows, diagnostics) = run(
+            make(
+                vec![claims[0].clone()],
+                vec![project.clone(), missing_provenance],
+            ),
+            usize::MAX,
+        );
+        assert!(rows.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == CodeQueryDiagnosticCode::TopologyDerivationIncomplete)
+        );
+        let mut collision = first.clone();
+        collision.provenance.push(TopologyProvenance::new(
+            "other.xml",
+            TopologyProvenanceKind::ProjectDeclaration,
+        ));
+        let (rows, diagnostics) = run(
+            make(
+                vec![claims[0].clone()],
+                vec![project.clone(), first.clone(), collision.clone()],
+            ),
+            usize::MAX,
+        );
+        assert!(rows.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == CodeQueryDiagnosticCode::TopologyDerivationIncomplete)
+        );
+        let mixed = WorkspaceTopology::fold_providers([
+            (
+                TopologyProvider::Composer,
+                &support,
+                WorkspaceTopology::new(
+                    vec![other_project.clone(), second.clone()],
+                    vec![],
+                    vec![claims[1].clone()],
+                    support.clone(),
+                    TopologyCompleteness::Complete,
+                ),
+            ),
+            (
+                TopologyProvider::Jvm,
+                &support,
+                WorkspaceTopology::new(
+                    vec![project.clone(), first.clone(), collision.clone()],
+                    vec![],
+                    vec![claims[0].clone()],
+                    support.clone(),
+                    TopologyCompleteness::Complete,
+                ),
+            ),
+        ]);
+        let (rows, diagnostics) = run(mixed, usize::MAX);
+        assert_eq!(rows.len(), 1, "{diagnostics:?}");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.as_str().contains("JVM"))
+        );
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.message.as_str().contains("Composer"))
+        );
+        // #21011: reconciliation must not erase the attributed claims used by the relational query.
+        let contribution = |rows: Vec<FileOwnership>, items: Vec<TopologyEntity>| {
+            WorkspaceTopology::new(
+                items,
+                vec![],
+                rows,
+                support.clone(),
+                TopologyCompleteness::Complete,
+            )
+        };
+        let fold = |a, b| {
+            WorkspaceTopology::fold_providers([
+                (TopologyProvider::Cargo, &support, a),
+                (TopologyProvider::Composer, &support, b),
+            ])
+        };
+        let owned_unresolved = fold(
+            contribution(vec![claims[0].clone()], entities.clone()),
+            contribution(
+                vec![FileOwnership::unowned(
+                    file.rel_path(),
+                    FileOwnershipState::Unresolved,
+                )],
+                vec![],
+            ),
+        );
+        assert_eq!(
+            owned_unresolved.ownership_of(file.rel_path()).state,
+            FileOwnershipState::Ambiguous
+        );
+        let (rows, diagnostics) = run(owned_unresolved, usize::MAX);
+        assert!(rows.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == CodeQueryDiagnosticCode::TopologyDerivationIncomplete)
+        );
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.code == CodeQueryDiagnosticCode::TopologyOwnershipAmbiguous)
+        );
+
+        let unknowns = fold(
+            contribution(vec![FileOwnership::unknown(file.rel_path())], vec![]),
+            contribution(vec![FileOwnership::unknown(file.rel_path())], vec![]),
+        );
+        assert_eq!(
+            unknowns.ownership_of(file.rel_path()).state,
+            FileOwnershipState::Unknown
+        );
+        let (rows, diagnostics) = run(unknowns, usize::MAX);
+        assert!(rows.is_empty());
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        let identical = fold(
+            contribution(
+                vec![claims[0].clone()],
+                vec![project.clone(), first.clone()],
+            ),
+            contribution(vec![claims[0].clone()], vec![]),
+        );
+        assert_eq!(
+            identical.ownership_of(file.rel_path()).state,
+            FileOwnershipState::Owned
+        );
+        let (rows, diagnostics) = run(identical, usize::MAX);
+        assert!(rows.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == CodeQueryDiagnosticCode::TopologyOwnershipAmbiguous)
+        );
+
+        let collision_across = WorkspaceTopology::fold_providers([
+            (
+                TopologyProvider::Cargo,
+                &support,
+                contribution(
+                    vec![claims[0].clone()],
+                    vec![project.clone(), first.clone()],
+                ),
+            ),
+            (
+                TopologyProvider::Composer,
+                &support,
+                contribution(
+                    vec![claims[1].clone()],
+                    vec![other_project.clone(), second.clone()],
+                ),
+            ),
+            (
+                TopologyProvider::Jvm,
+                &support,
+                contribution(vec![], vec![collision]),
+            ),
+        ]);
+        assert_eq!(
+            collision_across.ownership_of(file.rel_path()).state,
+            FileOwnershipState::Ambiguous
+        );
+        let (rows, diagnostics) = run(collision_across, usize::MAX);
+        assert_eq!(rows.len(), 1, "{diagnostics:?}");
+        assert_eq!(rows[0].row.target_id.as_str(), second.id().as_str());
+        assert!(diagnostics.iter().any(|d| d.code
+            == CodeQueryDiagnosticCode::TopologyDerivationIncomplete
+            && d.message.as_str().contains("Cargo")));
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.message.as_str().contains("Composer"))
+        );
+        let (rows, diagnostics) = run(make(claims, entities), 0);
+        assert!(rows.is_empty());
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21011: an ownership-index budget refusal stops the entire multi-file step"
+    )]
+    fn file_target_ownership_budget_stops_multi_file_step() {
+        use super::super::tests::inline_project::InlineTestProject;
+        use super::super::{
+            CodeQueryExecutionLimits, execute_code_query_detailed_eager_index_workspace,
+        };
+        use crate::analyzer::AnalyzerConfig;
+        use crate::structural::CodeQuery;
+        let mut fixture = InlineTestProject::with_language(Language::Php).file(
+            "composer.json",
+            r#"{"name":"sample/app","autoload":{"psr-4":{"App\\":"src/"}}}"#,
+        );
+        for i in 0..3 {
+            fixture = fixture.file(
+                format!("src/Selected{i}.php"),
+                "<?php function selected() { receive(); }
+",
+            );
+        }
+        for i in 0..4000 {
+            fixture = fixture.file(
+                format!("src/Other{i}.php"),
+                "<?php
+",
+            );
+        }
+        let project = fixture.build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+        let source = "(file-of (language php (call :callee (name \"receive\"))))";
+        let selected = CodeQuery::from_sexp(source).unwrap();
+        let baseline = execute_code_query_detailed_eager_index_workspace(
+            &workspace,
+            &flow,
+            &selected,
+            CodeQueryExecutionLimits::default(),
+            None,
+        );
+        assert_eq!(baseline.result.results.len(), 3, "{:?}", baseline.result);
+        let query = CodeQuery::from_sexp(&format!("(file-target-ownership-of {source})")).unwrap();
+        let mut witness = None;
+        for cap in [4096, 8192, 16384, 32768, 65536, 131072, 262144] {
+            let result = execute_code_query_detailed_eager_index_workspace(
+                &workspace,
+                &flow,
+                &query,
+                CodeQueryExecutionLimits {
+                    max_pipeline_bytes: cap,
+                    ..CodeQueryExecutionLimits::default()
+                },
+                None,
+            );
+            if result.result.diagnostics.semantic().iter().any(|d| {
+                d.exhausted_roots
+                    .iter()
+                    .any(|root| root.stage.as_deref() == Some("file_target_ownership_of"))
+            }) {
+                witness = Some(result);
+                break;
+            }
+        }
+        let result = witness.expect("budget must reach and refuse the ownership index");
+        assert!(result.result.truncated);
+        assert!(result.result.results.is_empty());
+        assert_eq!(
+            result
+                .result
+                .diagnostics
+                .iter()
+                .filter(|d| d.code() == CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted)
+                .count(),
+            1
+        );
+        assert!(
+            !result
+                .result
+                .diagnostics
+                .iter()
+                .any(|d| d.code() == CodeQueryDiagnosticCode::TopologyDerivationIncomplete)
+        );
+        assert!(matches!(
+            result.reuse,
+            brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(_)
+        ));
+    }
 
     fn target(
         name: &str,
         owner: Option<&str>,
         completeness: TopologyCompleteness,
     ) -> TopologyEntity {
-        TopologyEntity {
-            kind: TopologyEntityKind::Target,
-            name: name.to_owned(),
-            owner: owner.map(str::to_owned),
-            root: Some(PathBuf::from(name)),
-            provenance: vec![TopologyProvenance::new(
-                PathBuf::from(name).join("pom.xml"),
-                TopologyProvenanceKind::ProjectDeclaration,
-            )],
-            completeness,
-        }
+        let project = TopologyEntity::project(
+            TopologyBuildSystem::Maven,
+            None,
+            owner.unwrap_or(name),
+            TopologyEntityAttributes {
+                kind: TopologyEntityKind::BuildProject,
+                name: owner.unwrap_or(name).to_owned(),
+                owner_id: None,
+                root: Some(PathBuf::from(name)),
+                provenance: vec![],
+                completeness,
+            },
+        )
+        .unwrap();
+        let location = TopologyDefiningLocation::Target {
+            project_id: project.id().clone(),
+            target_kind: TargetKindTag::Default,
+        };
+        TopologyEntity::new(
+            TopologyBuildSystem::Maven,
+            &location,
+            "",
+            TopologyEntityAttributes {
+                kind: TopologyEntityKind::Target,
+                name: name.to_owned(),
+                owner_id: Some(project.id().clone()),
+                root: Some(PathBuf::from(name)),
+                provenance: vec![TopologyProvenance::new(
+                    PathBuf::from(name).join("pom.xml"),
+                    TopologyProvenanceKind::ProjectDeclaration,
+                )],
+                completeness,
+            },
+        )
+        .unwrap()
     }
 
     fn seed_file() -> ProjectFile {
@@ -727,6 +1585,8 @@ mod tests {
         );
         let edges = vec![
             TopologyEdge {
+                from_id: domain.id().clone(),
+                to_id: persistence.id().clone(),
                 from: "domain".to_owned(),
                 to: "persistence".to_owned(),
                 kind: DependencyScope::Compile,
@@ -737,6 +1597,14 @@ mod tests {
                 completeness: TopologyCompleteness::Complete,
             },
             TopologyEdge {
+                from_id: domain.id().clone(),
+                to_id: target(
+                    "not-a-declared-target",
+                    None,
+                    TopologyCompleteness::Complete,
+                )
+                .id()
+                .clone(),
                 from: "domain".to_owned(),
                 to: "not-a-declared-target".to_owned(),
                 kind: DependencyScope::Test,
@@ -758,18 +1626,18 @@ mod tests {
         let declared = TopologyEdgeValue {
             topology: Arc::clone(&topology),
             edge: 0,
-            from_id: domain.id(),
+            from_id: domain.id().to_string(),
             build_file: seed.with_rel_path("domain/pom.xml"),
         };
         let undeclared = TopologyEdgeValue {
             topology,
             edge: 1,
-            from_id: domain.id(),
+            from_id: domain.id().to_string(),
             build_file: seed.with_rel_path("domain/pom.xml"),
         };
         let declared = public_topology_edge(&declared);
-        assert_eq!(declared.from_id, domain.id());
-        assert_eq!(declared.to_id, Some(persistence.id()));
+        assert_eq!(declared.from_id, domain.id().as_str());
+        assert_eq!(declared.to_id, Some(persistence.id().to_string()));
         assert_eq!(declared.scope, "compile");
         assert_eq!(public_topology_edge(&undeclared).to_id, None);
     }
@@ -784,6 +1652,8 @@ mod tests {
             file: file.rel_path().to_path_buf(),
             source_set: None,
             target: None,
+            target_id: None,
+            source_set_id: None,
             state: FileOwnershipState::Ambiguous,
         };
         let mut diagnostics = Vec::new();
@@ -792,7 +1662,7 @@ mod tests {
                 &mut cache,
                 &file,
                 &ownership,
-                |owner| owner.target,
+                |owner| owner.target_id,
                 &mut diagnostics
             ),
             None
@@ -807,7 +1677,7 @@ mod tests {
             &mut cache,
             &file,
             &ownership,
-            |owner| owner.target,
+            |owner| owner.target_id,
             &mut diagnostics,
         );
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");

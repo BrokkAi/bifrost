@@ -209,6 +209,14 @@ impl AnalyzerStoreResidualApi for AnalyzerStore {
     ) -> Result<Vec<(String, Oid, String)>> {
         AnalyzerStore::persisted_source_admission_refusal_rows(self, snapshots, storage_languages)
     }
+    fn persisted_source_admission_refusal_for_path(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        lang: &str,
+        rel_path: &str,
+    ) -> Result<Option<(Oid, String)>> {
+        AnalyzerStore::persisted_source_admission_refusal_for_path(self, snapshots, lang, rel_path)
+    }
     fn summary_file_projection(
         &self,
         key: &BlobKey,
@@ -281,9 +289,10 @@ impl AnalyzerStoreResidualApi for AnalyzerStore {
     fn dependency_file_locations(
         &self,
         snapshots: &WorkspaceSnapshots,
+        language: crate::analyzer::Language,
         recorder: &dyn EvidenceReadRecorder,
     ) -> Result<Vec<(String, DependencyEvidenceLocation)>> {
-        AnalyzerStore::dependency_file_locations(self, snapshots, recorder)
+        AnalyzerStore::dependency_file_locations(self, snapshots, language, recorder)
     }
 
     fn hydrate_file_state_with_source(

@@ -587,7 +587,7 @@ mod js_ts_extraction_tests {
             .expect("the first real call initializes exact dispatch");
         assert_eq!(first_call.work().source_bytes, BATCH_CALL_SOURCE.len());
         assert_eq!(
-            session.retained_bytes(),
+            session.retained_syntax_bytes(),
             brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::prepared_syntax_retained_bytes(
                 BATCH_CALL_SOURCE.len()
             )

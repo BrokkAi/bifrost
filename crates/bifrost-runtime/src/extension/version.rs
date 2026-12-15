@@ -91,7 +91,7 @@ pub const PUBLISHED_OPERATIONS: &[PublishedOperation] = &[
     PublishedOperation {
         id: "experimental.semantic.control_flow",
         stability: ApiStability::Experimental { since_minor: 0 },
-        support: CapabilitySupport::Complete,
+        support: CapabilitySupport::Partial,
     },
     PublishedOperation {
         id: "experimental.semantic.value_dependence",

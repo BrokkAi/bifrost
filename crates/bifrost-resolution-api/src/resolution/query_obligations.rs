@@ -108,6 +108,7 @@ mod jvm_render_tests {
                 dependency_id: "example:lib:1".into(),
                 cause,
                 partial_pack_id: None,
+                partial_pack_digest: None,
             };
             let obligation =
                 QueryObligation::new("jvm-acquisition-gap", &gap.dependency_id, gap.cause_label())

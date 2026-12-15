@@ -1,4 +1,4 @@
-//! Executable schema metadata for RQLP schema version 6.
+//! Executable schema metadata for RQLP schema version 8.
 //!
 //! This module is the single vocabulary registry for policy and endpoint
 //! authoring.  The source decoder, hover/completion support, formatter, and
@@ -13,7 +13,9 @@ use brokk_bifrost_analysis::schema_version::{
 use std::sync::OnceLock;
 
 // #11466: typed return-value paths require explicit policy syntax support.
-pub const POLICY_SCHEMA_VERSION: u32 = 6;
+pub const POLICY_SCHEMA_VERSION: u32 = 8;
+
+pub(crate) const FILE_TARGET_OWNERSHIP_SCHEMA_VERSION: u32 = 7;
 
 /// First policy syntax that can address the code row path envelope.
 pub(crate) const CODE_ROW_PATH_SCHEMA_VERSION: u32 = 6;
@@ -30,7 +32,9 @@ const POLICY_SCHEMA_VERSIONS: &[SchemaVersionDescriptor] = &[
     SchemaVersionDescriptor::new(3, Some(2), true),
     SchemaVersionDescriptor::new(4, Some(3), true),
     SchemaVersionDescriptor::new(5, Some(4), true),
-    SchemaVersionDescriptor::new(POLICY_SCHEMA_VERSION, Some(5), true),
+    SchemaVersionDescriptor::new(6, Some(5), true),
+    SchemaVersionDescriptor::new(7, Some(6), true),
+    SchemaVersionDescriptor::new(POLICY_SCHEMA_VERSION, Some(7), true),
 ];
 
 static POLICY_SCHEMA_VERSION_REGISTRY: OnceLock<SchemaVersionRegistry> = OnceLock::new();
@@ -52,6 +56,8 @@ const POLICY_SCHEMA_CHANGES: &[(u32, SchemaVersionChange)] = &[
     (4, SchemaVersionChange::Additive),
     (5, SchemaVersionChange::Additive),
     (6, SchemaVersionChange::Additive),
+    (7, SchemaVersionChange::Additive),
+    (8, SchemaVersionChange::Additive),
 ];
 
 fn policy_schema_registry() -> &'static SchemaVersionRegistry {
@@ -332,7 +338,7 @@ policy_records! {
     Join { labels: ["join"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_ASSERTION, signature: "(join :left NAME :right NAME [:kind inner|left|semi|anti] :on ((LEFT RIGHT)...))", description: "Join two named row relations by registered equal-typed fields." }
     Group { labels: ["group"], layout: Mixed, owner: OwnerApplicability::POLICY_ASSERTION, signature: "(group :name NAME :by (BINDING.FIELD...) (aggregate ...) ...)", description: "Group joined rows by registered fields and compute named aggregates." }
     Aggregate { labels: ["aggregate"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_ASSERTION, signature: "(aggregate :name NAME :op min|max|count|count-distinct|any|all|ordered-equal|set-equal|subset [:value BINDING.FIELD] [:left COLUMN|(BINDING.POSITION BINDING.VALUE) :right COLUMN|(BINDING.POSITION BINDING.VALUE)] [:where ((BINDING.FIELD OP VALUE)...)] )", description: "Compute one bounded typed aggregate within a row group." }
-    RowAssert { labels: ["assert"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_ASSERTION, signature: "(assert [:id ID] :group NAME :value NAME :cardinality (exactly|at-least|at-most N))", description: "Assert a cardinality over one named aggregate in every row group." }
+    RowAssert { labels: ["assert"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_ASSERTION, signature: "(assert [:id ID] :group NAME :value NAME :cardinality (exactly|at-least|at-most N) [:on-violation (inconclusive :reason \"text\")])", description: "Assert a cardinality over one named aggregate in every row group." }
     RowAssertSelectedInWinningTier { labels: ["assert-selected-in-winning-tier"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_ASSERTION, signature: "(assert-selected-in-winning-tier :id ID :site NAME :candidates NAME [:cardinality (exactly|at-least|at-most N)])", description: "Require the selected candidate of every overload-selection row to sit in the winning applicability tier, meaning the set of candidates the resolver's own applicability check accepted. Authoring sugar: it lowers to one inner join on site_ast_id, one group keyed on the site, one counting aggregate over selected applicable candidates, and one cardinality assertion, and adds no evaluation rule of its own." }
     Assert { labels: ["assert"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_ASSERTION, signature: "(assert :id ID :at CAPTURE :role ROLE :expect declaration|reference|binding|none [:cardinality (exactly N)] [:namespace NAMESPACE] [:require-target true|false])", description: "Require or forbid occurrences at one captured AST node with exact cardinality." }
     AssertResolution { labels: ["assert-resolution"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_ASSERTION, signature: "(assert-resolution :id ID :at CAPTURE :role ROLE :expect-tier TIER [:at-least true|false] [:forbid-tier TIER] [:require-unique true|false])", description: "Require the resolver's selected candidate for one captured reference to sit at, or above, one precedence tier." }
@@ -357,6 +363,7 @@ policy_records! {
     GeneratedMessage { labels: ["generated-message"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(generated-message :relation can-reach)", description: "Generate the fixed source-display can-reach sink-display message after proven flow." }
     CvssSeverity { labels: ["cvss-severity"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_ALL, signature: "(cvss-severity :when-unscored unrated|note|warning|error)", description: "Derive severity from CVSS with an explicit unscored fallback." }
     Possible { labels: ["possible"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_ALL, signature: "(possible :reason \"text\")", description: "Declare findings possible with a reason." }
+    DeclaredInconclusive { labels: ["inconclusive"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_ASSERTION, signature: "(inconclusive :reason \"text\")", description: "Leave a violating group inconclusive with an authored reason." }
     ProvenSubset { labels: ["proven-subset"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_ALL, signature: "(proven-subset :reason \"text\")", description: "Declare that the policy reports proven findings but is not exhaustive." }
     ReturnValue { labels: ["return-value"], layout: KeywordPairs, owner: OwnerApplicability::BOTH, signature: "(return-value :path [STEP...])", description: "Bind a typed component of the normal return value." }
     ProjectionElement { labels: ["element"], layout: KeywordPairs, owner: OwnerApplicability::BOTH, signature: "(element)", description: "Select a summarized indexed element." }
@@ -716,6 +723,7 @@ macro_rules! value_shapes {
                     | Self::AnalysisRecord
                     | Self::WithoutFlowSpec
                     | Self::PossibleRecord
+                    | Self::DeclaredInconclusiveRecord
                     | Self::ProvenSubsetRecord
                     | Self::ReportOptions
                     | Self::WitnessOptions
@@ -819,6 +827,7 @@ macro_rules! value_shapes {
                     Self::WithoutFlowSpec => &[PolicyRecord::WithoutFlow],
                     Self::PossibleRecord => &[PolicyRecord::Possible],
                     Self::ProvenSubsetRecord => &[PolicyRecord::ProvenSubset],
+                    Self::DeclaredInconclusiveRecord => &[PolicyRecord::DeclaredInconclusive],
                     Self::ReportOptions => &[PolicyRecord::Report],
                     Self::WitnessOptions => &[PolicyRecord::Witness],
                     Self::Message => &[PolicyRecord::GeneratedMessage],
@@ -1113,6 +1122,7 @@ value_shapes! {
     WithoutFlowSpec => "a without-flow record with no sink selector",
     PossibleRecord => "a possible record with a bounded reason",
     ProvenSubsetRecord => "a proven-subset record with a bounded reason",
+    DeclaredInconclusiveRecord => "an inconclusive record with a bounded reason",
     ReportOptions => "a report record",
     WitnessOptions => "a witness record",
     Selector => "an inline rql or deferred rql-file selector",
@@ -1456,6 +1466,8 @@ policy_fields! {
     RowAssertId { record: RowAssert, labels: ["id"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SCALAR, shape: LocalEntryId, owner: OwnerApplicability::POLICY_ASSERTION, signature: ":id ID", description: "Optionally override the stable assertion identity derived from group and aggregate names." }
     RowAssertGroup { record: RowAssert, labels: ["group"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: RowName, owner: OwnerApplicability::POLICY_ASSERTION, signature: ":group NAME", description: "Name the row group being asserted." }
     RowAssertValue { record: RowAssert, labels: ["value"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: RowName, owner: OwnerApplicability::POLICY_ASSERTION, signature: ":value NAME", description: "Name the aggregate being asserted." }
+    RowAssertOnViolation { record: RowAssert, labels: ["on-violation"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SCALAR, shape: DeclaredInconclusiveRecord, owner: OwnerApplicability::POLICY_ASSERTION, signature: ":on-violation (inconclusive :reason \"text\")", description: "Leave violating groups inconclusive." }
+    DeclaredInconclusiveReason { record: DeclaredInconclusive, labels: ["reason"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: Description, owner: OwnerApplicability::POLICY_ASSERTION, signature: ":reason \"text\"", description: "Explain why a violation is inconclusive." }
     RowAssertCardinality { record: RowAssert, labels: ["cardinality"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: AssertCardinality, owner: OwnerApplicability::POLICY_ASSERTION, signature: ":cardinality (exactly|at-least|at-most N)", description: "Set the expected aggregate cardinality." }
     WinningTierId { record: RowAssertSelectedInWinningTier, labels: ["id"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: LocalEntryId, owner: OwnerApplicability::POLICY_ASSERTION, signature: ":id ID", description: "Set the assertion identity, which also names the row group this sugar declares." }
     WinningTierSite { record: RowAssertSelectedInWinningTier, labels: ["site"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: RowName, owner: OwnerApplicability::POLICY_ASSERTION, signature: ":site NAME", description: "Name the binding holding one overload-selection row per call site." }

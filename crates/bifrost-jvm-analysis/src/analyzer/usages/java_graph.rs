@@ -106,6 +106,43 @@ pub(crate) fn guard_jvm_graph(
     let (answer, stopped) =
         brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(analyzer, run);
     if !stopped {
+        use crate::analyzer::jvm::convention_calls::{CallerLanguages, ConventionCall, classify};
+        use crate::analyzer::jvm::dead_code_vetoes::FileCache;
+        use brokk_bifrost_core::analyzer::usages::model::UsageAnalysisDiagnostic;
+        let can_annotate = match &answer {
+            GraphUsageOutcome::Resolved(result)
+            | GraphUsageOutcome::ResolvedWithAdvisories { result, .. }
+            | GraphUsageOutcome::SourceIncomplete { result, .. } => matches!(
+                result,
+                FuzzyResult::Success { .. } | FuzzyResult::Incomplete { .. }
+            ),
+            GraphUsageOutcome::FallbackSafe(_) | GraphUsageOutcome::TerminalFailure(_) => false,
+        };
+        // Classify even after cancellation: it reads only declaration facts,
+        // and an unannotated answer would claim the convention calls complete.
+        if !can_annotate {
+            return answer;
+        }
+        let mut cache = FileCache::default();
+        let callers = CallerLanguages::default();
+        let mut answer = answer;
+        for target in overloads {
+            let reason = match classify(analyzer, &mut cache, target, &callers) {
+                ConventionCall::Possible(reason) | ConventionCall::Unknown(reason) => reason,
+                ConventionCall::NotApplicable => continue,
+            };
+            answer = answer.with_incomplete_diagnostic(
+                target,
+                UsageAnalysisDiagnostic {
+                    fq_name: target.fq_name().to_string(),
+                    strategy: strategy.into(),
+                    reason_kind: "jvm_convention_call".into(),
+                    reason: reason.into(),
+                    callsite_cap: None,
+                    execution_cause: None,
+                },
+            );
+        }
         return answer;
     }
     let Some(target) = overloads.first() else {

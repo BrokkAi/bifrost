@@ -23,7 +23,9 @@ use brokk_bifrost_analysis::analyzer::topology::DependencyScope;
 
 use brokk_bifrost_analysis::analyzer::topology::TopologyCompleteness;
 
-use brokk_bifrost_analysis::analyzer::topology::TopologyEntity;
+use brokk_bifrost_analysis::analyzer::topology::{
+    TopologyBuildSystem, TopologyEntity, TopologyEntityAttributes,
+};
 
 use brokk_bifrost_analysis::analyzer::topology::TopologyEntityKind;
 
@@ -50,37 +52,41 @@ pub struct GoBuildSnapshot<'a> {
 
 /// Shared topology identity convention for a Go module's build project.
 /// Internal ownership publication must use this same entity, not display names.
-pub fn go_build_project(path: &Path, module: &str) -> TopologyEntity {
-    TopologyEntity {
-        kind: TopologyEntityKind::BuildProject,
-        name: format!("go:{}:{module}", path.to_string_lossy().replace('\\', "/")),
-        owner: None,
-        root: Some(path.parent().expect("manifest has a parent").to_path_buf()),
-        provenance: vec![TopologyProvenance::new(
-            path,
-            TopologyProvenanceKind::ProjectDeclaration,
-        )],
-        completeness: TopologyCompleteness::Complete,
-    }
+pub fn go_build_project(path: &Path, module: &str) -> Option<TopologyEntity> {
+    go_build_entity(path, Some(module))
 }
 
 /// Shared topology identity convention for an explicitly supplied go.work.
-pub fn go_build_workspace(path: &Path) -> TopologyEntity {
-    TopologyEntity {
-        kind: TopologyEntityKind::Workspace,
-        name: format!("go:{}", path.to_string_lossy().replace('\\', "/")),
-        owner: None,
-        root: Some(
-            path.parent()
-                .expect("workspace manifest has parent")
-                .to_path_buf(),
+pub fn go_build_workspace(path: &Path) -> Option<TopologyEntity> {
+    go_build_entity(path, None)
+}
+
+/// Derive Go project and workspace coordinates from their manifest in one place.
+fn go_build_entity(path: &Path, module: Option<&str>) -> Option<TopologyEntity> {
+    let location = path.to_string_lossy().replace('\\', "/");
+    let (kind, name) = match module {
+        Some(module) => (
+            TopologyEntityKind::BuildProject,
+            format!("go:{location}:{module}"),
         ),
-        provenance: vec![TopologyProvenance::new(
-            path,
-            TopologyProvenanceKind::ProjectDeclaration,
-        )],
-        completeness: TopologyCompleteness::Complete,
-    }
+        None => (TopologyEntityKind::Workspace, format!("go:{location}")),
+    };
+    TopologyEntity::project(
+        TopologyBuildSystem::Go,
+        None,
+        module.unwrap_or(""),
+        TopologyEntityAttributes {
+            kind,
+            name,
+            owner_id: None,
+            root: path.parent().map(Path::to_path_buf),
+            provenance: vec![TopologyProvenance::new(
+                path,
+                TopologyProvenanceKind::ProjectDeclaration,
+            )],
+            completeness: TopologyCompleteness::Complete,
+        },
+    )
 }
 
 struct DeclarationFile<'a> {
@@ -189,11 +195,12 @@ pub fn collect_go_build_evidence(
                     });
             let module = identities.next();
             let owner = if name == Some("go.work") {
-                Some(go_build_workspace(&path).id())
+                go_build_workspace(&path).map(|entity| entity.id().to_string())
             } else {
                 module
                     .filter(|_| identities.next().is_none())
-                    .map(|module| go_build_project(&path, module).id())
+                    .and_then(|module| go_build_project(&path, module))
+                    .map(|entity| entity.id().to_string())
             };
             if owner.is_none() {
                 gap(

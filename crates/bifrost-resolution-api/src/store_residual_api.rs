@@ -166,6 +166,12 @@ pub trait AnalyzerStoreResidualApi: Send + Sync {
         snapshots: &WorkspaceSnapshots,
         storage_languages: &[String],
     ) -> Result<Vec<(String, Oid, String)>>;
+    fn persisted_source_admission_refusal_for_path(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        lang: &str,
+        rel_path: &str,
+    ) -> Result<Option<(Oid, String)>>;
     fn summary_file_projection(
         &self,
         key: &BlobKey,
@@ -271,6 +277,7 @@ pub trait AnalyzerStoreResidualApi: Send + Sync {
     fn dependency_file_locations(
         &self,
         snapshots: &WorkspaceSnapshots,
+        language: Language,
         recorder: &dyn EvidenceReadRecorder,
     ) -> Result<Vec<(String, DependencyEvidenceLocation)>>;
 }
@@ -311,5 +318,5 @@ const _: fn(
     let _ = <dyn crate::store_api::AnalyzerStoreApi>::hydrate_import_facts_by_key;
     let _ = <dyn crate::store_api::AnalyzerStoreApi>::enclosing_declarations_for_file;
     let _ = <dyn crate::store_api::AnalyzerStoreApi>::file_state_index_digests;
-    let _ = store.dependency_file_locations(snapshots, recorder);
+    let _ = store.dependency_file_locations(snapshots, language, recorder);
 };

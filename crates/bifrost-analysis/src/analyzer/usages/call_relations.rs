@@ -41,8 +41,12 @@ use super::UsageQueryCompletion;
 use super::common::RequestMemoEntry;
 use super::proof_rank;
 use brokk_bifrost_core::analyzer::usages::model::CallRelationKind;
+use brokk_bifrost_core::analyzer::usages::parsed_tree::{
+    ParseSpec, ParsedTreeHandle, UsageCandidateParse, parse_usage_candidate,
+};
 
 use crate::analyzer::common::language_for_file;
+use crate::analyzer::{parser_flavor_for_path, parser_language_for_path};
 
 use crate::analyzer::content_identity::WorkspaceContentIdentity;
 
@@ -1486,6 +1490,29 @@ pub(crate) struct CalleeBindingCapture {
     pub(crate) binding: Option<Box<CalleeTokenBinding>>,
 }
 
+enum RetainedCalleeReads {
+    External,
+    Own(Arc<crate::analyzer::i_analyzer::QueryReadReceipt>),
+    Warm { lineage: u64 },
+}
+
+struct RetainedCalleeOutcome {
+    outcome: CallTargetLookupOutcome,
+    reads: RetainedCalleeReads,
+}
+
+#[derive(Default)]
+struct CalleeOutcomeCache {
+    outcomes: HashMap<(usize, usize), RetainedCalleeOutcome>,
+    prefetched: HashSet<(usize, usize)>,
+    expansions: HashMap<(usize, usize), CompletedExpansion>,
+    snapshot_version: Option<(u64, u64)>,
+    outer_request: Option<u64>,
+    outcome_heap_bytes: usize,
+    expansion_heap_bytes: usize,
+    own_receipt_bytes: usize,
+}
+
 struct CppDispatchBatch {
     lookups: HashMap<(usize, usize), CallDispatchLookup>,
     receipt: crate::analyzer::i_analyzer::QueryReadReceipt,
@@ -1559,16 +1586,10 @@ pub struct CallDispatchSession {
     /// session. The next call that reaches the definition resolver resolves
     /// their callee ranges in its own batch (see [`Self::expect_calls`]).
     expected_calls: Vec<Range>,
-    /// Definition-resolver outcomes by callee byte range, filled by such a
-    /// batch for the calls that did not trigger it. Like the C/C++ cache it
-    /// is owned by the file session, so it is bounded by the calls one query
-    /// announced in one file.
-    callee_outcomes: HashMap<(usize, usize), CallTargetLookupOutcome>,
-    /// Speculative native answers only. They can be removed without losing
-    /// any answer the sequential session itself resolved.
-    prefetched_callees: HashSet<(usize, usize)>,
-    /// Only completed source-checked worker expansions; absence is explicit.
-    prefetched_expansions: HashMap<(usize, usize), CompletedExpansion>,
+    /// Own, announced and prefetched outcomes for this session, discarded
+    /// with optional retention, when the analysis generation changes, or when
+    /// the enclosing outer request changes.
+    callee_outcomes: CalleeOutcomeCache,
     /// Whole-file facts a language's special dispatch derives for one call and
     /// reuses for the rest of this session. Owned by the file session rather
     /// than the analyzer, so it cannot grow with the workspace or cross
@@ -1713,6 +1734,8 @@ pub enum CallRelationDiagnosticCode {
 pub struct CallRelationDiagnosticLocation {
     pub file: ProjectFile,
     pub range: Option<Range>,
+    pub start_column: Option<usize>,
+    pub end_column: Option<usize>,
 }
 
 /// A failure whose upstream API supplies no structured detail. Free text is
@@ -2788,6 +2811,8 @@ impl LocatedCallRelationDiagnostic {
         self.location.push(CallRelationDiagnosticLocation {
             file: file.clone(),
             range,
+            start_column: None,
+            end_column: None,
         });
         self
     }
@@ -3256,6 +3281,8 @@ impl CallRelationDiagnostic {
         self.location.push(CallRelationDiagnosticLocation {
             file: file.clone(),
             range,
+            start_column: None,
+            end_column: None,
         });
         self
     }
@@ -3484,10 +3511,26 @@ impl CallRelationDiagnostic {
                 "omitted {count} unresolved call candidate{} for {target}",
                 if *count == 1 { "" } else { "s" }
             ),
-            IncomingOmitted { target, count } => brokk_bifrost_core::bounded_prose!(
-                "omitted {count} incoming call candidate{} for {target} because exact caller or call syntax was unavailable",
-                if *count == 1 { "" } else { "s" }
-            ),
+            IncomingOmitted { target, count } => {
+                if self.location.is_empty() {
+                    return brokk_bifrost_core::bounded_prose!(
+                        "omitted {count} incoming call candidate{} for {target} because exact caller or call syntax was unavailable",
+                        if *count == 1 { "" } else { "s" }
+                    );
+                }
+                let sites = OperandList(&self.location);
+                brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                    format_args!(
+                        "omitted {count} incoming call candidate{} for {target} because exact caller or call syntax was unavailable at {sites}",
+                        if *count == 1 { "" } else { "s" }
+                    ),
+                    format_args!(
+                        "omitted {count} incoming call candidate{} for {target} because exact caller or call syntax was unavailable",
+                        if *count == 1 { "" } else { "s" }
+                    ),
+                    self.location.iter().map(Operand),
+                )
+            }
             UnprovenOmitted { target, count } => {
                 brokk_bifrost_core::bounded_prose!(
                     "omitted {count} unproven call candidates for {target}"
@@ -6858,6 +6901,8 @@ impl CallBindingCache {
             && !matches!(&session.parse, CallDispatchParse::Ready(Err(_)))
             && let (Some(reads), Some(preparation)) = (reads, preparation)
         {
+            // Per-site outcomes live in call_dispatches; keep only source and syntax here.
+            session.callee_outcomes.clear();
             self.call_dispatch_sessions.insert(
                 file.clone(),
                 RequestMemoEntry {
@@ -7327,12 +7372,19 @@ pub enum CallBindingStatus {
 #[doc(hidden)]
 pub struct CallSyntaxCache {
     files: super::common::QueryReadMemo<ProjectFile, Option<Arc<FileFacts>>>,
+    last_fallback: Option<LastFallbackSyntax>,
+}
+
+struct LastFallbackSyntax {
+    facts: Arc<FileFacts>,
+    parsed: Arc<dyn ParsedTreeHandle>,
 }
 
 impl Default for CallSyntaxCache {
     fn default() -> Self {
         Self {
             files: super::common::query_read_memo(),
+            last_fallback: None,
         }
     }
 }
@@ -7352,21 +7404,64 @@ impl CallSyntaxCache {
         &mut self,
         analyzer: &dyn IAnalyzer,
         file: &ProjectFile,
-        start_byte: usize,
-        end_byte: usize,
+        start: usize,
+        end: usize,
     ) -> Option<CallSiteSyntax> {
-        call_site_syntax_for_reference(self.facts(analyzer, file)?.as_ref(), start_byte, end_byte)
+        self.facts(analyzer, file)
+            .as_deref()
+            .and_then(|facts| call_site_syntax_for_reference(facts, start, end))
     }
 
-    fn range_is_keyword_label(
+    fn fallback_tree(
         &mut self,
         analyzer: &dyn IAnalyzer,
         file: &ProjectFile,
-        start_byte: usize,
-        end_byte: usize,
-    ) -> bool {
-        self.facts(analyzer, file)
-            .is_some_and(|facts| range_is_call_keyword_label(&facts, start_byte, end_byte))
+        facts: &Arc<FileFacts>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Arc<dyn ParsedTreeHandle>, IncomingCallOmission> {
+        if let Some(last) = &self.last_fallback
+            && Arc::ptr_eq(&last.facts, facts)
+        {
+            return Ok(Arc::clone(&last.parsed));
+        }
+        let language = language_for_file(file);
+        let Some(grammar) = parser_language_for_path(language, file.rel_path()) else {
+            return Err(IncomingCallOmission::SyntaxUnavailable);
+        };
+        let flavor = parser_flavor_for_path(language, file.rel_path());
+        let spec_id = match (language, flavor) {
+            (_, crate::analyzer::ParserFlavor::Tsx) => "tsx:whole",
+            (Language::Php, _) => "php:whole",
+            (Language::Python, _) => "python:whole",
+            (Language::JavaScript, _) => "javascript:whole",
+            (Language::TypeScript, _) => "typescript:whole",
+            (Language::Ruby, _) => "ruby:whole",
+            _ => return Err(IncomingCallOmission::CallerUnavailable),
+        };
+        let uncancelled = CancellationToken::default();
+        let cancellation = cancellation.unwrap_or(&uncancelled);
+        let parsed = match parse_usage_candidate(
+            analyzer,
+            file,
+            Ok(std::borrow::Cow::Borrowed(facts.source())),
+            spec_id,
+            ParseSpec::whole(&grammar),
+            cancellation,
+        ) {
+            UsageCandidateParse::Parsed(parsed) => parsed,
+            UsageCandidateParse::Omitted(_) => {
+                return Err(IncomingCallOmission::SyntaxUnavailable);
+            }
+            UsageCandidateParse::Cancelled => return Err(IncomingCallOmission::Cancelled),
+        };
+        if cancellation.is_cancelled() {
+            return Err(IncomingCallOmission::Cancelled);
+        }
+        self.last_fallback = Some(LastFallbackSyntax {
+            facts: Arc::clone(facts),
+            parsed: Arc::clone(&parsed),
+        });
+        Ok(parsed)
     }
 }
 
@@ -7487,10 +7582,20 @@ fn append_outgoing_candidate_diagnostics(
 pub enum IncomingCallOmission {
     CallerUnavailable,
     SyntaxUnavailable,
+    Cancelled,
     /// The hit is a named argument's label. It references the callee's
     /// parameter without being a call site, so dropping it costs the call
     /// relation nothing.
     KeywordLabel,
+}
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct IncomingOmissionLocation {
+    file: ProjectFile,
+    start_byte: usize,
+    end_byte: usize,
+    facts: Arc<FileFacts>,
 }
 
 #[doc(hidden)]
@@ -7500,32 +7605,75 @@ pub fn project_incoming_call_hit(
     target: &CodeUnit,
     hit: UsageHit,
     proof: UsageProof,
-) -> Result<CallSite, IncomingCallOmission> {
-    let caller = nearest_call_relation_unit(analyzer, hit.enclosing.clone())
-        .ok_or(IncomingCallOmission::CallerUnavailable)?;
-    let Some(syntax) =
-        syntax_cache.syntax_for_range(analyzer, &hit.file, hit.start_offset, hit.end_offset)
+    cancellation: Option<&CancellationToken>,
+) -> Result<CallSite, (IncomingCallOmission, Option<IncomingOmissionLocation>)> {
+    let nearest = nearest_call_relation_unit(analyzer, hit.enclosing.clone());
+    let facts = syntax_cache.facts(analyzer, &hit.file);
+    let omission = |kind| {
+        (
+            kind,
+            facts.as_ref().map(|facts| IncomingOmissionLocation {
+                file: hit.file.clone(),
+                start_byte: hit.start_offset,
+                end_byte: hit.end_offset,
+                facts: Arc::clone(facts),
+            }),
+        )
+    };
+    let Some(syntax) = facts
+        .as_deref()
+        .and_then(|facts| call_site_syntax_for_reference(facts, hit.start_offset, hit.end_offset))
     else {
         // A hit inside the target itself that has no call syntax is the
         // target's own declaration name, which is not a call candidate at
         // all: every function declaration produces exactly this hit, and
         // counting it as an unresolved candidate would fail every strict
         // incoming scan over a resolvable call.
-        if caller == *target {
-            return Err(IncomingCallOmission::KeywordLabel);
+        if nearest.as_ref() == Some(target) {
+            return Err(omission(IncomingCallOmission::KeywordLabel));
         }
-        return Err(
-            if syntax_cache.range_is_keyword_label(
-                analyzer,
-                &hit.file,
-                hit.start_offset,
-                hit.end_offset,
-            ) {
-                IncomingCallOmission::KeywordLabel
-            } else {
-                IncomingCallOmission::SyntaxUnavailable
-            },
-        );
+        let kind = if facts.as_ref().is_some_and(|facts| {
+            range_is_call_keyword_label(facts, hit.start_offset, hit.end_offset)
+        }) {
+            IncomingCallOmission::KeywordLabel
+        } else {
+            IncomingCallOmission::SyntaxUnavailable
+        };
+        return Err(omission(kind));
+    };
+    let caller = match nearest {
+        Some(caller) => caller,
+        None => {
+            let language = language_for_file(&hit.file);
+            let Some(support) = language_support_for_hook(language, "file_scope_caller_enclosing")
+            else {
+                return Err(omission(IncomingCallOmission::CallerUnavailable));
+            };
+            if !support.allows_file_scope_caller_enclosing(&hit.file, &hit.enclosing) {
+                return Err(omission(IncomingCallOmission::CallerUnavailable));
+            }
+            let facts = facts
+                .as_ref()
+                .expect("resolved call syntax has resident facts");
+            let parsed = match syntax_cache.fallback_tree(analyzer, &hit.file, facts, cancellation)
+            {
+                Ok(parsed) => parsed,
+                Err(error) => return Err(omission(error)),
+            };
+            let owned = support.call_node_is_file_initializer_owned(
+                parsed.tree(),
+                syntax.range,
+                syntax.callee_range,
+                cancellation,
+            );
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(omission(IncomingCallOmission::Cancelled));
+            }
+            if !owned {
+                return Err(omission(IncomingCallOmission::CallerUnavailable));
+            }
+            CodeUnit::file_scope(hit.file.clone())
+        }
     };
     Ok(raw_call_site(
         hit.file,
@@ -7638,6 +7786,8 @@ fn refine_incoming_call_targets(
                 CallRelationDiagnosticLocation {
                     file: ProjectFile::new(target.source().root().to_path_buf(), path),
                     range: Some(*range),
+                    start_column: None,
+                    end_column: None,
                 }
             })),
             target.fq_name().to_string(),
@@ -7654,6 +7804,8 @@ fn refine_incoming_call_targets(
                 CallRelationDiagnosticLocation {
                     file: ProjectFile::new(target.source().root().to_path_buf(), path),
                     range: Some(*range),
+                    start_column: None,
+                    end_column: None,
                 }
             })),
             target.fq_name().to_string(),
@@ -7668,6 +7820,7 @@ pub fn append_incoming_projection_omission(
     diagnostics: &mut Vec<CallRelationDiagnostic>,
     target: &CodeUnit,
     omitted: usize,
+    locations: Vec<CallRelationDiagnosticLocation>,
 ) {
     if omitted == 0 {
         return;
@@ -7680,10 +7833,11 @@ pub fn append_incoming_projection_omission(
     diagnostics.push(
         CallRelationDiagnostic::new(
             CallRelationDiagnosticCode::CandidatesOmitted,
-            CallRelationDiagnosticPayload::IncomingOmitted {
+            LocatedCallRelationDiagnostic::from(CallRelationDiagnosticPayload::IncomingOmitted {
                 target: target.fq_name().to_string(),
                 count: omitted,
-            },
+            })
+            .at_locations(locations),
             target.fq_name().to_string(),
         )
         .with_count(omitted),
@@ -7797,6 +7951,198 @@ fn cpp_lookup_cache_bytes(cache: &HashMap<(usize, usize), CallDispatchLookup>) -
     bytes
 }
 
+impl CalleeOutcomeCache {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Keep cached outcomes live only within the outer request that produced
+    /// them. A prepared session may resolve calls in separate requests, and a
+    /// later request cannot verify request-pinned reads or header edits that
+    /// did not advance the generation snapshot.
+    fn ensure_outer_request(&mut self, request: Option<u64>) {
+        if self.outer_request != request {
+            self.clear();
+            self.outer_request = request;
+        }
+    }
+
+    fn ensure_snapshot_version(&mut self, version: (u64, u64)) {
+        if self
+            .snapshot_version
+            .is_some_and(|previous| previous != version)
+        {
+            let outer_request = self.outer_request;
+            self.clear();
+            self.outer_request = outer_request;
+        }
+        self.snapshot_version = Some(version);
+    }
+
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::hash::allocated_table_slot_bytes;
+        allocated_table_slot_bytes::<((usize, usize), RetainedCalleeOutcome)>(
+            self.outcomes.capacity(),
+        )
+        .saturating_add(allocated_table_slot_bytes::<(usize, usize)>(
+            self.prefetched.capacity(),
+        ))
+        .saturating_add(allocated_table_slot_bytes::<(
+            (usize, usize),
+            CompletedExpansion,
+        )>(self.expansions.capacity()))
+        .saturating_add(self.outcome_heap_bytes)
+        .saturating_add(self.expansion_heap_bytes)
+        .saturating_add(self.own_receipt_bytes)
+    }
+
+    fn expansion_bytes(expansion: &CompletedExpansion) -> usize {
+        expansion.as_ref().map_or(0, |(proof, identity)| {
+            proof
+                .retained_heap_bytes()
+                .saturating_add(identity.retained_heap_bytes())
+        })
+    }
+
+    fn install_prefetched(&mut self, entries: Vec<PrefetchedOutcome>) {
+        for (key, outcome, expansion) in entries {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.outcomes.entry(key) {
+                self.outcome_heap_bytes = self
+                    .outcome_heap_bytes
+                    .saturating_add(outcome.retained_heap_bytes());
+                entry.insert(RetainedCalleeOutcome {
+                    outcome,
+                    reads: RetainedCalleeReads::External,
+                });
+                self.prefetched.insert(key);
+                if let Some(expansion) = expansion {
+                    self.expansion_heap_bytes = self
+                        .expansion_heap_bytes
+                        .saturating_add(Self::expansion_bytes(&expansion));
+                    self.expansions.insert(key, expansion);
+                }
+            }
+        }
+    }
+
+    fn discard_prefetched(&mut self) {
+        self.expansions.clear();
+        self.expansion_heap_bytes = 0;
+        for key in self.prefetched.drain() {
+            if let Some(old) = self.outcomes.remove(&key) {
+                self.outcome_heap_bytes = self
+                    .outcome_heap_bytes
+                    .saturating_sub(old.outcome.retained_heap_bytes());
+            }
+        }
+    }
+
+    fn remove_stale_warm(&mut self, key: &(usize, usize)) {
+        if let Some(old) = self.outcomes.remove(key) {
+            debug_assert!(matches!(old.reads, RetainedCalleeReads::Warm { .. }));
+            self.outcome_heap_bytes = self
+                .outcome_heap_bytes
+                .saturating_sub(old.outcome.retained_heap_bytes());
+        }
+    }
+
+    fn entry_is_live(&self, key: &(usize, usize), lineage: Option<u64>) -> bool {
+        self.outcomes
+            .get(key)
+            .is_some_and(|entry| match entry.reads {
+                RetainedCalleeReads::External | RetainedCalleeReads::Own(_) => true,
+                RetainedCalleeReads::Warm { lineage: existing } => lineage == Some(existing),
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_batch_outcomes(
+        &mut self,
+        callee_key: (usize, usize),
+        batch: CallReferenceResolutionBatch,
+        reads: crate::analyzer::i_analyzer::QueryReadReceipt,
+        lineage_before: Option<u64>,
+        lineage_after: Option<u64>,
+        snapshot_stable: bool,
+        cancellation: Option<&CancellationToken>,
+    ) -> (Option<CallTargetLookupOutcome>, bool) {
+        let cancelled =
+            batch.cancelled || cancellation.is_some_and(CancellationToken::is_cancelled);
+        let allowed = !cancelled
+            && snapshot_stable
+            && reads.reads_allow_request_replay()
+            && (lineage_before.is_none() || lineage_before == lineage_after);
+        let mut own = None;
+        let mut inserts = Vec::new();
+        for (range, outcome) in batch.resolved {
+            let key = (range.start_byte, range.end_byte);
+            let cacheable = allowed
+                && !matches!(
+                    outcome.outcome.status,
+                    DefinitionLookupStatus::Cancelled
+                        | DefinitionLookupStatus::Unavailable
+                        | DefinitionLookupStatus::ExceededBudget(_)
+                );
+            let keep_first = self
+                .outcomes
+                .get(&key)
+                .is_some_and(|entry| match entry.reads {
+                    RetainedCalleeReads::Own(_) => true,
+                    RetainedCalleeReads::External => false,
+                    RetainedCalleeReads::Warm { lineage } => lineage_after == Some(lineage),
+                });
+            if key == callee_key {
+                if cacheable && !keep_first {
+                    inserts.push((key, outcome.clone()));
+                }
+                own = Some(outcome);
+            } else if cacheable && !keep_first {
+                inserts.push((key, outcome));
+            }
+        }
+        if !inserts.is_empty() {
+            let own_reads = if lineage_before.is_none() {
+                let reads = Arc::new(reads);
+                self.own_receipt_bytes = self
+                    .own_receipt_bytes
+                    .saturating_add(reads.retained_bytes());
+                Some(reads)
+            } else {
+                None
+            };
+            for (key, outcome) in inserts {
+                if let Some(old) = self.outcomes.remove(&key) {
+                    self.outcome_heap_bytes = self
+                        .outcome_heap_bytes
+                        .saturating_sub(old.outcome.retained_heap_bytes());
+                    self.prefetched.remove(&key);
+                    if let Some(expansion) = self.expansions.remove(&key) {
+                        self.expansion_heap_bytes = self
+                            .expansion_heap_bytes
+                            .saturating_sub(Self::expansion_bytes(&expansion));
+                    }
+                }
+                self.outcome_heap_bytes = self
+                    .outcome_heap_bytes
+                    .saturating_add(outcome.retained_heap_bytes());
+                self.outcomes.insert(
+                    key,
+                    RetainedCalleeOutcome {
+                        outcome,
+                        reads: match &own_reads {
+                            Some(reads) => RetainedCalleeReads::Own(Arc::clone(reads)),
+                            None => RetainedCalleeReads::Warm {
+                                lineage: lineage_before.expect("warm fill has lineage"),
+                            },
+                        },
+                    },
+                );
+            }
+        }
+        (own, cancelled)
+    }
+}
+
 fn cpp_automatic_retained_bytes(
     spans: &Vec<(usize, usize)>,
     preparation: &crate::analyzer::i_analyzer::QueryReadReceipt,
@@ -7849,6 +8195,10 @@ pub fn skip_cpp_dispatch_prefetch_for_test() -> SkipCppDispatchPrefetchForTest {
 }
 
 impl CallDispatchSession {
+    fn wants_binding_receipt(&self, has_capture: bool) -> bool {
+        has_capture && self.language == Language::Rust
+    }
+
     pub(crate) fn record_lost_cpp_batch(&self) {
         if let (Some(loss), CppAutomaticPrefetch::Ready { .. }) =
             (&self.cpp_batch_loss, &self.cpp_automatic)
@@ -7935,24 +8285,14 @@ impl CallDispatchSession {
             self.exact_source.len()
         );
         debug_assert_eq!(prefetched.native_execution_delta, 0);
-        for (key, outcome, expansion) in prefetched.outcomes {
-            if let std::collections::hash_map::Entry::Vacant(entry) =
-                self.callee_outcomes.entry(key)
-            {
-                entry.insert(outcome);
-                self.prefetched_callees.insert(key);
-                if let Some(expansion) = expansion {
-                    self.prefetched_expansions.insert(key, expansion);
-                }
-            }
-        }
+        self.callee_outcomes.ensure_outer_request(
+            crate::analyzer::i_analyzer::current_outer_request().map(|request| request.id()),
+        );
+        self.callee_outcomes.install_prefetched(prefetched.outcomes);
     }
 
     pub(crate) fn discard_prefetched(&mut self) {
-        self.prefetched_expansions.clear();
-        for key in self.prefetched_callees.drain() {
-            self.callee_outcomes.remove(&key);
-        }
+        self.callee_outcomes.discard_prefetched();
     }
 
     /// Conservative live footprint of this prepared file dispatch session.
@@ -7967,6 +8307,7 @@ impl CallDispatchSession {
             .saturating_add(self.special_dispatch_memos.session_retained_bytes())
             .saturating_add(automatic)
             .saturating_add(cpp_lookup_cache_bytes(&self.cpp_dispatch_cache))
+            .saturating_add(self.callee_outcomes.retained_bytes())
     }
 
     pub(crate) fn retained_syntax_bytes(&self) -> usize {
@@ -7990,6 +8331,7 @@ impl CallDispatchSession {
     }
 
     pub(crate) fn discard_optional_retention(&mut self) {
+        self.callee_outcomes.clear();
         self.discard_optional_special_memos();
         if matches!(&self.cpp_automatic, CppAutomaticPrefetch::Ready { .. }) {
             self.record_lost_cpp_batch();
@@ -8322,6 +8664,9 @@ impl CallDispatchSession {
                 ..CallDispatchLookup::default()
             };
         }
+        self.callee_outcomes.ensure_outer_request(
+            crate::analyzer::i_analyzer::current_outer_request().map(|request| request.id()),
+        );
 
         if self.binding_cpp_active
             && max_candidates == 100
@@ -8473,12 +8818,48 @@ impl CallDispatchSession {
         // property of `resolve_call_target_batch_with_source`. So an outcome
         // an earlier batch resolved for an announced call answers that call,
         // and only the post-resolution steps below run per call.
+        let snapshot_before = (
+            analyzer.project().analysis_generation(),
+            brokk_bifrost_core::analyzer::project::analyzer_input_epoch(),
+        );
+        self.callee_outcomes
+            .ensure_snapshot_version(snapshot_before);
         let callee_key = (callee_range.start_byte, callee_range.end_byte);
         let mut binding_receipt: Option<super::get_definition::CallTargetLookupReceipt> = None;
-        let (outcome, cancelled) = if let Some(outcome) = self.callee_outcomes.get(&callee_key) {
-            if self.prefetched_callees.contains(&callee_key) {
-                // Speculation does not pay source/call work. This lookup runs
-                // the same parse and scalar charge as a sequential demand.
+        // A Rust receipt describes exactly one callee resolution; bypass the
+        // outcome cache and leave announced calls for a later batch.
+        let capture_receipt = self.wants_binding_receipt(capture.is_some());
+        let cached_hit = if capture_receipt {
+            false
+        } else if let Some(outcome) = self.callee_outcomes.outcomes.get(&callee_key) {
+            match &outcome.reads {
+                RetainedCalleeReads::External => true,
+                RetainedCalleeReads::Own(reads) => {
+                    reads.replay(analyzer);
+                    true
+                }
+                RetainedCalleeReads::Warm { lineage } => {
+                    definition_session.as_deref().is_some_and(|session| {
+                        session.replay_retained_reads(analyzer, &self.file, *lineage)
+                    })
+                }
+            }
+        } else {
+            false
+        };
+        if !cached_hit
+            && !capture_receipt
+            && self
+                .callee_outcomes
+                .outcomes
+                .get(&callee_key)
+                .is_some_and(|entry| matches!(entry.reads, RetainedCalleeReads::Warm { .. }))
+        {
+            self.callee_outcomes.remove_stale_warm(&callee_key);
+        }
+        let (outcome, cancelled) = if cached_hit {
+            let outcome = &self.callee_outcomes.outcomes[&callee_key];
+            if self.callee_outcomes.prefetched.contains(&callee_key) {
                 let sequential_work = CallRelationWork {
                     scanned_files: usize::from(parse_was_uninitialized),
                     scanned_source_bytes: if parse_was_uninitialized {
@@ -8494,20 +8875,30 @@ impl CallDispatchSession {
                 );
             }
             (
-                Some(outcome.clone()),
+                Some(outcome.outcome.clone()),
                 cancellation.is_some_and(CancellationToken::is_cancelled),
             )
         } else {
+            let lineage_before = definition_session
+                .as_deref()
+                .and_then(|session| session.retained_reads_lineage(&self.file));
             let mut references = vec![callee_range];
             let mut batched = HashSet::from_iter([callee_key]);
-            for call_span in std::mem::take(&mut self.expected_calls) {
+            let expected_calls = if capture_receipt {
+                Vec::new()
+            } else {
+                std::mem::take(&mut self.expected_calls)
+            };
+            for call_span in expected_calls {
                 if let Some(ExactCallReference::Resolvable(range)) = exact_call_reference_for_call(
                     syntax.tree(&call_span),
                     self.language,
                     &call_span,
                 ) {
                     let key = (range.start_byte, range.end_byte);
-                    if !self.callee_outcomes.contains_key(&key) && batched.insert(key) {
+                    if !self.callee_outcomes.entry_is_live(&key, lineage_before)
+                        && batched.insert(key)
+                    {
                         references.push(range);
                     }
                 }
@@ -8524,35 +8915,43 @@ impl CallDispatchSession {
                     references.len()
                 ));
             }
-            let batch = resolve_call_references_with_source(
-                analyzer,
-                token,
-                &self.file,
-                Arc::clone(&self.exact_source),
-                syntax.primary(),
-                tree,
-                &references,
-                cancellation,
-                definition_session.as_deref_mut(),
-                // A sidecar answers one exact callee question, so it is only
-                // captured when this batch is exactly that one request.
-                (capture.is_some() && self.language == Language::Rust && references.len() == 1)
-                    .then_some(&mut binding_receipt),
-            );
-            let cancelled =
-                batch.cancelled || cancellation.is_some_and(CancellationToken::is_cancelled);
-            let mut own = None;
-            for (range, outcome) in batch.resolved {
-                let key = (range.start_byte, range.end_byte);
-                if key == callee_key {
-                    own = Some(outcome);
-                } else if !cancelled {
-                    // A cancelled batch may hold cancelled outcomes; the
-                    // announced calls then resolve on their own.
-                    self.callee_outcomes.insert(key, outcome);
-                }
+            debug_assert!(!capture_receipt || references.len() == 1);
+            let (batch, reads) =
+                crate::analyzer::i_analyzer::QueryReadReceipt::capture(analyzer, || {
+                    resolve_call_references_with_source(
+                        analyzer,
+                        token,
+                        &self.file,
+                        Arc::clone(&self.exact_source),
+                        syntax.primary(),
+                        tree,
+                        &references,
+                        cancellation,
+                        definition_session.as_deref_mut(),
+                        // A sidecar answers one exact callee question, so it is only
+                        // captured when this batch is exactly that one request.
+                        capture_receipt.then_some(&mut binding_receipt),
+                    )
+                });
+            let lineage_after = definition_session
+                .as_deref()
+                .and_then(|session| session.retained_reads_lineage(&self.file));
+            let snapshot_stable = (
+                analyzer.project().analysis_generation(),
+                brokk_bifrost_core::analyzer::project::analyzer_input_epoch(),
+            ) == snapshot_before;
+            if !snapshot_stable {
+                self.callee_outcomes.clear();
             }
-            (own, cancelled)
+            self.callee_outcomes.record_batch_outcomes(
+                callee_key,
+                batch,
+                reads,
+                lineage_before,
+                lineage_after,
+                snapshot_stable,
+                cancellation,
+            )
         };
         let Some(outcome) = outcome else {
             return if cancelled {
@@ -8623,7 +9022,7 @@ impl CallDispatchSession {
                 &self.file,
                 outcome,
                 Some(&site),
-                self.prefetched_expansions.get(&callee_key),
+                self.callee_outcomes.expansions.get(&callee_key),
                 definition_session,
             ),
             max_candidates,
@@ -8701,9 +9100,7 @@ impl CallRelationService {
             binding_cpp_calls: Vec::new(),
             binding_cpp_receipts: Vec::new(),
             expected_calls: Vec::new(),
-            callee_outcomes: HashMap::default(),
-            prefetched_callees: HashSet::default(),
-            prefetched_expansions: HashMap::default(),
+            callee_outcomes: CalleeOutcomeCache::default(),
             special_dispatch_memos: SpecialDispatchMemos::default(),
         }
     }
@@ -9558,10 +9955,10 @@ impl CallRelationService {
             query_cancelled || cancellation.is_some_and(CancellationToken::is_cancelled);
         truncated |= cancelled;
         let mut omitted = 0usize;
+        let mut omitted_locations = Vec::new();
         // call_hits flattens HashMaps, so its order varies between runs. Sort
         // before the cap so the retained candidates are the same on every run.
-        // Proven hits sort first, so the cap does not drop a proven caller in
-        // favor of an unproven one from an earlier file.
+        // Select candidates before ordering the retained hits by file.
         hits.sort_by(|(left, left_proof), (right, right_proof)| {
             proof_rank(*left_proof)
                 .cmp(&proof_rank(*right_proof))
@@ -9591,6 +9988,15 @@ impl CallRelationService {
             );
         }
         hits.truncate(limits.max_candidates);
+        hits.sort_by(|(left, left_proof), (right, right_proof)| {
+            left.file
+                .cmp(&right.file)
+                .then_with(|| proof_rank(*left_proof).cmp(&proof_rank(*right_proof)))
+                .then_with(|| left.start_offset.cmp(&right.start_offset))
+                .then_with(|| left.end_offset.cmp(&right.end_offset))
+                .then_with(|| left.enclosing.cmp(&right.enclosing))
+                .then_with(|| left.kind.cmp(&right.kind))
+        });
         for (hit, proof) in hits {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 cancelled = true;
@@ -9609,20 +10015,70 @@ impl CallRelationService {
             if provider_stop.is_some() {
                 continue;
             }
-            match project_incoming_call_hit(analyzer, &mut syntax_cache, target, hit, proof) {
+            match project_incoming_call_hit(
+                analyzer,
+                &mut syntax_cache,
+                target,
+                hit,
+                proof,
+                cancellation,
+            ) {
                 Ok(site) => sites.push(site),
-                Err(IncomingCallOmission::KeywordLabel) => {}
-                Err(
+                Err((IncomingCallOmission::KeywordLabel, _)) => {}
+                Err((IncomingCallOmission::Cancelled, _)) => {
+                    cancelled = true;
+                    truncated = true;
+                    break;
+                }
+                Err((
                     IncomingCallOmission::CallerUnavailable
                     | IncomingCallOmission::SyntaxUnavailable,
-                ) => {
+                    location,
+                )) => {
                     omitted = omitted.saturating_add(1);
+                    if let Some(location) = location
+                        && omitted_locations.len() < 8
+                        && !omitted_locations.iter().any(
+                            |existing: &CallRelationDiagnosticLocation| {
+                                existing.file == location.file
+                                    && existing.range.is_some_and(|range| {
+                                        range.start_byte == location.start_byte
+                                            && range.end_byte == location.end_byte
+                                    })
+                            },
+                        )
+                    {
+                        let (start_line, start_column) =
+                            location.facts.line_column_of_byte(location.start_byte);
+                        let (end_line, end_column) =
+                            location.facts.line_column_of_byte(location.end_byte);
+                        omitted_locations.push(CallRelationDiagnosticLocation {
+                            file: location.file,
+                            range: Some(Range {
+                                start_byte: location.start_byte,
+                                end_byte: location.end_byte,
+                                start_line,
+                                end_line,
+                            }),
+                            start_column: Some(start_column),
+                            end_column: Some(end_column),
+                        });
+                    }
                 }
             }
         }
         if omitted > 0 {
             truncated = true;
-            append_incoming_projection_omission(&mut diagnostics, target, omitted);
+            let mut locations = omitted_locations.into_iter().collect::<Vec<_>>();
+            locations.sort_by(|left, right| {
+                left.file.cmp(&right.file).then_with(|| {
+                    left.range
+                        .as_ref()
+                        .map(range_key)
+                        .cmp(&right.range.as_ref().map(range_key))
+                })
+            });
+            append_incoming_projection_omission(&mut diagnostics, target, omitted, locations);
         }
         if !cancelled
             && provider_stop.is_none()
@@ -12323,9 +12779,752 @@ pub fn native_incoming_preflight(
     None
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod own_outcome_tests {
+    fn own_outcome_fixture(
+        language: super::Language,
+        f: impl FnOnce(
+            &crate::test_support::AnalyzerFixture,
+            &mut super::CallDispatchSession,
+            super::Range,
+        ),
+    ) {
+        use super::*;
+        let (path, source) = match language {
+            Language::Rust => (
+                "lib.rs",
+                "fn local() {}\nfn run() { local(); local(); local(); local(); local(); }\n",
+            ),
+            Language::Go => (
+                "main.go",
+                "package main\nfunc local() {}\nfunc run() { local(); local(); }\n",
+            ),
+            _ => unreachable!(),
+        };
+        let fixture =
+            crate::test_support::AnalyzerFixture::new_for_language(language, &[(path, source)]);
+        let file = ProjectFile::new(fixture.project_root(), path);
+        let start = source.find("local();").unwrap();
+        let span = Range {
+            start_byte: start,
+            end_byte: start + "local()".len(),
+            start_line: if language == Language::Go { 2 } else { 1 },
+            end_line: if language == Language::Go { 2 } else { 1 },
+        };
+        let mut session =
+            CallRelationService::dispatch_session_retained_across_calls(file, Arc::from(source));
+        f(&fixture, &mut session, span);
+    }
+
+    pub fn own_outcome_same_session_repeat_resolves_once() {
+        use super::*;
+        for language in [Language::Rust, Language::Go] {
+            own_outcome_fixture(language, |fixture, session, span| {
+                let analyzer = fixture.analyzer.analyzer();
+                if language == Language::Go {
+                    crate::test_support::ensure_analyzer_resolution(analyzer);
+                }
+                let scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+                let mut definitions =
+                    super::super::get_definition::ScalarCallTargetSession::new(analyzer);
+                // Initialize session syntax and scalar preparation on another callee.
+                let mut other = span;
+                other.start_byte += "local(); ".len();
+                other.end_byte += "local(); ".len();
+                session.dispatch_at_bounded_with_operation(
+                    analyzer,
+                    scope.token(),
+                    &other,
+                    100,
+                    None,
+                    Some(&mut definitions),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                let probe = super::super::get_definition::test_support::DispatchBatchProbe::new(
+                    &fixture.project_root(),
+                );
+                let (first, first_reads) =
+                    crate::analyzer::i_analyzer::QueryReadReceipt::capture(analyzer, || {
+                        session.dispatch_at_bounded_with_operation(
+                            analyzer,
+                            scope.token(),
+                            &span,
+                            100,
+                            None,
+                            Some(&mut definitions),
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                    });
+                assert_eq!(
+                    probe.sizes(),
+                    vec![1],
+                    "{language:?} first: {:?} {:?}",
+                    first.status,
+                    first_reads.channels()
+                );
+                assert!(
+                    session
+                        .callee_outcomes
+                        .outcomes
+                        .contains_key(&(span.start_byte, span.start_byte + "local".len())),
+                    "{language:?} outcome {:?} channels {:?}",
+                    first.status,
+                    first_reads.channels()
+                );
+                let (second, second_reads) =
+                    crate::analyzer::i_analyzer::QueryReadReceipt::capture(analyzer, || {
+                        session.dispatch_at_bounded_with_operation(
+                            analyzer,
+                            scope.token(),
+                            &span,
+                            100,
+                            None,
+                            Some(&mut definitions),
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                    });
+                assert!(!first_reads.captured_keys().is_empty());
+                assert_eq!(first_reads.captured_keys(), second_reads.captured_keys());
+                assert_eq!(first.status, second.status);
+                assert_eq!(
+                    format!("{:?}", first.targets),
+                    format!("{:?}", second.targets)
+                );
+                assert_eq!(probe.sizes(), vec![1]);
+            });
+        }
+    }
+
+    pub fn callee_outcome_cache_warm_receipts_replay() {
+        use super::*;
+        own_outcome_fixture(Language::Rust, |fixture, session, span| {
+            let analyzer = fixture.analyzer.analyzer();
+            let scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+            let mut definitions =
+                super::super::get_definition::ScalarCallTargetSession::new(analyzer);
+            let probe = super::super::get_definition::test_support::DispatchBatchProbe::new(
+                &fixture.project_root(),
+            );
+            let mut warm_keys = Vec::new();
+            for index in 0..5 {
+                let mut call = span;
+                call.start_byte += index * "local(); ".len();
+                call.end_byte += index * "local(); ".len();
+                let (_, reads) =
+                    crate::analyzer::i_analyzer::QueryReadReceipt::capture(analyzer, || {
+                        session.dispatch_at_bounded_with_operation(
+                            analyzer,
+                            scope.token(),
+                            &call,
+                            100,
+                            None,
+                            Some(&mut definitions),
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                    });
+                if index == 1 {
+                    warm_keys = reads.captured_keys();
+                }
+            }
+            assert!(!warm_keys.is_empty());
+            assert_eq!(probe.sizes(), vec![1; 5]);
+            let mut warm_call = span;
+            warm_call.start_byte += "local(); ".len();
+            warm_call.end_byte += "local(); ".len();
+            let warm_key = (warm_call.start_byte, warm_call.start_byte + "local".len());
+            assert!(matches!(
+                session
+                    .callee_outcomes
+                    .outcomes
+                    .get(&warm_key)
+                    .unwrap()
+                    .reads,
+                RetainedCalleeReads::Warm { .. }
+            ));
+            let (_, hit) = crate::analyzer::i_analyzer::QueryReadReceipt::capture(analyzer, || {
+                session.dispatch_at_bounded_with_operation(
+                    analyzer,
+                    scope.token(),
+                    &warm_call,
+                    100,
+                    None,
+                    Some(&mut definitions),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            });
+            let hit_keys = hit.captured_keys();
+            assert!(warm_keys.iter().all(|key| hit_keys.contains(key)));
+            assert_eq!(probe.sizes(), vec![1; 5]);
+            assert_eq!(
+                session
+                    .callee_outcomes
+                    .outcomes
+                    .values()
+                    .filter(|entry| matches!(entry.reads, RetainedCalleeReads::Warm { .. }))
+                    .count(),
+                4
+            );
+        });
+    }
+
+    pub fn callee_outcome_cache_lineage_replay_and_eviction() {
+        use super::super::get_definition::test_support::DispatchBatchProbe;
+        use super::super::get_definition::with_scalar_content_gap_for_test;
+        use super::*;
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        let source = "fn local() {} fn g() {}\nfn run() { local(); local(); g(); }\n";
+        let fixture = crate::test_support::AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[("lib.rs", source)],
+        );
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let mut session =
+            CallRelationService::dispatch_session_retained_across_calls(file, Arc::from(source));
+        let scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+        let probe = DispatchBatchProbe::new(&fixture.project_root());
+        let mut scalar = super::super::get_definition::ScalarCallTargetSession::new(analyzer);
+        let start = source.find("local();").unwrap();
+        let span = |start_byte, len| Range {
+            start_byte,
+            end_byte: start_byte + len,
+            start_line: 1,
+            end_line: 1,
+        };
+        let first = span(start, "local()".len());
+        let x = span(start + "local(); ".len(), "local()".len());
+        let y = span(source.rfind("g();").unwrap(), "g()".len());
+        let run = |session: &mut CallDispatchSession,
+                   scalar: &mut super::super::get_definition::ScalarCallTargetSession<'_>,
+                   span: &Range,
+                   capture: Option<&mut CalleeBindingCapture>| {
+            QueryReadReceipt::capture_deferred(analyzer, || {
+                session.dispatch_at_bounded_with_operation(
+                    analyzer,
+                    scope.token(),
+                    span,
+                    100,
+                    None,
+                    Some(scalar),
+                    None,
+                    None,
+                    None,
+                    capture,
+                )
+            })
+        };
+        run(&mut session, &mut scalar, &first, None);
+        run(&mut session, &mut scalar, &x, None);
+        let (_, gap_fill) =
+            with_scalar_content_gap_for_test(|| run(&mut session, &mut scalar, &y, None));
+        assert!(
+            !gap_fill.incomplete_reasons().is_empty(),
+            "gap must propagate"
+        );
+        let (_, hit) = run(&mut session, &mut scalar, &x, None);
+        let mut capture = CalleeBindingCapture::default();
+        let (_, control) = run(&mut session, &mut scalar, &x, Some(&mut capture));
+        assert_eq!(hit.captured_keys(), control.captured_keys());
+        assert_eq!(hit.incomplete_reasons(), control.incomplete_reasons());
+        assert_eq!(probe.sizes(), vec![1, 1, 1, 1]);
+        let gap_reasons = gap_fill.incomplete_reasons().to_vec();
+        let warm_key = (y.start_byte, y.start_byte + "g".len());
+        assert!(matches!(
+            session
+                .callee_outcomes
+                .outcomes
+                .get(&warm_key)
+                .unwrap()
+                .reads,
+            RetainedCalleeReads::Warm { .. }
+        ));
+        let mut fresh = super::super::get_definition::ScalarCallTargetSession::new(analyzer);
+        let (_, fresh_result) = run(&mut session, &mut fresh, &y, None);
+        assert_eq!(probe.sizes(), vec![1, 1, 1, 1, 1]);
+        assert!(matches!(
+            session
+                .callee_outcomes
+                .outcomes
+                .get(&warm_key)
+                .unwrap()
+                .reads,
+            RetainedCalleeReads::Own(_)
+        ));
+        assert!(
+            !fresh_result
+                .incomplete_reasons()
+                .iter()
+                .any(|reason| gap_reasons.contains(reason))
+        );
+        let full = session
+            .callee_outcomes
+            .outcomes
+            .values()
+            .map(|entry| entry.outcome.retained_heap_bytes())
+            .sum::<usize>();
+        assert_eq!(session.callee_outcomes.outcome_heap_bytes, full);
+    }
+
+    pub fn own_outcome_cancelled_lookup_is_not_retained() {
+        use super::*;
+        own_outcome_fixture(Language::Rust, |fixture, session, span| {
+            let analyzer = fixture.analyzer.analyzer();
+            let probe = super::super::get_definition::test_support::DispatchBatchProbe::new(
+                &fixture.project_root(),
+            );
+            let scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            assert!(
+                session
+                    .dispatch_at_bounded(analyzer, scope.token(), &span, 100, Some(&cancelled))
+                    .cancelled
+            );
+            assert!(session.callee_outcomes.outcomes.is_empty());
+            assert!(
+                !session
+                    .dispatch_at_bounded(analyzer, scope.token(), &span, 100, None)
+                    .cancelled
+            );
+            assert_eq!(probe.sizes(), vec![1]);
+            assert_eq!(session.callee_outcomes.outcomes.len(), 1);
+        });
+    }
+
+    pub fn own_outcome_rust_capture_bypasses_cache_and_keeps_announced_calls() {
+        use super::*;
+        own_outcome_fixture(Language::Rust, |fixture, session, span| {
+            let analyzer = fixture.analyzer.analyzer();
+            let probe = super::super::get_definition::test_support::DispatchBatchProbe::new(
+                &fixture.project_root(),
+            );
+            let scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+            session.dispatch_at_bounded(analyzer, scope.token(), &span, 100, None);
+            let mut other = span;
+            other.start_byte += "local(); ".len();
+            other.end_byte += "local(); ".len();
+            session.expect_calls([other]);
+            let mut capture = CalleeBindingCapture::default();
+            let mut definitions =
+                super::super::get_definition::ScalarCallTargetSession::new(analyzer);
+            session.dispatch_at_bounded_with_operation(
+                analyzer,
+                scope.token(),
+                &span,
+                100,
+                None,
+                Some(&mut definitions),
+                None,
+                None,
+                None,
+                Some(&mut capture),
+            );
+            assert!(capture.binding.is_some());
+            assert_eq!(session.expected_calls.len(), 1);
+            session.dispatch_at_bounded(analyzer, scope.token(), &span, 100, None);
+            assert_eq!(probe.sizes(), vec![1, 1]);
+            let mut bindings = CallBindingCache::default();
+            let file = session.file.clone();
+            let dispatch =
+                bindings.resolved_external_call_dispatch_with_memo(analyzer, &file, span, None);
+            assert!(dispatch.is_some());
+            let retained = bindings
+                .call_dispatch_sessions
+                .get(&file)
+                .expect("external dispatch retained a session");
+            assert!(retained.value.callee_outcomes.outcomes.is_empty());
+            assert_eq!(retained.value.callee_outcomes.retained_bytes(), 0);
+            assert!(bindings.call_dispatches.contains_key(&(file, span)));
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn callee_outcomes_retains_only_completed_results() {
+        use super::*;
+        use crate::analyzer::usages::get_definition::DefinitionResolutionAuthority;
+        use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit;
 
+        let outcome = |status| CallTargetLookupOutcome {
+            source_member_evidence: None,
+            fixed_array_source: None,
+            native_resolution: None,
+            model_member_selection: None,
+            outcome: DefinitionLookupOutcome {
+                selected_sites: Vec::new(),
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                modeled_definitions: Vec::new(),
+                status,
+                reference: None,
+                definitions: Vec::new(),
+                lexical_definition: None,
+                diagnostics: Vec::new(),
+            },
+            authority: DefinitionResolutionAuthority::Incumbent,
+            call_application: CallApplicationKind::Unknown,
+            dispatch_extensibility: None,
+            exact_external_call: None,
+            external_callee_identity: None,
+            selection_callable: false,
+            binding_external_call: None,
+            structure_unavailable: false,
+            unproven_link_unit: false,
+            truncated: false,
+        };
+        let range = |start_byte| Range {
+            start_byte,
+            end_byte: start_byte + 1,
+            start_line: 0,
+            end_line: 0,
+        };
+        let own = range(1);
+        let announced = range(2);
+        let key = (own.start_byte, own.end_byte);
+        let file = ProjectFile::new(std::env::temp_dir(), "retention.rs");
+        let mut session =
+            CallRelationService::dispatch_session_retained_across_calls(file, Arc::from(""));
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let (_, reads) = crate::analyzer::i_analyzer::QueryReadReceipt::capture(&analyzer, || ());
+        // Compare the incrementally maintained weight against an independent walk.
+        let check = |cache: &CalleeOutcomeCache| {
+            use brokk_bifrost_core::hash::allocated_table_slot_bytes;
+            let mut seen = HashSet::default();
+            let mut expected = allocated_table_slot_bytes::<((usize, usize), RetainedCalleeOutcome)>(
+                cache.outcomes.capacity(),
+            ) + allocated_table_slot_bytes::<(usize, usize)>(
+                cache.prefetched.capacity(),
+            ) + allocated_table_slot_bytes::<((usize, usize), CompletedExpansion)>(
+                cache.expansions.capacity(),
+            );
+            for retained in cache.outcomes.values() {
+                expected += retained.outcome.retained_heap_bytes();
+                if let RetainedCalleeReads::Own(reads) = &retained.reads
+                    && seen.insert(Arc::as_ptr(reads))
+                {
+                    expected += reads.retained_bytes();
+                }
+            }
+            expected += cache
+                .expansions
+                .values()
+                .map(CalleeOutcomeCache::expansion_bytes)
+                .sum::<usize>();
+            assert_eq!(cache.retained_bytes(), expected);
+        };
+        let batch = CallReferenceResolutionBatch {
+            resolved: vec![
+                (own, outcome(DefinitionLookupStatus::Resolved)),
+                (announced, outcome(DefinitionLookupStatus::Resolved)),
+            ],
+            cancelled: true,
+        };
+        let (result, cancelled) = session.callee_outcomes.record_batch_outcomes(
+            key,
+            batch,
+            reads.clone(),
+            None,
+            None,
+            true,
+            None,
+        );
+        assert!(cancelled);
+        assert_eq!(
+            result.unwrap().outcome.status,
+            DefinitionLookupStatus::Resolved
+        );
+        assert!(session.callee_outcomes.outcomes.is_empty());
+        let batch = CallReferenceResolutionBatch {
+            resolved: vec![
+                (own, outcome(DefinitionLookupStatus::Resolved)),
+                (announced, outcome(DefinitionLookupStatus::Resolved)),
+            ],
+            cancelled: false,
+        };
+        let (result, cancelled) = session.callee_outcomes.record_batch_outcomes(
+            key,
+            batch,
+            reads.clone(),
+            None,
+            None,
+            false,
+            None,
+        );
+        assert!(!cancelled);
+        assert_eq!(
+            result.unwrap().outcome.status,
+            DefinitionLookupStatus::Resolved
+        );
+        assert!(session.callee_outcomes.outcomes.is_empty());
+        for after in [None, Some(2)] {
+            let batch = CallReferenceResolutionBatch {
+                resolved: vec![
+                    (own, outcome(DefinitionLookupStatus::Resolved)),
+                    (announced, outcome(DefinitionLookupStatus::Resolved)),
+                ],
+                cancelled: false,
+            };
+            let (result, cancelled) = session.callee_outcomes.record_batch_outcomes(
+                key,
+                batch,
+                reads.clone(),
+                Some(1),
+                after,
+                true,
+                None,
+            );
+            assert!(!cancelled);
+            assert_eq!(
+                result.unwrap().outcome.status,
+                DefinitionLookupStatus::Resolved
+            );
+            assert!(session.callee_outcomes.outcomes.is_empty());
+        }
+        for status in [
+            DefinitionLookupStatus::Cancelled,
+            DefinitionLookupStatus::Unavailable,
+            DefinitionLookupStatus::ExceededBudget(ReceiverBudgetLimit::TotalWork),
+        ] {
+            let batch = CallReferenceResolutionBatch {
+                resolved: vec![(own, outcome(status)), (announced, outcome(status))],
+                cancelled: false,
+            };
+            let (result, cancelled) = session.callee_outcomes.record_batch_outcomes(
+                key,
+                batch,
+                reads.clone(),
+                None,
+                None,
+                true,
+                None,
+            );
+            assert!(!cancelled);
+            assert_eq!(result.unwrap().outcome.status, status);
+            assert!(session.callee_outcomes.outcomes.is_empty());
+        }
+        let baseline = session.retained_bytes();
+        let (_, stopped_reads) =
+            crate::analyzer::i_analyzer::QueryReadReceipt::capture(&analyzer, || {
+                analyzer.mark_execution_dependent()
+            });
+        assert!(!stopped_reads.reads_allow_request_replay());
+        let batch = CallReferenceResolutionBatch {
+            resolved: vec![
+                (own, outcome(DefinitionLookupStatus::Resolved)),
+                (announced, outcome(DefinitionLookupStatus::Resolved)),
+            ],
+            cancelled: false,
+        };
+        session.callee_outcomes.record_batch_outcomes(
+            key,
+            batch,
+            stopped_reads,
+            None,
+            None,
+            true,
+            None,
+        );
+        assert!(session.callee_outcomes.outcomes.is_empty());
+        assert_eq!(session.retained_bytes(), baseline);
+        let batch = CallReferenceResolutionBatch {
+            resolved: vec![(own, outcome(DefinitionLookupStatus::Resolved))],
+            cancelled: false,
+        };
+        session.callee_outcomes.record_batch_outcomes(
+            key,
+            batch,
+            reads.clone(),
+            None,
+            None,
+            true,
+            None,
+        );
+        assert!(session.retained_bytes() > baseline);
+        check(&session.callee_outcomes);
+        session.callee_outcomes.clear();
+        session.callee_outcomes.install_prefetched(vec![(
+            key,
+            outcome(DefinitionLookupStatus::NotFound),
+            Some(None),
+        )]);
+        check(&session.callee_outcomes);
+        let batch = CallReferenceResolutionBatch {
+            resolved: vec![(own, outcome(DefinitionLookupStatus::Resolved))],
+            cancelled: false,
+        };
+        let (result, cancelled) = session.callee_outcomes.record_batch_outcomes(
+            key,
+            batch,
+            reads.clone(),
+            None,
+            None,
+            true,
+            None,
+        );
+        assert!(!cancelled);
+        assert_eq!(
+            result.unwrap().outcome.status,
+            DefinitionLookupStatus::Resolved
+        );
+        assert!(!session.callee_outcomes.prefetched.contains(&key));
+        assert!(!session.callee_outcomes.expansions.contains_key(&key));
+        check(&session.callee_outcomes);
+        session.discard_prefetched();
+        check(&session.callee_outcomes);
+        assert_eq!(
+            session
+                .callee_outcomes
+                .outcomes
+                .get(&key)
+                .unwrap()
+                .outcome
+                .outcome
+                .status,
+            DefinitionLookupStatus::Resolved
+        );
+        check(&session.callee_outcomes);
+        let batch = || CallReferenceResolutionBatch {
+            resolved: vec![
+                (own, outcome(DefinitionLookupStatus::Resolved)),
+                (announced, outcome(DefinitionLookupStatus::Resolved)),
+            ],
+            cancelled: false,
+        };
+        let weight = session.callee_outcomes.retained_bytes();
+        session.callee_outcomes.record_batch_outcomes(
+            key,
+            batch(),
+            reads.clone(),
+            None,
+            None,
+            true,
+            None,
+        );
+        check(&session.callee_outcomes);
+        let populated = session.callee_outcomes.retained_bytes();
+        assert!(populated >= weight);
+        session.callee_outcomes.record_batch_outcomes(
+            key,
+            batch(),
+            reads.clone(),
+            None,
+            None,
+            true,
+            None,
+        );
+        assert_eq!(session.callee_outcomes.retained_bytes(), populated);
+        check(&session.callee_outcomes);
+        let third = range(3);
+        let fourth = range(4);
+        for target in [third, fourth] {
+            session.callee_outcomes.record_batch_outcomes(
+                (target.start_byte, target.end_byte),
+                CallReferenceResolutionBatch {
+                    resolved: vec![(target, outcome(DefinitionLookupStatus::Resolved))],
+                    cancelled: false,
+                },
+                reads.clone(),
+                Some(1),
+                Some(1),
+                true,
+                None,
+            );
+            check(&session.callee_outcomes);
+        }
+        assert!(
+            session
+                .callee_outcomes
+                .outcomes
+                .values()
+                .any(|entry| matches!(entry.reads, RetainedCalleeReads::Warm { .. }))
+        );
+        use brokk_bifrost_core::analyzer::project::{
+            Project, TestProject, advance_analyzer_input_epoch, analyzer_input_epoch,
+        };
+        let project = TestProject::new(std::env::temp_dir(), Language::Rust);
+        let generation = project.analysis_generation();
+        let before = (generation, analyzer_input_epoch());
+        session.callee_outcomes.ensure_snapshot_version(before);
+        assert!(!session.callee_outcomes.outcomes.is_empty());
+        advance_analyzer_input_epoch();
+        let after = (project.analysis_generation(), analyzer_input_epoch());
+        assert_eq!(before.0, after.0);
+        assert_ne!(before.1, after.1);
+        session.callee_outcomes.ensure_snapshot_version(after);
+        assert_eq!(session.callee_outcomes.retained_bytes(), 0);
+        let before = after;
+        advance_analyzer_input_epoch();
+        let after = (project.analysis_generation(), analyzer_input_epoch());
+        assert_eq!(before.0, after.0);
+        let (result, cancelled) = session.callee_outcomes.record_batch_outcomes(
+            key,
+            batch(),
+            reads.clone(),
+            None,
+            None,
+            before == after,
+            None,
+        );
+        assert!(!cancelled);
+        assert_eq!(
+            result.unwrap().outcome.status,
+            DefinitionLookupStatus::Resolved
+        );
+        assert!(session.callee_outcomes.outcomes.is_empty());
+        session.callee_outcomes.clear();
+        session.callee_outcomes.record_batch_outcomes(
+            key,
+            batch(),
+            reads.clone(),
+            None,
+            None,
+            true,
+            None,
+        );
+        session.callee_outcomes.ensure_snapshot_version((5, 0));
+        assert!(!session.callee_outcomes.outcomes.is_empty());
+        session.callee_outcomes.ensure_snapshot_version((6, 0));
+        assert_eq!(session.callee_outcomes.retained_bytes(), 0);
+        check(&session.callee_outcomes);
+        session
+            .callee_outcomes
+            .record_batch_outcomes(key, batch(), reads, None, None, true, None);
+        check(&session.callee_outcomes);
+        let entries = &session.callee_outcomes.outcomes;
+        let (RetainedCalleeReads::Own(first), RetainedCalleeReads::Own(second)) = (
+            &entries.get(&key).unwrap().reads,
+            &entries
+                .get(&(announced.start_byte, announced.end_byte))
+                .unwrap()
+                .reads,
+        ) else {
+            panic!("cold batch must own its receipt")
+        };
+        assert!(Arc::ptr_eq(first, second));
+        session.discard_optional_retention();
+        assert_eq!(session.callee_outcomes.retained_bytes(), 0);
+        assert_eq!(session.retained_bytes(), session.retained_syntax_bytes());
+        session.callee_outcomes.clear();
+        check(&session.callee_outcomes);
+    }
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#12527: overflow keeps completion kinds and whole receiver and target records"
@@ -12971,6 +14170,48 @@ mod tests {
         let nested_evidence_b = make(vec![Read::SemanticEvidenceUnavailable(
             r#"{"evidence":"{\"evidence\":[{\"invocation\":{\"column\":19,\"line\":101,\"path\":\"src/lib.rs\",\"spelling\":\"m!()\"}}]}","producer":"UnsupportedMacroGeneratedModule"}"#.into(),
         )]);
+        let omitted = |location: Option<CallRelationDiagnosticLocation>| {
+            let diagnostic = CallRelationDiagnostic::new(
+                CallRelationDiagnosticCode::CandidatesOmitted,
+                LocatedCallRelationDiagnostic::from(
+                    CallRelationDiagnosticPayload::IncomingOmitted {
+                        target: "target".into(),
+                        count: 1,
+                    },
+                )
+                .at_locations(location),
+                "target".into(),
+            )
+            .with_count(1);
+            CallRelationResult {
+                diagnostics: vec![diagnostic],
+                ..Default::default()
+            }
+        };
+        assert_eq!(
+            omitted(None).diagnostics[0].message().to_string(),
+            "omitted 1 incoming call candidate for target because exact caller or call syntax was unavailable"
+        );
+        let file = ProjectFile::new(std::env::temp_dir(), "caller.php");
+        let location = |start_byte| CallRelationDiagnosticLocation {
+            file: file.clone(),
+            range: Some(Range {
+                start_byte,
+                end_byte: start_byte + 4,
+                start_line: 1,
+                end_line: 1,
+            }),
+            start_column: Some(start_byte + 1),
+            end_column: Some(start_byte + 5),
+        };
+        assert_eq!(
+            call_relation_answer_digest(&omitted(None)),
+            call_relation_answer_digest(&omitted(Some(location(3))))
+        );
+        assert_eq!(
+            call_relation_answer_digest(&omitted(Some(location(3)))),
+            call_relation_answer_digest(&omitted(Some(location(30))))
+        );
         let provider_stop = make(vec![Read::ProofStopped {
             stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionUnsupportedSemantic),
             scope: Read::GLOBAL_STOP,

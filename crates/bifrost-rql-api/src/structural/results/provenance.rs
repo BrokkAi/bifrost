@@ -808,6 +808,10 @@ pub enum CodeQueryResultRef {
         path: String,
         range: CodeQueryRange,
     },
+    FileTargetOwnership {
+        path: String,
+        target_id: String,
+    },
 }
 
 impl CodeQueryResultRef {
@@ -905,6 +909,7 @@ impl CodeQueryResultRef {
             Self::RewritePath { .. } => QueryKind::RewritePath,
             Self::SourceSet { .. } => QueryKind::SourceSet,
             Self::BuildTarget { .. } => QueryKind::BuildTarget,
+            Self::FileTargetOwnership { .. } => QueryKind::FileTargetOwnership,
             Self::TopologyEdge { .. } => QueryKind::TopologyEdge,
             Self::BuildConfiguration { .. } => QueryKind::BuildConfiguration,
             Self::QualifiedPath { .. } => QueryKind::QualifiedPath,
@@ -1007,6 +1012,7 @@ impl CodeQueryResultRef {
             | Self::RewritePath { path, .. }
             | Self::SourceSet { path, .. }
             | Self::BuildTarget { path, .. }
+            | Self::FileTargetOwnership { path, .. }
             | Self::TopologyEdge { path, .. }
             | Self::BuildConfiguration { path, .. }
             | Self::QualifiedPath { path, .. }

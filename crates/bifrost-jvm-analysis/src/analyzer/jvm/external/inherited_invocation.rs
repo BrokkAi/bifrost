@@ -431,6 +431,7 @@ pub(super) fn certified_pack_owner(
         pack_id,
         declaration_id,
         jdk,
+        ..
     } = &selected.source
     else {
         return None;

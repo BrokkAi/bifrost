@@ -212,6 +212,8 @@ effect_enum! {
     ///   read, so its call sites were never enumerated.
     /// - `ModelSummaryIncomplete`: the selected summary is partial or fenced,
     ///   so its result contracts cannot be claimed.
+    /// - `ModeledUnknownCall`: a modeled summary declares execution whose effects are not composed.
+    /// - `ModeledCallbackNotFollowed`: a modeled callable may execute, but its effects are not followed.
     EffectReason, ALL_EFFECT_REASONS {
         DispatchUnresolved => "dispatch_unresolved",
         DispatchTruncated => "dispatch_truncated",
@@ -225,6 +227,8 @@ effect_enum! {
         EffectBudgetExhausted => "effect_budget_exhausted",
         ProcedureUnreadable => "procedure_unreadable",
         ModelSummaryIncomplete => "model_summary_incomplete",
+        ModeledCallbackNotFollowed => "modeled_callback_not_followed",
+        ModeledUnknownCall => "modeled_unknown_call",
     }
 }
 

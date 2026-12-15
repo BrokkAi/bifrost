@@ -27,6 +27,7 @@ pub enum PolicyObligationKind {
     /// The contributing rows are not witness-sound, so the aggregate value
     /// itself is not established and neither verdict may be published.
     VerdictRequiresWitnessedRows,
+    DeclaredInconclusive,
 }
 
 impl PolicyObligationKind {
@@ -36,8 +37,17 @@ impl PolicyObligationKind {
         match self {
             Self::AbsenceRequiresExhaustiveCoverage => "absence_requires_exhaustive_coverage",
             Self::VerdictRequiresWitnessedRows => "verdict_requires_witnessed_rows",
+            Self::DeclaredInconclusive => "declared_inconclusive",
         }
     }
+}
+
+/// Certainty of a violation the policy declares inconclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyObligationCertainty {
+    Definite,
+    Possible,
 }
 
 /// One negative-proof obligation a run could **not** meet.
@@ -65,14 +75,32 @@ pub struct PolicyObligation {
     /// coverage did not support the verdict (#3205). Empty when the blocked
     /// claim is about the executed query's own scope rather than about one
     /// solver root, which is the case for a row set that was simply short.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    partitions: Vec<PolicyCoveragePartition>,
+    #[serde(flatten)]
+    details: ObligationDetails,
     /// Whether the partition list dropped a name against its bound. The extent
     /// and the reasons are complete either way; only the attribution is
     /// shortened.
     #[serde(skip_serializing_if = "is_false")]
     partitions_truncated: bool,
     reasons: Vec<PolicyIncompleteReason>,
+}
+
+// The coverage and declaration payloads are mutually exclusive. Keeping the
+// uncommon declaration boxed preserves the size and retention of old obligations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+enum ObligationDetails {
+    Coverage {
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        partitions: Vec<PolicyCoveragePartition>,
+    },
+    Declared(Box<DeclaredObligation>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct DeclaredObligation {
+    declared_reason: String,
+    certainty: PolicyObligationCertainty,
 }
 
 /// One analysis partition named on an unmet obligation.
@@ -113,6 +141,7 @@ impl RetainedSize for PolicyCoveragePartition {
 
 impl PolicyObligation {
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
     pub fn try_new(
         assertion: &str,
         kind: PolicyObligationKind,
@@ -121,7 +150,23 @@ impl PolicyObligation {
         partitions: Vec<PolicyCoveragePartition>,
         partitions_truncated: bool,
         mut reasons: Vec<PolicyIncompleteReason>,
+        declared_reason: Option<&str>,
+        certainty: Option<PolicyObligationCertainty>,
     ) -> Result<Self, ReportValueError> {
+        if (kind == PolicyObligationKind::DeclaredInconclusive)
+            != (declared_reason.is_some() && certainty.is_some())
+            || declared_reason.is_some() != certainty.is_some()
+        {
+            return Err(ReportValueError::InvalidDeclaredCertaintyReason);
+        }
+        if kind == PolicyObligationKind::DeclaredInconclusive
+            && (!partitions.is_empty() || partitions_truncated)
+        {
+            return Err(ReportValueError::InvalidDeclaredCertaintyReason);
+        }
+        if declared_reason.is_some_and(|reason| !crate::valid_declared_certainty_reason(reason)) {
+            return Err(ReportValueError::InvalidDeclaredCertaintyReason);
+        }
         validate_report_identifier(assertion)?;
         validate_report_identifier(group)?;
         if reasons.len() > MAX_TYPED_REASONS {
@@ -149,7 +194,16 @@ impl PolicyObligation {
             kind,
             group: group.to_owned(),
             group_key: group_key.map(bound_obligation_group_key),
-            partitions,
+            details: match (declared_reason, certainty) {
+                (Some(reason), Some(certainty)) => {
+                    ObligationDetails::Declared(Box::new(DeclaredObligation {
+                        declared_reason: reason.to_owned(),
+                        certainty,
+                    }))
+                }
+                (None, None) => ObligationDetails::Coverage { partitions },
+                _ => unreachable!("declaration pairing was validated"),
+            },
             partitions_truncated,
             reasons,
         })
@@ -169,10 +223,25 @@ impl PolicyObligation {
     }
     /// The analysis partitions the blocked claim is about.
     pub fn partitions(&self) -> &[PolicyCoveragePartition] {
-        &self.partitions
+        match &self.details {
+            ObligationDetails::Coverage { partitions } => partitions,
+            ObligationDetails::Declared(_) => &[],
+        }
     }
     pub const fn partitions_truncated(&self) -> bool {
         self.partitions_truncated
+    }
+    pub fn declared_reason(&self) -> Option<&str> {
+        match &self.details {
+            ObligationDetails::Coverage { .. } => None,
+            ObligationDetails::Declared(declared) => Some(&declared.declared_reason),
+        }
+    }
+    pub fn certainty(&self) -> Option<PolicyObligationCertainty> {
+        match &self.details {
+            ObligationDetails::Coverage { .. } => None,
+            ObligationDetails::Declared(declared) => Some(declared.certainty),
+        }
     }
     pub fn reasons(&self) -> &[PolicyIncompleteReason] {
         &self.reasons
@@ -185,7 +254,11 @@ impl RetainedSize for PolicyObligation {
             .saturating_add(self.assertion.capacity())
             .saturating_add(self.group.capacity())
             .saturating_add(self.group_key.as_ref().map_or(0, String::capacity))
-            .saturating_add(retained_extra(&self.partitions))
+            .saturating_add(match &self.details {
+                ObligationDetails::Coverage { partitions } => retained_extra(partitions),
+                ObligationDetails::Declared(declared) => size_of::<DeclaredObligation>()
+                    .saturating_add(declared.declared_reason.capacity()),
+            })
             .saturating_add(retained_extra(&self.reasons))
     }
 }
@@ -203,4 +276,82 @@ fn bound_obligation_group_key(value: &str) -> String {
         end -= 1;
     }
     value[..end].to_owned()
+}
+
+#[cfg(test)]
+mod declared_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_obligation_storage_does_not_grow() {
+        #[allow(dead_code)]
+        struct LegacyObligation {
+            assertion: String,
+            kind: PolicyObligationKind,
+            group: String,
+            group_key: Option<String>,
+            partitions: Vec<PolicyCoveragePartition>,
+            partitions_truncated: bool,
+            reasons: Vec<PolicyIncompleteReason>,
+        }
+        assert_eq!(size_of::<PolicyObligation>(), size_of::<LegacyObligation>());
+    }
+
+    #[test]
+    fn legacy_obligation_json_is_unchanged() {
+        let obligation = PolicyObligation::try_new(
+            "assertion",
+            PolicyObligationKind::VerdictRequiresWitnessedRows,
+            "group",
+            Some("key"),
+            Vec::new(),
+            false,
+            vec![PolicyIncompleteReason::CapabilityIncomplete],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_string(&obligation).unwrap(),
+            r#"{"assertion":"assertion","kind":"verdict_requires_witnessed_rows","group":"group","group_key":"key","reasons":["capability_incomplete"]}"#
+        );
+    }
+
+    #[test]
+    fn declared_obligation_requires_valid_reason_and_certainty() {
+        let make = |kind, reason, certainty| {
+            PolicyObligation::try_new(
+                "assertion",
+                kind,
+                "group",
+                Some("key"),
+                Vec::new(),
+                false,
+                vec![PolicyIncompleteReason::DeclaredInconclusive],
+                reason,
+                certainty,
+            )
+        };
+        let certainty = Some(PolicyObligationCertainty::Possible);
+        let declared = PolicyObligationKind::DeclaredInconclusive;
+        let valid = make(declared, Some("  preserved  "), certainty).unwrap();
+        assert_eq!(valid.declared_reason(), Some("  preserved  "));
+        assert_eq!(valid.certainty(), certainty);
+        assert!(make(declared, None, certainty).is_err());
+        assert!(make(declared, Some("ok"), None).is_err());
+        assert!(make(declared, Some("  "), certainty).is_err());
+        assert!(make(declared, Some("two\nlines"), certainty).is_err());
+        assert!(
+            make(
+                PolicyObligationKind::VerdictRequiresWitnessedRows,
+                Some("ok"),
+                certainty
+            )
+            .is_err()
+        );
+        assert_eq!(
+            serde_json::to_value(valid).unwrap()["certainty"],
+            "possible"
+        );
+    }
 }

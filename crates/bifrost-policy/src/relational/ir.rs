@@ -573,6 +573,7 @@ pub struct IrRelation {
 /// One cardinality claim over one aggregate column of one group relation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrAssertion {
+    pub declared_inconclusive: Option<String>,
     pub id: PolicyAssertId,
     pub relation: IrRelationId,
     /// The authored group this assertion reads, retained for reporting.

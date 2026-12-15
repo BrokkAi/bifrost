@@ -33,8 +33,241 @@ pub(crate) struct GoPreparedContextCacheKey {
 
 pub use brokk_bifrost_resolution::operation::go::GoPreparedImportContext;
 
-pub(super) type GoPreparedContextMemo =
-    super::context_preparation::RequestContextMemo<GoPreparedContextKey, GoPreparedImportContext>;
+type GoBlueprintHandle =
+    crate::analyzer::resolution::snapshot_api::SelectedFactResolutionBlueprintHandle;
+
+struct GoPublishedBlueprint {
+    handle: GoBlueprintHandle,
+    context: SelectedResolutionContextSet,
+    package_inventory: go_context::GoPackageInventoryState,
+    estimated_bytes: usize,
+}
+
+impl GoPublishedBlueprint {
+    fn estimate_bytes(
+        key: &GoPreparedContextKey,
+        blueprint: &SelectedFactOperationBlueprint,
+        context: &SelectedResolutionContextSet,
+        inventory: &go_context::GoPackageInventoryState,
+    ) -> usize {
+        let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::allocated();
+        heap.add(std::mem::size_of::<GoPreparedContextKey>() + std::mem::size_of::<Self>());
+        if key.caller_path.capacity() != 0 {
+            heap.add_allocation(key.caller_path.capacity());
+        }
+        if key.source_role.capacity() != 0 {
+            heap.add_allocation(key.source_role.capacity());
+        }
+        heap.add_allocation(
+            std::mem::size_of::<SelectedFactOperationBlueprint>()
+                + 2 * std::mem::size_of::<usize>(),
+        );
+        blueprint.charge_owned_retained(&mut heap);
+        context.charge_owned_retained(&mut heap);
+        heap.add(context.identity_space().owned_heap_bytes());
+        heap.map(&inventory.fragments);
+        heap.total()
+    }
+}
+
+type GoWitnessGeneration = ([u8; 32], (u64, u64), u64, u64);
+
+#[derive(Default)]
+pub(super) struct GoPreparedContextMemo {
+    inner: super::context_preparation::RequestContextMemo<
+        GoPreparedContextKey,
+        GoPreparedImportContext,
+    >,
+    inventory_revision: Cell<u64>,
+    witness_generation: Cell<Option<GoWitnessGeneration>>,
+    published_blueprints: RefCell<
+        super::super::selected_read_memo::ExactReadMemo<GoPreparedContextKey, GoPublishedBlueprint>,
+    >,
+}
+impl std::ops::Deref for GoPreparedContextMemo {
+    type Target = super::context_preparation::RequestContextMemo<
+        GoPreparedContextKey,
+        GoPreparedImportContext,
+    >;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+impl GoPreparedContextMemo {
+    pub(super) fn invalidate_blueprint_witnesses(&self) {
+        self.inventory_revision
+            .set(self.inventory_revision.get().wrapping_add(1));
+        self.witness_generation.set(None);
+        let mut memo = self.published_blueprints.borrow_mut();
+        *memo = memo.empty_with_same_caps();
+    }
+    pub(super) fn clear(&self) {
+        self.inner.clear();
+        self.invalidate_blueprint_witnesses();
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.inner.is_empty() && self.published_blueprints.borrow().is_empty()
+    }
+    fn sync_witness_generation(&self, generation: GoWitnessGeneration) {
+        if self.witness_generation.get() != Some(generation) {
+            let mut memo = self.published_blueprints.borrow_mut();
+            *memo = memo.empty_with_same_caps();
+            self.witness_generation.set(Some(generation));
+        }
+    }
+}
+impl SelectedResolutionOperation<'_, '_> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn go_blueprint_handle_for_test(
+        &self,
+        context_id: i64,
+        path: &str,
+    ) -> Result<
+        Option<crate::analyzer::resolution::snapshot_api::SelectedFactResolutionBlueprintHandle>,
+    > {
+        let cancellation = CancellationToken::new();
+        let mount = self
+            .mount_table()
+            .mount_for_path("go", path)?
+            .expect("selected Go file");
+        let role = self
+            .go_source_role_for_mount(context_id, mount.ordinal(), &cancellation)?
+            .expect("Go file role");
+        let key = self.go_file_preparation_key(context_id, mount.ordinal(), path, &role);
+        Ok(self
+            .go_prepared_contexts
+            .published_blueprints
+            .borrow()
+            .get(&key)
+            .map(|entry| std::sync::Arc::clone(&entry.handle)))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn go_blueprint_byte_cap_for_test(&self, bytes: usize) {
+        *self.go_prepared_contexts.published_blueprints.borrow_mut() =
+            super::super::selected_read_memo::ExactReadMemo::with_caps(8192, bytes);
+        self.go_prepared_contexts.witness_generation.set(None);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn go_inventory_shape_for_test(&self) -> (Option<bool>, usize) {
+        (
+            *self.ready.go_package_inventory_complete.borrow(),
+            self.ready.go_package_inventory_fragments.borrow().len(),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn go_blueprint_state_for_test(
+        &self,
+        context_id: i64,
+        path: &str,
+    ) -> Result<(Option<i64>, usize, usize)> {
+        let cancellation = CancellationToken::new();
+        let mount = self
+            .mount_table()
+            .mount_for_path("go", path)?
+            .expect("selected Go file");
+        let role = self
+            .go_source_role_for_mount(context_id, mount.ordinal(), &cancellation)?
+            .expect("Go file role");
+        let key = self.go_file_preparation_key(context_id, mount.ordinal(), path, &role);
+        assert!(
+            self.go_prepared_contexts
+                .inspect(&key, |prepared| prepared.blueprint.is_none())
+                .unwrap_or(true)
+        );
+        let memo = self.go_prepared_contexts.published_blueprints.borrow();
+        let token = memo
+            .get(&key)
+            .map(|entry| entry.handle.context_token().get());
+        let witnesses = memo.len();
+        let published = self.ready.inventory.published_context_token_count();
+        Ok((token, witnesses, published))
+    }
+
+    fn current_go_blueprint_witness_generation(&self) -> GoWitnessGeneration {
+        (
+            self.ready.inventory.scope_identity(),
+            self.ready.inventory.staged_read_epoch(),
+            self.ready.inventory.published_context_invalidation_epoch(),
+            self.go_prepared_contexts.inventory_revision.get(),
+        )
+    }
+
+    pub(super) fn reusable_go_blueprint_for_key(
+        &self,
+        key: &GoPreparedContextKey,
+        explicit_candidate: Option<&GoBlueprintHandle>,
+        context: &SelectedResolutionContextSet,
+        inventory: &go_context::GoPackageInventoryState,
+    ) -> Option<GoBlueprintHandle> {
+        let generation = self.current_go_blueprint_witness_generation();
+        if self.go_prepared_contexts.witness_generation.get() != Some(generation) {
+            self.go_prepared_contexts
+                .sync_witness_generation(generation);
+            return None;
+        }
+        let mut memo = self.go_prepared_contexts.published_blueprints.borrow_mut();
+        let entry = memo.get(key)?;
+        if explicit_candidate
+            .is_some_and(|candidate| !std::sync::Arc::ptr_eq(candidate, &entry.handle))
+        {
+            return None;
+        }
+        let blueprint = concrete_fact_blueprint(entry.handle.as_ref()).ok()?;
+        if !blueprint.shares_selected_demand_state(&self.ready.operation_demand_state) {
+            return None;
+        }
+        if !self
+            .ready
+            .inventory
+            .has_published_context(blueprint.context_token())
+        {
+            let bytes = entry.estimated_bytes;
+            memo.remove_weighed(key, bytes);
+            return None;
+        }
+        if !context.same_publication_inputs(&entry.context)
+            || inventory.complete != entry.package_inventory.complete
+            || inventory.fragments != entry.package_inventory.fragments
+        {
+            return None;
+        }
+        Some(std::sync::Arc::clone(&entry.handle))
+    }
+
+    pub(super) fn record_go_published_blueprint(
+        &self,
+        key: GoPreparedContextKey,
+        handle: GoBlueprintHandle,
+        context: SelectedResolutionContextSet,
+        package_inventory: go_context::GoPackageInventoryState,
+    ) -> bool {
+        self.go_prepared_contexts
+            .sync_witness_generation(self.current_go_blueprint_witness_generation());
+        let Ok(blueprint) = concrete_fact_blueprint(handle.as_ref()) else {
+            return false;
+        };
+        let estimated_bytes =
+            GoPublishedBlueprint::estimate_bytes(&key, blueprint, &context, &package_inventory);
+        let entry = GoPublishedBlueprint {
+            handle,
+            context,
+            package_inventory,
+            estimated_bytes,
+        };
+        let mut memo = self.go_prepared_contexts.published_blueprints.borrow_mut();
+        if let Some(bytes) = memo.get(&key).map(|old| old.estimated_bytes) {
+            memo.remove_weighed(&key, bytes);
+        }
+        memo.insert_bounded_weighed(key, entry, estimated_bytes)
+    }
+}
 
 pub use crate::analyzer::resolution::go_external_authority::{
     GoExternalPackageProvenance, GoSelectedExternalImport,
@@ -2444,5 +2677,382 @@ mod snapshot_tests {
         assert!(!restored.is_empty());
         let _prepared =
             snapshot(restored).restored_for_request(&SelectedContextIdentities::new(), &names);
+    }
+}
+
+#[cfg(test)]
+mod blueprint_witness_tests {
+    use super::*;
+
+    #[test]
+    fn go_blueprint_witness_rejects_changed_inventory_and_dead_tokens() {
+        let (store, workspace, snapshots) =
+            crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture();
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
+        let cancellation = CancellationToken::new();
+        let languages = [
+            crate::analyzer::store::resolution_selection::SelectedResolutionLanguage::new(
+                "go",
+                Language::Go,
+            ),
+        ];
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                ),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture opens")
+        };
+        let context = operation
+            .empty_contexts(&ResolutionCompletion::Complete)
+            .unwrap();
+        let inventory = GoPackageInventoryState::default();
+        let session = ResolutionSession::unbounded();
+        let publish = || {
+            operation
+                .publish_provider_context(context.clone(), &cancellation, &session, |_| {
+                    Ok(ContextRegistrationOutcome::Ready)
+                })
+                .unwrap()
+                .unwrap()
+        };
+        operation.record_go_package_inventory_state(&inventory);
+        let key = GoPreparedContextKey {
+            kind: GoPreparedContextKind::File,
+            stage: GoPreparationStage::Full,
+            context_id: 1,
+            caller_mount: SelectedResolutionMountOrdinal::new(0),
+            caller_path: "fixture.go".into(),
+            source_role: "go".into(),
+            scope: operation.ready.inventory.scope_identity(),
+            stage_epoch: operation.ready.inventory.staged_read_epoch(),
+        };
+        operation.go_prepared_contexts.admit(
+            key.clone(),
+            GoPreparedImportContext {
+                stage: GoPreparationStage::Full,
+                context: context.clone(),
+                demand: GoDemandContext {
+                    context_id: 1,
+                    import_packages: HashMap::default(),
+                    context_completions: HashMap::default(),
+                    import_name_completions: HashMap::default(),
+                    modeled_imports: HashMap::default(),
+                },
+                source_import_refusals: Vec::new(),
+                package_inventory: inventory.clone(),
+                blueprint: None,
+                diagnostic_view: None,
+            },
+        );
+        let make_handle = || -> GoBlueprintHandle { std::sync::Arc::new(publish()) };
+        operation.record_go_package_inventory_state(&inventory);
+        let first = make_handle();
+        let weak = std::sync::Arc::downgrade(&first);
+        assert!(operation.record_go_published_blueprint(
+            key.clone(),
+            first,
+            context.clone(),
+            inventory.clone()
+        ));
+        let bytes = operation
+            .go_prepared_contexts
+            .published_blueprints
+            .borrow()
+            .get(&key)
+            .unwrap()
+            .estimated_bytes;
+        assert_eq!(
+            operation
+                .go_prepared_contexts
+                .published_blueprints
+                .borrow()
+                .weighed_bytes(),
+            bytes
+        );
+        let mut direct_key = key.clone();
+        direct_key.caller_path.push_str("-other");
+        let direct = make_handle();
+        let direct_weak = std::sync::Arc::downgrade(&direct);
+        assert!(operation.record_go_published_blueprint(
+            direct_key.clone(),
+            direct,
+            context.clone(),
+            inventory.clone()
+        ));
+        {
+            let mut memo = operation
+                .go_prepared_contexts
+                .published_blueprints
+                .borrow_mut();
+            let direct_bytes = memo.get(&direct_key).unwrap().estimated_bytes;
+            memo.remove_weighed(&direct_key, direct_bytes);
+            assert_eq!(memo.weighed_bytes(), bytes);
+        }
+        assert!(direct_weak.upgrade().is_none());
+        assert!(
+            operation
+                .go_prepared_contexts
+                .inspect(&key, |prepared| prepared.blueprint.is_none())
+                .unwrap()
+        );
+        assert!(
+            operation
+                .reusable_go_blueprint_for_key(&key, None, &context, &inventory)
+                .is_some()
+        );
+        let foreign = make_handle();
+        assert!(
+            operation
+                .reusable_go_blueprint_for_key(&key, Some(&foreign), &context, &inventory)
+                .is_none()
+        );
+        drop(foreign);
+        operation.record_go_package_inventory_state(&inventory);
+        assert!(
+            operation
+                .reusable_go_blueprint_for_key(&key, None, &context, &inventory)
+                .is_some()
+        );
+        let different = context
+            .clone()
+            .with_identity_space(SelectedContextIdentities::new());
+        assert!(
+            operation
+                .reusable_go_blueprint_for_key(&key, None, &different, &inventory)
+                .is_none()
+        );
+        operation.record_go_package_inventory_state(&GoPackageInventoryState {
+            complete: true,
+            fragments: [(BindingFragmentId::at_ordinal(0), true)]
+                .into_iter()
+                .collect(),
+        });
+        assert!(weak.upgrade().is_none());
+        let small = make_handle();
+        let limit = GoPublishedBlueprint::estimate_bytes(
+            &key,
+            concrete_fact_blueprint(small.as_ref()).unwrap(),
+            &context,
+            &inventory,
+        );
+        *operation
+            .go_prepared_contexts
+            .published_blueprints
+            .borrow_mut() =
+            super::super::super::selected_read_memo::ExactReadMemo::with_caps(8, limit);
+        operation.go_prepared_contexts.witness_generation.set(None);
+        let small_weak = std::sync::Arc::downgrade(&small);
+        assert!(operation.record_go_published_blueprint(
+            key.clone(),
+            small,
+            context.clone(),
+            inventory.clone()
+        ));
+        let mut large_context = context.clone();
+        large_context.mounts = vec![
+                crate::analyzer::resolution::SelectedResolutionMountContext::new(
+                    SelectedResolutionMountOrdinal::new(0),
+                    BindingFragmentId::at_ordinal(0),
+                    Language::Go,
+                    Vec::new(),
+                    ResolutionCompletion::Complete,
+                )
+                .unwrap();
+                256
+            ]
+        .into_boxed_slice();
+        let large = make_handle();
+        let large_weak = std::sync::Arc::downgrade(&large);
+        assert!(!operation.record_go_published_blueprint(
+            key.clone(),
+            large,
+            large_context,
+            inventory.clone()
+        ));
+        assert!(small_weak.upgrade().is_none());
+        assert!(large_weak.upgrade().is_none());
+        assert_eq!(
+            operation
+                .go_prepared_contexts
+                .published_blueprints
+                .borrow()
+                .weighed_bytes(),
+            0
+        );
+        assert_eq!(
+            operation
+                .go_prepared_contexts
+                .published_blueprints
+                .borrow()
+                .weighed_bytes(),
+            0
+        );
+        assert!(
+            operation
+                .reusable_go_blueprint_for_key(&key, None, &context, &inventory)
+                .is_none()
+        );
+        let next = make_handle();
+        let weak = std::sync::Arc::downgrade(&next);
+        assert!(operation.record_go_published_blueprint(
+            key.clone(),
+            next,
+            context.clone(),
+            inventory.clone()
+        ));
+        let mut generation = operation.current_go_blueprint_witness_generation();
+        generation.0[0] ^= 1;
+        operation
+            .go_prepared_contexts
+            .witness_generation
+            .set(Some(generation));
+        assert!(
+            operation
+                .reusable_go_blueprint_for_key(&key, None, &context, &inventory)
+                .is_none()
+        );
+        assert!(weak.upgrade().is_none());
+        assert_eq!(
+            operation
+                .go_prepared_contexts
+                .published_blueprints
+                .borrow()
+                .weighed_bytes(),
+            0
+        );
+        let removable = make_handle();
+        let removable_weak = std::sync::Arc::downgrade(&removable);
+        assert!(operation.record_go_published_blueprint(
+            key.clone(),
+            removable,
+            context.clone(),
+            inventory.clone()
+        ));
+        {
+            let mut memo = operation
+                .go_prepared_contexts
+                .published_blueprints
+                .borrow_mut();
+            let bytes = memo.get(&key).unwrap().estimated_bytes;
+            memo.remove_weighed(&key, bytes);
+            assert_eq!(memo.weighed_bytes(), 0);
+        }
+        assert!(removable_weak.upgrade().is_none());
+        let old = make_handle();
+        let weak = std::sync::Arc::downgrade(&old);
+        assert!(operation.record_go_published_blueprint(
+            key.clone(),
+            old,
+            context.clone(),
+            inventory.clone()
+        ));
+        let new = make_handle();
+        assert!(operation.record_go_published_blueprint(
+            key.clone(),
+            new,
+            context.clone(),
+            inventory.clone()
+        ));
+        assert!(weak.upgrade().is_none());
+        let bytes = operation
+            .go_prepared_contexts
+            .published_blueprints
+            .borrow()
+            .get(&key)
+            .unwrap()
+            .estimated_bytes;
+        assert_eq!(
+            operation
+                .go_prepared_contexts
+                .published_blueprints
+                .borrow()
+                .weighed_bytes(),
+            bytes
+        );
+        let cached_weak = {
+            let memo = operation.go_prepared_contexts.published_blueprints.borrow();
+            std::sync::Arc::downgrade(&memo.get(&key).unwrap().handle)
+        };
+        let token_epoch = operation
+            .ready
+            .inventory
+            .published_context_invalidation_epoch();
+        operation
+            .ready
+            .inventory
+            .retain_published_context_tokens_at_most(0);
+        assert_ne!(
+            token_epoch,
+            operation
+                .ready
+                .inventory
+                .published_context_invalidation_epoch()
+        );
+        // Exercise the dead-token removal even when a stale generation tag is
+        // forced current; normal rollback reaches the generation reset first.
+        operation
+            .go_prepared_contexts
+            .witness_generation
+            .set(Some(operation.current_go_blueprint_witness_generation()));
+        assert!(
+            operation
+                .reusable_go_blueprint_for_key(&key, None, &context, &inventory)
+                .is_none()
+        );
+        assert_eq!(
+            operation
+                .go_prepared_contexts
+                .published_blueprints
+                .borrow()
+                .weighed_bytes(),
+            0
+        );
+        assert!(cached_weak.upgrade().is_none());
+        *operation
+            .go_prepared_contexts
+            .published_blueprints
+            .borrow_mut() = super::super::super::selected_read_memo::ExactReadMemo::with_caps(8, 0);
+        operation
+            .go_prepared_contexts
+            .invalidate_blueprint_witnesses();
+        let refused = make_handle();
+        let weak = std::sync::Arc::downgrade(&refused);
+        assert!(!operation.record_go_published_blueprint(
+            key.clone(),
+            refused,
+            context.clone(),
+            inventory.clone()
+        ));
+        assert!(weak.upgrade().is_none());
+        assert_eq!(
+            operation
+                .go_prepared_contexts
+                .published_blueprints
+                .borrow()
+                .weighed_bytes(),
+            0
+        );
+        operation
+            .go_prepared_contexts
+            .invalidate_blueprint_witnesses();
+        let refused_again = make_handle();
+        let weak = std::sync::Arc::downgrade(&refused_again);
+        assert!(!operation.record_go_published_blueprint(
+            key.clone(),
+            refused_again,
+            context.clone(),
+            inventory.clone()
+        ));
+        assert!(weak.upgrade().is_none());
     }
 }

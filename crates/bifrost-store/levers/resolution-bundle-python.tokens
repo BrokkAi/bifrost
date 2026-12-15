@@ -28,3 +28,4 @@
 18891-python-reflective-all-writes
 20327-future-import-not-reference-enumeration
 21178-pep526-instance-fields
+21280-python-rebound-receiver-fields

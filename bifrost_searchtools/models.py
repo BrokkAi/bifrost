@@ -10148,6 +10148,13 @@ def _render_directive(row) -> str:
 
 setattr(_generated_query_models.CodeQueryDirective, "render_text", _render_directive)
 
+
+def _render_file_target_ownership(row) -> str:
+    return f"{row.path} [file_target_ownership] target {row.target_id} project {row.build_project_id} build {row.build_file}"
+
+
+setattr(_generated_query_models.CodeQueryFileTargetOwnership, "render_text", _render_file_target_ownership)
+
 setattr(_generated_query_models.CodeQueryLockHeld, "render_text", _render_lock_held)
 
 _CODE_QUERY_RESULT_ITEM_TYPES = (

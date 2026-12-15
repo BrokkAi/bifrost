@@ -69,7 +69,7 @@ macro_rules! __forward_tree_sitter_wrapper_method {
         // Declaration identity uses the selected file's facts and the inner
         // package/name authority check. No sibling declaration inventory is read.
         $crate::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-            fn declarations_for_files_answer(&self, files: &[brokk_bifrost_core::analyzer::model::ProjectFile]) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<Vec<brokk_bifrost_core::analyzer::model::CodeUnit>>;
+            fn declarations_for_files_answer(&self, files: &[brokk_bifrost_core::analyzer::model::ProjectFile]) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory>;
         }
     };
     (CodeUnitIndex declarations_sharing_name) => {
@@ -201,6 +201,11 @@ macro_rules! __forward_tree_sitter_wrapper_method {
             fn ranges(&self, code_unit: &brokk_bifrost_core::analyzer::model::CodeUnit) -> Vec<brokk_bifrost_core::analyzer::model::Range>;
         }
     };
+    (CodeUnitIndex ranges_with_body_normalized_token_counts) => {
+        $crate::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
+            fn ranges_with_body_normalized_token_counts(&self, code_unit: &brokk_bifrost_core::analyzer::model::CodeUnit) -> Vec<(brokk_bifrost_core::analyzer::model::Range, Option<u32>)>;
+        }
+    };
     (CodeUnitIndex ranges_with_limit) => {
         $crate::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
             fn ranges_with_limit(&self, code_unit: &brokk_bifrost_core::analyzer::model::CodeUnit, max_ranges: usize, cancellation: &brokk_bifrost_core::cancellation::CancellationToken) -> (Vec<brokk_bifrost_core::analyzer::model::Range>, usize, bool);
@@ -264,6 +269,16 @@ macro_rules! __forward_tree_sitter_wrapper_method {
     (IAnalyzer definition_lookup_memo) => {
         $crate::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
             fn definition_lookup_memo(&self) -> Option<std::sync::Arc<$crate::analyzer::DefinitionLookupMemo>>;
+        }
+    };
+    (IAnalyzer dependency_file_evidence_for_ecosystems) => {
+        $crate::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
+            fn dependency_file_evidence_for_ecosystems(&self, ecosystems: &[String]) -> $crate::analyzer::store::Result<$crate::analyzer::semantic_model::DependencyFileEvidence>;
+        }
+    };
+    (IAnalyzer dependency_file_locations_for_ecosystems) => {
+        $crate::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
+            fn dependency_file_locations_for_ecosystems(&self, ecosystems: &[String]) -> $crate::analyzer::store::Result<Vec<(String, $crate::analyzer::semantic_model::DependencyEvidenceLocation)>>;
         }
     };
     (IAnalyzer dependency_file_evidence) => {
@@ -714,6 +729,7 @@ mod tests {
             prefetch_definitions,
             project,
             ranges,
+            ranges_with_body_normalized_token_counts,
             ranges_with_limit,
             retain_analyzed,
             search_definitions,
@@ -742,7 +758,9 @@ mod tests {
             contains_tests,
             definition_lookup_memo,
             dependency_file_evidence,
+            dependency_file_evidence_for_ecosystems,
             dependency_file_locations,
+            dependency_file_locations_for_ecosystems,
             end_query,
             end_streaming_file_read,
             ensure_resolution_for_tool,

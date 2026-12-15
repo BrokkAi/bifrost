@@ -21,8 +21,8 @@ You can print some of these lists from a binary:
 ## Schema versions
 
 Every authored pack declares `schema_version`. This build reads versions `2`
-through `22`, `26` through `32`, `35`, `37` through `41`, and `43` through `44`.
-Its newest version is `44`. Version `1`, versions `23` through `25`, and any other value fail with
+through `22`, `26` through `32`, `35`, `37` through `41`, and `43` through `52`.
+Its newest version is `52`. Version `1`, versions `23` through `25`, and any other value fail with
 `schema.unsupported_version`. The field is required; there is no default.
 
 `bifrost-semantic-pack generate` writes each pack produced from a pinned
@@ -82,6 +82,7 @@ of an older version parse every pack that it accepts by number.
 | 43 | Optional `is_final` on type facts and generator type emissions. Both boolean values require 43; null/absence is unknown and allowed in older packs. New JVM `is_sealed` means restricted inheritance only. | `declaration.finality_schema_version` |
 | 44 | `target_independent: true` on a callable `MemberFact`, stating that a `callable_family_complete` claim holds for every target the declared toolchain builds for. Only authored packs may carry it; generated and extraction packs reject it. | `declaration.target_independent_schema_version`, `declaration.target_independent_without_family_complete`, `declaration.target_independent_on_generated_pack` |
 | 45 | Optional `inherent_impl_self_arguments` and `inherent_impl_bounds` on a Rust inherent callable `MemberFact`: the type arguments and header trait bounds of its declaring impl block. | `declaration.inherent_impl_self_arguments_schema_version`, `declaration.inherent_impl_self_arguments_owner`, `declaration.inherent_impl_self_arguments_arity`, `declaration.inherent_impl_bounds_schema_version`, `declaration.inherent_impl_bounds_owner`, `declaration.inherent_impl_bounds_without_self_arguments` |
+| 52 | Optional `callable: true` on a procedure formal. | `summary.callable_formals_schema_version` |
 
 A declaration payload can record its provider's `assembly_identity` and a
 `type_forwards` vector. Forward names retain CLR spelling, including generic
@@ -99,12 +100,12 @@ forward rows.
 ### JSON schema files
 
 The generated JSON schema is
-[`schemas/semantic-model-pack-v44.schema.json`](https://github.com/BrokkAi/bifrost/blob/master/schemas/semantic-model-pack-v44.schema.json).
+[`schemas/semantic-model-pack-v52.schema.json`](https://github.com/BrokkAi/bifrost/blob/master/schemas/semantic-model-pack-v52.schema.json).
 `cargo run --profile measure --example generate_semantic_model_schema` writes it from the Rust
 type `AuthoredSemanticModelPack`, and a repository test requires the
 checked-in file to match the generated schema exactly. The file describes
 every field of every supported version, and it accepts `schema_version` from
-`2` through `22`, `26` through `32`, `35`, `37` through `41`, and `43` through `44`; it rejects the gaps. It
+`2` through `22`, `26` through `32`, `35`, `37` through `41`, and `43` through `52`; it rejects the gaps. It
 requires `compatibility.bifrost` for versions `2` through `7` and forbids it
 for versions `8` and newer. It does not express the other per-field version
 gates in the table above; the validator enforces them.
@@ -684,6 +685,14 @@ normal-return type refinements, or a class decorator identity
 | `parameter_count` | integer, at most 65,536 | required | The number of declared formals, including any rest formals. |
 | `variadic` | boolean | `false` | The target declares one or more rest formals and can accept varying actual counts. Requires at least one formal. Claims may reference only fixed parameters (`summary.unsupported_variadic_tail_reference`). |
 | `formals` | list of structured formals | empty | Schema 11 for fixed signatures; schema 14 adds directional rest formals. When present, describes every formal in declaration order. Exact applicability binds each direct actual by position or keyword; omitted fixed formals are accepted only when `optional: true`, and an unfilled rest formal denotes an empty collection. Empty retains legacy behavior. |
+
+Schema 52 adds an optional `callable: true` marker to a formal that receives a
+callable the procedure may invoke. A complete summary must declare a callable
+role for each marked formal. A `sync_map` Range effect does not identify its
+visitor and cannot cover a marked formal; such a summary must be partial or
+wait for a future visitor input. Partial and fenced summaries may leave it open.
+Older engines reject packs using this marker; unmarked packs retain identical
+serialized bytes and digests.
 
 Each structured formal has a unique `name`, an optional `passing_mode` (`positional_only`,
 `positional_or_named`, or `named_only`, default `positional_or_named`), and an
@@ -1629,8 +1638,8 @@ this build supports. A host passes it to pack selection tools.
 | `schemas.policy_document` | Supported policy document versions. |
 | `schemas.rql` | Supported RQL schema versions. |
 | `schemas.builtin_catalog` | Supported built-in policy catalog versions. |
-| `schemas.semantic_model_read` | `[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 26, 27, 28, 29, 30, 31, 32, 35, 37, 38, 39, 40, 41]`. |
-| `schemas.semantic_model_write` | `[22]`, the newest version. Generated packs may declare a lower one. |
+| `schemas.semantic_model_read` | `[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 26, 27, 28, 29, 30, 31, 32, 35, 37, 38, 39, 40, 41, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52]`. |
+| `schemas.semantic_model_write` | `[22]`, the baseline write version. Generated packs may require another supported version. |
 | `schemas.release_index` | `[3, 4]`, the readable release bundle index versions. |
 | `schemas.policy_bundle`, `schemas.semantic_spec`, `schemas.runtime` | Empty lists. |
 | `capabilities` | Always an empty list. This build advertises no pack capability requirements. |

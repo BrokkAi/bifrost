@@ -172,6 +172,8 @@ pub struct FileState {
     pub ruby_method_dispatch_modes: HashMap<CodeUnit, RubyMethodDispatchMode>,
     #[doc(hidden)]
     pub ranges: HashMap<CodeUnit, Vec<Range>>,
+    /// Body counts for physical declaration ranges when available.
+    pub body_normalized_token_counts: HashMap<(CodeUnit, Range), u32>,
     #[doc(hidden)]
     pub children: FileStateChildren,
     #[doc(hidden)]
@@ -353,6 +355,11 @@ impl FileState {
                 self.ranges
                     .capacity()
                     .saturating_mul(std::mem::size_of::<(CodeUnit, Vec<Range>)>()),
+            )
+            .saturating_add(
+                self.body_normalized_token_counts
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<((CodeUnit, Range), u32)>()),
             )
             .saturating_add(
                 self.children

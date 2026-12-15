@@ -3744,6 +3744,16 @@ macro_rules! rql_detailed_row_registry {
                     CodeQueryRowField::optional("arch_values", Scalar::String),
         ],
     },
+    FileTargetOwnership => "file_target_ownership" {
+        display_range: |_value| None,
+        identities: None,
+        fields: [
+            CodeQueryRowField::required("path", Scalar::String).from_row_envelope_path(),
+            CodeQueryRowField::required("target_id", Scalar::StableId).cross_file("the build target"),
+            CodeQueryRowField::required("build_project_id", Scalar::StableId).cross_file("the build project"),
+            CodeQueryRowField::required("build_file", Scalar::String),
+        ],
+    },
         }
     };
 }

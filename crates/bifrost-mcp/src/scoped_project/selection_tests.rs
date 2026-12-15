@@ -1758,14 +1758,18 @@ fn scoped_runs_publish_no_policy_evaluation_before_or_after_the_listing_change()
     }
 }
 
-/// #16624: a glob `--sources` value is a pattern over the listing, so it must
-/// not be probed as a live path before expansion. Windows cannot name a file
-/// `src/*.java`, so that probe used to report `Indeterminate` and reject every
-/// glob `--sources` value.
+/// #16624 + #21442: a glob `--sources` value tries the literal probe first and
+/// expands from the listing when the probe proves absence (including Windows
+/// `ERROR_INVALID_NAME` via `is_absent_entry_error`).
 #[test]
-fn source_glob_expands_from_the_listing_without_a_live_workspace_probe() {
+fn source_glob_expands_from_the_listing_after_absent_live_probe() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("missing-workspace");
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("other")).unwrap();
+    for rel in ["src/A.java", "src/notes.txt", "other/C.java"] {
+        std::fs::write(root.join(rel), "class C {}\n").unwrap();
+    }
     let inventory: BTreeSet<ProjectFile> = ["src/A.java", "src/notes.txt", "other/C.java"]
         .into_iter()
         .map(|rel| ProjectFile::new(root.clone(), rel))
@@ -1776,22 +1780,200 @@ fn source_glob_expands_from_the_listing_without_a_live_workspace_probe() {
     assert_eq!(selected, vec![PathBuf::from("src/A.java")]);
 }
 
-/// The fail-closed half of #16624: an indeterminate *literal* still refuses,
-/// because the view cannot certify what that coordinate is.
+/// Fail-closed half of #16624 + #21442: an indeterminate live probe always
+/// refuses, even when the input contains glob metacharacters and a glob match
+/// exists in the listing.
 #[test]
 fn source_literal_stays_fail_closed_when_the_workspace_kind_is_indeterminate() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("missing-workspace");
-    let inventory: BTreeSet<ProjectFile> = ["src/A.java"]
+    let inventory: BTreeSet<ProjectFile> = ["src/A.java", "app/[id]/page.tsx", "app/i/page.tsx"]
         .into_iter()
         .map(|rel| ProjectFile::new(root.clone(), rel))
         .collect();
 
-    let error =
-        resolve_sources_in_files(&root, &["src/A.java".to_owned()], &inventory).unwrap_err();
+    for input in ["src/A.java", "app/[id]/page.tsx"] {
+        let error = resolve_sources_in_files(&root, &[input.to_owned()], &inventory).unwrap_err();
+        assert!(
+            error.contains("cannot determine whether it exists"),
+            "{input}: {error}"
+        );
+    }
+}
 
+#[test]
+#[hardwon("#21442: all source selection authorities prefer literal paths over globs")]
+fn source_literal_selection_agrees_across_authorities() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let files = ["app/[id]/page.tsx", "app/i/page.tsx", "src/A.java", "sub/i"];
+    for file in files {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "content").unwrap();
+    }
+    let paths: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+    let inventory: BTreeSet<ProjectFile> = files
+        .iter()
+        .map(|file| ProjectFile::new(root.clone(), file))
+        .collect();
+    let mut entries = BTreeMap::new();
+    for (path, mode) in [
+        ("app", RevisionEntryMode::Directory),
+        ("app/[id]", RevisionEntryMode::Directory),
+        ("app/i", RevisionEntryMode::Directory),
+        ("src", RevisionEntryMode::Directory),
+        ("sub", RevisionEntryMode::Directory),
+        ("sub/[id]", RevisionEntryMode::Gitlink),
+        (files[0], RevisionEntryMode::Regular),
+        (files[1], RevisionEntryMode::Regular),
+        (files[2], RevisionEntryMode::Regular),
+        (files[3], RevisionEntryMode::Regular),
+    ] {
+        entries.insert(path.to_owned(), (mode, git2::Oid::zero()));
+    }
+    let authority = ScopedRevisionAuthority { entries };
+    let revision_paths: Vec<String> = files.iter().map(|s| (*s).to_owned()).collect();
+    for (input, expected) in [
+        (files[0], files[0]),
+        ("app/[id]", files[0]),
+        ("app/[[]id[]]/page.tsx", files[0]),
+        ("src/*.java", files[2]),
+    ] {
+        let expected = vec![PathBuf::from(expected)];
+        let input_vec = vec![input.to_owned()];
+        let (prepared, _) =
+            prepare_policy_source_request(&root, &input_vec, None, options()).unwrap();
+        assert_eq!(
+            resolve_sources_in_files(&root, &prepared, &inventory).unwrap(),
+            expected,
+            "{input}"
+        );
+        assert_eq!(
+            resident_source_members(&root, &prepared[0], &paths).unwrap(),
+            expected.iter().cloned().collect(),
+            "{input}"
+        );
+        assert_eq!(
+            resolve_sources_from_rel_paths(&root, &input_vec, "rev", &revision_paths, &authority)
+                .unwrap(),
+            expected,
+            "{input}"
+        );
+    }
+
+    // Pinned revision gitlinks stay fail-closed even when their name contains
+    // glob metacharacters and a glob-matching sibling exists.
+    let gitlink_error = resolve_sources_from_rel_paths(
+        &root,
+        &["sub/[id]".to_owned()],
+        "rev",
+        &revision_paths,
+        &authority,
+    )
+    .unwrap_err();
     assert!(
-        error.contains("cannot determine whether it exists"),
-        "{error}"
+        gitlink_error.contains("gitlink or opaque entry"),
+        "{gitlink_error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#21442: literal wildcard filenames select literally and refused symlinks never glob")]
+fn source_literal_wildcards_and_refused_symlinks_behave_consistently() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let root = root.canonicalize().unwrap();
+
+    let files = [
+        "app/a*b.tsx",
+        "app/a?b.tsx",
+        "app/axb.tsx",
+        "app/i/escape.tsx",
+    ];
+    for file in files {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "content").unwrap();
+    }
+    std::fs::create_dir_all(root.join("app/[id]")).unwrap();
+    // Dangling escaping symlink so workspace_path_kind observes Refused.
+    symlink(
+        outside.join("missing.tsx"),
+        root.join("app/[id]/escape.tsx"),
+    )
+    .unwrap();
+    symlink(&outside, root.join("escape_dir")).unwrap();
+
+    let paths: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+    let inventory: BTreeSet<ProjectFile> = files
+        .iter()
+        .map(|file| ProjectFile::new(root.clone(), file))
+        .collect();
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        "app".to_owned(),
+        (RevisionEntryMode::Directory, git2::Oid::zero()),
+    );
+    entries.insert(
+        "app/i".to_owned(),
+        (RevisionEntryMode::Directory, git2::Oid::zero()),
+    );
+    for file in files {
+        entries.insert(
+            file.to_owned(),
+            (RevisionEntryMode::Regular, git2::Oid::zero()),
+        );
+    }
+    let authority = ScopedRevisionAuthority { entries };
+    let revision_paths: Vec<String> = files.iter().map(|s| (*s).to_owned()).collect();
+
+    for literal in ["app/a*b.tsx", "app/a?b.tsx"] {
+        let expected = vec![PathBuf::from(literal)];
+        let input_vec = vec![literal.to_owned()];
+        let (prepared, _) =
+            prepare_policy_source_request(&root, &input_vec, None, options()).unwrap();
+        assert_eq!(
+            resolve_sources_in_files(&root, &prepared, &inventory).unwrap(),
+            expected,
+            "{literal}"
+        );
+        assert_eq!(
+            resident_source_members(&root, &prepared[0], &paths).unwrap(),
+            expected.iter().cloned().collect(),
+            "{literal}"
+        );
+        assert_eq!(
+            resolve_sources_from_rel_paths(&root, &input_vec, "rev", &revision_paths, &authority)
+                .unwrap(),
+            expected,
+            "{literal}"
+        );
+    }
+
+    for refused in ["app/[id]/escape.tsx", "escape_dir/*.tsx"] {
+        let error = resolve_sources_in_files(&root, &[refused.to_owned()], &inventory).unwrap_err();
+        assert!(
+            error.contains("outside the workspace"),
+            "{refused}: {error}"
+        );
+    }
+
+    // On an existing Unix workspace, an overlong component triggers
+    // ENAMETOOLONG -> Indeterminate even though as a glob `[iii...]` would
+    // match `app/i/escape.tsx`. It must fail closed rather than globbing.
+    let overlong_glob = format!("app/[{}]/escape.tsx", "i".repeat(300));
+    let indeterminate =
+        resolve_sources_in_files(&root, std::slice::from_ref(&overlong_glob), &inventory)
+            .unwrap_err();
+    assert!(
+        indeterminate.contains("cannot determine whether it exists"),
+        "{overlong_glob}: {indeterminate}"
     );
 }

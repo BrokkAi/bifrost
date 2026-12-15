@@ -38,8 +38,8 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
     DependencyEvidenceKind, DependencyFileEvidence, DependencyFileEvidenceLimits,
 };
 use brokk_bifrost_analysis::analyzer::topology::{
-    DependencyScope, TopologyCompleteness, TopologyEntity, TopologyEntityKind, TopologyProvenance,
-    TopologyProvenanceKind,
+    DependencyScope, TopologyBuildSystem, TopologyCompleteness, TopologyEntity,
+    TopologyEntityAttributes, TopologyEntityKind, TopologyProvenance, TopologyProvenanceKind,
 };
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot;
@@ -244,26 +244,31 @@ pub(crate) fn is_composer_project_input(path: &Path) -> bool {
 
 /// Shared topology identity convention for the Composer project rooted at
 /// `directory`, so its manifest and lock name one owner.
-pub fn composer_project(directory: &Path, provenance: &Path) -> TopologyEntity {
+pub fn composer_project(directory: &Path, provenance: &Path) -> Option<TopologyEntity> {
     let text = workspace_relative_slash_path(directory);
-    TopologyEntity {
-        kind: TopologyEntityKind::BuildProject,
-        name: format!("composer:{}", if text.is_empty() { "." } else { &text }),
-        owner: None,
-        root: Some(directory.to_path_buf()),
-        provenance: vec![TopologyProvenance::new(
-            provenance,
-            TopologyProvenanceKind::ProjectDeclaration,
-        )],
-        completeness: TopologyCompleteness::Complete,
-    }
+    TopologyEntity::project(
+        TopologyBuildSystem::Composer,
+        None,
+        "",
+        TopologyEntityAttributes {
+            kind: TopologyEntityKind::BuildProject,
+            name: format!("composer:{}", if text.is_empty() { "." } else { &text }),
+            owner_id: None,
+            root: Some(directory.to_path_buf()),
+            provenance: vec![TopologyProvenance::new(
+                provenance,
+                TopologyProvenanceKind::ProjectDeclaration,
+            )],
+            completeness: TopologyCompleteness::Complete,
+        },
+    )
 }
 
 #[cfg(all(test, unix))]
 #[test]
 #[brokk_bifrost_test_macros::hardwon("#17978: Unix backslash collided with a directory separator")]
 fn composer_project_preserves_unix_backslash() {
-    let project = |path| composer_project(Path::new(path), Path::new("composer.json"));
+    let project = |path| composer_project(Path::new(path), Path::new("composer.json")).unwrap();
     assert_eq!(project("").name, "composer:.");
     assert_eq!(project(".").name, "composer:.");
     assert_eq!(project("sub/dir").name, "composer:sub/dir");
@@ -293,7 +298,10 @@ fn composer_evidence_owners_match_project_identities() {
     let mut ids = Vec::new();
     for directory in directories {
         let manifest = Path::new(directory).join("composer.json");
-        let id = composer_project(Path::new(directory), &manifest).id();
+        let id = composer_project(Path::new(directory), &manifest)
+            .unwrap()
+            .id()
+            .to_string();
         let rows: Vec<_> = evidence
             .rows
             .iter()
@@ -479,7 +487,17 @@ pub(crate) fn collect_composer_dependency_evidence(
         let primary = manifest
             .or(lockfile)
             .expect("a project has a manifest or lock");
-        let owner = composer_project(directory, primary.path).id();
+        let Some(entity) = composer_project(directory, primary.path) else {
+            result.gaps.push(DependencyEvidenceGap {
+                kind: DependencyEvidenceGapKind::Unresolved,
+                build_file: primary.path.to_path_buf(),
+                byte_range: 0..0,
+                message: "project identity path is not a valid workspace-relative UTF-8 path"
+                    .to_owned(),
+            });
+            continue;
+        };
+        let owner = entity.id().to_string();
         let mut runtime = false;
         let mut direct = None;
         if let Some(manifest) = manifest {

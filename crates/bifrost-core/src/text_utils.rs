@@ -1,5 +1,15 @@
 use crate::analyzer::Language;
 
+/// Normalize identifiers without allocating when they are already NFKC.
+pub fn nfkc_normalize(value: &str) -> std::borrow::Cow<'_, str> {
+    use unicode_normalization::UnicodeNormalization;
+    if value.is_ascii() || unicode_normalization::is_nfkc(value) {
+        std::borrow::Cow::Borrowed(value)
+    } else {
+        std::borrow::Cow::Owned(value.nfkc().collect())
+    }
+}
+
 pub(crate) fn line_start_offsets(content: &str) -> impl Iterator<Item = usize> + '_ {
     let mut iter = content.char_indices().peekable();
     std::iter::once(0).chain(std::iter::from_fn(move || {

@@ -1813,6 +1813,43 @@ pub(super) fn map_call_relation_diagnostic(
         ambiguity_sites.sort();
         ambiguity_sites.dedup();
     }
+    let mut related = if matches!(
+        diagnostic.facts.payload,
+        CallRelationDiagnosticPayload::IncomingOmitted { .. }
+    ) {
+        diagnostic
+            .location
+            .iter()
+            .filter_map(|location| {
+                let range = location.range?;
+                Some(CodeQueryRelatedSource {
+                    source: CodeQuerySourceSpan {
+                        path: rel_path_string(&location.file),
+                        range: CodeQueryRange {
+                            start_line: range.start_line,
+                            start_column: location.start_column?,
+                            end_line: range.end_line,
+                            end_column: location.end_column?,
+                        },
+                        start_byte: range.start_byte,
+                        end_byte: range.end_byte,
+                    },
+                    label: diagnostic.context.clone(),
+                })
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    related.sort_by(|left, right| {
+        left.source
+            .path
+            .cmp(&right.source.path)
+            .then_with(|| left.source.start_byte.cmp(&right.source.start_byte))
+            .then_with(|| left.source.end_byte.cmp(&right.source.end_byte))
+            .then_with(|| left.label.cmp(&right.label))
+    });
+    related.dedup();
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
         origin_paths: DiagnosticOriginPaths::Global,
         ambiguity_sites,
@@ -1822,7 +1859,7 @@ pub(super) fn map_call_relation_diagnostic(
         call_relation_facts: Some(Box::new(diagnostic)),
         uses_omissions: Vec::new(),
         incompleteness,
-        related: Vec::new(),
+        related,
         source: None,
         code,
         impact,

@@ -38,6 +38,26 @@ pub use owner_selection::{
     rust_member_owner_selections,
 };
 
+/// Whether this source item or any enclosing owner has a generated surface.
+/// `None` means the enclosing walk was stopped before it finished.
+pub fn enclosing_generated_surface_boundary(
+    node: tree_sitter::Node<'_>,
+    source: &str,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<bool> {
+    let mut current = Some(crate::syntax::unwrap_attributes(node));
+    while let Some(item) = current {
+        if !keep_going() {
+            return None;
+        }
+        if crate::resolution::rust_item_has_generated_surface_boundary(item, source) {
+            return Some(true);
+        }
+        current = crate::syntax::parent_outside_attributes(item);
+    }
+    Some(false)
+}
+
 /// The canonical, source-owned inputs to Rust hierarchy resolution for one
 /// mounted file. These rows are content-addressed; `declaration_units` is the
 /// placement-dependent bridge that retains every source declaration link to a

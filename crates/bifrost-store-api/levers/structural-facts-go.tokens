@@ -1,3 +1,4 @@
 # Append structural facts format changes for this language here.
 17677-inside-iteration
 20478-go-route-gaps
+21654-go-body-normalized-token-count

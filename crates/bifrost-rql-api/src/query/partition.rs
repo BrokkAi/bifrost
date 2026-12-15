@@ -312,6 +312,7 @@ pub fn selected_roots_presence_step_rule(
         | QueryStep::GuardsOf
         | QueryStep::LocksHeldAt
         | QueryStep::TargetOf
+        | QueryStep::FileTargetOwnershipOf
         | QueryStep::SourceSetOf
         | QueryStep::TopologyEdgesOf
         | QueryStep::BuildConfigurationOf
@@ -1021,6 +1022,13 @@ impl PlanPartitioning {
     }
 
     fn classify_leaf(plan: &CodeQueryPlan) -> Self {
+        if plan
+            .steps
+            .iter()
+            .any(|step| matches!(step, QueryStep::FileTargetOwnershipOf))
+        {
+            return Self::Whole(PlanWidenDetail::CrossDomainSource);
+        }
         if plan_contains_join(plan) {
             return Self::Whole(PlanWidenDetail::JoinSource);
         }
@@ -2293,6 +2301,22 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    #[hardwon("#21011: ownership evaluation must not truncate the workspace by selected roots")]
+    fn file_target_ownership_requires_whole_partition() {
+        let query = crate::query::CodeQuery::from_sexp(
+            "(file-target-ownership-of (file-of (language php (call))))",
+        )
+        .unwrap();
+        assert!(matches!(
+            PlanPartitioning::classify(&query.plan),
+            PlanPartitioning::Whole(_)
+        ));
+        assert!(!PlanPartitioning::is_resident_selected_roots_file_local(
+            &query.plan
+        ));
     }
 
     #[test]

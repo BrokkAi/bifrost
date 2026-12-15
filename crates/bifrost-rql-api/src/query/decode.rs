@@ -68,7 +68,6 @@ use brokk_bifrost_core::analyzer::structural::rewrite_path::{
     RewriteDomainKind, RewriteOutcomeKind,
 };
 use brokk_bifrost_core::schema_version::SchemaVersionRegistry;
-use regex::Regex;
 use serde_json::{Map, Value};
 use std::num::NonZeroUsize;
 
@@ -2114,7 +2113,7 @@ pub(super) fn decode_configuration_facts_filter(
                     .as_str()
                     .ok_or_else(|| QueryError::new(&field_path, "expected a regex string"))?;
                 reject_too_long(source, &field_path, MAX_STRING_PREDICATE_LENGTH, "regex")?;
-                Regex::new(source)
+                super::compile_regex_retained(source)
                     .map(super::ir::ConfigurationValueRegex)
                     .map_err(|error| {
                         QueryError::new(&field_path, format!("invalid regex: {error}"))
@@ -5442,7 +5441,7 @@ fn decode_string_predicate(
                 .as_str()
                 .ok_or_else(|| QueryError::new(&regex_path, "expected a regex string"))?;
             reject_too_long(source, &regex_path, MAX_STRING_PREDICATE_LENGTH, "regex")?;
-            let compiled = Regex::new(source)
+            let compiled = super::compile_regex_retained(source)
                 .map_err(|error| QueryError::new(&regex_path, format!("invalid regex: {error}")))?;
             Ok(StringPredicate::Regex(compiled))
         }

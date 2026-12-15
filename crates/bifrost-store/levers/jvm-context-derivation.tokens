@@ -7,3 +7,5 @@
 #
 # Replaced the literal: JVM_CONTEXT_DERIVATION_VERSION = 1.
 11570-slice2b-derivation-identity
+# #21552
+21552-digest-keyed-partial-gap

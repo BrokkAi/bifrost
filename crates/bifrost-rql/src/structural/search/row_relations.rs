@@ -1229,12 +1229,15 @@ pub(super) fn state_event_expansions<'a>(
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
+    let published_axes =
+        brokk_bifrost_flow_lib::flow_state::FlowStateAxisSet::for_selectors(&filter.subjects, None);
+    let axes = published_axes.iter().collect::<Vec<_>>();
     let Some((file_state, procedure_index, procedure_id, file)) = seed_derivation(
         workspace,
         semantic,
         flow_state_cache,
         procedure,
-        flow_state::STATE_EVENT_AXES,
+        &axes,
         cancellation,
         diagnostics,
     ) else {
@@ -1251,6 +1254,7 @@ pub(super) fn state_event_expansions<'a>(
                 file_state: Arc::clone(&file_state),
                 procedure_index,
                 event,
+                published_axes,
                 file: file.clone(),
                 procedure_id: Arc::clone(&procedure_id),
                 procedure: procedure.handle.clone(),
@@ -1272,12 +1276,17 @@ pub(super) fn flow_relation_expansions<'a>(
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
+    let published_axes = brokk_bifrost_flow_lib::flow_state::FlowStateAxisSet::for_selectors(
+        &[],
+        Some(&filter.relations),
+    );
+    let axes = published_axes.iter().collect::<Vec<_>>();
     let Some((file_state, procedure_index, procedure_id, file)) = seed_derivation(
         workspace,
         semantic,
         flow_state_cache,
         procedure,
-        flow_state::FLOW_RELATION_AXES,
+        &axes,
         cancellation,
         diagnostics,
     ) else {
@@ -1291,6 +1300,7 @@ pub(super) fn flow_relation_expansions<'a>(
         &file,
         filter,
         None,
+        published_axes,
     )
 }
 
@@ -1422,6 +1432,10 @@ pub(super) fn selected_property_relation_expansions<'a>(
                 procedure: procedure.clone(),
                 diagnostic_procedure: diagnostic_procedure.clone(),
                 selected_property: Some(Arc::clone(&proof)),
+                published_axes: brokk_bifrost_flow_lib::flow_state::FlowStateAxisSet::for_selectors(
+                    &[brokk_bifrost_flow_lib::flow_state::FlowSubjectKind::Property],
+                    Some(&[brokk_bifrost_flow_lib::flow_state::FlowRelation::Reaching]),
+                ),
             })))
         })
         .collect()
@@ -1613,6 +1627,11 @@ fn report_selected_property_completeness(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static RELATION_REPORT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The flow relations incident to one state event: seeded from an event, an
 /// author is asking what serves (or is served by) exactly that event, so both
 /// ends are matched rather than the read end alone.
@@ -1623,26 +1642,41 @@ pub(super) fn flow_relations_of_event(
     flow_state_cache: &mut FlowStateTraversalCache<'_>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
-    if value.selected_property_origin.is_some() {
-        let subject = rel_path_string(&value.file);
+    let published_axes = brokk_bifrost_flow_lib::flow_state::FlowStateAxisSet::for_selectors(
+        &[value.row().subject.kind()],
+        Some(&filter.relations),
+    );
+    let file_completeness = &value.file_state.completeness;
+    let derivation_completeness = &value.derivation().completeness;
+    if [file_completeness, derivation_completeness]
+        .into_iter()
+        .flat_map(|completeness| completeness.reasons())
+        .any(|reason| published_axes.iter().any(|axis| reason.blocks(axis)))
+    {
         let language = crate::analyzer::common::language_for_file(&value.file);
+        #[cfg(test)]
+        RELATION_REPORT_CALLS.with(|count| count.set(count.get() + 1));
+        let subject = rel_path_string(&value.file);
+        let axes = published_axes.iter().collect::<Vec<_>>();
         flow_state_cache.report_completeness(
             analyzer,
             &subject,
             Some(&value.diagnostic_procedure),
             language,
             &value.file_state.completeness,
-            flow_state::FLOW_RELATION_AXES,
+            &axes,
             value.file_state.generation,
             diagnostics,
         );
+        #[cfg(test)]
+        RELATION_REPORT_CALLS.with(|count| count.set(count.get() + 1));
         flow_state_cache.report_completeness(
             analyzer,
             &subject,
             Some(&value.diagnostic_procedure),
             language,
             &value.derivation().completeness,
-            flow_state::FLOW_RELATION_AXES,
+            &axes,
             value.file_state.generation,
             diagnostics,
         );
@@ -1655,9 +1689,11 @@ pub(super) fn flow_relations_of_event(
         &value.file,
         filter,
         Some(value.event),
+        published_axes,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn relation_expansions(
     file_state: &Arc<super::super::flow_state::FileFlowState>,
     procedure_index: usize,
@@ -1666,6 +1702,7 @@ fn relation_expansions(
     file: &ProjectFile,
     filter: &FlowRelationFilter,
     incident_to: Option<usize>,
+    published_axes: brokk_bifrost_flow_lib::flow_state::FlowStateAxisSet,
 ) -> Vec<PipelineExpansion> {
     let derivation = &file_state.procedures[procedure_index];
     let mut expansions = Vec::new();
@@ -1690,6 +1727,7 @@ fn relation_expansions(
                 procedure: procedure.handle.clone(),
                 diagnostic_procedure: procedure.clone(),
                 selected_property: None,
+                published_axes,
             },
         ))));
     }

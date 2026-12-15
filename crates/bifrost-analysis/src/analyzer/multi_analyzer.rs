@@ -551,8 +551,15 @@ pub(crate) fn build_language_delegate(
     let _scope = profiling::scope(format!("WorkspaceAnalyzer::build[{language:?}]"));
     // Each delegate owns its language-specific live-path generation while all
     // delegates share the store and generation identities.
-    store_context.live_paths =
-        Arc::new(crate::analyzer::store::liveness::LivePathMap::trust_filesystem_generation());
+    #[cfg(any(test, feature = "test-support"))]
+    let revalidate = store_context.live_paths.revalidates_delegates_for_test();
+    #[cfg(not(any(test, feature = "test-support")))]
+    let revalidate = false;
+    store_context.live_paths = Arc::new(if revalidate {
+        crate::analyzer::store::liveness::LivePathMap::default()
+    } else {
+        crate::analyzer::store::liveness::LivePathMap::trust_filesystem_generation()
+    });
     // The workspace captured this generation's membership before the fan-out.
     // Mark it prepared so construction shares that listing instead of
     // enumerating the worktree again for every delegate.
@@ -1346,6 +1353,24 @@ fn install_pinned_jvm_workspace_snapshots(
 }
 
 impl MultiAnalyzer {
+    fn missing_dependency_evidence_ecosystems(&self, ecosystems: &[String]) -> Vec<String> {
+        let mut missing = Vec::new();
+        for ecosystem in ecosystems {
+            let domain = crate::analyzer::i_analyzer::dependency_evidence_languages_for_ecosystems(
+                std::slice::from_ref(ecosystem),
+            );
+            if domain.is_some_and(|domain| {
+                !domain
+                    .iter()
+                    .any(|language| self.delegates.contains_key(language))
+            }) && !missing.contains(ecosystem)
+            {
+                missing.push(ecosystem.clone());
+            }
+        }
+        missing
+    }
+
     /// Arm `hook` to run once at the start of the next cold listing fill.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
@@ -4328,23 +4353,31 @@ impl CodeUnitIndex for MultiAnalyzer {
     fn declarations_for_files_answer(
         &self,
         files: &[ProjectFile],
-    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<Vec<CodeUnit>> {
+    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<
+        brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory,
+    > {
         use brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome;
         crate::analyzer::i_analyzer::capture_lookup_answer(self, || {
             let grouped = group_files_by_language(files, |file| self.dispatch_language(file));
-            let mut units = Vec::new();
+            let mut inventory =
+                brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory::default();
             // Preserve the full inventory's delegate order, including claimed extensions.
             for (language, delegate) in &self.delegates {
                 let Some(group) = grouped.get(language) else {
                     continue;
                 };
                 match delegate.analyzer().declarations_for_files_answer(group) {
-                    LookupOutcome::Found(answer) => units.extend(answer),
+                    LookupOutcome::Found(answer) => {
+                        inventory.units.extend(answer.units);
+                        inventory.refused.extend(answer.refused);
+                    }
                     LookupOutcome::Incomplete(reason) => return LookupOutcome::Incomplete(reason),
                     LookupOutcome::NotFound => unreachable!("an inventory always has a set answer"),
                 }
             }
-            LookupOutcome::Found(units)
+            inventory.refused.sort();
+            inventory.refused.dedup();
+            LookupOutcome::Found(inventory)
         })
     }
 
@@ -4467,6 +4500,19 @@ impl CodeUnitIndex for MultiAnalyzer {
     fn ranges(&self, code_unit: &CodeUnit) -> Vec<Range> {
         self.delegate_for_code_unit(code_unit)
             .map(|delegate| delegate.analyzer().ranges(code_unit))
+            .unwrap_or_default()
+    }
+
+    fn ranges_with_body_normalized_token_counts(
+        &self,
+        code_unit: &CodeUnit,
+    ) -> Vec<(Range, Option<u32>)> {
+        self.delegate_for_code_unit(code_unit)
+            .map(|delegate| {
+                delegate
+                    .analyzer()
+                    .ranges_with_body_normalized_token_counts(code_unit)
+            })
             .unwrap_or_default()
     }
 
@@ -5730,10 +5776,61 @@ impl IAnalyzer for MultiAnalyzer {
             crate::analyzer::semantic_model::DependencyEvidenceLocation,
         )>,
     > {
+        self.dependency_file_locations_for_ecosystems(&[])
+    }
+
+    fn dependency_file_locations_for_ecosystems(
+        &self,
+        ecosystems: &[String],
+    ) -> brokk_bifrost_store_api::error::Result<
+        Vec<(
+            String,
+            crate::analyzer::semantic_model::DependencyEvidenceLocation,
+        )>,
+    > {
+        if self.delegates.is_empty()
+            || !self
+                .missing_dependency_evidence_ecosystems(ecosystems)
+                .is_empty()
+        {
+            crate::analyzer::i_analyzer::refuse_request_row_read_reuse();
+            self.join_reuse_verdict(
+                crate::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                    crate::analyzer::reuse_verdict::ExecutionCause::Other,
+                ),
+            );
+        }
+        let allowed =
+            crate::analyzer::i_analyzer::dependency_evidence_languages_for_ecosystems(ecosystems);
         let mut result = Vec::new();
-        for delegate in self.delegates.values() {
+        for (language, delegate) in &self.delegates {
+            if allowed
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(language))
+            {
+                continue;
+            }
             result.extend(delegate.analyzer().dependency_file_locations()?);
         }
+        result.sort_by(|(a, x), (b, y)| {
+            a.cmp(b).then_with(|| {
+                (
+                    x.start_line,
+                    x.start_column,
+                    x.end_line,
+                    x.end_column,
+                    x.slice_sha256,
+                )
+                    .cmp(&(
+                        y.start_line,
+                        y.start_column,
+                        y.end_line,
+                        y.end_column,
+                        y.slice_sha256,
+                    ))
+            })
+        });
+        result.dedup();
         Ok(result)
     }
 
@@ -5742,11 +5839,62 @@ impl IAnalyzer for MultiAnalyzer {
     ) -> brokk_bifrost_store_api::error::Result<
         crate::analyzer::semantic_model::DependencyFileEvidence,
     > {
+        self.dependency_file_evidence_for_ecosystems(&[])
+    }
+
+    fn dependency_file_evidence_for_ecosystems(
+        &self,
+        ecosystems: &[String],
+    ) -> brokk_bifrost_store_api::error::Result<
+        crate::analyzer::semantic_model::DependencyFileEvidence,
+    > {
+        let allowed =
+            crate::analyzer::i_analyzer::dependency_evidence_languages_for_ecosystems(ecosystems);
         use crate::analyzer::semantic_model::{
             DependencyEvidenceGap, DependencyEvidenceGapKind, DependencyFileEvidence,
         };
         let mut result = DependencyFileEvidence::default();
+        if self.delegates.is_empty() {
+            crate::analyzer::i_analyzer::refuse_request_row_read_reuse();
+            self.join_reuse_verdict(
+                crate::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                    crate::analyzer::reuse_verdict::ExecutionCause::Other,
+                ),
+            );
+            result.gaps.push(DependencyEvidenceGap {
+                kind: DependencyEvidenceGapKind::Missing,
+                build_file: Default::default(),
+                byte_range: 0..0,
+                message: "no workspace delegates for selected dependency publication".to_owned(),
+            });
+        } else {
+            let missing = self.missing_dependency_evidence_ecosystems(ecosystems);
+            if !missing.is_empty() {
+                crate::analyzer::i_analyzer::refuse_request_row_read_reuse();
+                self.join_reuse_verdict(
+                    crate::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                        crate::analyzer::reuse_verdict::ExecutionCause::Other,
+                    ),
+                );
+            }
+            for ecosystem in missing {
+                result.gaps.push(DependencyEvidenceGap {
+                    kind: DependencyEvidenceGapKind::Missing,
+                    build_file: Default::default(),
+                    byte_range: 0..0,
+                    message: format!(
+                        "no workspace delegate for {ecosystem} selected dependency publication"
+                    ),
+                });
+            }
+        }
         for (language, delegate) in &self.delegates {
+            if allowed
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(language))
+            {
+                continue;
+            }
             match delegate.analyzer().dependency_file_evidence() {
                 Ok(evidence) => {
                     result.rows.extend(evidence.rows);
@@ -8580,6 +8728,109 @@ mod single_flight_listing_tests {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21506: missing publishers must refuse reuse in every capture"
+    )]
+    fn dependency_file_evidence_21506_missing_publishers_refuse_reuse() {
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::read_ledger::ReadLedger;
+        use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+
+        let root = tempfile::tempdir().unwrap();
+        let delegate = crate::analyzer::packs_document::tests::CatalogWorkspace {
+            project: Arc::new(crate::TestProject::new(root.path(), Language::Python)),
+            language: Language::Python,
+            index: None,
+            definitions: Vec::new(),
+            complete_symbol_index: false,
+        };
+        let empty = MultiAnalyzer::default();
+        let nonempty = MultiAnalyzer::new(BTreeMap::from([(
+            Language::Python,
+            AnalyzerDelegate::new(delegate),
+        )]));
+        let wanted = ["cargo".to_string()];
+        let expected = ReuseVerdict::ExecutionDependent(ExecutionCause::Other);
+        for (analyzer, empty_workspace) in [(&empty, true), (&nonempty, false)] {
+            for locations in [false, true] {
+                let read = || {
+                    if locations {
+                        let result = if empty_workspace {
+                            analyzer.dependency_file_locations()
+                        } else {
+                            analyzer.dependency_file_locations_for_ecosystems(&wanted)
+                        };
+                        assert!(result.unwrap().is_empty());
+                    } else {
+                        let evidence = if empty_workspace {
+                            analyzer.dependency_file_evidence()
+                        } else {
+                            analyzer.dependency_file_evidence_for_ecosystems(&wanted)
+                        }
+                        .unwrap();
+                        assert!(evidence.gaps.iter().any(|gap| gap.kind == crate::analyzer::semantic_model::DependencyEvidenceGapKind::Missing));
+                    }
+                };
+                {
+                    let ledger = Arc::new(ReadLedger::new());
+                    let _scope =
+                        AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
+                    read();
+                    assert!(ledger.reuse_refused());
+                }
+                {
+                    let evaluation = Arc::new(EvaluationExecution::default());
+                    let _evaluation = evaluation.install();
+                    read();
+                    assert_eq!(evaluation.verdict(), expected);
+                }
+                {
+                    let evaluation = Arc::new(EvaluationExecution::default());
+                    let _evaluation = evaluation.install();
+                    let ledger = Arc::new(ReadLedger::new());
+                    let _scope =
+                        AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
+                    read();
+                    assert!(ledger.reuse_refused());
+                    assert_eq!(evaluation.verdict(), expected);
+                }
+                let (_, receipt) = QueryReadReceipt::capture_deferred(analyzer, read);
+                assert_eq!(receipt.reuse_verdict(), expected);
+                {
+                    let ledger = Arc::new(ReadLedger::new());
+                    let _scope =
+                        AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
+                    std::thread::scope(|threads| {
+                        threads.spawn(read).join().unwrap();
+                    });
+                    assert_eq!(ledger.explicit_verdict(), expected);
+                }
+            }
+        }
+        let matching = crate::analyzer::packs_document::tests::CatalogWorkspace {
+            project: Arc::new(crate::TestProject::new(root.path(), Language::Rust)),
+            language: Language::Rust,
+            index: None,
+            definitions: Vec::new(),
+            complete_symbol_index: false,
+        };
+        let analyzer = MultiAnalyzer::new(BTreeMap::from([(
+            Language::Rust,
+            AnalyzerDelegate::new(matching),
+        )]));
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        assert!(
+            analyzer
+                .dependency_file_locations_for_ecosystems(&wanted)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(evaluation.verdict(), ReuseVerdict::Content);
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(

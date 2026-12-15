@@ -42,10 +42,9 @@ models or source-text matching rules.
 
 ## Native format compatibility
 
-New native packs use schema `9`. Their `compatibility` object contains
-`toolchains` and omits `bifrost`; reader support for the native schema determines
-format admission. An engine-version field in a schema-8 or schema-9 pack is
-rejected. Producer versions still identify the generator and remain part of
+Native packs with schema `8` or later have a `compatibility` object that
+contains `toolchains` and omits `bifrost`; reader support for the native schema
+determines format admission. An engine-version field in these packs is rejected. Producer versions still identify the generator and remain part of
 provenance.
 
 Historical native schemas `2` through `7` retain their required, valid
@@ -521,7 +520,7 @@ rules failed closed, so production emitted neither rule.
 ## Version and extension rules
 
 Every source pack must contain a `schema_version` this build supports: `2`
-through `22`, `26` through `32`, `35`, `37` through `41`, or `43` through `51`. All gaps are unsupported.
+through `22`, `26` through `32`, `35`, `37` through `41`, or `43` through `52`. All gaps are unsupported.
 The field is mandatory: omitted, zero, and unsupported versions
 fail instead of falling back. Every object rejects unknown fields, and every
 variant is explicitly tagged. A schema addition takes a new version number and
@@ -620,7 +619,7 @@ incomplete signature or body; none of those absences supplies an unknown type
 for a known port.
 
 The machine-readable contract is
-[`schemas/semantic-model-pack-v45.schema.json`](https://github.com/BrokkAi/bifrost/blob/master/schemas/semantic-model-pack-v45.schema.json).
+[`schemas/semantic-model-pack-v52.schema.json`](https://github.com/BrokkAi/bifrost/blob/master/schemas/semantic-model-pack-v52.schema.json).
 It is generated from `AuthoredSemanticModelPack`; a repository test requires
 the checked-in bytes to match the Rust-derived schema exactly.
 The version-two through version-eight schemas stay checked in as frozen

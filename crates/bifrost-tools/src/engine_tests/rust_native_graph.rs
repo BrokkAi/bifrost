@@ -35,6 +35,50 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
     use std::cell::Cell;
 
+    #[test]
+    #[hardwon(
+        "#21462: one file's implicit-callers Unavailable emptied the whole Rust native graph"
+    )]
+    fn native_rust_usage_graph_retains_edges_when_implicit_callers_unavailable() {
+        use crate::searchtools::{UsageGraphParams, usage_graph};
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "broken.rs",
+                "mod more;\nuse more::*;\ntrait T {}\nstruct S;\nimpl T for S {}\n",
+            )
+            .file("valid.rs", "fn target() {}\nfn caller() { target(); }\n")
+            .build();
+        let rust = RustAnalyzer::new(fixture.project_dyn());
+        for phase in ["cold", "warm"] {
+            let graph = usage_graph(
+                &rust,
+                UsageGraphParams {
+                    include_same_owner: false,
+                    include_tests: true,
+                    paths: None,
+                    depth: 1,
+                },
+            );
+            assert!(!graph.complete, "{phase}: {graph:?}");
+            assert!(
+                graph
+                    .incomplete_reasons
+                    .iter()
+                    .any(|reason| reason.code == "selected_reference_graph_incomplete"),
+                "{phase}: {:?}",
+                graph.incomplete_reasons
+            );
+            assert!(
+                graph
+                    .edges
+                    .iter()
+                    .any(|edge| edge.from.ends_with("caller") && edge.to.ends_with("target")),
+                "{phase}: {:?}",
+                graph.edges
+            );
+        }
+    }
+
     /// Write each edited absolute path's bytes into the fixture and return a
     /// fresh certified project over the saved workspace.
     fn saved_project_with_edits(

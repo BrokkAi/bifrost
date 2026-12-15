@@ -191,9 +191,9 @@ fn php_capabilities() -> SemanticCapabilities {
         brokk_bifrost_analysis::analyzer::semantic::capabilities::tree_sitter_adapter_capabilities(
         );
     // GuardFacts stays partial: every decision the condition lowering reaches
-    // publishes a row, but only a constant `true` or `false` -- through any
-    // number of `!` and parenthesis wrappers -- is normalized, and everything
-    // else is recorded `Opaque`. Conditional edges this adapter synthesizes
+    // publishes a row, including normalized Boolean constants and integer and
+    // null comparisons; unsupported conditions are recorded `Opaque`. Conditional
+    // edges this adapter synthesizes
     // outside condition lowering, such as the `??` null gate, the `foreach`
     // header's exhaustion test, and `switch`/`match` arm dispatch, publish no
     // guard row at all (#2443).
@@ -217,9 +217,52 @@ struct ProcedureSpec<'tree> {
     returns_value: bool,
     captures: Vec<(Box<str>, Node<'tree>)>,
     incomplete_captures: bool,
+    owns_recovered_syntax: bool,
+    source_range_holes: Vec<SourceSpan>,
 }
 
 type ProcedureEnumeration<'tree> = ProcedureInventoryOutcome<Vec<ProcedureSpec<'tree>>>;
+
+fn php_file_owns_syntax_recovery(
+    root: Node<'_>,
+    inventory: &mut ProcedureInventoryBuilder<'_>,
+    cancellation: &CancellationToken,
+) -> Result<
+    Result<
+        bool,
+        brokk_bifrost_semantic::analyzer::semantic::inventory::ProcedureInventoryPrepassStop,
+    >,
+    SemanticProviderError,
+> {
+    use brokk_bifrost_semantic::analyzer::semantic::inventory::charge_prepass;
+
+    if !root.has_error() {
+        return Ok(Ok(false));
+    }
+    if let Err(stop) = charge_prepass(inventory, cancellation) {
+        return Ok(Err(stop));
+    }
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.id() != root.id() && is_nested_php_declaration_boundary(node) {
+            continue;
+        }
+        if node.is_error() || node.is_missing() {
+            return Ok(Ok(true));
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if let Err(stop) = charge_prepass(inventory, cancellation) {
+                return Ok(Err(stop));
+            }
+            if !child.has_error() && !child.is_error() && !child.is_missing() {
+                continue;
+            }
+            stack.push(child);
+        }
+    }
+    Ok(Ok(false))
+}
 
 fn enumerate_procedures<'tree>(
     file: &ProjectFile,
@@ -231,6 +274,32 @@ fn enumerate_procedures<'tree>(
     let mut inventory =
         ProcedureInventoryBuilder::new(file, prepared.dialect(), root, "php-source", budget)?;
     let root_path = inventory.root_path();
+    let file_owns_recovery = match php_file_owns_syntax_recovery(
+        root,
+        &mut inventory,
+        cancellation,
+    )? {
+        Ok(owns) => owns,
+        Err(brokk_bifrost_semantic::analyzer::semantic::inventory::ProcedureInventoryPrepassStop::Budget(stop)) => return Ok(stop.into_outcome()),
+        Err(brokk_bifrost_semantic::analyzer::semantic::inventory::ProcedureInventoryPrepassStop::Cancelled) => return Ok(inventory.cancelled()),
+    };
+    let mut file_has_executable = false;
+    if !file_owns_recovery {
+        use brokk_bifrost_semantic::analyzer::semantic::inventory::charge_prepass;
+        match visit_php_top_level_executable_statements(
+            root,
+            || charge_prepass(&mut inventory, cancellation),
+            |_| {
+                file_has_executable = true;
+                Ok(false)
+            },
+        ) {
+            Ok(()) => {}
+            Err(brokk_bifrost_semantic::analyzer::semantic::inventory::ProcedureInventoryPrepassStop::Budget(stop)) => return Ok(stop.into_outcome()),
+            Err(brokk_bifrost_semantic::analyzer::semantic::inventory::ProcedureInventoryPrepassStop::Cancelled) => return Ok(inventory.cancelled()),
+        }
+    }
+    let mut file_init_id = None;
     let specs = match walk_procedure_tree(
         root,
         root_path,
@@ -238,6 +307,63 @@ fn enumerate_procedures<'tree>(
         cancellation,
         named_children,
         |frame, inventory| {
+            if frame.node.id() == root.id() && (file_owns_recovery || file_has_executable) {
+                let anchor =
+                    source_anchor(root, 0).map_err(SemanticProviderError::invalid_identity)?;
+                let identity = match inventory.allocate_procedure(
+                    root_path,
+                    DeclarationSegmentKind::Initializer,
+                    Some(FILE_INITIALIZER_SEGMENT_NAME),
+                    anchor,
+                )? {
+                    Ok(identity) => identity,
+                    Err(stop) => return Ok(ProcedureWalkStep::ExceededBudget(stop)),
+                };
+                file_init_id = Some(identity.id);
+                let mut properties =
+                    ProcedureProperties::new(ConstructionReturn::MayReplaceAllocation);
+                properties.is_static = true;
+                properties.is_synthetic = true;
+                properties.invocation = ProcedureInvocationKind::Immediate;
+                properties.dispatch_extensibility = DispatchExtensibility::Closed;
+                return Ok(ProcedureWalkStep::Continue {
+                    value: Some(ProcedureSpec {
+                        id: identity.id,
+                        callable: root,
+                        body: root,
+                        locator: identity.locator,
+                        lexical_parent: None,
+                        kind: ProcedureKind::Initializer,
+                        properties,
+                        returns_value: false,
+                        captures: Vec::new(),
+                        incomplete_captures: false,
+                        owns_recovered_syntax: file_owns_recovery,
+                        source_range_holes: Vec::new(),
+                    }),
+                    scopes: ProcedureWalkScopes {
+                        child_lexical_parent: file_init_id,
+                        child_declaration_path: frame.declaration_path,
+                        container_body: None,
+                        callable_body: None,
+                    },
+                });
+            }
+            let is_type = matches!(
+                frame.node.kind(),
+                "class_declaration"
+                    | "interface_declaration"
+                    | "trait_declaration"
+                    | "enum_declaration"
+                    | "declaration_list"
+            );
+            let lexical_parent = if (frame.node.kind() == "function_definition" || is_type)
+                && frame.lexical_parent == file_init_id
+            {
+                None
+            } else {
+                frame.lexical_parent
+            };
             let mut container_body = None;
             if let Some(segment_kind) = declaration_container_kind(frame.node) {
                 let name = declaration_container_name(prepared.source(), frame.node);
@@ -256,7 +382,7 @@ fn enumerate_procedures<'tree>(
 
             let mut callable_body = None;
             let value = if let Some((kind, segment_kind, body, properties, returns_value)) =
-                callable_shape(prepared.source(), frame.node, frame.lexical_parent)
+                callable_shape(prepared.source(), frame.node, lexical_parent)
             {
                 let name = callable_name(prepared.source(), frame.node);
                 let anchor = source_anchor(frame.node, 0)
@@ -276,12 +402,14 @@ fn enumerate_procedures<'tree>(
                     callable: frame.node,
                     body,
                     locator: identity.locator,
-                    lexical_parent: frame.lexical_parent,
+                    lexical_parent,
                     kind,
                     properties,
                     returns_value,
                     captures: Vec::new(),
                     incomplete_captures: false,
+                    owns_recovered_syntax: false,
+                    source_range_holes: Vec::new(),
                 })
             } else {
                 None
@@ -289,7 +417,7 @@ fn enumerate_procedures<'tree>(
             Ok(ProcedureWalkStep::Continue {
                 value,
                 scopes: ProcedureWalkScopes {
-                    child_lexical_parent: frame.lexical_parent,
+                    child_lexical_parent: lexical_parent,
                     child_declaration_path: frame.declaration_path,
                     container_body,
                     callable_body,
@@ -303,12 +431,71 @@ fn enumerate_procedures<'tree>(
     };
 
     let mut specs = specs;
+    match inventory_php_holes(root, &mut specs, &mut inventory, cancellation)? {
+        Ok(()) => {}
+        Err(brokk_bifrost_semantic::analyzer::semantic::inventory::ProcedureInventoryPrepassStop::Budget(stop)) => return Ok(stop.into_outcome()),
+        Err(brokk_bifrost_semantic::analyzer::semantic::inventory::ProcedureInventoryPrepassStop::Cancelled) => return Ok(inventory.cancelled()),
+    }
     match inventory_php_captures(prepared.source(), &mut specs, &mut inventory, cancellation) {
         Ok(()) => {}
         Err(brokk_bifrost_semantic::analyzer::semantic::inventory::ProcedureInventoryPrepassStop::Budget(stop)) => return Ok(stop.into_outcome()),
         Err(brokk_bifrost_semantic::analyzer::semantic::inventory::ProcedureInventoryPrepassStop::Cancelled) => return Ok(inventory.cancelled()),
     }
     Ok(inventory.complete(specs))
+}
+
+fn inventory_php_holes(
+    root: Node<'_>,
+    specs: &mut [ProcedureSpec<'_>],
+    inventory: &mut ProcedureInventoryBuilder<'_>,
+    cancellation: &CancellationToken,
+) -> Result<
+    Result<
+        (),
+        brokk_bifrost_semantic::analyzer::semantic::inventory::ProcedureInventoryPrepassStop,
+    >,
+    SemanticProviderError,
+> {
+    use brokk_bifrost_semantic::analyzer::semantic::inventory::charge_prepass;
+    let callable_specs: HashMap<_, _> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| (spec.callable.id(), i))
+        .collect();
+    let owner = callable_specs.get(&root.id()).copied();
+    let mut stack = vec![(root, owner)];
+    while let Some((node, owner)) = stack.pop() {
+        if let Err(stop) = charge_prepass(inventory, cancellation) {
+            return Ok(Err(stop));
+        }
+        let boundary = node.id() != root.id() && is_nested_php_declaration_boundary(node);
+        if boundary && let Some(index) = owner {
+            let hole = if matches!(node.kind(), "anonymous_function" | "arrow_function") {
+                node.child_by_field_name("body")
+            } else {
+                Some(node)
+            };
+            if let Some(hole) = hole {
+                specs[index].source_range_holes.push(
+                    source_anchor(hole, 0)
+                        .map_err(SemanticProviderError::invalid_identity)?
+                        .span(),
+                );
+            }
+        }
+        let nested = callable_specs.get(&node.id()).copied().filter(|_| boundary);
+        for child in named_children(node).into_iter().rev() {
+            let child_owner = if let Some(index) = nested {
+                (child.id() == specs[index].body.id()).then_some(index)
+            } else if boundary {
+                None
+            } else {
+                owner
+            };
+            stack.push((child, child_owner));
+        }
+    }
+    Ok(Ok(()))
 }
 
 fn inventory_php_captures<'tree>(
@@ -361,7 +548,7 @@ fn inventory_php_captures<'tree>(
         let mut stack = vec![spec.body];
         while let Some(node) = stack.pop() {
             charge_prepass(inventory, cancellation)?;
-            if is_callable_kind(node.kind()) {
+            if is_nested_php_declaration_boundary(node) {
                 continue;
             }
             if node.kind() == "dynamic_variable_name" || php_symbol_table_function(source, node) {
@@ -461,6 +648,108 @@ fn inventory_php_captures<'tree>(
             }
         } else if !demands[i].is_empty() {
             specs[i].incomplete_captures = true;
+        }
+    }
+    Ok(())
+}
+
+fn php_declare_directives_are_compile_time_only(node: Node<'_>) -> bool {
+    let directives = named_children(node)
+        .into_iter()
+        .filter(|child| child.kind() == "declare_directive")
+        .collect::<Vec<_>>();
+    !directives.is_empty()
+        && !node.has_error()
+        && directives.into_iter().all(|directive| {
+            directive
+                .child(0)
+                .is_some_and(|name| matches!(name.kind(), "strict_types" | "encoding"))
+        })
+}
+
+fn php_declare_has_block_body(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|child| {
+        matches!(
+            child.kind(),
+            ":" | "enddeclare" | "compound_statement" | "colon_block"
+        )
+    })
+}
+
+fn php_declare_compile_time_only(node: Node<'_>) -> bool {
+    php_declare_directives_are_compile_time_only(node)
+        && !php_declare_has_block_body(node)
+        && named_children(node).into_iter().all(|child| {
+            child.kind() == "declare_directive"
+                || is_comment_kind(child.kind())
+                || child.kind() == "empty_statement"
+        })
+}
+
+fn visit_php_top_level_executable_statements<'tree, E>(
+    root: Node<'tree>,
+    mut charge: impl FnMut() -> Result<(), E>,
+    mut visit: impl FnMut(Node<'tree>) -> Result<bool, E>,
+) -> Result<(), E> {
+    let mut stack = Vec::new();
+    let mut root_cursor = root.walk();
+    if root_cursor.goto_first_child() {
+        stack.push((root_cursor, false));
+    }
+    while let Some((mut cursor, inside_error)) = stack.pop() {
+        'siblings: loop {
+            let node = cursor.node();
+            if node.is_named() {
+                charge()?;
+                if !inside_error || is_statement_or_error(node) {
+                    match node.kind() {
+                        "ERROR" => {
+                            let mut children = node.walk();
+                            if children.goto_first_child() {
+                                if cursor.goto_next_sibling() {
+                                    stack.push((cursor, inside_error));
+                                }
+                                stack.push((children, true));
+                                break 'siblings;
+                            }
+                        }
+                        "namespace_definition" => {
+                            if let Some(body) = node.child_by_field_name("body") {
+                                let mut children = body.walk();
+                                if children.goto_first_child() {
+                                    if cursor.goto_next_sibling() {
+                                        stack.push((cursor, inside_error));
+                                    }
+                                    stack.push((children, inside_error));
+                                    break 'siblings;
+                                }
+                            }
+                        }
+                        "php_tag"
+                        | "php_end_tag"
+                        | "text_interpolation"
+                        | "text"
+                        | "comment"
+                        | "empty_statement"
+                        | "namespace_use_declaration"
+                        | "function_definition"
+                        | "class_declaration"
+                        | "interface_declaration"
+                        | "trait_declaration"
+                        | "enum_declaration" => {}
+                        "declare_statement" if php_declare_compile_time_only(node) => {}
+                        _ => {
+                            if !visit(node)? {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
         }
     }
     Ok(())
@@ -703,14 +992,14 @@ fn property_hook_name(node: Node<'_>) -> Option<Node<'_>> {
 }
 
 fn body_contains_yield(body: Node<'_>) -> bool {
-    // An arrow whose body is itself a callable (`fn() => fn() => yield 1`)
-    // returns that callable; its `yield` belongs to the inner one.
-    !is_callable_kind(body.kind())
-        && brokk_bifrost_analysis::analyzer::tree_walk::body_contains_kind_outside_nested_callables(
-            body,
-            "yield_expression",
-            is_callable_kind,
-        )
+    if is_nested_php_declaration_boundary(body) {
+        return false;
+    }
+    brokk_bifrost_analysis::analyzer::tree_walk::body_contains_kind_outside_nested_callables(
+        body,
+        "yield_expression",
+        is_nested_php_declaration_boundary_kind,
+    )
 }
 
 type PhpLoweringError = ProcedureLoweringError;
@@ -820,6 +1109,7 @@ fn lower_procedure<'tree>(
         EvidenceId::new(0),
         spec.properties,
     );
+    parts.source_range_holes = spec.source_range_holes.clone();
     parts.lexical_parent = spec.lexical_parent;
     parts.properties = spec.properties;
     let ProcedureLoweringStart {
@@ -861,16 +1151,28 @@ fn lower_procedure<'tree>(
         field_locators: HashMap::default(),
         constant_index_values: HashMap::default(),
     };
-    context.emit_procedure_inputs(
-        &mut builder,
-        entry,
-        spec.callable,
-        spec.kind,
-        spec.properties,
-    )?;
+    if spec.kind != ProcedureKind::Initializer {
+        context.emit_procedure_inputs(
+            &mut builder,
+            entry,
+            spec.callable,
+            spec.kind,
+            spec.properties,
+        )?;
+    }
     context.emit_capture_inputs(&mut builder, entry, spec)?;
     context.emit_local_bindings(&mut builder, spec.body)?;
 
+    if spec.owns_recovered_syntax {
+        context.session.record_gap(
+            &mut builder,
+            entry,
+            SemanticGapSubject::Procedure,
+            SemanticCapability::NormalControlFlow,
+            SemanticGapKind::Unsupported,
+            "PHP recovered syntax may omit or reorder file-level executable statements",
+        )?;
+    }
     if spec.properties.is_generator {
         context.session.record_gap(
             &mut builder,
@@ -909,7 +1211,7 @@ fn lower_procedure<'tree>(
     }
 
     let body_entry = context.point(&mut builder, spec.body, Vec::new())?;
-    let body_work = if spec.body.kind() == "compound_statement" {
+    let body_work = if matches!(spec.body.kind(), "compound_statement" | "program") {
         Work::Statement {
             node: spec.body,
             entry: body_entry,
@@ -1173,7 +1475,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     builder.prospective_work(),
                 )));
             }
-            if node.id() != body.id() && is_callable_kind(node.kind()) {
+            if node.id() != body.id() && is_nested_php_declaration_boundary(node) {
                 return Ok(WalkControl::SkipChildren);
             }
             // A `foreach` clause binds its targets exactly as an assignment
@@ -1851,10 +2153,34 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), PhpLoweringError> {
         match node.kind() {
+            "program" => {
+                let cancellation = self.session.cancellation();
+                let builder = std::cell::RefCell::new(builder);
+                let mut children = Vec::new();
+                let mut entries = Vec::new();
+                visit_php_top_level_executable_statements(
+                    node,
+                    || {
+                        brokk_bifrost_semantic::analyzer::semantic::lowering::charge_lowering_traversal_step(
+                            &mut builder.borrow_mut(),
+                            cancellation,
+                        )
+                    },
+                    |child| {
+                        entries.push(self.point(&mut builder.borrow_mut(), child, Vec::new())?);
+                        children.push(child);
+                        Ok(true)
+                    },
+                )?;
+                let builder = builder.into_inner();
+                self.schedule_statements_with_entries(
+                    builder, entry, &children, &entries, next, scope, stack,
+                )
+            }
             "compound_statement" | "colon_block" => {
                 let children = named_children(node)
                     .into_iter()
-                    .filter(|child| is_statement_kind(child.kind()))
+                    .filter(|child| is_statement_or_error(*child))
                     .collect::<Vec<_>>();
                 self.schedule_statements(builder, entry, &children, next, scope, stack)
             }
@@ -1960,6 +2286,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             | "interface_declaration"
             | "trait_declaration"
             | "enum_declaration" => self.declaration_boundary(builder, entry, next),
+            "namespace_definition" if node.has_error() => {
+                self.unhandled_control_syntax(builder, node, entry)?;
+                self.session.add_target_edge(builder, entry, next)
+            }
+            "empty_statement" | "namespace_use_declaration" if node.has_error() => {
+                self.unhandled_control_syntax(builder, node, entry)
+            }
             "namespace_definition" => {
                 if let Some(body) = node.child_by_field_name("body") {
                     stack.push(Work::Statement {
@@ -2224,33 +2557,48 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), PhpLoweringError> {
-        for (capability, detail) in [
-            (
-                SemanticCapability::NormalControlFlow,
-                "declare directive scope and tick scheduling require runtime/configuration refinement",
-            ),
-            (
-                SemanticCapability::Calls,
-                "tick callbacks introduced by declare are not represented as fabricated call sites",
-            ),
-            (
-                SemanticCapability::ExceptionalControlFlow,
-                "tick callback failures and directive-specific runtime errors are not lowered",
-            ),
-        ] {
-            self.session.record_gap(
-                builder,
-                entry,
-                SemanticGapSubject::Point,
-                capability,
-                SemanticGapKind::Unknown,
-                detail,
-            )?;
-        }
         let statements = named_children(node)
             .into_iter()
-            .filter(|child| is_statement_kind(child.kind()))
+            .filter(|child| is_statement_or_error(*child))
             .collect::<Vec<_>>();
+        let directives = named_children(node)
+            .into_iter()
+            .filter(|child| child.kind() == "declare_directive")
+            .collect::<Vec<_>>();
+        let encoding_only = !node.has_error()
+            && !directives.is_empty()
+            && directives.into_iter().all(|directive| {
+                directive
+                    .child(0)
+                    .is_some_and(|name| name.kind() == "encoding")
+            });
+        if !(php_declare_compile_time_only(node)
+            || php_declare_has_block_body(node) && encoding_only)
+        {
+            for (capability, detail) in [
+                (
+                    SemanticCapability::NormalControlFlow,
+                    "declare directive scope and tick scheduling require runtime/configuration refinement",
+                ),
+                (
+                    SemanticCapability::Calls,
+                    "tick callbacks introduced by declare are not represented as fabricated call sites",
+                ),
+                (
+                    SemanticCapability::ExceptionalControlFlow,
+                    "tick callback failures and directive-specific runtime errors are not lowered",
+                ),
+            ] {
+                self.session.record_gap(
+                    builder,
+                    entry,
+                    SemanticGapSubject::Point,
+                    capability,
+                    SemanticGapKind::Unknown,
+                    detail,
+                )?;
+            }
+        }
         self.schedule_statements(builder, entry, &statements, next, scope, stack)
     }
 
@@ -2694,7 +3042,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             for (index, case) in cases.iter().enumerate().rev() {
                 let statements = named_children(*case)
                     .into_iter()
-                    .filter(|child| is_statement_kind(child.kind()))
+                    .filter(|child| is_statement_or_error(*child))
                     .collect::<Vec<_>>();
                 let fallthrough = entries
                     .get(index + 1)
@@ -3194,6 +3542,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 let children = runtime_expression_children(node);
                 self.schedule_expressions(builder, entry, &children, next, scope, stack)
             }
+            "shell_command_expression" => {
+                self.shell_command(builder, node, entry, next, scope, stack)
+            }
             "encapsed_string" | "heredoc" | "nowdoc" => {
                 self.string_literal(builder, node, entry, next, scope, stack)
             }
@@ -3364,6 +3715,120 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         .is_some()
                         && self.local_type_of(operand) == Some(PhpLocalType::Scalar)
                 })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shell_command(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut Vec<Work<'tree>>,
+    ) -> Result<(), PhpLoweringError> {
+        use brokk_bifrost_semantic::analyzer::semantic::lowering::{
+            ShellCommandGapDetails, ShellCommandHooks, lower_shell_command_expression,
+        };
+        struct Hooks<'a, 'tree, 'targets> {
+            context: &'a mut LoweringContext<'tree, 'targets>,
+            node: Node<'tree>,
+            scope: ScopeFrameId,
+            stack: &'a mut Vec<Work<'tree>>,
+        }
+        impl<'tree, 'targets> ShellCommandHooks<'targets> for Hooks<'_, 'tree, 'targets> {
+            type Part = Node<'tree>;
+            type Error = PhpLoweringError;
+            fn session(&mut self) -> &mut ProcedureLoweringSession<'targets> {
+                &mut self.context.session
+            }
+            fn terminal_point(
+                &mut self,
+                builder: &mut ProcedureCfgBuilder,
+            ) -> Result<ProgramPointId, Self::Error> {
+                self.context.point(builder, self.node, Vec::new())
+            }
+            fn result_value(
+                &mut self,
+                builder: &mut ProcedureCfgBuilder,
+            ) -> Result<ValueId, Self::Error> {
+                self.context.expression_value(
+                    builder,
+                    self.node,
+                    expression_value_kind(self.context.prepared.source(), self.node),
+                )
+            }
+            fn gap_details(&self) -> ShellCommandGapDetails {
+                ShellCommandGapDetails {
+                    call_kind: SemanticGapKind::Unsupported,
+                    call_detail: "PHP backtick shell command executes an external process without a synthetic shell_exec call site",
+                    exception_detail: "a PHP backtick shell command may trigger an error or warning",
+                    value_detail: "a PHP backtick shell command's result is the external command output, which is not modeled",
+                }
+            }
+            fn schedule_parts(
+                &mut self,
+                builder: &mut ProcedureCfgBuilder,
+                entry: ProgramPointId,
+                parts: &[Self::Part],
+                next: EdgeTarget,
+            ) -> Result<(), Self::Error> {
+                if parts.is_empty() {
+                    return self.context.session.add_target_edge(builder, entry, next);
+                }
+                let mut continuation = next;
+                for (index, part) in parts.iter().enumerate().rev() {
+                    if !self.context.converts_to_string_without_user_code(*part) {
+                        let conversion = self.context.point(builder, *part, Vec::new())?;
+                        self.context.session.add_gap_with_impacts_and_discharge(
+                            builder, conversion, SemanticGapSubject::Point, SemanticCapability::Calls,
+                            SemanticGapImpacts::single(SemanticGapImpact::ValueFlow)
+                                .with(SemanticGapImpact::Aliasing)
+                                .with(SemanticGapImpact::HeapRead)
+                                .with(SemanticGapImpact::HeapWrite),
+                            SemanticGapKind::Unknown, SemanticGapDischarge::None,
+                            "shell command interpolation conversion may invoke magic methods or runtime protocols",
+                        )?;
+                        self.context.session.record_gap(
+                            builder, conversion, SemanticGapSubject::Point,
+                            SemanticCapability::ExceptionalControlFlow, SemanticGapKind::Unknown,
+                            "shell command interpolation conversion failures and implicit exceptions are not lowered",
+                        )?;
+                        self.context
+                            .session
+                            .add_target_edge(builder, conversion, continuation)?;
+                        continuation = EdgeTarget::normal(conversion);
+                    }
+                    let part_entry = if index == 0 {
+                        entry
+                    } else {
+                        self.context.point(builder, *part, Vec::new())?
+                    };
+                    self.stack.push(Work::Expression {
+                        node: *part,
+                        entry: part_entry,
+                        next: continuation,
+                        scope: self.scope,
+                        chain_short_circuit: None,
+                    });
+                    continuation = EdgeTarget::normal(part_entry);
+                }
+                Ok(())
+            }
+        }
+        let parts = php_interpolated_parts(node);
+        lower_shell_command_expression(
+            &mut Hooks {
+                context: self,
+                node,
+                scope,
+                stack,
+            },
+            builder,
+            entry,
+            next,
+            &parts,
+        )
     }
 
     /// Lower a quoted, heredoc or nowdoc string.
@@ -4401,7 +4866,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 )?;
             }
         }
-        if target.is_none_or(|target| target.incomplete_captures) {
+        // By-reference rebinding remains fail-closed until alias modeling (#19810, #19822).
+        let by_reference = php_closure_captures_by_reference(node);
+        if target.is_none() || by_reference {
             self.session.record_gap(
                 builder,
                 entry,
@@ -4411,7 +4878,17 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 "closure body target and capture environment require location-first refinement",
             )?;
         }
-        if php_closure_captures_by_reference(node) {
+        if target.is_some_and(|target| target.incomplete_captures) && !by_reference {
+            self.session.record_gap(
+                builder,
+                entry,
+                SemanticGapSubject::Value(result),
+                SemanticCapability::Captures,
+                SemanticGapKind::Unknown,
+                "PHP closure capture environment requires refinement",
+            )?;
+        }
+        if by_reference {
             self.session.record_gap(
                 builder,
                 entry,
@@ -4637,6 +5114,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             };
             if matches!(value.kind(), "variadic_unpacking" | "by_ref") {
                 next_key = None;
+                if value.kind() == "by_ref" {
+                    self.session.record_gap(
+                        builder,
+                        terminal,
+                        SemanticGapSubject::Point,
+                        SemanticCapability::LocalFlow,
+                        SemanticGapKind::Unsupported,
+                        "by-reference array element binding is not lowered",
+                    )?;
+                }
                 self.session.add_partitioned_gap(
                     builder,
                     terminal,
@@ -5036,13 +5523,30 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), PhpLoweringError> {
-        if children.is_empty() {
-            return self.session.add_target_edge(builder, entry, next);
-        }
         let entries = children
             .iter()
             .map(|child| self.point(builder, *child, Vec::new()))
             .collect::<Result<Vec<_>, _>>()?;
+        self.schedule_statements_with_entries(
+            builder, entry, children, &entries, next, scope, stack,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_statements_with_entries(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        entry: ProgramPointId,
+        children: &[Node<'tree>],
+        entries: &[ProgramPointId],
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut Vec<Work<'tree>>,
+    ) -> Result<(), PhpLoweringError> {
+        debug_assert_eq!(children.len(), entries.len());
+        if children.is_empty() {
+            return self.session.add_target_edge(builder, entry, next);
+        }
         self.session
             .add_target_edge(builder, entry, EdgeTarget::normal(entries[0]))?;
         let dead_start = children
@@ -5652,16 +6156,24 @@ fn declaration_initializers(node: Node<'_>) -> Vec<Node<'_>> {
         if is_callable_kind(current.kind()) || current.kind() == "property_hook_list" {
             continue;
         }
+        if current.kind() == "const_element" {
+            if let Some(value) = current.child_by_field_name("value").or_else(|| {
+                named_children(current)
+                    .into_iter()
+                    .filter(|child| !is_comment_kind(child.kind()))
+                    .nth(1)
+            }) {
+                initializers.push(value);
+            }
+            continue;
+        }
         if current.kind() == "property_initializer" {
             initializers.extend(runtime_expression_children(current));
             continue;
         }
         if matches!(
             current.kind(),
-            "assignment_expression"
-                | "const_element"
-                | "property_element"
-                | "static_variable_declaration"
+            "assignment_expression" | "property_element" | "static_variable_declaration"
         ) && let Some(value) = current
             .child_by_field_name("value")
             .or_else(|| current.child_by_field_name("right"))
@@ -5705,12 +6217,19 @@ fn call_arguments(node: Node<'_>) -> Vec<Node<'_>> {
         .map(named_children)
         .unwrap_or_default()
         .into_iter()
-        .filter(|argument| argument.kind() != "variadic_placeholder")
+        .filter(|argument| {
+            argument.kind() != "variadic_placeholder" && !is_comment_kind(argument.kind())
+        })
         .collect()
 }
 
 fn call_arguments_node(node: Node<'_>) -> Option<Node<'_>> {
-    child_by_field_or_named_child_of_kinds(node, "arguments", &["arguments"])
+    child_by_field_or_named_child_of_kinds(node, "arguments", &["arguments"]).or_else(|| {
+        (node.kind() == "object_creation_expression")
+            .then(|| first_named_child_of_kind(node, "anonymous_class"))
+            .flatten()
+            .and_then(|class| first_named_child_of_kind(class, "arguments"))
+    })
 }
 
 fn php_callable_anchor(node: Node<'_>) -> Option<Node<'_>> {
@@ -5926,6 +6445,26 @@ fn is_callable_kind(kind: &str) -> bool {
     )
 }
 
+pub(crate) fn is_nested_php_declaration_boundary_kind(kind: &str) -> bool {
+    is_callable_kind(kind)
+        || matches!(
+            kind,
+            "class_declaration"
+                | "interface_declaration"
+                | "trait_declaration"
+                | "enum_declaration"
+                | "declaration_list"
+        )
+}
+
+fn is_nested_php_declaration_boundary(node: Node<'_>) -> bool {
+    is_nested_php_declaration_boundary_kind(node.kind())
+}
+
+fn is_statement_or_error(node: Node<'_>) -> bool {
+    is_statement_kind(node.kind()) || node.is_error()
+}
+
 fn is_statement_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -5995,7 +6534,10 @@ pub(crate) const PROCEDURE_SYNTAX_ROLES:
             })
         },
         loop_site_with_source: None,
-        procedure_matches: |_, node| is_php_procedure_node(node),
+        procedure_matches: |kind, node| match kind {
+            ProcedureKind::Initializer => node.kind() == "program",
+            _ => is_php_procedure_node(node),
+        },
         nested_procedure: |node| {
             is_php_procedure_node(node)
                 || matches!(
@@ -6296,7 +6838,7 @@ fn php_parameter_local_type(source: &str, type_node: Node<'_>) -> Option<PhpLoca
 /// interpolates nothing, and a heredoc's parts sit in its body.
 fn php_interpolated_parts(node: Node<'_>) -> Vec<Node<'_>> {
     let body = match node.kind() {
-        "encapsed_string" => Some(node),
+        "encapsed_string" | "shell_command_expression" => Some(node),
         "heredoc" => node.child_by_field_name("value"),
         _ => None,
     };
@@ -6716,15 +7258,15 @@ fn php_constant_key(source: &str, node: Node<'_>) -> Option<Box<str>> {
             }
         }
         "null" => Some("s:".into()),
-        // Inside an interpolated string, `"$a[key]"` spells the string key
-        // `'key'` without quotes.
+        // Only the unbraced interpolation form treats a bare index name as
+        // a string. Within braces it is an ordinary constant expression.
         "name"
-            if node
-                .parent()
-                .and_then(|subscript| subscript.parent())
-                .is_some_and(|owner| {
-                    matches!(owner.kind(), "encapsed_string" | "heredoc_body")
-                }) =>
+            if node.parent().is_some_and(|subscript| {
+                subscript.kind() == "subscript_expression"
+                    && matches!(named_children_without_comments(subscript).as_slice(), [_, index] if *index == node)
+                    && subscript.parent().is_some_and(|owner| matches!(owner.kind(), "encapsed_string" | "heredoc_body" | "shell_command_expression"))
+                    && !subscript.prev_sibling().is_some_and(|sibling| sibling.kind() == "{")
+            }) =>
         {
             let content = nonempty_node_text(source, node)?;
             Some(match php_integer_string_key(content) {
@@ -7002,7 +7544,7 @@ fn php_local_types(
     let mut ordered = Vec::new();
     let mut unknown_symbol_table = false;
     while let Some(node) = stack.pop() {
-        if is_callable_kind(node.kind()) {
+        if is_nested_php_declaration_boundary(node) {
             // A nested closure can mutate the outer variable through a use-by-reference capture.
             if node.kind() == "anonymous_function"
                 && let Some(use_clause) = named_children(node)
@@ -7495,7 +8037,7 @@ pub fn php_declared_scalar_types(
     let mut literal_types = HashMap::<Box<str>, Option<DeclaredScalarType>>::default();
     let mut stack = vec![callable];
     while let Some(node) = stack.pop() {
-        if node.id() != callable.id() && is_callable_kind(node.kind()) {
+        if node.id() != callable.id() && is_nested_php_declaration_boundary(node) {
             continue;
         }
         if node.kind() == "assignment_expression"
@@ -7629,33 +8171,809 @@ mod tests {
     /// file's semantics, so every query over any procedure in it disappears.
     /// That is what makes the shape of this harness the point -- an `expect`
     /// here stands for a file that a campaign would find silently unqueryable.
-    fn lower_php(source: &str) -> Vec<ProcedureSemanticsParts> {
+    fn prepare_php(source: &str) -> PreparedSyntaxTree {
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_php::LANGUAGE_PHP.into())
             .expect("PHP grammar must load");
         let tree = parser.parse(source, None).expect("PHP source must parse");
-        let prepared = PreparedSyntaxTree::new(
+        PreparedSyntaxTree::new(
             PreparedSyntaxSource::Exact(Arc::<str>::from(source)),
             tree,
             compute_line_starts(source),
             LanguageDialect::Standard(Language::Php),
             PreparedSourceOrigin::Disk,
-        );
+        )
+    }
+
+    fn lower_php_outcome(
+        source: &str,
+        budget: &SemanticBudget,
+        cancellation: &CancellationToken,
+    ) -> SemanticOutcome<Vec<ProcedureSemanticsParts>> {
+        let prepared = prepare_php(source);
         let file = ProjectFile::new(std::env::temp_dir(), "fixture.php");
-        let outcome = PhpSemanticLowerer
+        PhpSemanticLowerer
             .lower(
                 &file,
                 &prepared,
-                &SemanticBudget::default(),
-                &CancellationToken::default(),
+                budget,
+                cancellation,
                 &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
             )
-            .expect("PHP lowering must not fail");
-        let SemanticOutcome::Complete { value, .. } = outcome else {
-            panic!("the fixture is small enough to lower completely");
+            .expect("PHP lowering must not fail")
+    }
+
+    fn lower_php(source: &str) -> Vec<ProcedureSemanticsParts> {
+        let outcome = lower_php_outcome(
+            source,
+            &SemanticBudget::default(),
+            &CancellationToken::default(),
+        );
+        match outcome {
+            SemanticOutcome::Complete { value, .. } => value,
+            other => panic!("the fixture is small enough to lower completely: {other:#?}"),
+        }
+    }
+
+    #[test]
+    #[hardwon("#21540: PHP recovery skipped budget and cancellation checks on clean siblings")]
+    fn php_recovery_scan_charges_clean_siblings() {
+        let mut source = String::from("<?php ");
+        for index in 0..32 {
+            source.push_str(&format!("function f{index}() {{}} "));
+        }
+        source.push_str("sink(");
+        let prepared = prepare_php(&source);
+        assert!(prepared.tree().root_node().has_error());
+        let file = ProjectFile::new(std::env::temp_dir(), "fixture.php");
+        let mut limits = SemanticBudget::default().limits();
+        limits.nested_entries = 8;
+        let budget = SemanticBudget::new(limits).expect("positive semantic limits");
+        let outcome =
+            enumerate_procedures(&file, &prepared, &budget, &CancellationToken::default())
+                .expect("inventory returns a typed budget outcome");
+        assert!(matches!(
+            outcome,
+            ProcedureInventoryOutcome::ExceededBudget { ref exceeded, .. }
+                if exceeded.dimension() == SemanticBudgetDimension::NestedEntries
+        ));
+
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let outcome =
+            enumerate_procedures(&file, &prepared, &SemanticBudget::default(), &cancellation)
+                .expect("inventory returns a typed cancellation outcome");
+        assert!(matches!(
+            outcome,
+            ProcedureInventoryOutcome::Cancelled { .. }
+        ));
+    }
+
+    #[test]
+    #[hardwon("#21540: PHP file statement scans outlived semantic budget and cancellation stops")]
+    fn php_file_statement_scan_stops_on_budget_and_cancellation() {
+        let declarations =
+            prepare_php("<?php function f() {} class C {} interface I {} trait T {} enum E {}");
+        let file = ProjectFile::new(std::env::temp_dir(), "fixture.php");
+        let mut limits = SemanticBudget::default().limits();
+        limits.nested_entries = 1;
+        let budget = SemanticBudget::new(limits).expect("positive semantic limits");
+        let outcome =
+            enumerate_procedures(&file, &declarations, &budget, &CancellationToken::default())
+                .expect("inventory returns a typed budget outcome");
+        assert!(matches!(
+            outcome,
+            ProcedureInventoryOutcome::ExceededBudget { ref exceeded, .. }
+                if exceeded.dimension() == SemanticBudgetDimension::NestedEntries
+        ));
+
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let outcome = enumerate_procedures(
+            &file,
+            &declarations,
+            &SemanticBudget::default(),
+            &cancellation,
+        )
+        .expect("inventory returns a typed cancellation outcome");
+        assert!(matches!(
+            outcome,
+            ProcedureInventoryOutcome::Cancelled { .. }
+        ));
+
+        let mut statements = String::from("<?php ");
+        for index in 0..32 {
+            statements.push_str(&format!("sink({index});"));
+        }
+        let mut limits = SemanticBudget::default().limits();
+        limits.program_points = 8;
+        let budget = SemanticBudget::new(limits).expect("positive semantic limits");
+        let outcome = lower_php_outcome(&statements, &budget, &CancellationToken::default());
+        assert!(matches!(
+            outcome,
+            SemanticOutcome::ExceededBudget { ref exceeded, .. }
+                if exceeded.dimension() == SemanticBudgetDimension::ProgramPoints
+        ));
+
+        let prepared = prepare_php(&statements);
+        let cancellation = CancellationToken::default();
+        let outcome =
+            enumerate_procedures(&file, &prepared, &SemanticBudget::default(), &cancellation)
+                .expect("unconstrained inventory succeeds");
+        let ProcedureInventoryOutcome::Complete { value: specs, .. } = outcome else {
+            panic!("unconstrained file inventory must complete");
         };
-        value
+        let spec = specs
+            .into_iter()
+            .find(|spec| spec.kind == ProcedureKind::Initializer)
+            .expect("file initializer");
+        let parts = ProcedureSemanticsParts::new(
+            spec.id,
+            spec.locator,
+            spec.kind,
+            SourceMappingId::new(0),
+            EvidenceId::new(0),
+            spec.properties,
+        );
+        let mut start =
+            ProcedureLoweringSession::start(parts, &SemanticBudget::default(), &cancellation)
+                .expect("lowering session starts before cancellation");
+        let mut visited = 0;
+        let outcome = visit_php_top_level_executable_statements(
+            prepared.tree().root_node(),
+            || {
+                brokk_bifrost_semantic::analyzer::semantic::lowering::charge_lowering_traversal_step(
+                    &mut start.builder,
+                    &cancellation,
+                )
+            },
+            |_| {
+                visited += 1;
+                cancellation.cancel();
+                Ok(true)
+            },
+        );
+        assert!(matches!(outcome, Err(ProcedureLoweringError::Cancelled(_))));
+        assert_eq!(visited, 1);
+    }
+
+    #[test]
+    #[hardwon("#21540: executable PHP file statements lacked a procedure")]
+    fn php_file_initializer_inventory_and_ownership() {
+        for source in [
+            "<?php declare(strict_types=1); function f() {} class C {}",
+            "<?php namespace A\\B { function f() {} class C {} } namespace { function g() {} }",
+        ] {
+            assert!(
+                lower_php(source)
+                    .iter()
+                    .all(|p| p.kind != ProcedureKind::Initializer),
+                "{source}"
+            );
+        }
+        for source in [
+            "<?php declare(strict_types=1); sink($_GET['u']);",
+            "<?php namespace A\\B { sink($_GET['u']); } namespace { sink($_GET['v']); }",
+            "<?php namespace A; sink($_GET['u']); namespace B; sink($_GET['v']);",
+            "html <?= sink($_GET['u']) ?><?php sink($_GET['v']); ?>",
+            "<?php class Box { public function __construct($v) {} } const X = new Box(1);",
+            "<?php class Box { public function __construct($v) {} } const X = new Box(1) /* note */;",
+        ] {
+            let procedures = lower_php(source);
+            let file = procedures
+                .iter()
+                .find(|p| p.kind == ProcedureKind::Initializer)
+                .expect(source);
+            assert!(!file.call_sites.is_empty(), "{source}");
+            assert!(
+                !file
+                    .gaps
+                    .iter()
+                    .any(|g| g.capability == SemanticCapability::ParameterFlow),
+                "{source}"
+            );
+        }
+        let procedures = lower_php(
+            "<?php $x = $_GET['u']; $f = fn() => $x; function f() {} class C { function m() {} } sink($f());",
+        );
+        let file = &procedures[0];
+        assert_eq!(file.kind, ProcedureKind::Initializer);
+        assert_eq!(file.captures.len(), 1);
+        assert_eq!(
+            procedures
+                .iter()
+                .find(|p| p.kind == ProcedureKind::Lambda)
+                .unwrap()
+                .lexical_parent,
+            Some(file.id)
+        );
+        assert_eq!(
+            procedures
+                .iter()
+                .find(|p| p.kind == ProcedureKind::Function)
+                .unwrap()
+                .lexical_parent,
+            None
+        );
+        assert_eq!(file.source_range_holes.len(), 3);
+        let conditional = lower_php("<?php if (!function_exists('f')) { function f() {} }");
+        let f = conditional
+            .iter()
+            .find(|p| p.kind == ProcedureKind::Function)
+            .expect("conditional function");
+        assert_eq!(f.lexical_parent, None);
+        let nested = lower_php("<?php function outer() { function inner() {} }");
+        let outer = nested
+            .iter()
+            .find(|p| p.kind == ProcedureKind::Function)
+            .unwrap();
+        let inner = nested
+            .iter()
+            .find(|p| p.kind == ProcedureKind::LocalFunction)
+            .unwrap();
+        assert_eq!(inner.lexical_parent, Some(outer.id));
+        let source = "<?php $x = 1; new class($x) { public function m() {} };";
+        let anonymous = lower_php(source);
+        let file = anonymous
+            .iter()
+            .find(|p| p.kind == ProcedureKind::Initializer)
+            .unwrap();
+        let argument = source.find("$x)").unwrap() as u32;
+        let body = source.find("{ public").unwrap() as u32;
+        assert!(
+            file.source_range_holes
+                .iter()
+                .any(|hole| hole.start_byte() == body)
+        );
+        assert!(
+            !file
+                .source_range_holes
+                .iter()
+                .any(|hole| hole.start_byte() <= argument && argument < hole.end_byte())
+        );
+        let source = "<?php $x = $_GET['u']; new class(fn() => $x) { public function m() {} };";
+        let anonymous = lower_php(source);
+        let file = anonymous
+            .iter()
+            .find(|p| p.kind == ProcedureKind::Initializer)
+            .unwrap();
+        let method = anonymous
+            .iter()
+            .find(|p| p.kind == ProcedureKind::Method)
+            .unwrap();
+        let lambda = anonymous
+            .iter()
+            .find(|p| p.kind == ProcedureKind::Lambda)
+            .unwrap();
+        assert_eq!(method.lexical_parent, None);
+        assert_eq!(lambda.lexical_parent, Some(file.id));
+        assert_eq!(
+            file.captures
+                .iter()
+                .filter(|capture| capture.target == lambda.id)
+                .count(),
+            1
+        );
+        let lambda_start = source.find("fn()").unwrap() as u32;
+        let class_body = source.find("{ public").unwrap() as u32;
+        assert!(
+            file.source_range_holes
+                .iter()
+                .any(|hole| hole.start_byte() == class_body)
+        );
+        assert!(
+            !file
+                .source_range_holes
+                .iter()
+                .any(|hole| hole.start_byte() <= lambda_start && lambda_start < hole.end_byte())
+        );
+
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_php::LANGUAGE_PHP.into())
+            .unwrap();
+        for source in [
+            "<?php namespace A\\ { function f() {} }",
+            "<?php namespace A\\ { sink(1); }",
+            "<?php namespace 123 { function f() {} }",
+            "<?php namespace 123 { sink(1); }",
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            let namespace = named_children(tree.root_node())
+                .into_iter()
+                .find(|node| node.kind() == "namespace_definition")
+                .expect(source);
+            assert!(
+                namespace.has_error(),
+                "{source}: {}",
+                tree.root_node().to_sexp()
+            );
+            let procedures = lower_php(source);
+            let file = procedures
+                .iter()
+                .find(|p| p.kind == ProcedureKind::Initializer)
+                .expect(source);
+            assert!(
+                file.gaps
+                    .iter()
+                    .any(|g| g.capability == SemanticCapability::NormalControlFlow),
+                "{source}"
+            );
+        }
+        for source in [
+            "<?php namespace Foo { function f() {}",
+            "<?php namespace Foo { sink($_GET['x']);",
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            let procedures = lower_php(source);
+            let file = procedures
+                .iter()
+                .find(|p| p.kind == ProcedureKind::Initializer)
+                .expect(source);
+            assert_eq!(
+                file.gaps
+                    .iter()
+                    .filter(|gap| {
+                        gap.subject == SemanticGapSubject::Procedure
+                            && gap.capability == SemanticCapability::NormalControlFlow
+                            && gap.kind == SemanticGapKind::Unsupported
+                    })
+                    .count(),
+                1,
+                "{source}"
+            );
+            if source.contains("sink") {
+                assert_eq!(
+                    file.call_sites.len(),
+                    1,
+                    "{source}: {}",
+                    tree.root_node().to_sexp()
+                );
+            }
+        }
+        for source in [
+            "<?php function f() { $x = ; }",
+            "<?php class C { function f() { $x = ; } }",
+        ] {
+            assert!(
+                lower_php(source)
+                    .iter()
+                    .all(|p| p.kind != ProcedureKind::Initializer),
+                "{source}"
+            );
+        }
+        for source in ["<?php namespace ;", "<?php namespace 123;"] {
+            let procedures = lower_php(source);
+            let file = procedures
+                .iter()
+                .find(|p| p.kind == ProcedureKind::Initializer)
+                .expect(source);
+            assert!(
+                file.gaps
+                    .iter()
+                    .any(|g| g.capability == SemanticCapability::NormalControlFlow),
+                "{source}"
+            );
+        }
+        for source in [
+            "<?php namespace ; sink(1);",
+            "<?php namespace 123; sink(1);",
+        ] {
+            let procedures = lower_php(source);
+            let file = procedures
+                .iter()
+                .find(|p| p.kind == ProcedureKind::Initializer)
+                .expect(source);
+            assert!(!file.call_sites.is_empty(), "{source}");
+            assert!(
+                file.gaps
+                    .iter()
+                    .any(|g| g.capability == SemanticCapability::NormalControlFlow),
+                "{source}"
+            );
+        }
+        for (source, expect_gap) in [
+            ("<?php declare(encoding='UTF-8') { sink(1); }", false),
+            ("<?php declare(strict_types=1) { sink(1); }", true),
+            ("<?php declare(encoding='UTF-8'): enddeclare;", false),
+            ("<?php declare(strict_types=1): enddeclare;", true),
+            ("<?php declare(strict_types=1) {}", true),
+        ] {
+            let procedures = lower_php(source);
+            let file = procedures
+                .iter()
+                .find(|p| p.kind == ProcedureKind::Initializer)
+                .unwrap();
+            for capability in [
+                SemanticCapability::NormalControlFlow,
+                SemanticCapability::Calls,
+                SemanticCapability::ExceptionalControlFlow,
+            ] {
+                let gap = file
+                    .gaps
+                    .iter()
+                    .any(|g| g.capability == capability && g.detail.contains("tick"));
+                assert_eq!(gap, expect_gap, "{source}, {capability:?}");
+            }
+        }
+        for source in [
+            "<?php declare(strict_types=1);",
+            "<?php declare(encoding='UTF-8');",
+        ] {
+            assert!(
+                lower_php(source)
+                    .iter()
+                    .all(|p| p.kind != ProcedureKind::Initializer),
+                "{source}"
+            );
+        }
+        for source in ["<?php if ($c) { ???; sink(1); }", "<?php { ???; sink(1); }"] {
+            let tree = parser.parse(source, None).unwrap();
+            let mut stack = vec![tree.root_node()];
+            let mut verified = false;
+            while let Some(node) = stack.pop() {
+                if node.kind() == "compound_statement" {
+                    let children = named_children(node);
+                    if children.iter().any(Node::is_error)
+                        && children
+                            .iter()
+                            .any(|child| child.kind() == "expression_statement")
+                    {
+                        verified = true;
+                    }
+                }
+                stack.extend(named_children(node));
+            }
+            assert!(verified, "{source}: {}", tree.root_node().to_sexp());
+            let procedures = lower_php(source);
+            let file = procedures
+                .iter()
+                .find(|p| p.kind == ProcedureKind::Initializer)
+                .unwrap();
+            assert!(
+                file.gaps
+                    .iter()
+                    .any(|g| g.capability == SemanticCapability::NormalControlFlow),
+                "{source}"
+            );
+        }
+        let ticks = lower_php("<?php declare(ticks=1);");
+        let file = ticks
+            .iter()
+            .find(|p| p.kind == ProcedureKind::Initializer)
+            .unwrap();
+        for capability in [
+            SemanticCapability::NormalControlFlow,
+            SemanticCapability::Calls,
+            SemanticCapability::ExceptionalControlFlow,
+        ] {
+            assert!(
+                file.gaps.iter().any(|g| g.capability == capability),
+                "{capability:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#21540: comments in PHP call arguments displaced positional arguments")]
+    fn php_call_arguments_skip_comments() {
+        let source = "<?php function f($x) { sink(/* c */ $x); new class(/* c */ $x) {}; }";
+        let procedures = lower_php(source);
+        let function = procedures
+            .iter()
+            .find(|p| p.kind == ProcedureKind::Function)
+            .expect("enclosing function");
+        assert_eq!(function.call_sites.len(), 2);
+        for call in &function.call_sites {
+            assert_eq!(call.arguments.len(), 1);
+            let value = &function.values[call.arguments[0].value.index()];
+            let span = function.source_mappings[value.source.index()]
+                .locator
+                .anchor()
+                .span();
+            assert_eq!(
+                source.get(span.start_byte() as usize..span.end_byte() as usize),
+                Some("$x")
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#21540: nested PHP arrow and class yields marked the outer callable as a generator")]
+    fn php_nested_yield_belongs_to_inner_callable() {
+        let procedures = lower_php(
+            "<?php $f = fn() => fn() => yield 1; $g = fn() => new class { function m() { yield 1; } };",
+        );
+        let mut lambdas = procedures
+            .iter()
+            .filter(|p| p.kind == ProcedureKind::Lambda)
+            .collect::<Vec<_>>();
+        lambdas.sort_by_key(|p| p.locator.anchor().span().start_byte());
+        assert_eq!(
+            lambdas
+                .iter()
+                .map(|p| p.properties.is_generator)
+                .collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        let method = procedures
+            .iter()
+            .find(|p| p.kind == ProcedureKind::Method)
+            .expect("anonymous-class method");
+        assert!(method.properties.is_generator);
+    }
+
+    #[test]
+    #[hardwon("#21619: PHP backticks dropped interpolation control flow")]
+    fn php_shell_command_preserves_interpolation_without_output_flow() {
+        for command in [
+            "`ping $h`",
+            "`ping {$h}`",
+            "`ping ${h}`",
+            "`ping $a[key]`",
+            "`ping {$obj->p}`",
+            "`whoami`",
+        ] {
+            for statement in [format!("return {command};"), format!("{command};")] {
+                let source = format!("<?php function f($h, $a, $obj) {{ {statement} }}");
+                let procedures = lower_php(&source);
+                let procedure = procedures.iter().find(|p| p.gaps.iter().any(|g| g.detail.as_ref() == "PHP backtick shell command executes an external process without a synthetic shell_exec call site")).expect("command gap");
+                let call = procedure.gaps.iter().find(|g| g.detail.as_ref() == "PHP backtick shell command executes an external process without a synthetic shell_exec call site").unwrap();
+                assert_eq!(call.capability, SemanticCapability::Calls);
+                assert_eq!(call.kind, SemanticGapKind::Unsupported);
+                assert!(procedure.gaps.iter().any(|g| g.point == call.point
+                    && g.capability == SemanticCapability::ExceptionalControlFlow
+                    && g.kind == SemanticGapKind::Unknown));
+                let result = procedure
+                    .gaps
+                    .iter()
+                    .find_map(|g| match g.subject {
+                        SemanticGapSubject::Value(value)
+                            if g.point == call.point
+                                && g.capability == SemanticCapability::Values
+                                && g.kind == SemanticGapKind::Unknown =>
+                        {
+                            Some(value)
+                        }
+                        _ => None,
+                    })
+                    .expect("unmodeled output");
+                assert!(procedure.points.iter().flat_map(|p| &p.events).all(|event| !matches!(event.effect, SemanticEffect::ValueFlow { target, .. } if target == result)));
+                assert!(
+                    !procedure
+                        .gaps
+                        .iter()
+                        .any(|g| g.capability == SemanticCapability::NormalControlFlow
+                            && g.kind == SemanticGapKind::Unsupported)
+                );
+                assert!(
+                    procedure
+                        .control_edges
+                        .iter()
+                        .any(|edge| edge.source_point == call.point
+                            && edge.kind == ControlEdgeKind::Normal)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#21619: shell command interpolation can invoke __toString")]
+    fn php_shell_command_interpolation_magic_dispatch() {
+        for (parameter, expected) in [("$h", true), ("int $h", false)] {
+            let source = format!("<?php function f({parameter}) {{ return `ping {{$h}}`; }}");
+            let procedures = lower_php(&source);
+            assert_eq!(
+                procedures.iter().flat_map(|p| &p.gaps).any(|gap| gap
+                    .detail
+                    .contains("shell command interpolation conversion may invoke magic")),
+                expected,
+                "{parameter}"
+            );
+            if expected {
+                let procedure = procedures
+                    .iter()
+                    .find(|p| {
+                        p.gaps.iter().any(|g| {
+                            g.detail
+                                .contains("shell command interpolation conversion may invoke magic")
+                        })
+                    })
+                    .unwrap();
+                let conversion = procedure
+                    .gaps
+                    .iter()
+                    .find(|g| {
+                        g.detail
+                            .contains("shell command interpolation conversion may invoke magic")
+                    })
+                    .unwrap()
+                    .point;
+                let command = procedure
+                    .gaps
+                    .iter()
+                    .find(|g| g.detail.starts_with("PHP backtick shell command executes"))
+                    .unwrap()
+                    .point;
+                let gap = procedure
+                    .gaps
+                    .iter()
+                    .find(|g| g.point == conversion && g.capability == SemanticCapability::Calls)
+                    .unwrap();
+                for impact in [
+                    SemanticGapImpact::ValueFlow,
+                    SemanticGapImpact::Aliasing,
+                    SemanticGapImpact::HeapRead,
+                    SemanticGapImpact::HeapWrite,
+                ] {
+                    assert!(gap.impacts.contains(impact), "{impact:?}");
+                }
+                assert_ne!(conversion, command);
+                assert!(
+                    procedure
+                        .control_edges
+                        .iter()
+                        .any(|edge| edge.source_point == conversion
+                            && edge.target_point == command
+                            && edge.kind == ControlEdgeKind::Normal)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#21619: shell interpolation conversions must precede later operand evaluation")]
+    fn php_shell_conversions_interleave_with_operands() {
+        for (parameters, expected) in [("$a, $b", true), ("int $a, int $b", false)] {
+            let source = format!("<?php function f({parameters}) {{ return `cmd $a $b`; }}");
+            let procedures = lower_php(&source);
+            let procedure = procedures
+                .iter()
+                .find(|p| {
+                    p.gaps
+                        .iter()
+                        .any(|g| g.detail.starts_with("PHP backtick shell command executes"))
+                })
+                .unwrap();
+            let conversions: Vec<_> = procedure
+                .gaps
+                .iter()
+                .filter(|g| {
+                    g.detail
+                        .starts_with("shell command interpolation conversion may invoke magic")
+                })
+                .collect();
+            if !expected {
+                assert!(conversions.is_empty());
+                continue;
+            }
+            assert_eq!(conversions.len(), 2);
+            let span_text = |source_id: SourceMappingId| {
+                let span = procedure.source_mappings[source_id.index()]
+                    .locator
+                    .anchor()
+                    .span();
+                &source[span.start_byte() as usize..span.end_byte() as usize]
+            };
+            let a = conversions
+                .iter()
+                .find(|g| span_text(g.source) == "$a")
+                .unwrap()
+                .point;
+            let b = conversions
+                .iter()
+                .find(|g| span_text(g.source) == "$b")
+                .unwrap()
+                .point;
+            let read_point = |name: &str| {
+                procedure
+                    .points
+                    .iter()
+                    .find(|point| {
+                        point.events.iter().any(|event| match event.effect {
+                            SemanticEffect::ValueFlow { target, .. } => {
+                                span_text(procedure.values[target.index()].source) == name
+                            }
+                            _ => false,
+                        })
+                    })
+                    .unwrap()
+                    .id
+            };
+            let reaches = |from, to| {
+                let mut pending = vec![from];
+                let mut seen = std::collections::HashSet::new();
+                while let Some(point) = pending.pop() {
+                    if point == to {
+                        return true;
+                    }
+                    if seen.insert(point) {
+                        pending.extend(
+                            procedure
+                                .control_edges
+                                .iter()
+                                .filter(|edge| edge.source_point == point)
+                                .map(|edge| edge.target_point),
+                        );
+                    }
+                }
+                false
+            };
+            let read_a = read_point("$a");
+            let read_b = read_point("$b");
+            assert!(reaches(read_a, a) && reaches(a, read_b) && reaches(read_b, b));
+            assert!(!reaches(read_b, a));
+        }
+    }
+
+    #[test]
+    fn php_shell_scalar_parameter_and_local_need_no_conversion_gap() {
+        let procedures =
+            lower_php("<?php function a(int $x) { $safe = 'ok'; return `cmd $x $safe`; }");
+        assert!(
+            procedures
+                .iter()
+                .flat_map(|p| &p.gaps)
+                .any(|g| g.detail.starts_with("PHP backtick shell command executes"))
+        );
+        assert!(!procedures.iter().flat_map(|p| &p.gaps).any(|g| {
+            g.detail
+                .starts_with("shell command interpolation conversion")
+        }));
+    }
+
+    #[test]
+    #[hardwon("#21619: braced PHP string interpolation treated a constant lookup as a literal key")]
+    fn php_interpolation_bare_index_names_respect_braces() {
+        for (expression, literal) in [
+            ("`echo $a[KEY]`", true),
+            ("`echo {$a[KEY]}`", false),
+            ("\"echo $a[KEY]\"", true),
+            ("\"echo {$a[KEY]}\"", false),
+            ("<<<SQL\necho $a[KEY]\nSQL", true),
+            ("<<<SQL\necho {$a[KEY]}\nSQL", false),
+            ("`echo {$a[KEY][0]}`", false),
+            ("`echo {$obj->a[KEY]}`", false),
+        ] {
+            let source = format!("<?php function f(array $a, $obj) {{ return {expression}; }}");
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter_php::LANGUAGE_PHP.into())
+                .unwrap();
+            let tree = parser.parse(&source, None).unwrap();
+            assert!(
+                !tree.root_node().has_error(),
+                "{expression}: {}",
+                tree.root_node().to_sexp()
+            );
+            let mut stack = vec![tree.root_node()];
+            let mut keys = Vec::new();
+            while let Some(node) = stack.pop() {
+                if node.kind() == "name" && node_text(&source, node) == Some("KEY") {
+                    keys.push(node);
+                }
+                let mut cursor = node.walk();
+                stack.extend(node.named_children(&mut cursor));
+            }
+            let [key] = keys.as_slice() else {
+                panic!("expected one key in {expression}")
+            };
+            assert_eq!(
+                php_constant_key(&source, *key).as_deref(),
+                literal.then_some("s:KEY"),
+                "{expression}"
+            );
+            let procedures = lower_php(&source);
+            let gaps = procedures
+                .iter()
+                .flat_map(|p| &p.gaps)
+                .filter(|gap| {
+                    gap.detail.as_ref() == "PHP computed element key identity is not proven"
+                })
+                .count();
+            assert_eq!(gaps > 0, !literal, "{expression}: {procedures:#?}");
+        }
     }
 
     #[test]
@@ -7799,6 +9117,36 @@ mod tests {
             parent.call_sites[6].declared_targets,
             CallableTargetResolution::Proven(CallableTarget::Local(_))
         ));
+    }
+
+    #[test]
+    #[hardwon(
+        "#21606: PHP closures using $this must not fail semantic analysis of sibling procedures"
+    )]
+    fn php_receiver_capture_gaps_are_distinct_from_callable_targets() {
+        let procedures =
+            lower_php("<?php class A { function f() { return function() { return $this->p; }; } }");
+        assert!(procedures.iter().any(|p| {
+            p.gaps.iter().any(|g| {
+                g.capability == SemanticCapability::Captures
+                    && g.kind == SemanticGapKind::Unknown
+                    && matches!(g.subject, SemanticGapSubject::Value(_))
+            })
+        }));
+        assert!(procedures.iter().any(|p| {
+            p.gaps.iter().any(|g| {
+                g.capability == SemanticCapability::Captures
+                    && g.kind == SemanticGapKind::Unsupported
+                    && matches!(g.subject, SemanticGapSubject::Procedure)
+            })
+        }));
+        assert!(
+            !procedures
+                .iter()
+                .flat_map(|p| &p.gaps)
+                .any(|g| g.capability == SemanticCapability::CallableReferences
+                    && g.kind == SemanticGapKind::Unknown)
+        );
     }
 
     #[test]

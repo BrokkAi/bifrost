@@ -1320,21 +1320,9 @@ pub fn rust_unit_file_activity(
         .map_err(Into::into)
 }
 
-/// The activity of every stored placement of one selected live unit, by the
-/// placement grain of the single definition in `rust_file_activity.sql`
-/// (#11639): one verdict per (workspace-relative path, module path), where the
-/// module path is `crate` for the root. The first flag proves an active
-/// placement survives in the selected tree. The last flag identifies the
-/// declared root file, including when other files are included at `crate`.
-#[allow(clippy::type_complexity)]
-pub fn rust_unit_placement_activity(
-    c: &Connection,
-    s: &WorkspaceSnapshotId,
-    unit: &[u8; 32],
-) -> Result<Vec<(String, String, RustBlobActivity, bool, bool)>> {
-    check(c, s)?;
+pub(in crate::analyzer::store) fn rust_unit_placement_activity_sql() -> String {
     let live = live_not_materialized();
-    let sql = format!(
+    format!(
         "{live}, placement_probe(summary_id, rel_path, module_path) AS (
  SELECT live.summary_id, member.rel_path,
         CASE placement.container_path WHEN '' THEN 'crate' ELSE placement.container_path END
@@ -1372,7 +1360,23 @@ pub fn rust_unit_placement_activity(
         ) ELSE 0 END
  FROM placement_activity AS activity ORDER BY activity.rel_path, activity.module_path",
         include_str!("../resolution_operation/rust_file_activity.sql")
-    );
+    )
+}
+
+/// The activity of every stored placement of one selected live unit, by the
+/// placement grain of the single definition in `rust_file_activity.sql`
+/// (#11639): one verdict per (workspace-relative path, module path), where the
+/// module path is `crate` for the root. The first flag proves an active
+/// placement survives in the selected tree. The last flag identifies the
+/// declared root file, including when other files are included at `crate`.
+#[allow(clippy::type_complexity)]
+pub fn rust_unit_placement_activity(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    unit: &[u8; 32],
+) -> Result<Vec<(String, String, RustBlobActivity, bool, bool)>> {
+    check(c, s)?;
+    let sql = rust_unit_placement_activity_sql();
     brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
         brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::InventoryStatements,
         1,

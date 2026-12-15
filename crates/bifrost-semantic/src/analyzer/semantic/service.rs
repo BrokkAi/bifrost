@@ -854,6 +854,9 @@ fn weigh_artifact_base(base: &crate::analyzer::semantic::ArtifactBase) -> u64 {
         .saturating_add(retained_weight::array(
             base.go_predeclared_builtin_assumptions(),
         ))
+        .saturating_add(retained_weight::array(
+            base.exceeded_partial_flow_procedures(),
+        ))
         .saturating_add(base.procedures_by_locator_retained_bytes(&mut shared))
         .saturating_add(base.lexical_children_index_retained_bytes())
         .saturating_add(base.call_source_extents_retained_bytes())
@@ -1381,7 +1384,7 @@ pub fn publish_lowered(
     retention_budget: &RetentionBudget,
     key: SemanticArtifactKey,
     capabilities: SemanticCapabilities,
-    base_publication: Option<crate::analyzer::semantic::StableDigest>,
+    base_publication: Option<(crate::analyzer::semantic::StableDigest, Box<[u32]>)>,
     construction_peak: Option<u64>,
     lowered: SemanticOutcome<Vec<ProcedureSemanticsParts>>,
     source_work: SemanticWork,
@@ -1659,7 +1662,7 @@ fn publish(
     retention_budget: &RetentionBudget,
     key: SemanticArtifactKey,
     capabilities: SemanticCapabilities,
-    base_publication: Option<crate::analyzer::semantic::StableDigest>,
+    base_publication: Option<(crate::analyzer::semantic::StableDigest, Box<[u32]>)>,
     construction_peak: Option<u64>,
     lowering_memory: Option<Arc<Mutex<super::LoweringMemory>>>,
     parts: Vec<ProcedureSemanticsParts>,
@@ -1702,8 +1705,8 @@ fn publish(
                 })
             });
             artifact.set_construction_peak(peak);
-            if let Some(row_digest) = base_publication {
-                artifact.bind_base_publication(row_digest);
+            if let Some((row_digest, exceeded_partial_flow_procedures)) = base_publication {
+                artifact.bind_base_publication(row_digest, exceeded_partial_flow_procedures);
             }
             // H1/H3: take retention before releasing execution, or move the
             // resized execution reservation into the request-owned artifact.

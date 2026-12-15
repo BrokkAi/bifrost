@@ -16,6 +16,60 @@ use crate::cancellation::CancellationToken;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tree_sitter::Node;
 
+/// Counts normalized leaves during a caller's existing iterative syntax walk.
+/// The caller supplies language-specific comment, atomic literal and outer
+/// delimiter rules. `enter` and `exit` must receive balanced traversal events.
+#[derive(Debug)]
+pub struct BodyLeafCounter {
+    count: Option<u32>,
+    suppressed_depth: usize,
+}
+
+impl Default for BodyLeafCounter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BodyLeafCounter {
+    pub fn new() -> Self {
+        Self {
+            count: Some(0),
+            suppressed_depth: 0,
+        }
+    }
+
+    pub fn enter(&mut self, node: Node<'_>, skip: bool, atomic: bool) {
+        if self.suppressed_depth != 0 {
+            self.suppressed_depth += 1;
+            return;
+        }
+        if node.is_missing() || node.is_error() || (atomic && node.has_error()) {
+            self.count = None;
+        }
+        if skip {
+            self.suppressed_depth = 1;
+        } else if atomic || node.child_count() == 0 {
+            if node.end_byte() > node.start_byte() {
+                self.count = self.count.and_then(|count| count.checked_add(1));
+            }
+            if atomic {
+                self.suppressed_depth = 1;
+            }
+        }
+    }
+
+    pub fn exit(&mut self) {
+        if self.suppressed_depth != 0 {
+            self.suppressed_depth -= 1;
+        }
+    }
+
+    pub fn finish(self) -> Option<u32> {
+        self.count
+    }
+}
+
 /// Structured identity of one synthetic declaration within its named owner.
 #[derive(Debug, Clone, Copy)]
 pub struct SyntheticName {

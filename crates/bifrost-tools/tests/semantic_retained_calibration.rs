@@ -159,11 +159,21 @@ fn stored_root(
     use brokk_bifrost_analysis::analyzer::store::semantic_ir::SemanticIrHeadObservation;
     let (head, parts) = publication
         .store
-        .read_semantic_ir_with_observation(&publication.key, &publication.scope)
+        .read_semantic_ir_with_peak_admitted(
+            &publication.key,
+            &brokk_bifrost_analysis::analyzer::store::semantic_ir::SemanticIrMountFields {
+                mount: publication.scope.mount,
+                path: publication.scope.path.clone(),
+                language: publication.scope.language,
+            },
+            &mut |_| Ok(()),
+        )
         .unwrap();
     let SemanticIrHeadObservation::Present { row_digest, .. } = head else {
         panic!("complete head");
     };
+    let (parts, _, exceeded_partial_flow_procedures) =
+        parts.expect("rows").expect("unlimited admission");
     let mut semantic_budget = SemanticBudget::uniform(1usize << 30).unwrap();
     let staged = semantic_budget.clone();
     let cancellation = CancellationToken::default();
@@ -172,10 +182,10 @@ fn stored_root(
         budget,
         publication.artifact_key.clone(),
         publication.capabilities.clone(),
-        Some(row_digest),
+        Some((row_digest, exceeded_partial_flow_procedures)),
         Some(0),
         SemanticOutcome::Complete {
-            value: parts.expect("rows"),
+            value: parts,
             work: SemanticWork::default(),
         },
         SemanticWork::default(),

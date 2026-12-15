@@ -22,8 +22,8 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
     DependencyEvidenceKind, DependencyFileEvidence, DependencyFileEvidenceLimits,
 };
 use brokk_bifrost_analysis::analyzer::topology::{
-    TopologyCompleteness, TopologyEntity, TopologyEntityKind, TopologyProvenance,
-    TopologyProvenanceKind,
+    TopologyBuildSystem, TopologyCompleteness, TopologyEntity, TopologyEntityAttributes,
+    TopologyEntityKind, TopologyProvenance, TopologyProvenanceKind,
 };
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot;
@@ -53,19 +53,25 @@ pub(crate) fn is_nuget_evidence_input(path: &Path) -> bool {
 }
 
 /// The #2448 build-project identity a NuGet row names in `declared_by`.
-fn project_owner(project: &Path) -> String {
-    TopologyEntity {
-        kind: TopologyEntityKind::BuildProject,
-        name: format!("nuget:{}", portable(project)),
-        owner: None,
-        root: project.parent().map(Path::to_path_buf),
-        provenance: vec![TopologyProvenance::new(
-            project,
-            TopologyProvenanceKind::ProjectDeclaration,
-        )],
-        completeness: TopologyCompleteness::Complete,
-    }
-    .id()
+fn project_owner(project: &Path) -> Result<String, String> {
+    TopologyEntity::project(
+        TopologyBuildSystem::NuGet,
+        Some(project),
+        "",
+        TopologyEntityAttributes {
+            kind: TopologyEntityKind::BuildProject,
+            name: format!("nuget:{}", portable(project)),
+            owner_id: None,
+            root: project.parent().map(Path::to_path_buf),
+            provenance: vec![TopologyProvenance::new(
+                project,
+                TopologyProvenanceKind::ProjectDeclaration,
+            )],
+            completeness: TopologyCompleteness::Complete,
+        },
+    )
+    .map(|entity| entity.id().to_string())
+    .ok_or_else(|| format!("invalid NuGet project identity path: {project:?}"))
 }
 
 fn portable(path: &Path) -> String {
@@ -422,7 +428,7 @@ fn project_rows(
 ) -> Result<(), String> {
     let document = parse_msbuild(input.text)
         .map_err(|error| format!("project is not well-formed MSBuild XML: {error}"))?;
-    let owner = project_owner(input.path);
+    let owner = project_owner(input.path)?;
     for item in &document.items {
         let mut conditions = Vec::new();
         if let Some(private) = &item.private_assets {
@@ -511,7 +517,7 @@ fn owning_project(
         })
         .collect::<Vec<_>>();
     match candidates.as_slice() {
-        [project] => Ok(project_owner(project)),
+        [project] => project_owner(project),
         [] => Err(format!(
             "no selected project file in {} owns this NuGet evidence",
             portable(directory)

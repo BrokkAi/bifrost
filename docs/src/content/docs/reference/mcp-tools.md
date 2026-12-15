@@ -609,6 +609,13 @@ Git's blob hash. Coordinates refer to the declaration range before attached
 comments: lines are one-based, and bytes are zero-based with an exclusive end.
 `source` preserves indexed text and includes attached leading comments. There
 is one record per range; overloads and multiple declaration sites remain separate.
+`body_normalized_token_count` counts normalized syntax tokens in the callable
+body, excluding the signature, comments and outer body delimiters. It is stable
+under formatting and identifier or literal spelling changes. A nested function
+literal contributes to its enclosing body's count. Counts across languages are
+approximate and are not equivalent statements or execution costs. The field is
+`null` when unavailable, including bodyless declarations, syntax recovery and
+languages not yet supported; currently only Go is supported.
 `summary.file_count` counts files contributing records, `record_count` counts
 records, and `skipped_files` lists `rel_path` and `reason` when indexed source
 or blob identity is unavailable.

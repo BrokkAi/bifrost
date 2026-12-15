@@ -430,6 +430,7 @@ fn output_stays_at_seed(step: &QueryStep) -> bool {
         | QueryStep::GuardsOf
         | QueryStep::LocksHeldAt
         | QueryStep::TargetOf
+        | QueryStep::FileTargetOwnershipOf
         | QueryStep::SourceSetOf
         | QueryStep::TopologyEdgesOf
         | QueryStep::BuildConfigurationOf

@@ -2301,7 +2301,21 @@ impl SelectedResolutionOperation<'_, '_> {
                 "Go target has no selected definition identity: {target:?}"
             )));
         };
-        let family = self.go_method_family(context_id, target, target_semantic, cancellation)?;
+        let family = match self.go_method_family(
+            context_id,
+            target,
+            target_semantic,
+            include_tests,
+            cancellation,
+        ) {
+            Err(_) if cancellation.is_cancelled() => {
+                return Ok(GoReverseCandidateOutcome::Cancelled);
+            }
+            other => other?,
+        };
+        if cancellation.is_cancelled() {
+            return Ok(GoReverseCandidateOutcome::Cancelled);
+        }
         let family_packages =
             serde_json::to_string(&family.packages()).expect("Go family package ids serialize");
         if target_surfaces.is_empty() {
@@ -3289,7 +3303,17 @@ impl SelectedResolutionOperation<'_, '_> {
         // concrete-to-interface queries; a matching spelling is not evidence.
         let mut implementations = Vec::new();
         if candidates.family.contains(target_semantic) {
-            let target_identity = self.go_method_identity(context_id, target_semantic)?;
+            let target_name = match self.go_method_declaration_name(target_semantic) {
+                Err(_) if cancellation.is_cancelled() => {
+                    return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                        cancelled_completion(),
+                    ));
+                }
+                other => other?,
+            };
+            if target_name.is_none() {
+                candidates.family.family_incomplete = true;
+            }
             let queried_interfaces = candidates
                 .family
                 .interfaces
@@ -3304,13 +3328,29 @@ impl SelectedResolutionOperation<'_, '_> {
                 let Some(Some(unit)) = owner_units.get(&semantic) else {
                     continue;
                 };
-                if !unit.is_function()
-                    || Some(unit.identifier())
-                        != target_identity.as_ref().map(|identity| identity.0.as_str())
-                {
+                if !unit.is_function() || Some(unit.identifier()) != target_name.as_deref() {
                     continue;
                 }
-                let family = self.go_method_family(context_id, unit, semantic, cancellation)?;
+                let family = match self.go_method_family(
+                    context_id,
+                    unit,
+                    semantic,
+                    candidates.family.include_tests,
+                    cancellation,
+                ) {
+                    Err(_) if cancellation.is_cancelled() => {
+                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                            cancelled_completion(),
+                        ));
+                    }
+                    other => other?,
+                };
+                if cancellation.is_cancelled() {
+                    return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                        cancelled_completion(),
+                    ));
+                }
+                candidates.family.family_incomplete |= family.family_incomplete;
                 if family.contains(target_semantic) {
                     implementations.push(semantic);
                 }

@@ -393,6 +393,11 @@ fn prepare_canonical_internal<A: StoreLanguageAdapter + ?Sized>(
                 usize_to_i64(range.end_byte)?,
                 usize_to_i64(range.start_line)?,
                 usize_to_i64(range.end_line)?,
+                state
+                    .body_normalized_token_counts
+                    .get(&(unit.clone(), *range))
+                    .copied()
+                    .map(i64::from),
             ));
         }
     }

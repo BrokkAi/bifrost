@@ -1089,6 +1089,7 @@ fn query_step_to_json(step: &QueryStep) -> Value {
         | QueryStep::FlowSource
         | QueryStep::FlowTarget
         | QueryStep::TargetOf
+        | QueryStep::FileTargetOwnershipOf
         | QueryStep::SourceSetOf
         | QueryStep::BuildConfigurationOf
         | QueryStep::TopologyEdgesOf

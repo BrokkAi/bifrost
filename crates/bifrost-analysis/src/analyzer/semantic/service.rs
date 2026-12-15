@@ -526,6 +526,7 @@ pub(crate) fn materialize_with_lowerer_inner(
                     key,
                     source_bytes,
                     row_digest,
+                    parts.2,
                     parts.0,
                     parts.1,
                     Some(permit),
@@ -895,7 +896,7 @@ pub(crate) fn materialize_with_lowerer_after_miss(
                     work: source_work,
                 });
             }
-            let (parts, construction_peak) = parts
+            let (parts, construction_peak, exceeded_partial_flow_procedures) = parts
                 .expect("complete publication has rows")
                 .map_err(|error| {
                     let failure = SemanticProviderError::Memory(error);
@@ -924,6 +925,7 @@ pub(crate) fn materialize_with_lowerer_after_miss(
                 key,
                 source_bytes,
                 StableDigest::from_array(row_digest),
+                exceeded_partial_flow_procedures,
                 parts,
                 construction_peak,
                 permit,
@@ -1790,6 +1792,7 @@ pub(crate) fn publish_from_semantic_ir_rows(
     key: SemanticArtifactKey,
     source_bytes: usize,
     row_digest: StableDigest,
+    exceeded_partial_flow_procedures: Box<[u32]>,
     parts: Vec<ProcedureSemanticsParts>,
     construction_peak: u64,
     permit: Option<
@@ -1813,7 +1816,7 @@ pub(crate) fn publish_from_semantic_ir_rows(
         key,
         lowerer.capabilities(),
         // The parts were decoded in the same snapshot that observed this digest.
-        Some(row_digest),
+        Some((row_digest, exceeded_partial_flow_procedures)),
         Some(construction_peak),
         SemanticOutcome::Complete { value: parts, work },
         source_work,

@@ -12,3 +12,5 @@
 12385-m2-method-type-parameter-bounds
 12245-identity-scoped-jvm-providers
 17011-java-hidden-ancestor-projection
+# #21444: body-only Java source recovery no longer collapses source-archive inventories.
+21444-body-only-source-recovery

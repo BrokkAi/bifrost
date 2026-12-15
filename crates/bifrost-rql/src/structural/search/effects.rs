@@ -652,6 +652,8 @@ enum ModelAnswer {
     /// on a partial summary says nothing at all.
     Modeled {
         complete: bool,
+        callback_not_followed: bool,
+        unknown_execution: bool,
         normal_continuation_absent: bool,
         covers_overrides: bool,
         effects: Vec<BoundDeclaredEffect>,
@@ -3488,6 +3490,26 @@ fn application_accepts_result_contract(
     }
 }
 
+/// Range runs a visitor not identified by its record. Reset may re-run an
+/// AfterFunc callback and cannot distinguish it from a channel timer (#21593).
+fn modeled_callback_not_followed(
+    effect: &crate::analyzer::semantic_model::CompiledConcurrencyEffect,
+) -> bool {
+    use crate::analyzer::semantic_model::{CompiledConcurrencyEffect, CompiledSyncMapOperation};
+    matches!(
+        effect,
+        CompiledConcurrencyEffect::TaskSpawn { .. }
+            | CompiledConcurrencyEffect::OnceDo { .. }
+            | CompiledConcurrencyEffect::SubtestRun { .. }
+            | CompiledConcurrencyEffect::SubtestCleanup { .. }
+            | CompiledConcurrencyEffect::TimerReset { .. }
+            | CompiledConcurrencyEffect::SyncMap {
+                operation: CompiledSyncMapOperation::Range,
+                ..
+            }
+    )
+}
+
 fn lookup_declared_effects(
     analyzer: &dyn IAnalyzer,
     models: Option<&ResolvedActiveSemanticModels>,
@@ -3574,6 +3596,19 @@ fn lookup_declared_effects(
             );
             ModelAnswer::Modeled {
                 complete: selected.record.completeness == Completeness::Complete,
+                callback_not_followed: selected
+                    .record
+                    .concurrency_effects
+                    .iter()
+                    .any(modeled_callback_not_followed)
+                    || crate::analyzer::semantic_model::model::has_uncovered_callable_formal(
+                        &selected.record.target.formals,
+                        &selected.record.concurrency_effects,
+                    ),
+                unknown_execution:
+                    crate::analyzer::semantic_model::model::declares_unknown_execution(
+                        &selected.record.effects,
+                    ),
                 normal_continuation_absent,
                 covers_overrides: selected.record.covers_overrides,
                 effects,
@@ -15024,6 +15059,8 @@ struct ExternalEffectCallee {
     /// declares effects the caller should still see but does not claim to state
     /// them all, so the leaf reports the same open coverage an unread body does.
     basis: EffectNodeBasis,
+    callback_not_followed: bool,
+    unknown_execution: bool,
 }
 
 /// Whether a dispatch arm to the external member `key` is known to name
@@ -15067,17 +15104,26 @@ fn external_arm_lookup(
     key: &ModeledProcedureKey,
     arm_complete: bool,
 ) -> (ArmLookup, Option<ExternalEffectCallee>) {
-    let (complete, covers_overrides, effects) = match answer {
-        ModelAnswer::Modeled {
-            complete,
-            covers_overrides,
-            effects,
-            ..
-        } => (complete, covers_overrides, effects),
-        ModelAnswer::Conflict => return (ArmLookup::Conflict, None),
-        ModelAnswer::InputUnavailable => return (ArmLookup::InputUnavailable, None),
-        ModelAnswer::Empty => return (ArmLookup::Unmodeled { analyzable: false }, None),
-    };
+    let (complete, covers_overrides, effects, callback_not_followed, unknown_execution) =
+        match answer {
+            ModelAnswer::Modeled {
+                complete,
+                covers_overrides,
+                effects,
+                callback_not_followed,
+                unknown_execution,
+                ..
+            } => (
+                complete,
+                covers_overrides,
+                effects,
+                callback_not_followed,
+                unknown_execution,
+            ),
+            ModelAnswer::Conflict => return (ArmLookup::Conflict, None),
+            ModelAnswer::InputUnavailable => return (ArmLookup::InputUnavailable, None),
+            ModelAnswer::Empty => return (ArmLookup::Unmodeled { analyzable: false }, None),
+        };
     let closes = complete
         && (covers_overrides
             || !target_needs_override_claim(
@@ -15085,11 +15131,20 @@ fn external_arm_lookup(
                 external_arm_dispatch_is_exact(key, arm_complete),
             ));
     if !closes && effects.is_empty() {
-        return (ArmLookup::Unmodeled { analyzable: false }, None);
+        let leaf = (callback_not_followed || unknown_execution).then(|| ExternalEffectCallee {
+            key: key.clone(),
+            declared: Vec::new(),
+            basis: EffectNodeBasis::Unestablished,
+            callback_not_followed,
+            unknown_execution,
+        });
+        return (ArmLookup::Unmodeled { analyzable: false }, leaf);
     }
     let leaf = ExternalEffectCallee {
         key: key.clone(),
         declared: effects.clone(),
+        callback_not_followed,
+        unknown_execution,
         basis: if closes {
             EffectNodeBasis::CompleteSummary
         } else {
@@ -15796,38 +15851,46 @@ impl EffectGraphBuilder {
         let identity = procedure_id.map_or_else(|| declaration_identity(unit), str::to_owned);
         let declaration_only =
             SignatureMetadata::unit_is_declaration_only(&analyzer.signature_metadata(unit));
-        let (declared, basis) = match inputs.cache.key_for(analyzer, unit) {
-            Some(key) => match inputs.cache.answer_for(analyzer, &key) {
-                ModelAnswer::Modeled {
-                    complete,
-                    covers_overrides,
-                    effects,
-                    ..
-                } => {
-                    // A declaration with no runnable entry has no body to read,
-                    // so only a reviewed summary that speaks for every
-                    // implementation can state its effects in full -- the same
-                    // closing rule an external member's leaf follows (#3508).
-                    // Everything else leaves the declaration's own effect set
-                    // unestablished, because the body it would have to read is
-                    // not here.
-                    let established = declaration_only
-                        && complete
-                        && (covers_overrides
-                            || !target_needs_override_claim(key.has_receiver, false));
-                    let basis = if established {
-                        EffectNodeBasis::CompleteSummary
-                    } else {
-                        EffectNodeBasis::Unestablished
-                    };
-                    (effects, basis)
-                }
-                ModelAnswer::Conflict | ModelAnswer::InputUnavailable | ModelAnswer::Empty => {
-                    (Vec::new(), EffectNodeBasis::Unestablished)
-                }
-            },
-            None => (Vec::new(), EffectNodeBasis::Unestablished),
-        };
+        let (declared, basis, callback_not_followed, unknown_execution) =
+            match inputs.cache.key_for(analyzer, unit) {
+                Some(key) => match inputs.cache.answer_for(analyzer, &key) {
+                    ModelAnswer::Modeled {
+                        complete,
+                        covers_overrides,
+                        effects,
+                        callback_not_followed,
+                        unknown_execution,
+                        ..
+                    } => {
+                        // A declaration with no runnable entry has no body to read,
+                        // so only a reviewed summary that speaks for every
+                        // implementation can state its effects in full -- the same
+                        // closing rule an external member's leaf follows (#3508).
+                        // Everything else leaves the declaration's own effect set
+                        // unestablished, because the body it would have to read is
+                        // not here.
+                        let established = declaration_only
+                            && complete
+                            && (covers_overrides
+                                || !target_needs_override_claim(key.has_receiver, false));
+                        let basis = if established {
+                            EffectNodeBasis::CompleteSummary
+                        } else {
+                            EffectNodeBasis::Unestablished
+                        };
+                        (
+                            effects,
+                            basis,
+                            declaration_only && callback_not_followed,
+                            declaration_only && unknown_execution,
+                        )
+                    }
+                    ModelAnswer::Conflict | ModelAnswer::InputUnavailable | ModelAnswer::Empty => {
+                        (Vec::new(), EffectNodeBasis::Unestablished, false, false)
+                    }
+                },
+                None => (Vec::new(), EffectNodeBasis::Unestablished, false, false),
+            };
         let index = self.graph.procedures.len();
         self.graph.procedures.push(EffectGraphProcedure {
             declaration_id: identity,
@@ -15835,7 +15898,13 @@ impl EffectGraphBuilder {
             declared,
             basis,
             declaration_only,
-            local_gaps: Vec::new(),
+            local_gaps: [
+                callback_not_followed.then_some(EffectReason::ModeledCallbackNotFollowed),
+                unknown_execution.then_some(EffectReason::ModeledUnknownCall),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
         });
         self.index_by_unit.insert(key, index);
         Some(index)
@@ -16632,6 +16701,20 @@ fn classify_site(
     }
     let exact_site = site_coverage.is_exhaustive() && arms.len() == 1 && !unknown_caller;
     for arm in &arms {
+        if arm
+            .external_callee
+            .as_ref()
+            .is_some_and(|leaf| leaf.callback_not_followed)
+        {
+            site.gaps.push(EffectReason::ModeledCallbackNotFollowed);
+        }
+        if arm
+            .external_callee
+            .as_ref()
+            .is_some_and(|leaf| leaf.unknown_execution)
+        {
+            site.gaps.push(EffectReason::ModeledUnknownCall);
+        }
         match &arm.effect.lookup {
             ArmLookup::Unkeyable => site.gaps.push(EffectReason::CalleeUnkeyable),
             ArmLookup::Conflict => site.gaps.push(EffectReason::ModelConflict),
@@ -16911,6 +16994,8 @@ fn discover_effect_graph(
                             | EffectReason::ModelConflict
                             | EffectReason::ModelInputUnavailable
                             | EffectReason::ModelSummaryIncomplete
+                            | EffectReason::ModeledCallbackNotFollowed
+                            | EffectReason::ModeledUnknownCall
                             | EffectReason::CalleeUnmodeled => Incompleteness::Content,
                         })
                     }),
@@ -17320,6 +17405,71 @@ mod modeled_call_target_window_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21663: partial empty modeled execution produced a false exhaustive call effect"
+    )]
+    fn partial_empty_execution_flags_keep_exhaustive_dispatch_call_effect_open() {
+        use crate::analyzer::semantic::ExecutionTiming;
+        let key = ModeledProcedureKey {
+            ruby_is_static: None,
+            ruby_workspace_source_path: None,
+            language: "go".into(),
+            owner: "example".into(),
+            member: "callback".into(),
+            has_receiver: false,
+            parameter_count: 1,
+        };
+        let root = std::env::temp_dir().join("bifrost-21663-call-effect");
+        let file = ProjectFile::new(&root, "main.go");
+        let range = Range {
+            start_byte: 0,
+            end_byte: 1,
+            start_line: 1,
+            end_line: 1,
+        };
+        for (callback_not_followed, unknown_execution) in [(true, false), (false, true)] {
+            let answer = ModelAnswer::Modeled {
+                complete: false,
+                callback_not_followed,
+                unknown_execution,
+                normal_continuation_absent: false,
+                covers_overrides: false,
+                effects: vec![],
+                result_contracts: vec![],
+                normal_return_refinements: vec![],
+                conditional_result_refinements: vec![],
+                conditional_indirect_writes: vec![],
+                preconditions: None,
+            };
+            let (lookup, leaf) = external_arm_lookup(answer, &key, true);
+            let leaf = leaf.expect("execution gap retains its leaf");
+            assert_eq!(leaf.callback_not_followed, callback_not_followed);
+            assert_eq!(leaf.unknown_execution, unknown_execution);
+            let arm = CallEffectArm {
+                target_id: "example.callback".into(),
+                callee_declaration_id: None,
+                key: Some(key.clone()),
+                proof: EffectProof::Proven,
+                complete: true,
+                execution_timing: ExecutionTiming::SameInvocation,
+                lookup,
+            };
+            let report = call_effect_report(
+                &file,
+                "site",
+                "ast",
+                range,
+                CallEffectSiteStatus::Answered {
+                    coverage: EffectCoverage::Exhaustive,
+                },
+                &[arm],
+            );
+            assert_eq!(report.coverage, EffectCoverage::Open);
+            assert_eq!(report.rows[0].reason, Some(EffectReason::CalleeUnmodeled));
+        }
+    }
+
+    #[test]
     fn generic_rust_member_requires_applicability_for_effects_and_coverage() {
         use crate::analyzer::semantic::ExecutionTiming;
         use crate::analyzer::store::active_models::RustExternalMemberApplicability;
@@ -17352,6 +17502,8 @@ mod modeled_call_target_window_tests {
             summary_id: "summary".into(),
         };
         let model = || ModelAnswer::Modeled {
+            callback_not_followed: false,
+            unknown_execution: false,
             complete: true,
             normal_continuation_absent: false,
             covers_overrides: false,
@@ -18287,6 +18439,8 @@ func inspect(input *item) (result int) {
             .unwrap();
         let key = modeled_procedure_key_for_unit(analyzer, &unit).expect("target model key");
         let partial = ModelAnswer::Modeled {
+            callback_not_followed: false,
+            unknown_execution: false,
             complete: false,
             normal_continuation_absent: false,
             covers_overrides: false,

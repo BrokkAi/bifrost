@@ -5725,38 +5725,13 @@ impl<'source> RustResolutionBuilder<'source> {
         let scope = self.current_scope();
         let mut heads = Vec::new();
         let mut has_unsupported_bound = false;
-        let mut cursor = owner.walk();
-        for clause in owner.named_children(&mut cursor) {
-            if clause.kind() != "where_clause" {
-                continue;
-            }
-            let mut cursor = clause.walk();
-            for predicate in clause.named_children(&mut cursor) {
-                if predicate.kind() != "where_predicate"
-                    || !predicate
-                        .child_by_field_name("left")
-                        .is_some_and(|left| rust_where_predicate_left_is_self(left, self.source))
-                {
-                    continue;
-                }
-                let Some(bounds) = predicate.child_by_field_name("bounds") else {
-                    continue;
-                };
-                let mut cursor = bounds.walk();
-                for bound in bounds.named_children(&mut cursor) {
-                    if bound.is_extra()
-                        || matches!(
-                            bound.kind(),
-                            "lifetime" | "use_bounds" | "removed_trait_bound"
-                        )
-                    {
-                        continue;
-                    }
-                    if let Some(head) = self_bound_head(bound) {
-                        heads.push((head.id(), scope));
-                    } else {
-                        has_unsupported_bound = true;
-                    }
+        for bounds in crate::syntax::rust_declared_self_bounds(owner, self.source).1 {
+            let mut cursor = bounds.walk();
+            for bound in crate::syntax::rust_supertrait_bound_entries(bounds, &mut cursor) {
+                if let Some(head) = self_bound_head(bound) {
+                    heads.push((head.id(), scope));
+                } else {
+                    has_unsupported_bound = true;
                 }
             }
         }
@@ -13719,24 +13694,6 @@ fn rust_qualified_path_root_is_generic_parameter(node: Node<'_>, source: &str) -
 fn rust_type_reference_is_self(node: Node<'_>, source: &str) -> bool {
     matches!(node.kind(), "type_identifier" | "identifier")
         && strip_raw_identifier_prefix(rust_node_text(node, source).trim()) == "Self"
-}
-
-fn rust_where_predicate_left_is_self(mut node: Node<'_>, source: &str) -> bool {
-    loop {
-        if node.kind() == "higher_ranked_trait_bound" {
-            let Some(inner) = node.child_by_field_name("type") else {
-                return false;
-            };
-            node = inner;
-            continue;
-        }
-        if let Some(inner) = crate::type_syntax::rust_parenthesized_type_inner(node) {
-            node = inner;
-            continue;
-        }
-        break;
-    }
-    rust_type_reference_is_self(node, source)
 }
 
 /// The type node a `where Self: ...` bound contributes as a `Self` frontier

@@ -2676,6 +2676,8 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
         ("field_write", "field_id"),
         ("field_write_value", "member_target_id"),
         ("field_write_value", "receiver_identity_id"),
+        ("file_target_ownership", "build_project_id"),
+        ("file_target_ownership", "target_id"),
         ("flow_endpoint", "plan_ref"),
         ("flow_relation", "source_ast_id"),
         ("flow_relation", "target_ast_id"),

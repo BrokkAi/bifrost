@@ -250,12 +250,20 @@ pub(crate) fn collect_jvm_dependency_evidence(
             )),
         }
     }
-    let projects = declared_build_projects(
+    let (projects, identities_complete) = declared_build_projects(
         inputs
             .iter()
             .filter(|input| build_definition_system(input.path).is_some())
             .map(|input| (input.path, input.source)),
     );
+    if !identities_complete {
+        result.gaps.push(gap(
+            DependencyEvidenceGapKind::Unresolved,
+            Path::new(""),
+            0..0,
+            "build-project identities collide or cannot be represented; ownership is incomplete",
+        ));
+    }
     let runtime_pins = inputs
         .iter()
         .filter(|input| is_jvm_runtime_pin(input.path))
@@ -1473,6 +1481,42 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21267: JVM dependency evidence must name the exact topology project"
+    )]
+    fn jvm_dependency_evidence_declared_by_matches_topology_project() {
+        let source = "<project><groupId>example</groupId><artifactId>app</artifactId><version>1</version><dependencies><dependency><groupId>org.example</groupId><artifactId>lib</artifactId><version>1</version></dependency></dependencies></project>";
+        let temp = tempfile::tempdir().unwrap();
+        let selected = [(
+            ProjectFile::new(temp.path(), "pom.xml"),
+            ProjectSourceSnapshot::disk(source),
+        )];
+        let evidence =
+            collect_jvm_dependency_evidence(&selected, &DependencyFileEvidenceLimits::default());
+        let topology = super::super::topology::jvm_topology_from_inputs(
+            [Path::new("src/main/java/App.java")],
+            [(Path::new("pom.xml"), Some(source.as_bytes()))],
+        );
+        let ids: BTreeSet<_> = topology
+            .entities_of_kind(
+                brokk_bifrost_analysis::analyzer::topology::TopologyEntityKind::BuildProject,
+            )
+            .map(|entity| entity.id().as_str())
+            .collect();
+        assert!(!ids.is_empty());
+        let owners: Vec<_> = evidence
+            .rows
+            .iter()
+            .filter_map(|row| row.declared_by.as_deref())
+            .collect();
+        assert!(!owners.is_empty(), "{:?}", evidence.rows);
+        assert!(
+            owners.iter().all(|owner| ids.contains(owner)),
+            "{owners:?} {ids:?}"
+        );
+    }
 
     /// Maven's own `ComparableVersionTest` orderings, an oracle independent
     /// of this port.

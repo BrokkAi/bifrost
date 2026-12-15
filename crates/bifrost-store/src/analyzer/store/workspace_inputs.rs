@@ -13,6 +13,8 @@ pub(super) const SOURCE_ADMISSION_REFUSALS_SQL: &str =
        AND valid_from <= ?4 AND (valid_until IS NULL OR ?4 < valid_until)
      ORDER BY rel_path";
 
+pub(super) const SOURCE_ADMISSION_REFUSAL_FOR_PATH_SQL: &str = "SELECT blob_oid, json(reason) FROM workspace_source_refusals WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND rel_path = ?4 AND valid_from <= ?5 AND (valid_until IS NULL OR ?5 < valid_until)";
+
 use git2::Oid;
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params, params_from_iter};
 
@@ -1377,6 +1379,56 @@ impl AnalyzerStore {
         Ok(refusals)
     }
 
+    #[doc(hidden)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820 reviewed freeze exception (#21537): point-lookup variant of exempt `persisted_source_admission_refusal_rows`; records the same receipts as the set path (equality-tested)"
+    )]
+    pub fn persisted_source_admission_refusal_for_path(
+        &self,
+        snapshots: &super::WorkspaceSnapshots,
+        lang: &str,
+        rel_path: &str,
+    ) -> Result<Option<(Oid, String)>> {
+        let Some(snapshot) = snapshots.get(lang) else {
+            return Ok(None);
+        };
+        let conn = self.read_conn()?;
+        let mut statement = conn.prepare_cached(SOURCE_ADMISSION_REFUSAL_FOR_PATH_SQL)?;
+        let rows = statement.query_map(
+            params![
+                snapshot.workspace_id.as_str(),
+                lang,
+                snapshot.generation.get(),
+                rel_path,
+                snapshot.revision
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    crate::analyzer::store::stored_json_column::<_, String>(row, 1),
+                ))
+            },
+        )?;
+        let mut found = None;
+        for row in rows {
+            let (blob, reason) = row?;
+            let reason = reason?;
+            let blob = blob.parse::<Oid>().map_err(|error| {
+                StoreError::corrupt(format!(
+                    "invalid persisted source-admission refusal blob OID {blob:?}: {error}"
+                ))
+            })?;
+            decode_refusal_reason(&reason)?;
+            if found.replace((blob, reason)).is_some() {
+                return Err(StoreError::corrupt(
+                    "duplicate active source-admission refusal row",
+                ));
+            }
+        }
+        Ok(found)
+    }
+
     /// Capture the live projection before staging rows for a later writer job.
     #[doc(hidden)]
     pub fn capture_workspace_projection_incarnation(
@@ -2197,6 +2249,106 @@ mod tests {
     use crate::analyzer::store::csharp_compilation::FileVersionDecision;
     use crate::analyzer::store::{AnalyzerStore, WorkspaceFileRow};
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#21537: unrelated corrupt refusal rows must not prevent exact selected path reads")]
+    fn selected_source_refusal_point_lookup_is_isolated_and_equivalent() {
+        use super::super::planner_statistics::pinned_plans::{explain_pin, pinned};
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = WorkspaceId("a".repeat(64));
+        let snapshot = |revision| WorkspaceSnapshotId {
+            workspace_id: workspace.clone(),
+            lang: "rust".into(),
+            generation: GenerationId(1),
+            revision,
+        };
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            for (path, oid, from, until) in [
+                (
+                    "src/old.rs",
+                    "1111111111111111111111111111111111111111",
+                    1,
+                    Some(2),
+                ),
+                (
+                    "src/f1.rs",
+                    "2222222222222222222222222222222222222222",
+                    2,
+                    None,
+                ),
+                (
+                    "src/other.rs",
+                    "3333333333333333333333333333333333333333",
+                    2,
+                    None,
+                ),
+            ] {
+                conn.execute("INSERT INTO workspace_source_refusals(workspace_id,lang,generation,rel_path,blob_oid,reason,valid_from,valid_until) VALUES(?1,'rust',1,?2,?3,jsonb('{\"code\":\"binary\"}'),?4,?5)", params![workspace.as_str(),path,oid,from,until]).unwrap();
+            }
+            let query = pinned("selected_source_admission_refusal_for_path");
+            for state in PlannerStatisticsState::BOTH {
+                state.install(&conn);
+                let plan = explain_pin(&conn, &query);
+                assert!(
+                    plan.iter().any(|step| step.starts_with("SEARCH")
+                        && step.contains("workspace_source_refusals")
+                        && step
+                            .contains("workspace_id=? AND lang=? AND generation=? AND rel_path=?")),
+                    "{state:?}: {plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .all(|step| !step.starts_with("SCAN") && !step.contains("AUTOMATIC")),
+                    "{state:?}: {plan:?}"
+                );
+            }
+        }
+        let selected = |revision| {
+            super::super::WorkspaceSnapshots::from_iter([("rust".to_string(), snapshot(revision))])
+        };
+        let point = |selection: &super::super::WorkspaceSnapshots, path| {
+            store.persisted_source_admission_refusal_for_path(selection, "rust", path)
+        };
+        let set = |selection: &super::super::WorkspaceSnapshots, path: &str| {
+            store
+                .persisted_source_admission_refusal_rows(selection, &["rust".to_string()])
+                .map(|rows| {
+                    rows.into_iter()
+                        .find(|(p, _, _)| p == path)
+                        .map(|(_, oid, reason)| (oid, reason))
+                })
+        };
+        for (revision, path) in [
+            (1, "src/old.rs"),
+            (2, "src/old.rs"),
+            (1, "src/f1.rs"),
+            (2, "src/f1.rs"),
+            (2, "missing.rs"),
+        ] {
+            assert_eq!(
+                point(&selected(revision), path).unwrap(),
+                set(&selected(revision), path).unwrap()
+            );
+        }
+        let detached = super::super::WorkspaceSnapshots::default();
+        assert_eq!(point(&detached, "src/f1.rs").unwrap(), None);
+        assert_eq!(set(&detached, "src/f1.rs").unwrap(), None);
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("UPDATE workspace_source_refusals SET reason=jsonb('{\"code\":\"invalid\"}') WHERE rel_path='src/other.rs'", []).unwrap();
+        }
+        assert!(point(&selected(2), "src/f1.rs").unwrap().is_some());
+        assert!(set(&selected(2), "src/f1.rs").unwrap_err().is_corrupt());
+        assert!(
+            point(&selected(2), "src/other.rs")
+                .unwrap_err()
+                .is_corrupt()
+        );
+        assert!(set(&selected(2), "src/other.rs").unwrap_err().is_corrupt());
+    }
 
     #[test]
     #[hardwon("#10774: the stored target-root filter omitted src/bin directory targets")]

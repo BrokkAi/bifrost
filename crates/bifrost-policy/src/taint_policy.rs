@@ -38724,6 +38724,482 @@ pub fn run(allow: &Allow) {
     }
 
     #[test]
+    fn comparison_guard_polarity_preserves_the_rejecting_arm() {
+        for relation in ["equality", "inequality"] {
+            for operator in ["==", "!="] {
+                for clean_when in [true, false] {
+                    let accepts_true =
+                        clean_when ^ ((relation == "equality") != (operator == "=="));
+                    for then_arm in [true, false] {
+                        let (then_body, else_body) = if then_arm {
+                            ("sink(n);", "")
+                        } else {
+                            ("", "sink(n);")
+                        };
+                        let source = format!(
+                            "fn source() -> i32 {{ 42 }} fn sink(_: i32) {{}} pub fn run(bound: i32) {{ let n: i32 = source(); if n {operator} bound {{ {then_body} }} else {{ {else_body} }} }}"
+                        );
+                        let policy = authored_guard_policy(
+                            &format!("(comparison-guard :relation {relation} :operand either)"),
+                            clean_when,
+                        );
+                        for run in engine_runs_in_context(&policy, &source, "optimistic", true) {
+                            assert_eq!(
+                                run.2.len(),
+                                usize::from(then_arm != accepts_true),
+                                "{relation} {operator} {clean_when} {then_arm}: {run:#?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inverted_comparison_guard_handles_early_exit_and_negation() {
+        let policy = authored_guard_policy(
+            "(comparison-guard :relation equality :operand either)",
+            true,
+        );
+        for (body, expected) in [
+            ("if n != 0 { return; } sink(n);", 0),
+            ("if !(!(n == 0)) { sink(n); } else { sink(n); }", 1),
+            ("if !(n != 0) { sink(n); } else { sink(n); }", 1),
+        ] {
+            let source = format!(
+                "fn source() -> i32 {{ 42 }} fn sink(_: i32) {{}} pub fn run() {{ let n: i32 = source(); {body} }}"
+            );
+            for run in engine_runs_in_context(&policy, &source, "optimistic", true) {
+                assert_eq!(run.2.len(), expected, "{body}: {run:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn float_comparison_polarity_holds_for_ieee_floats_including_nan() {
+        let cancellation = CancellationToken::default();
+        for operator in ["==", "!="] {
+            let source = format!(
+                "fn source() -> f64 {{ 0.0 / 0.0 }} fn sink(_: f64) {{}} pub fn run(bound: f64) {{ let n: f64 = source(); if n {operator} bound {{ sink(n); }} else {{ sink(n); }} }}"
+            );
+            let project = InlineTestProject::with_language(Language::Rust)
+                .file("src/lib.rs", &source)
+                .file(
+                    "Cargo.toml",
+                    "[package]\nname=\"guard_float_fixture\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                )
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig {
+                parallelism: Some(1),
+                ..AnalyzerConfig::default()
+            });
+            let mut semantic_budget =
+                brokk_bifrost_analysis::analyzer::semantic::SemanticBudget::default();
+            let mut request = brokk_bifrost_analysis::analyzer::semantic::SemanticRequest::new(
+                &mut semantic_budget,
+                &cancellation,
+            );
+            let artifact = workspace
+                .materialize_program_semantics(&project.file("src/lib.rs"), &mut request)
+                .unwrap()
+                .available_value()
+                .cloned()
+                .unwrap();
+            let procedure = artifact
+                .procedures()
+                .iter()
+                .find(|p| {
+                    p.locator()
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|s| s.name())
+                        == Some("run")
+                })
+                .and_then(|p| artifact.procedure_handle(p.id()))
+                .unwrap();
+            let [guard_fact] = procedure.semantics().guard_facts() else {
+                panic!("expected one float comparison guard fact");
+            };
+            let true_target = procedure
+                .semantics()
+                .control_edge(guard_fact.true_edge.expect("true edge"))
+                .expect("live true edge")
+                .target_point;
+            let false_target = procedure
+                .semantics()
+                .control_edge(guard_fact.false_edge.expect("false edge"))
+                .expect("live false edge")
+                .target_point;
+            let barrier_context =
+                brokk_bifrost_analysis::analyzer::semantic::open_value_type_barrier_context(
+                    Language::Rust,
+                    workspace.analyzer(),
+                    &cancellation,
+                )
+                .unwrap()
+                .expect("Rust value-type barrier context");
+            let mut sem_budget =
+                brokk_bifrost_analysis::analyzer::semantic::SemanticBudget::default();
+            let mut sem_request = brokk_bifrost_analysis::analyzer::semantic::SemanticRequest::new(
+                &mut sem_budget,
+                &cancellation,
+            );
+            assert_eq!(
+                barrier_context.guard_comparison_semantics(
+                    &procedure,
+                    guard_fact,
+                    &mut sem_request
+                ),
+                Ok(()),
+                "Rust comparison_semantics admits IEEE-754 f64 {operator} where !(NaN == x) == (NaN != x)"
+            );
+            let flow_state = brokk_bifrost_flow::FlowWorkspaceState::default();
+            for relation in ["equality", "inequality"] {
+                for clean_when in [true, false] {
+                    let policy = authored_guard_policy(
+                        &format!("(comparison-guard :relation {relation} :operand either)"),
+                        clean_when,
+                    );
+                    let mut registry = crate::registry::test_registry_for_workspace(project.root());
+                    let loaded = registry
+                        .register_policy_bytes(
+                            PolicySourceIdentity::new(format!(
+                                "test:float-{relation}-{operator}-{clean_when}.rqlp"
+                            )),
+                            policy.as_bytes(),
+                        )
+                        .unwrap();
+                    let [authored] = loaded.resolved_taint().unwrap().guard_barriers.as_slice()
+                    else {
+                        panic!("expected one comparison guard barrier");
+                    };
+                    let (operands, inverted) = super::guard_barriers::comparison_operands(
+                        guard_fact,
+                        &authored.definition,
+                    )
+                    .expect("f64 equality/inequality matches polarity inversion");
+                    let expected_inverted = (relation == "equality") != (operator == "==");
+                    assert_eq!(
+                        operands.len(),
+                        2,
+                        "{relation} {operator} {clean_when}: both f64 operands"
+                    );
+                    assert_eq!(
+                        inverted, expected_inverted,
+                        "{relation} {operator} {clean_when}: inverted polarity"
+                    );
+                    let accepts = clean_when ^ inverted;
+                    let expected_target = if accepts { true_target } else { false_target };
+                    // For IEEE-754 NaN: (NaN == bound) is false and (NaN != bound) is true, so
+                    // equality :clean-when true cleans the true arm of `==` and the false arm
+                    // of `!=`, leaving NaN tainted on the non-cleaned arm in both cases.
+                    assert_eq!(
+                        expected_target,
+                        if (relation == "equality") ^ !clean_when ^ (operator == "!=") {
+                            true_target
+                        } else {
+                            false_target
+                        },
+                        "{relation} {operator} {clean_when}: IEEE-754 NaN target arm"
+                    );
+                    let selectors = loaded
+                        .resolved_selectors()
+                        .iter()
+                        .map(|selector| (&selector.path, selector))
+                        .collect();
+                    let mut compiler = TaintPolicyCompiler::new(
+                        &workspace,
+                        &flow_state,
+                        None,
+                        CodeQueryExecutionLimits::default(),
+                        64,
+                        &cancellation,
+                    )
+                    .with_semantic_model_input(
+                        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::capture(
+                            workspace.analyzer(),
+                        ),
+                    );
+                    // Rust semantic lowering currently emits a non-Values operator gap for f64
+                    // comparisons (`rust/semantic.rs` `scalar_operator_is_builtin`), so full
+                    // `bind_guard_barriers_in` stays fail-closed with `StorageExclusivityUnknown`.
+                    let undischarged = compiler
+                        .bind_guard_barriers_in(
+                            &loaded.resolved_taint().unwrap().guard_barriers,
+                            &selectors,
+                            &procedure,
+                            &[],
+                            &Default::default(),
+                        )
+                        .unwrap();
+                    assert!(
+                        undischarged.bindings.is_empty()
+                            && undischarged.declines.iter().any(|decline| {
+                                matches!(
+                                    decline.reason,
+                                    brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason::StorageExclusivityUnknown
+                                )
+                            }),
+                        "{relation} {operator} {clean_when}: {undischarged:?}"
+                    );
+                }
+            }
+        }
+        // IEEE-754 ordering comparisons (`<`, `>=`) are NOT complements for NaN (`NaN < bound` and
+        // `NaN >= bound` are both false), so `Ordering` must never invert and must never match
+        // `equality` or `inequality`.
+        for operator in ["<", ">="] {
+            let source = format!(
+                "fn source() -> f64 {{ 0.0 / 0.0 }} fn sink(_: f64) {{}} pub fn run(bound: f64) {{ let n: f64 = source(); if n {operator} bound {{ sink(n); }} }}"
+            );
+            let project = InlineTestProject::with_language(Language::Rust)
+                .file("src/lib.rs", &source)
+                .file(
+                    "Cargo.toml",
+                    "[package]\nname=\"guard_float_ord\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                )
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig {
+                parallelism: Some(1),
+                ..AnalyzerConfig::default()
+            });
+            let mut semantic_budget =
+                brokk_bifrost_analysis::analyzer::semantic::SemanticBudget::default();
+            let mut request = brokk_bifrost_analysis::analyzer::semantic::SemanticRequest::new(
+                &mut semantic_budget,
+                &cancellation,
+            );
+            let artifact = workspace
+                .materialize_program_semantics(&project.file("src/lib.rs"), &mut request)
+                .unwrap()
+                .available_value()
+                .cloned()
+                .unwrap();
+            let procedure = artifact
+                .procedures()
+                .iter()
+                .find(|p| {
+                    p.locator()
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|s| s.name())
+                        == Some("run")
+                })
+                .and_then(|p| artifact.procedure_handle(p.id()))
+                .unwrap();
+            let [guard_fact] = procedure.semantics().guard_facts() else {
+                panic!("expected one float ordering guard fact");
+            };
+            for (label, pred, expect_match) in [
+                (
+                    "eq",
+                    "(comparison-guard :relation equality :operand either)",
+                    false,
+                ),
+                (
+                    "ne",
+                    "(comparison-guard :relation inequality :operand either)",
+                    false,
+                ),
+                (
+                    "ord",
+                    "(comparison-guard :relation ordering :operand lesser)",
+                    true,
+                ),
+            ] {
+                let mut registry = crate::registry::test_registry_for_workspace(project.root());
+                let policy = authored_guard_policy(pred, true);
+                let loaded = registry
+                    .register_policy_bytes(
+                        PolicySourceIdentity::new(format!(
+                            "test:float-ord-{operator}-{label}.rqlp"
+                        )),
+                        policy.as_bytes(),
+                    )
+                    .unwrap();
+                let [authored] = loaded.resolved_taint().unwrap().guard_barriers.as_slice() else {
+                    panic!("expected one guard barrier");
+                };
+                let matched =
+                    super::guard_barriers::comparison_operands(guard_fact, &authored.definition);
+                if expect_match {
+                    let (_, inverted) = matched.expect("ordering matches ordering guard");
+                    assert!(
+                        !inverted,
+                        "ordering comparison {operator} must never invert for NaN"
+                    );
+                } else {
+                    assert!(matched.is_none(), "{pred} must not match f64 {operator}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_comparison_guards_do_not_invert_operands() {
+        let policy = authored_guard_policy(
+            "(comparison-guard :relation ordering :operand lesser)",
+            true,
+        );
+        for (operator, expected) in [("<", 0), ("<=", 0), (">", 1), (">=", 1)] {
+            let source = format!(
+                "fn source() -> i32 {{ 42 }} fn sink(_: i32) {{}} pub fn run() {{ let n: i32 = source(); if n {operator} 0 {{ sink(n); }} }}"
+            );
+            for run in engine_runs_in_context(&policy, &source, "optimistic", true) {
+                assert_eq!(run.2.len(), expected, "{operator}: {run:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn go_inverted_comparison_does_not_add_a_semantics_decline() {
+        let source = "package main\nfunc source() string { return \"raw\" }\nfunc sink(string) {}\nfunc run() { x := source(); if x != \"safe\" { return }; sink(x) }\n";
+        let project = InlineTestProject::with_language(Language::Go)
+            .file("main.go", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let policy = authored_guard_policy(
+            "(comparison-guard :relation equality :operand either)",
+            true,
+        )
+        .replace("language rust", "language go");
+        let mut registry = crate::registry::test_registry_for_workspace(project.root());
+        let loaded = registry
+            .register_policy_bytes(
+                PolicySourceIdentity::new("test:go-declines.rqlp"),
+                policy.as_bytes(),
+            )
+            .unwrap();
+        let cancellation = CancellationToken::default();
+        let mut semantic_budget =
+            brokk_bifrost_analysis::analyzer::semantic::SemanticBudget::default();
+        let mut request = brokk_bifrost_analysis::analyzer::semantic::SemanticRequest::new(
+            &mut semantic_budget,
+            &cancellation,
+        );
+        let artifact = workspace
+            .materialize_program_semantics(&project.file("main.go"), &mut request)
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|p| {
+                p.locator()
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|s| s.name())
+                    == Some("run")
+            })
+            .and_then(|p| artifact.procedure_handle(p.id()))
+            .unwrap();
+        assert!(!procedure.semantics().guard_facts().is_empty());
+        let flow_state = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let mut compiler = TaintPolicyCompiler::new(
+            &workspace,
+            &flow_state,
+            None,
+            CodeQueryExecutionLimits::default(),
+            64,
+            &cancellation,
+        )
+        .with_semantic_model_input(
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::capture(
+                workspace.analyzer(),
+            ),
+        );
+        let selectors = loaded
+            .resolved_selectors()
+            .iter()
+            .map(|selector| (&selector.path, selector))
+            .collect();
+        let guards = compiler
+            .bind_guard_barriers_in(
+                &loaded.resolved_taint().unwrap().guard_barriers,
+                &selectors,
+                &procedure,
+                &[],
+                &Default::default(),
+            )
+            .unwrap();
+        assert!(guards.declines.is_empty(), "{:?}", guards.declines);
+        let options =
+            PolicyEvaluationOptions::new(PolicyEvaluationDate::from_ymd(2026, 10, 9).unwrap());
+        for icfg in [false, true] {
+            let evaluate = || {
+                evaluate_policy_source(
+                    project.root(),
+                    PolicySourceIdentity::new("test:go-inverted.rqlp"),
+                    &policy,
+                    &workspace,
+                    &brokk_bifrost_flow::FlowWorkspaceState::new(),
+                    &options,
+                    None,
+                    &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+                )
+            };
+            let outcome = if icfg {
+                super::with_icfg_taint_engine_for_test(evaluate)
+            } else {
+                evaluate()
+            }
+            .unwrap();
+            let [run] = outcome.report().runs() else {
+                panic!("one run")
+            };
+            assert_eq!(run.findings().len(), 1, "{run:#?}");
+            assert!(
+                !run.diagnostics()
+                    .iter()
+                    .any(|diagnostic| diagnostic.message().contains("UnprovenComparisonSemantics")),
+                "{run:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_ne_cannot_establish_a_guard() {
+        let source = "struct Data; impl PartialEq for Data { fn eq(&self, _: &Self) -> bool { true } fn ne(&self, _: &Self) -> bool { true } } fn source() -> Data { Data } fn sink(_: Data) {} pub fn run(bound: Data) { let n: Data = source(); if n != bound { sink(n); } }";
+        let policy = authored_guard_policy(
+            "(comparison-guard :relation inequality :operand either)",
+            true,
+        );
+        for run in engine_runs_in_context(&policy, source, "optimistic", true) {
+            assert_eq!(run.2.len(), 1, "{run:#?}");
+            assert!(
+                run.5
+                    .iter()
+                    .any(|diagnostic| diagnostic.2.contains("UnprovenComparisonSemantics")),
+                "{run:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inverted_custom_ne_keeps_finding_without_new_decline() {
+        let source = "struct Data; impl PartialEq for Data { fn eq(&self, _: &Self) -> bool { true } fn ne(&self, _: &Self) -> bool { true } } fn source() -> Data { Data } fn sink(_: Data) {} pub fn run(bound: Data) { let n: Data = source(); if n != bound { return; } sink(n); }";
+        let policy = authored_guard_policy(
+            "(comparison-guard :relation equality :operand either)",
+            true,
+        );
+        for run in engine_runs_in_context(&policy, source, "optimistic", true) {
+            assert_eq!(run.2.len(), 1, "{run:#?}");
+            assert!(
+                !run.5
+                    .iter()
+                    .any(|d| d.2.contains("UnprovenComparisonSemantics")),
+                "{run:#?}"
+            );
+        }
+    }
+
+    #[test]
     #[hardwon("#13672: unsuffixed numeric guard bounds need the native peer's comparison type")]
     fn authored_comparison_guards_infer_unsuffixed_numeric_bounds() {
         for (ty, initial, condition, relation, operand) in [

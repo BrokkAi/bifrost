@@ -34,6 +34,7 @@ pub enum SemanticRelationKind {
     ValueDependence,
 }
 
+/// Relation direction. Only `Both` is currently served; directional traversal is tracked in #21604.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SemanticDirection {
@@ -42,6 +43,8 @@ pub enum SemanticDirection {
     Both,
 }
 
+/// Only `Procedure` is served by semantic relations; `File` and `BoundedCalls`
+/// are unsupported until #21604.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SemanticRelationScope {
@@ -116,6 +119,8 @@ impl From<ExtensionLimitValues> for SemanticRelationLimits {
     }
 }
 
+/// A relation request. The current projection serves `Procedure` with `Both`
+/// direction; other scopes and directions return unsupported (see #21604).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SemanticRelationRequest {
@@ -150,6 +155,7 @@ impl SemanticRelationRequest {
         request.validate()?;
         Ok(request)
     }
+    /// Requests the complete procedure graph in both directions.
     pub fn from_source(
         expected_generation: WorkspaceGeneration,
         span: SourceSpan,
@@ -160,7 +166,7 @@ impl SemanticRelationRequest {
             vec![SemanticSeed::Source { span }],
             SemanticRelationScope::Procedure,
             vec![SemanticRelationKind::ControlFlow],
-            SemanticDirection::Outgoing,
+            SemanticDirection::Both,
             limits.values().into(),
         )
     }

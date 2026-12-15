@@ -25,7 +25,9 @@ use std::sync::Arc;
 // v10: workspace dependency evidence follows Cargo root and inheritance validation (#17094).
 // v11: #17978 composer project identity keeps literal Unix backslashes
 // v12: #17950 Composer dependency evidence excludes configured vendor roots.
-const PRODUCER: &[u8] = b"bifrost.static-dependency-evidence.v12";
+// v15: #21267 dependency evidence names exact build-project identities.
+// v16: #21267 withhold Gradle owners when settings are unsafe or unacquired.
+const PRODUCER: &[u8] = b"bifrost.static-dependency-evidence.v16";
 pub(super) const READ_ROWS_SQL: &str = "SELECT ecosystem,package,kind,version_requirement,exact_version,source,locator,declared_by,scope,conditions,build_file,source_digest,start_byte,end_byte,complete FROM dependency_file_evidence WHERE set_id = ?1 ORDER BY id";
 
 pub use brokk_bifrost_resolution::store_dependency_evidence_api::{
@@ -273,15 +275,58 @@ pub(super) fn publish_with_acquired(
         // All paths, source identities and ownership are workspace relative;
         // no file under this synthetic absolute root is opened.
         let root = std::env::temp_dir().join("bifrost-selected-dependency-inputs");
-        let (selected, presence, gaps) = selected_inputs(tx, snapshot, &root, &limits)?;
-        let mut evidence = prepare_selected(
-            &snapshot.lang,
-            &root,
-            &selected,
-            &presence,
-            &limits,
-            effective_acquired,
-        );
+        let (selected, presence, gaps, unread_settings) =
+            selected_inputs(tx, snapshot, &root, &limits)?;
+        let mut evidence = if let Some(settings_path) = unread_settings {
+            let mut filtered = Vec::new();
+            let mut filtered_presence = Vec::new();
+            for (entry, present) in selected.iter().zip(&presence) {
+                let is_gradle_project = entry
+                    .0
+                    .rel_path()
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        matches!(
+                            name,
+                            "settings.gradle"
+                                | "settings.gradle.kts"
+                                | "build.gradle"
+                                | "build.gradle.kts"
+                                | "gradle.lockfile"
+                        )
+                    });
+                if !is_gradle_project {
+                    filtered.push(entry.clone());
+                    filtered_presence.push(*present);
+                }
+            }
+            let mut evidence = prepare_selected(
+                &snapshot.lang,
+                &root,
+                &filtered,
+                &filtered_presence,
+                &limits,
+                effective_acquired,
+            );
+            evidence.gaps.push(DependencyEvidenceGap {
+                kind: DependencyEvidenceGapKind::Unresolved,
+                build_file: settings_path,
+                byte_range: 0..0,
+                message: "Gradle project ownership withheld because settings could not be acquired"
+                    .into(),
+            });
+            evidence
+        } else {
+            prepare_selected(
+                &snapshot.lang,
+                &root,
+                &selected,
+                &presence,
+                &limits,
+                effective_acquired,
+            )
+        };
         evidence.gaps.extend(gaps);
         insert_set(tx, snapshot, &digest, &evidence, &selected)?
     };
@@ -318,7 +363,14 @@ type SelectedInputs = (
     Vec<(ProjectFile, ProjectSourceSnapshot)>,
     Vec<Option<bool>>,
     Vec<DependencyEvidenceGap>,
+    Option<PathBuf>,
 );
+
+fn is_gradle_settings(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| matches!(name, "settings.gradle" | "settings.gradle.kts"))
+}
 
 fn selected_inputs(
     conn: &Connection,
@@ -329,6 +381,14 @@ fn selected_inputs(
     let mut selected = Vec::new();
     let mut presence = Vec::new();
     let mut gaps = Vec::new();
+    let mut unread_settings = None;
+    let is_jvm = matches!(snapshot.lang.as_str(), "java" | "kotlin" | "scala");
+    let settings_after = |rel_path: &str| -> Result<Option<PathBuf>> {
+        if !is_jvm {
+            return Ok(None);
+        }
+        conn.query_row("SELECT versions.rel_path FROM workspace_file_versions AS versions WHERE versions.workspace_id=?1 AND versions.lang=?2 AND versions.generation=?3 AND versions.input_kind='configuration' AND versions.valid_from<=?4 AND (versions.valid_until IS NULL OR versions.valid_until>?4) AND (versions.file_present IS NULL OR versions.file_present != 0) AND versions.rel_path >= ?5 AND (versions.rel_path IN ('settings.gradle','settings.gradle.kts') OR versions.rel_path GLOB '*/settings.gradle' OR versions.rel_path GLOB '*/settings.gradle.kts') ORDER BY versions.rel_path LIMIT 1", params![snapshot.workspace_id.as_str(), snapshot.lang, snapshot.generation.0, snapshot.revision, rel_path], |row| row.get::<_, String>(0)).optional().map(|path| path.map(PathBuf::from)).map_err(Into::into)
+    };
     let mut bytes = 0_usize;
     // Only inputs that may exist count toward `max_files`. C# records every
     // candidate a project could import (`Directory.Build.props`,
@@ -347,10 +407,15 @@ fn selected_inputs(
         limits.max_file_bytes
     ])?;
     while let Some(row) = rows.next()? {
-        let path = PathBuf::from(row.get::<_, String>(0)?);
+        let rel_path = row.get::<_, String>(0)?;
+        let path = PathBuf::from(&rel_path);
         let input_presence = row.get::<_, Option<bool>>(3)?;
         let counts = input_presence != Some(false);
         if counts && counted >= limits.max_files {
+            let later_settings = settings_after(&rel_path)?;
+            if unread_settings.is_none() {
+                unread_settings = later_settings;
+            }
             gaps.push(DependencyEvidenceGap {
                 kind: DependencyEvidenceGapKind::Limit,
                 build_file: path,
@@ -368,6 +433,10 @@ fn selected_inputs(
             None
         };
         if let Some(message) = gap {
+            let later_settings = settings_after(&rel_path)?;
+            if unread_settings.is_none() {
+                unread_settings = later_settings;
+            }
             gaps.push(DependencyEvidenceGap {
                 kind: DependencyEvidenceGapKind::Limit,
                 build_file: path,
@@ -377,21 +446,37 @@ fn selected_inputs(
             break;
         }
         bytes += length;
-        match ProjectSourceSnapshot::disk_bytes(row.get::<_, Vec<u8>>(2)?) {
-            Ok(source) => {
-                counted += usize::from(counts);
-                presence.push(input_presence);
-                selected.push((ProjectFile::new(root, path), source));
-            }
-            Err(error) => gaps.push(DependencyEvidenceGap {
+        counted += usize::from(counts);
+        let source_bytes = row.get::<_, Vec<u8>>(2)?;
+        if is_jvm && is_gradle_settings(&path) && std::str::from_utf8(&source_bytes).is_err() {
+            unread_settings.get_or_insert_with(|| path.clone());
+            gaps.push(DependencyEvidenceGap {
                 kind: DependencyEvidenceGapKind::Malformed,
                 build_file: path,
                 byte_range: 0..0,
-                message: format!("dependency input decoding failed: {error}"),
-            }),
+                message: "Gradle settings input is not UTF-8".into(),
+            });
+            continue;
+        }
+        match ProjectSourceSnapshot::disk_bytes(source_bytes) {
+            Ok(source) => {
+                presence.push(input_presence);
+                selected.push((ProjectFile::new(root, path), source));
+            }
+            Err(error) => {
+                if is_jvm && is_gradle_settings(&path) {
+                    unread_settings.get_or_insert_with(|| path.clone());
+                }
+                gaps.push(DependencyEvidenceGap {
+                    kind: DependencyEvidenceGapKind::Malformed,
+                    build_file: path,
+                    byte_range: 0..0,
+                    message: format!("dependency input decoding failed: {error}"),
+                });
+            }
         }
     }
-    Ok((selected, presence, gaps))
+    Ok((selected, presence, gaps, unread_settings))
 }
 
 fn insert_set(
@@ -691,11 +776,13 @@ fn read_locations(
         .collect::<std::result::Result<Vec<_>, _>>()?)
 }
 impl AnalyzerStore {
+    /// Read locations from one language's selected publication.
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn dependency_file_locations(
         &self,
         snapshots: &WorkspaceSnapshots,
+        language: crate::analyzer::Language,
         recorder: &dyn EvidenceReadRecorder,
     ) -> Result<
         Vec<(
@@ -703,21 +790,21 @@ impl AnalyzerStore {
             crate::analyzer::semantic_model::DependencyEvidenceLocation,
         )>,
     > {
-        let conn = self.read_conn_for_workspace(snapshots)?;
-        let mut result = Vec::new();
-        if !snapshots
-            .values()
-            .any(|snapshot| supports_language(&snapshot.lang))
-        {
+        let Some((key, _)) = PUBLISHING_LANGUAGES
+            .iter()
+            .find(|(_, candidate)| *candidate == language)
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(snapshot) = snapshots.get(*key) else {
             recorder.refuse_reuse();
+            return Ok(Vec::new());
+        };
+        let conn = self.read_conn_for_workspace(snapshots)?;
+        match selected_set(&conn, snapshot, recorder)? {
+            Some((set, _)) => read_locations(&conn, set),
+            None => Ok(Vec::new()),
         }
-        for snapshot in snapshots.values().filter(|s| supports_language(&s.lang)) {
-            let set = selected_set(&conn, snapshot, recorder)?.map(|(set, _)| set);
-            if let Some(set) = set {
-                result.extend(read_locations(&conn, set)?);
-            }
-        }
-        Ok(result)
     }
     /// Current selected evidence content, for receipt verification.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -843,6 +930,115 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
+    #[hardwon("#21506: location reads must not attribute unrelated or absent publisher selections")]
+    fn dependency_file_locations_21506_missing_language() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Recorder(AtomicUsize);
+        impl EvidenceReadRecorder for Recorder {
+            fn record(&self, _: crate::analyzer::read_ledger::ReadKey) {
+                panic!("unexpected read")
+            }
+            fn refuse_reuse(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = AnalyzerStore::open_persistent(&dir.path().join("cache.db")).unwrap();
+        let recorder = Recorder(AtomicUsize::new(0));
+        let snapshots = WorkspaceSnapshots::default();
+        assert!(
+            store
+                .dependency_file_locations(&snapshots, Language::Python, &recorder)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(recorder.0.load(Ordering::SeqCst), 0);
+        assert!(
+            store
+                .dependency_file_locations(&snapshots, Language::Rust, &recorder)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(recorder.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    #[hardwon(
+        "#21506: unrelated missing publication must not taint scoped persistent location reads"
+    )]
+    fn dependency_file_locations_21506_isolate_missing_snapshot_selection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Recorder {
+            reads: AtomicUsize,
+            refusals: AtomicUsize,
+        }
+        impl EvidenceReadRecorder for Recorder {
+            fn record(&self, _: crate::analyzer::read_ledger::ReadKey) {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+            }
+            fn refuse_reuse(&self) {
+                self.refusals.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache.db");
+        let store = AnalyzerStore::open_persistent(&db).unwrap();
+        let rust = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("e".repeat(64)),
+            lang: "rust".into(),
+            generation: super::super::GenerationId(0),
+            revision: 1,
+        };
+        let mut js = rust.clone();
+        js.lang = "javascript".into();
+        let mut conn = Connection::open(&db).unwrap();
+        conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'rust',0,1)", [rust.workspace_id.as_str()]).unwrap();
+        conn.execute(
+            "INSERT INTO workspace_heads VALUES(?1,'rust',0,1)",
+            [rust.workspace_id.as_str()],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'javascript',0,1)", [rust.workspace_id.as_str()]).unwrap();
+        conn.execute(
+            "INSERT INTO workspace_heads VALUES(?1,'javascript',0,1)",
+            [rust.workspace_id.as_str()],
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let identity = prepare_disk_input_identity(&tx, &rust, None)
+            .unwrap()
+            .digest;
+        let set = insert_set(
+            &tx,
+            &rust,
+            &identity,
+            &DependencyFileEvidence::default(),
+            &[],
+        )
+        .unwrap();
+        tx.execute("INSERT INTO dependency_evidence_selections(workspace_id,lang,generation,revision,set_id) VALUES(?1,'rust',0,1,?2)", params![rust.workspace_id.as_str(), set]).unwrap();
+        tx.commit().unwrap();
+        let snapshots =
+            WorkspaceSnapshots::from_iter([("rust".into(), rust), ("javascript".into(), js)]);
+        let recorder = Recorder {
+            reads: AtomicUsize::new(0),
+            refusals: AtomicUsize::new(0),
+        };
+        assert!(
+            store
+                .dependency_file_locations(&snapshots, Language::Rust, &recorder)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(recorder.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(recorder.refusals.load(Ordering::SeqCst), 0);
+        store
+            .dependency_file_locations(&snapshots, Language::JavaScript, &recorder)
+            .unwrap();
+        assert_eq!(recorder.refusals.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     #[hardwon("#14438: a published empty dependency set has an identity")]
     fn published_empty_dependency_evidence_has_a_digest() {
         let dir = tempfile::tempdir().unwrap();
@@ -908,6 +1104,8 @@ mod tests {
             b"bifrost.static-dependency-evidence.v9".as_slice(),
             b"bifrost.static-dependency-evidence.v10".as_slice(),
             b"bifrost.static-dependency-evidence.v11".as_slice(),
+            b"bifrost.static-dependency-evidence.v12".as_slice(),
+            b"bifrost.static-dependency-evidence.v15".as_slice(),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let db = dir.path().join("cache.db");
@@ -996,7 +1194,7 @@ mod tests {
                     };
                     assert_eq!(
                         current_identity,
-                        bind(b"bifrost.static-dependency-evidence.v12")
+                        bind(b"bifrost.static-dependency-evidence.v16")
                     );
                     let old_identity = bind(old_producer);
                     assert_ne!(old_identity, current_identity);
@@ -1018,7 +1216,7 @@ mod tests {
             assert_eq!(fresh_identity, current_identity);
             assert_eq!(set_count(&store), 2);
 
-            // Another reopen and sync reuses the v9 selection and creates no set.
+            // Another reopen and sync reuses the v16 selection and creates no set.
             drop(store);
             let store = AnalyzerStore::open_persistent(&db).unwrap();
             let reused_snapshot = sync(&store);

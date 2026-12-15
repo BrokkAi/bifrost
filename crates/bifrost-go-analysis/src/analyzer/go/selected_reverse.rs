@@ -136,6 +136,7 @@ pub fn go_selected_inverse_for(
         &mut GoReverseConfirmationMemo::default(),
     ) {
         Ok(outcome) => outcome,
+        Err(_) if cancellation.is_cancelled() => GoSelectedReverseOutcome::Cancelled,
         Err(error) => GoSelectedReverseOutcome::StoreError(error.to_string()),
     }
 }
@@ -158,6 +159,7 @@ pub(crate) fn go_selected_inverse_for_usage_scope(
         memo,
     ) {
         Ok(outcome) => outcome,
+        Err(_) if cancellation.is_cancelled() => GoSelectedReverseOutcome::Cancelled,
         Err(error) => GoSelectedReverseOutcome::StoreError(error.to_string()),
     }
 }
@@ -183,6 +185,7 @@ pub(crate) fn go_selected_inverse_for_rename_original(
         &mut GoReverseConfirmationMemo::default(),
     ) {
         Ok(outcome) => outcome,
+        Err(_) if cancellation.is_cancelled() => GoSelectedReverseOutcome::Cancelled,
         Err(error) => GoSelectedReverseOutcome::StoreError(error.to_string()),
     };
     (outcome, conflict)
@@ -242,9 +245,10 @@ fn go_selected_inverse_for_inner(
         generation: go.inner.project().analysis_generation(),
     };
     for (context, profile) in &contexts {
+        let mut context_conflict = None;
         let check = rename_check
-            .as_mut()
-            .map(|(name, conflict)| (*name, &mut **conflict));
+            .as_ref()
+            .map(|(name, _)| (*name, &mut context_conflict));
         match go_selected_inverse_in_context(
             go,
             target,
@@ -258,6 +262,11 @@ fn go_selected_inverse_for_inner(
             memo,
         )? {
             GoSelectedReverseOutcome::Ready(part) => {
+                if let Some((_, existing)) = rename_check.as_mut()
+                    && existing.is_none()
+                {
+                    **existing = context_conflict;
+                }
                 answer.edges.extend(part.edges);
                 if let EdgeCompleteness::Incomplete { reasons } = part.completeness {
                     match &mut answer.completeness {
@@ -319,7 +328,10 @@ fn go_selected_inverse_in_context(
         ));
     };
     let epoch = brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::resolution_epoch(go);
-    if !go.summary_context_ready(go.inner.analyzer_store(), epoch)? {
+    if !go.summary_context_ready(go.inner.analyzer_store(), epoch, cancellation)? {
+        if cancellation.is_cancelled() {
+            return Ok(GoSelectedReverseOutcome::Cancelled);
+        }
         return Ok(GoSelectedReverseOutcome::Unavailable(
             "Go resolution is not prepared".into(),
         ));
@@ -906,6 +918,9 @@ fn project_confirmed_references(
         .map(|range| (target.source().clone(), range))
         .collect::<Vec<_>>();
     let mut reasons = Vec::new();
+    if confirmed.family.family_incomplete {
+        reasons.push(EdgeIncompleteReason::InverseIndexResolutionIncomplete);
+    }
     for interface in &confirmed.family.interfaces {
         if let brokk_bifrost_resolution::resolution::fact_resolution::go_methods::GoMethodSatisfaction::Inconclusive(reason) =
             interface.outcome
@@ -1465,6 +1480,575 @@ func externalTest() {
 }
 "#;
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#21386: rename refusal lost across Go contexts")]
+    fn selected_go_rename_refusal_survives_later_clean_context() {
+        let fixture = InlineTestProject::with_language(Language::Go)
+            .file("owner/go.mod", "module example.test/owner\n\ngo 1.22\n")
+            .file("owner/lib.go", "package owner\ntype T struct{}\nfunc (T) Run() {}\n")
+            .file("owner/ext_test.go", "package owner_test\nimport \"example.test/owner\"\ntype I interface { Run() }\nfunc use() { var i I = owner.T{}; i.Run() }\n")
+            .file("consumer/go.mod", "module example.test/consumer\n\ngo 1.22\n\nrequire example.test/owner v0.0.0\nreplace example.test/owner => ../owner\n")
+            .file("consumer/main.go", "package main\nimport \"example.test/owner\"\nfunc main() { owner.T{}.Run() }\n")
+            .build();
+        let analyzer = GoAnalyzer::new(fixture.project_dyn());
+        persist_selected_go_sources(&analyzer);
+        let token = CancellationToken::new();
+        let snapshot = analyzer.selected_snapshot_for_test().unwrap();
+        let store = analyzer.inner.analyzer_store();
+        let concrete_store =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let inputs = [("owner/go.mod", "module example.test/owner\n\ngo 1.22\n"), ("consumer/go.mod", "module example.test/consumer\n\ngo 1.22\n\nrequire example.test/owner v0.0.0\nreplace example.test/owner => ../owner\n")]
+            .into_iter().map(|(path, source)| (std::path::PathBuf::from(path), source.to_owned())).collect::<Vec<_>>();
+        let domains =
+            brokk_bifrost_go::package_discovery::go_discovery_domains(fixture.root(), &inputs)
+                .unwrap();
+        assert_eq!(domains.len(), 2, "{domains:?}");
+        for domain in domains {
+            use brokk_bifrost_analysis::analyzer::store::go_package_context::{
+                GoInputObservationOutcome, profile_digest,
+            };
+            let GoInputObservationOutcome::Ready(before) = concrete_store
+                .observe_go_context_inputs(&snapshot, analyzer.project(), &token)
+                .unwrap()
+            else {
+                panic!("inputs unavailable")
+            };
+            let config = &analyzer.inner.analyzer_config().go;
+            let env = super::super::dependency_discovery::domain_environment(
+                config,
+                analyzer.project(),
+                &domain,
+                &token,
+            )
+            .expect("Go environment");
+            let discovery = super::super::dependency_discovery::discover_domain(
+                config,
+                analyzer.project(),
+                &brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits::default(),
+                &token,
+                &domain,
+                env,
+                None,
+                None,
+            )
+            .canonical
+            .expect("Go discovery");
+            let profile = profile_digest(&discovery);
+            let context = crate::test_support::publish_go_discovery_tail_for_test(
+                &analyzer,
+                concrete_store,
+                analyzer.project(),
+                fixture.root(),
+                &snapshot,
+                &before,
+                profile,
+                discovery,
+                &token,
+                "inputs unavailable",
+                "publication unavailable",
+            );
+            let report = crate::test_support::reconcile_go_summaries_for_test(
+                concrete_store,
+                &snapshot,
+                profile,
+                context,
+                &token,
+            )
+            .expect("summary reconciliation");
+            assert!(report.failed.is_empty(), "{:?}", report.failed);
+        }
+        let snapshots = analyzer.inner.selected_workspace_snapshots();
+        let snapshot = snapshots.get("go").expect("Go snapshot");
+        let base = analyzer
+            .native_context_base_profile()
+            .expect("base profile");
+        let contexts = analyzer
+            .inner
+            .analyzer_store()
+            .go_contexts_for_file(snapshot, &base, "owner/lib.go")
+            .expect("contexts");
+        assert!(
+            contexts.len() >= 2,
+            "expected owner and consumer contexts: {contexts:?}"
+        );
+        let target = target_at(&analyzer, &fixture, "owner/lib.go", "Run");
+        let (_, refusal) =
+            go_selected_inverse_for_rename_original(&analyzer, &target, "Changed", &token);
+        assert!(
+            refusal.is_some(),
+            "earlier context refusal must survive later context"
+        );
+        let public = super::super::native_rename::go_native_rename(
+            &analyzer,
+            fixture.project_dyn().as_ref(),
+            &target,
+            "Changed",
+            &token,
+        );
+        assert!(public.is_err(), "public rename must refuse: {public:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21386: ForTest-only method family returned Complete with no edges"
+    )]
+    fn selected_go_test_method_families_fail_closed() {
+        let (fixture, analyzer) = transitive_fixture(&[
+            (
+                "prod.go",
+                "package p\ntype Runner interface { Run() }\ntype prodImpl struct{}\nfunc (prodImpl) Exec() {}\nfunc prodHelper() {}\n",
+            ),
+            (
+                "methods_test.go",
+                "package p\ntype testImpl struct{}\nfunc (testImpl) Run() {}\ntype testIface interface { Exec() }\nfunc callProd() { var r testIface = prodImpl{}; r.Exec() }\nfunc helper() {}\nfunc directTest() { testImpl{}.Run() }\n",
+            ),
+            (
+                "caller_test.go",
+                "package p\nfunc callTest() { var r Runner = testImpl{}; r.Run() }\n",
+            ),
+            (
+                "ext_test.go",
+                "package p_test\nimport p \"example.test/transitive\"\ntype extImpl struct{}\nfunc (extImpl) Run() {}\nfunc callExt() { var r p.Runner = extImpl{}; r.Run(); extImpl{}.Run() }\n",
+            ),
+            (
+                "clean/clean.go",
+                "package clean\ntype CleanRunner interface { CleanRun() }\ntype cleanImpl struct{}\nfunc (cleanImpl) CleanRun() {}\nfunc (cleanImpl) DirectOnly() {}\nfunc callClean() { var r CleanRunner = cleanImpl{}; r.CleanRun(); cleanImpl{}.CleanRun(); cleanImpl{}.DirectOnly() }\n",
+            ),
+            (
+                "clean/clean_test.go",
+                "package clean\nimport \"testing\"\nfunc TestClean(t *testing.T) {}\n",
+            ),
+            (
+                "oracle/p/p.go",
+                "package p\ntype I interface { Run(); Seal() }\ntype T struct{}\nfunc (T) Run() {}\nfunc direct() { T{}.Run() }\n",
+            ),
+            ("oracle/p/p_test.go", "package p\nfunc (T) Seal() {}\n"),
+            (
+                "oracle/q/q_test.go",
+                "package q_test\nimport p \"example.test/transitive/oracle/p\"\nfunc call(x p.I) { x.Run() }\n",
+            ),
+            ("oracle/q/q.go", "package q\n"),
+            ("dependency/dep/dep.go", "package dep\ntype U struct{}\n"),
+            (
+                "dependency/dep/dep_test.go",
+                "package dep\nfunc (U) Seal() {}\n",
+            ),
+            (
+                "dependency/dep/dep_ext_test.go",
+                "package dep_test\nimport p \"example.test/transitive/dependency/p\"\nfunc call() { var i p.I = p.T{}; i.Run() }\n",
+            ),
+            (
+                "dependency/p/p.go",
+                "package p\nimport \"example.test/transitive/dependency/dep\"\ntype I interface { Run(); Seal() }\ntype T struct { dep.U }\nfunc (T) Run() {}\n",
+            ),
+            ("dependency/dep2/dep.go", "package dep2\ntype U struct{}\n"),
+            (
+                "dependency/dep2/dep_test.go",
+                "package dep2\ntype TestType struct{}\nfunc (TestType) Marker() {}\n",
+            ),
+            (
+                "dependency/app/app.go",
+                "package app\nimport \"example.test/transitive/dependency/dep2\"\ntype T struct { dep2.U }\nfunc (T) Direct() {}\nfunc call() { T{}.Direct() }\n",
+            ),
+        ]);
+        activate_go_tool_context(&fixture, &analyzer);
+        let token = CancellationToken::new();
+        let find = |path: &str, owner: &str, name: &str| {
+            analyzer
+                .declarations(&fixture.file(path))
+                .into_iter()
+                .find(|unit| unit.identifier() == name && unit.fq_name().contains(owner))
+                .expect("fixture declaration")
+        };
+        let a = find("methods_test.go", "testImpl", "Run");
+        let b = find("ext_test.go", "extImpl", "Run");
+        let c = find("prod.go", "prodImpl", "Exec");
+        for target in [&a, &b, &c] {
+            let result = inverse(&analyzer, target);
+            assert!(
+                matches!(result.completeness, EdgeCompleteness::Incomplete { .. }),
+                "{target:?}: {result:?}"
+            );
+            let (_, refusal) =
+                go_selected_inverse_for_rename_original(&analyzer, target, "Changed", &token);
+            assert!(refusal.is_some(), "rename must refuse {target:?}");
+        }
+        for (target, path) in [(&a, "methods_test.go"), (&b, "ext_test.go")] {
+            let result = inverse(&analyzer, target);
+            assert!(
+                result
+                    .edges
+                    .iter()
+                    .any(|edge| edge.site.file == fixture.file(path)
+                        && edge.proof == UsageProof::Proven),
+                "{result:?}"
+            );
+        }
+        let runner = find("prod.go", "Runner", "Run");
+        let result = inverse(&analyzer, &runner);
+        assert!(
+            matches!(result.completeness, EdgeCompleteness::Incomplete { .. }),
+            "{result:?}"
+        );
+        for path in ["caller_test.go", "ext_test.go"] {
+            assert!(
+                result
+                    .edges
+                    .iter()
+                    .any(|edge| edge.site.file == fixture.file(path)
+                        && edge.proof == UsageProof::Proven),
+                "{result:?}"
+            );
+        }
+        let interface = find("clean/clean.go", "CleanRunner", "CleanRun");
+        let concrete = find("clean/clean.go", "cleanImpl", "CleanRun");
+        let direct_only = find("clean/clean.go", "cleanImpl", "DirectOnly");
+        for target in [&interface, &direct_only] {
+            let result = inverse_no_tests(&analyzer, target);
+            assert!(
+                matches!(result.completeness, EdgeCompleteness::Complete),
+                "{result:?}"
+            );
+            assert!(
+                result
+                    .edges
+                    .iter()
+                    .any(|edge| edge.proof == UsageProof::Proven),
+                "{result:?}"
+            );
+        }
+        let result = inverse(&analyzer, &concrete);
+        assert!(
+            result
+                .edges
+                .iter()
+                .any(|edge| edge.proof == UsageProof::Proven),
+            "{result:?}"
+        );
+        assert!(
+            result
+                .edges
+                .iter()
+                .any(|edge| edge.proof == UsageProof::Unproven),
+            "{result:?}"
+        );
+        let request = match GoNativePointRequest::open(&analyzer, None, &token).expect("open") {
+            GoNativePointRequestOpen::Ready(request) => request,
+            _ => panic!("request must be ready"),
+        };
+        assert!(
+            request
+                .method_family_for_test(&concrete, &token)
+                .expect("family")
+                .family_incomplete
+        );
+        for (path, name) in [("prod.go", "prodHelper"), ("methods_test.go", "helper")] {
+            let target = target_at(&analyzer, &fixture, path, name);
+            let family = request
+                .method_family_for_test(&target, &token)
+                .expect("free family");
+            assert!(
+                !family.family_incomplete && family.interfaces.is_empty(),
+                "{family:?}"
+            );
+            let (_, refusal) = go_selected_inverse_for_rename_original(
+                &analyzer,
+                &target,
+                "renamedHelper",
+                &token,
+            );
+            assert!(
+                refusal.is_none(),
+                "free function rename refused: {refusal:?}"
+            );
+        }
+        drop(request);
+        let dependency = find("dependency/p/p.go", "T", "Run");
+        let result = inverse(&analyzer, &dependency);
+        assert!(
+            matches!(result.completeness, EdgeCompleteness::Incomplete { .. }),
+            "{result:?}"
+        );
+        let (_, refusal) =
+            go_selected_inverse_for_rename_original(&analyzer, &dependency, "Changed", &token);
+        assert!(
+            refusal.is_some(),
+            "dependency test-world rename must refuse"
+        );
+        let app = find("dependency/app/app.go", "T", "Direct");
+        let result = inverse_no_tests(&analyzer, &app);
+        assert!(
+            matches!(result.completeness, EdgeCompleteness::Complete),
+            "{result:?}"
+        );
+        assert!(
+            result
+                .edges
+                .iter()
+                .any(|edge| edge.proof == UsageProof::Proven),
+            "{result:?}"
+        );
+        let oracle = find("oracle/p/p.go", "T", "Run");
+        let result = inverse(&analyzer, &oracle);
+        assert!(
+            result
+                .edges
+                .iter()
+                .any(|edge| edge.site.file == fixture.file("oracle/p/p.go")
+                    && edge.proof == UsageProof::Proven),
+            "{result:?}"
+        );
+        assert!(
+            matches!(result.completeness, EdgeCompleteness::Incomplete { .. }),
+            "{result:?}"
+        );
+        assert!(
+            !result
+                .edges
+                .iter()
+                .any(|edge| edge.site.file == fixture.file("oracle/q/q_test.go")
+                    && edge.proof == UsageProof::Proven),
+            "{result:?}"
+        );
+        for target in [&c, &oracle, &dependency] {
+            let result = go_selected_inverse_for_inner(
+                &analyzer,
+                target,
+                false,
+                None,
+                &token,
+                false,
+                None,
+                &mut GoReverseConfirmationMemo::default(),
+            )
+            .expect("no tests");
+            let GoSelectedReverseOutcome::Ready(result) = result else {
+                panic!("no-test result: {result:?}")
+            };
+            assert!(
+                matches!(result.completeness, EdgeCompleteness::Complete),
+                "{target:?}: {result:?}"
+            );
+        }
+
+        let (embedded_fixture, embedded_analyzer) = transitive_fixture(&[
+            (
+                "p/p.go",
+                "package p\ntype I interface { Run() }\ntype T struct{}\nfunc (T) Run() {}\n",
+            ),
+            (
+                "p/ext_test.go",
+                "package p_test\nimport p \"example.test/transitive/p\"\ntype J interface { p.I }\nfunc call() { var j J = p.T{}; j.Run() }\n",
+            ),
+        ]);
+        activate_go_tool_context(&embedded_fixture, &embedded_analyzer);
+        let embedded = embedded_analyzer
+            .declarations(&embedded_fixture.file("p/p.go"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "Run" && unit.fq_name().contains("T"))
+            .expect("concrete method");
+        let embedded_request =
+            match GoNativePointRequest::open(&embedded_analyzer, None, &token).expect("open") {
+                GoNativePointRequestOpen::Ready(request) => request,
+                _ => panic!("request must be ready"),
+            };
+        let family = embedded_request
+            .method_family_for_test(&embedded, &token)
+            .expect("family");
+        assert!(
+            family.family_incomplete,
+            "embedded test interface must make the family incomplete: {family:?}"
+        );
+        drop(embedded_request);
+        let result = inverse(&embedded_analyzer, &embedded);
+        assert!(
+            matches!(result.completeness, EdgeCompleteness::Incomplete { .. }),
+            "{result:?}"
+        );
+        let (_, refusal) = go_selected_inverse_for_rename_original(
+            &embedded_analyzer,
+            &embedded,
+            "Changed",
+            &token,
+        );
+        assert!(
+            refusal.is_some(),
+            "embedded test interface must refuse rename"
+        );
+        let no_tests = go_selected_inverse_for_inner(
+            &embedded_analyzer,
+            &embedded,
+            false,
+            None,
+            &token,
+            false,
+            None,
+            &mut GoReverseConfirmationMemo::default(),
+        )
+        .expect("no tests");
+        let GoSelectedReverseOutcome::Ready(no_tests) = no_tests else {
+            panic!("{no_tests:?}")
+        };
+        assert!(
+            matches!(no_tests.completeness, EdgeCompleteness::Complete),
+            "{no_tests:?}"
+        );
+
+        let (review_fixture, review_analyzer) = transitive_fixture(&[
+            (
+                "p/p.go",
+                "package p\ntype I interface { Run(); Seal() }\nfunc Call(i I) { i.Run() }\n",
+            ),
+            ("q/q.go", "package q\ntype T struct{}\nfunc (T) Run() {}\n"),
+            (
+                "q/q_test.go",
+                "package q\nimport \"example.test/transitive/p\"\nfunc (T) Seal() {}\nfunc use() { var i p.I = T{}; i.Run() }\n",
+            ),
+        ]);
+        activate_go_tool_context(&review_fixture, &review_analyzer);
+        let review_target = target_at(&review_analyzer, &review_fixture, "p/p.go", "Run");
+        let request =
+            match GoNativePointRequest::open(&review_analyzer, None, &token).expect("open") {
+                GoNativePointRequestOpen::Ready(request) => request,
+                _ => panic!("request must be ready"),
+            };
+        assert!(
+            request
+                .method_family_for_test(&review_target, &token)
+                .expect("family")
+                .family_incomplete
+        );
+        drop(request);
+        let result = inverse(&review_analyzer, &review_target);
+        assert!(
+            matches!(result.completeness, EdgeCompleteness::Incomplete { .. }),
+            "{result:?}"
+        );
+        for path in ["p/p.go", "q/q_test.go"] {
+            assert!(
+                result
+                    .edges
+                    .iter()
+                    .any(|edge| edge.site.file == review_fixture.file(path)
+                        && edge.proof == UsageProof::Proven),
+                "{result:?}"
+            );
+        }
+        let result = inverse_no_tests(&review_analyzer, &review_target);
+        assert!(
+            matches!(result.completeness, EdgeCompleteness::Complete),
+            "{result:?}"
+        );
+        assert!(
+            result
+                .edges
+                .iter()
+                .any(|edge| edge.site.file == review_fixture.file("p/p.go")
+                    && edge.proof == UsageProof::Proven),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21386: source_inventory test-role methods must not resolve as complete production families"
+    )]
+    fn selected_go_source_inventory_test_families_fail_closed() {
+        let fixture = InlineTestProject::with_language(Language::Go)
+            .file("prod.go", "package p\ntype prodImpl struct{}\nfunc (prodImpl) Exec() {}\n")
+            .file("internal_test.go", "package p\ntype testImpl struct{}\nfunc (testImpl) Run() {}\ntype testIface interface { Exec() }\nfunc call() { var x testIface = prodImpl{}; x.Exec() }\n")
+            .file("external_test.go", "package p_test\ntype extImpl struct{}\nfunc (extImpl) Run() {}\n")
+            .file("clean/clean.go", "package clean\ntype C struct{}\nfunc (C) DirectOnly() {}\nfunc call() { C{}.DirectOnly() }\n")
+            .file("clean/clean_test.go", "package clean\nimport \"testing\"\nfunc TestClean(t *testing.T) {}\n")
+            .build();
+        let analyzer = GoAnalyzer::new(fixture.project_dyn());
+        persist_selected_go_sources(&analyzer);
+        let token = CancellationToken::new();
+        let find = |path: &str, owner: &str, name: &str| {
+            analyzer
+                .declarations(&fixture.file(path))
+                .into_iter()
+                .find(|unit| unit.identifier() == name && unit.fq_name().contains(owner))
+                .expect("fixture method")
+        };
+        for (path, owner) in [
+            ("internal_test.go", "testImpl"),
+            ("external_test.go", "extImpl"),
+        ] {
+            let target = find(path, owner, "Run");
+            let answer = inverse(&analyzer, &target);
+            assert!(
+                matches!(answer.completeness, EdgeCompleteness::Incomplete { .. }),
+                "{target:?}: {answer:?}"
+            );
+            let (_, refusal) =
+                go_selected_inverse_for_rename_original(&analyzer, &target, "Changed", &token);
+            assert!(refusal.is_some(), "rename must refuse {target:?}");
+        }
+        let production = find("prod.go", "prodImpl", "Exec");
+        let answer = inverse(&analyzer, &production);
+        assert!(
+            matches!(answer.completeness, EdgeCompleteness::Incomplete { .. }),
+            "{answer:?}"
+        );
+        let no_tests = go_selected_inverse_for_inner(
+            &analyzer,
+            &production,
+            false,
+            None,
+            &token,
+            false,
+            None,
+            &mut GoReverseConfirmationMemo::default(),
+        )
+        .expect("no tests");
+        let GoSelectedReverseOutcome::Ready(no_tests) = no_tests else {
+            panic!("{no_tests:?}")
+        };
+        assert!(
+            matches!(no_tests.completeness, EdgeCompleteness::Complete),
+            "{no_tests:?}"
+        );
+        let clean = find("clean/clean.go", "C", "DirectOnly");
+        let answer = inverse_no_tests(&analyzer, &clean);
+        assert!(
+            matches!(answer.completeness, EdgeCompleteness::Complete),
+            "{answer:?}"
+        );
+        assert!(
+            answer
+                .edges
+                .iter()
+                .any(|edge| edge.proof == UsageProof::Proven),
+            "{answer:?}"
+        );
+
+        let root_fixture = InlineTestProject::with_language(Language::Go)
+            .file("root.go", "package root\ntype Root struct{}\nfunc (Root) Direct() {}\nfunc call() { Root{}.Direct() }\n")
+            .file("other/other.go", "package other\n")
+            .file("other/other_test.go", "package other\ntype otherTest struct{}\nfunc (otherTest) Other() {}\n")
+            .build();
+        let root_analyzer = GoAnalyzer::new(root_fixture.project_dyn());
+        persist_selected_go_sources(&root_analyzer);
+        let root_target = root_analyzer
+            .declarations(&root_fixture.file("root.go"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "Direct")
+            .expect("root method");
+        let root_answer = inverse_no_tests(&root_analyzer, &root_target);
+        assert!(
+            matches!(root_answer.completeness, EdgeCompleteness::Complete),
+            "{root_answer:?}"
+        );
+        assert!(
+            root_answer
+                .edges
+                .iter()
+                .any(|edge| edge.proof == UsageProof::Proven),
+            "{root_answer:?}"
+        );
+    }
+
     #[track_caller]
     fn fixture() -> (BuiltInlineTestProject, GoAnalyzer) {
         go_fixture(
@@ -1616,6 +2200,24 @@ func externalTest() {
             GoSelectedReverseOutcome::Ready(answer) => answer,
             outcome => panic!("selected Go inverse query failed: {outcome:?}"),
         }
+    }
+
+    fn inverse_no_tests(analyzer: &GoAnalyzer, target: &CodeUnit) -> EdgeDerivationResult {
+        let outcome = go_selected_inverse_for_inner(
+            analyzer,
+            target,
+            false,
+            None,
+            &CancellationToken::new(),
+            false,
+            None,
+            &mut GoReverseConfirmationMemo::default(),
+        )
+        .expect("no tests");
+        let GoSelectedReverseOutcome::Ready(result) = outcome else {
+            panic!("{outcome:?}")
+        };
+        result
     }
 
     fn edge_paths(answer: &EdgeDerivationResult) -> HashSet<String> {

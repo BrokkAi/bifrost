@@ -556,17 +556,11 @@ fn source_item_admission(
     {
         return Err(RustOwnerSelectionReason::ConditionalSurface);
     }
-    let mut current = Some(crate::syntax::unwrap_attributes(node));
-    while let Some(item) = current {
-        if !keep_going() {
-            return Err(RustOwnerSelectionReason::BodyUnavailable);
-        }
-        if crate::resolution::rust_item_has_generated_surface_boundary(item, source) {
-            return Err(RustOwnerSelectionReason::GeneratedSurface);
-        }
-        current = crate::syntax::parent_outside_attributes(item);
+    match super::enclosing_generated_surface_boundary(node, source, keep_going) {
+        Some(false) => Ok(()),
+        Some(true) => Err(RustOwnerSelectionReason::GeneratedSurface),
+        None => Err(RustOwnerSelectionReason::BodyUnavailable),
     }
-    Ok(())
 }
 
 /// A negative witness is valid only after every direct child was admitted.

@@ -214,11 +214,27 @@ pub(super) fn explain_relational_candidate(
         match replay {
             Ok(replay) => {
                 root.outcome = replay.outcome;
+                let declared = replay.observations.iter().any(|observation| {
+                    observation
+                        .reasons
+                        .contains(&crate::finding::PolicyIncompleteReason::DeclaredInconclusive)
+                });
+                let other_incomplete = replay.observations.iter().any(|observation| {
+                    observation.reasons.iter().any(|reason| {
+                        *reason != crate::finding::PolicyIncompleteReason::DeclaredInconclusive
+                    })
+                });
                 root.actual = Some(match replay.outcome {
-                    ExplanationOutcome::Satisfied => "the candidate reaches a witnessed violated group",
-                    ExplanationOutcome::Failed => "a join removes the candidate or its group satisfies the assertion",
-                    ExplanationOutcome::Unknown => "coverage or a replay limit prevents deciding the candidate's violated group",
-                }.to_string());
+                    ExplanationOutcome::Satisfied if declared => format!(
+                        "the candidate reaches a witnessed violated group for assertion `{}`",
+                        replay.publishing_assertion.as_ref().expect("satisfied replay has a publishing assertion")
+                    ),
+                    ExplanationOutcome::Satisfied => "the candidate reaches a witnessed violated group".to_string(),
+                    ExplanationOutcome::Failed => "a join removes the candidate or its group satisfies the assertion".to_string(),
+                    ExplanationOutcome::Unknown if declared && other_incomplete => "the policy declares the candidate's violation inconclusive and other evidence is incomplete".to_string(),
+                    ExplanationOutcome::Unknown if declared => "the policy declares the candidate's violation inconclusive".to_string(),
+                    ExplanationOutcome::Unknown => "coverage or a replay limit prevents deciding the candidate's violated group".to_string(),
+                });
                 for observation in replay.observations {
                     let reasons = observation.reasons;
                     let mut node = RawNode::new(
@@ -238,7 +254,13 @@ pub(super) fn explain_relational_candidate(
                             .with_actual(representative),
                         );
                     }
-                    if !reasons.is_empty() {
+                    let coverage_reasons = reasons
+                        .into_iter()
+                        .filter(|reason| {
+                            *reason != crate::finding::PolicyIncompleteReason::DeclaredInconclusive
+                        })
+                        .collect::<Vec<_>>();
+                    if !coverage_reasons.is_empty() {
                         node.push_child(
                             RawNode::new(
                                 ExplanationNodeKind::CoverageObligation,
@@ -246,7 +268,7 @@ pub(super) fn explain_relational_candidate(
                                 "relation_coverage",
                             )
                             .with_expected("exhaustive coverage for the requested key")
-                            .with_reasons(reasons),
+                            .with_reasons(coverage_reasons),
                         );
                     }
                     root.push_child(node);

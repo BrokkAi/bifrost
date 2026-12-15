@@ -350,11 +350,11 @@ impl ExtensionWorkspace {
                         .to_ascii_lowercase()
                         .into_boxed_str(),
                     control_flow: if served {
-                        CapabilitySupport::Complete
+                        CapabilitySupport::Partial
                     } else {
                         CapabilitySupport::Unsupported
                     },
-                    // `Partial` for both derived operations: the lowering is
+                    // `Partial` for derived operations: the lowering is
                     // present, and how much of it a given procedure supports is
                     // reported per request rather than promised here.
                     value_dependence: if served {
@@ -555,6 +555,32 @@ impl ExtensionWorkspace {
             return Ok(make_outcome(
                 None,
                 ExtensionCompletion::Cancelled,
+                &self.generation,
+                &ExtensionLimits::default(),
+                operation,
+                stability,
+                ExtensionWork::default(),
+            ));
+        }
+        let unsupported = match (&request.scope, request.direction) {
+            (SemanticRelationScope::File, _) => Some("semantic_relations.scope.file"),
+            (SemanticRelationScope::BoundedCalls { .. }, _) => {
+                Some("semantic_relations.scope.bounded_calls")
+            }
+            (SemanticRelationScope::Procedure, SemanticDirection::Outgoing) => {
+                Some("semantic_relations.direction.outgoing")
+            }
+            (SemanticRelationScope::Procedure, SemanticDirection::Incoming) => {
+                Some("semantic_relations.direction.incoming")
+            }
+            (SemanticRelationScope::Procedure, SemanticDirection::Both) => None,
+        };
+        if let Some(reason) = unsupported {
+            return Ok(make_outcome(
+                None,
+                ExtensionCompletion::Unsupported {
+                    capability: capability(reason),
+                },
                 &self.generation,
                 &ExtensionLimits::default(),
                 operation,

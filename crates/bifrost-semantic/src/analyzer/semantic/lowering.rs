@@ -818,6 +818,85 @@ pub fn lower_array_initializer<'targets, H: ArrayInitializerHooks<'targets>>(
     Ok(())
 }
 
+#[doc(hidden)]
+pub struct ShellCommandGapDetails {
+    pub call_kind: SemanticGapKind,
+    pub call_detail: &'static str,
+    pub exception_detail: &'static str,
+    pub value_detail: &'static str,
+}
+
+#[doc(hidden)]
+pub trait ShellCommandHooks<'targets> {
+    type Part: Copy;
+    type Error: From<ProcedureLoweringError>;
+
+    fn session(&mut self) -> &mut ProcedureLoweringSession<'targets>;
+    fn terminal_point(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+    ) -> Result<ProgramPointId, Self::Error>;
+    fn result_value(&mut self, builder: &mut ProcedureCfgBuilder) -> Result<ValueId, Self::Error>;
+    fn gap_details(&self) -> ShellCommandGapDetails;
+    fn schedule_parts(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        entry: ProgramPointId,
+        parts: &[Self::Part],
+        next: ControlTarget,
+    ) -> Result<(), Self::Error>;
+}
+
+#[doc(hidden)]
+pub fn record_shell_command_gaps(
+    session: &mut ProcedureLoweringSession<'_>,
+    builder: &mut ProcedureCfgBuilder,
+    point: ProgramPointId,
+    result: ValueId,
+    details: ShellCommandGapDetails,
+) -> Result<(), ProcedureLoweringError> {
+    session.record_gap(
+        builder,
+        point,
+        SemanticGapSubject::Point,
+        SemanticCapability::Calls,
+        details.call_kind,
+        details.call_detail,
+    )?;
+    session.record_gap(
+        builder,
+        point,
+        SemanticGapSubject::Point,
+        SemanticCapability::ExceptionalControlFlow,
+        SemanticGapKind::Unknown,
+        details.exception_detail,
+    )?;
+    session.record_gap(
+        builder,
+        point,
+        SemanticGapSubject::Value(result),
+        SemanticCapability::Values,
+        SemanticGapKind::Unknown,
+        details.value_detail,
+    )
+}
+
+#[doc(hidden)]
+pub fn lower_shell_command_expression<'targets, H: ShellCommandHooks<'targets>>(
+    hooks: &mut H,
+    builder: &mut ProcedureCfgBuilder,
+    entry: ProgramPointId,
+    next: ControlTarget,
+    parts: &[H::Part],
+) -> Result<(), H::Error> {
+    let terminal = hooks.terminal_point(builder)?;
+    let result = hooks.result_value(builder)?;
+    let details = hooks.gap_details();
+    record_shell_command_gaps(hooks.session(), builder, terminal, result, details)?;
+    hooks.session().add_target_edge(builder, terminal, next)?;
+    hooks.schedule_parts(builder, entry, parts, ControlTarget::normal(terminal))
+}
+
 /// Minimal adapter-owned view needed to relay lexical receiver demand through
 /// nested lambdas without coupling shared lowering to language syntax.
 #[doc(hidden)]
@@ -4694,14 +4773,10 @@ impl<'a> ProcedureLoweringSession<'a> {
             source: metadata.source,
             evidence: metadata.evidence,
         };
-        // Recording a gap is idempotent. An adapter that reaches the same
-        // unsupported construct more than once at one fact (several spread
-        // elements of one array literal, say) states the same outcome each
-        // time, and the IR holds one row per scoped fact. Only a record equal
-        // in every field is the same statement: a different outcome, impact
-        // set, discharge or detail is added as its own row, which validation
-        // rejects, because flow consumers select gaps by those fields.
-        if let Some(recorded) = builder.recorded_gap(&gap) {
+        // Recording an identical gap is idempotent. The builder also merges
+        // only its explicitly compatible Point/StaticMemory records; every
+        // other distinct record remains a second row for validation to reject.
+        if let Some(recorded) = builder.recorded_gap(&gap)? {
             return Ok(recorded);
         }
         builder.add_gap(gap)?;
@@ -5270,6 +5345,197 @@ fn unrepresented_explicit_call(parts: &ProcedureSemanticsParts) -> bool {
 }
 
 #[cfg(test)]
+mod compatible_gap_merge_tests {
+    use super::*;
+    use crate::analyzer::semantic::{
+        AdapterSemanticsVersion, ConfigurationFingerprint, ContentIdentity, DeclarationLocator,
+        DeclarationSegment, DeclarationSegmentKind, DependencyFingerprint, ProcedureKind,
+        SemanticArtifact, SemanticArtifactKey, SemanticIrError, SemanticIrErrorKind,
+        SemanticIrVersion, SemanticLanguage, SourceRevision, StableDigest, WorkspaceMountId,
+        WorkspaceRelativePath,
+    };
+
+    fn start<'a>(
+        budget: &SemanticBudget,
+        cancellation: &'a CancellationToken,
+    ) -> ProcedureLoweringStart<'a> {
+        let start = SourcePosition::new(0, 0, 0);
+        let end = SourcePosition::new(1, 0, 1);
+        let anchor = SourceAnchor::new(SourceSpan::new(start, end).expect("span"), 0);
+        let declaration = DeclarationLocator::new(vec![
+            DeclarationSegment::named(DeclarationSegmentKind::Function, "merge", anchor, 0)
+                .expect("segment"),
+        ])
+        .expect("declaration");
+        let locator = SemanticLocator::new(
+            WorkspaceMountId::hash_bytes(b"compatible-gap-merge-test"),
+            WorkspaceRelativePath::new("fixture.py").expect("path"),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Python),
+            declaration,
+            SemanticRole::Procedure,
+            anchor,
+        );
+        let parts = ProcedureSemanticsParts::new(
+            ProcedureId::new(0),
+            locator,
+            ProcedureKind::Function,
+            SourceMappingId::new(0),
+            EvidenceId::new(0),
+            ProcedureSemanticsParts::may_replace_properties(),
+        );
+        ProcedureLoweringSession::start(parts, budget, cancellation).expect("start")
+    }
+
+    fn record(
+        start: &mut ProcedureLoweringStart<'_>,
+        capability: SemanticCapability,
+        kind: SemanticGapKind,
+        detail: &str,
+    ) {
+        start
+            .session
+            .record_gap(
+                &mut start.builder,
+                start.entry,
+                SemanticGapSubject::Point,
+                capability,
+                kind,
+                detail,
+            )
+            .expect("record gap");
+    }
+
+    fn finish(
+        start: ProcedureLoweringStart<'_>,
+        cancellation: &CancellationToken,
+    ) -> ProcedureSemanticsParts {
+        start
+            .builder
+            .finish_with_work(cancellation)
+            .expect("finish")
+            .0
+    }
+
+    fn validation_error(
+        parts: ProcedureSemanticsParts,
+        capability: SemanticCapability,
+    ) -> SemanticIrError {
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"compatible-gap-merge-test"),
+            WorkspaceRelativePath::new("fixture.py").expect("path"),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Python),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"compatible-gap-merge-test"),
+            },
+            AdapterSemanticsVersion::new("fixture", StableDigest::sha256(b"fixture"))
+                .expect("adapter"),
+            SemanticIrVersion::from_digest(StableDigest::sha256(b"fixture-schema")),
+            ConfigurationFingerprint::hash_bytes(b"fixture"),
+            DependencyFingerprint::hash_bytes(b"fixture"),
+        );
+        let capabilities = crate::analyzer::semantic::tree_sitter_adapter_capabilities()
+            .partial(capability)
+            .build();
+        SemanticArtifact::try_new(key, capabilities, vec![parts])
+            .expect_err("non-merge-safe gaps must remain duplicates")
+    }
+
+    #[test]
+    fn static_memory_merges_sorted_atoms_in_both_orders() {
+        for order in [
+            [
+                (SemanticGapKind::Unknown, "dynamic namespace"),
+                (SemanticGapKind::Unsupported, "module identity"),
+                (SemanticGapKind::Unknown, "dynamic namespace"),
+            ],
+            [
+                (SemanticGapKind::Unsupported, "module identity"),
+                (SemanticGapKind::Unknown, "dynamic namespace"),
+                (SemanticGapKind::Unsupported, "module identity"),
+            ],
+        ] {
+            let budget = SemanticBudget::default();
+            let cancellation = CancellationToken::default();
+            let mut start = start(&budget, &cancellation);
+            let entry = start.entry;
+            for (kind, detail) in order {
+                record(&mut start, SemanticCapability::StaticMemory, kind, detail);
+            }
+            let parts = finish(start, &cancellation);
+            assert_eq!(parts.gaps.len(), 1, "{parts:#?}");
+            assert_eq!(parts.gaps[0].kind, SemanticGapKind::Unsupported);
+            assert_eq!(
+                parts.gaps[0].detail.as_ref(),
+                "dynamic namespace; module identity"
+            );
+            assert_eq!(
+                parts.points[entry.index()]
+                    .events
+                    .iter()
+                    .filter(|event| matches!(event.effect, SemanticEffect::Gap { .. }))
+                    .count(),
+                1,
+                "{parts:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exceptional_unknown_and_unsupported_remain_a_gap_contract_error() {
+        let budget = SemanticBudget::default();
+        let cancellation = CancellationToken::default();
+        let mut start = start(&budget, &cancellation);
+        record(
+            &mut start,
+            SemanticCapability::ExceptionalControlFlow,
+            SemanticGapKind::Unknown,
+            "unknown exceptional cause",
+        );
+        record(
+            &mut start,
+            SemanticCapability::ExceptionalControlFlow,
+            SemanticGapKind::Unsupported,
+            "unsupported exceptional cause",
+        );
+        let parts = finish(start, &cancellation);
+        assert_eq!(parts.gaps.len(), 2, "{parts:#?}");
+        let error = validation_error(parts, SemanticCapability::ExceptionalControlFlow);
+        assert_eq!(error.kind(), SemanticIrErrorKind::GapContract);
+        assert!(error.detail().contains("duplicates gap"), "{error}");
+    }
+
+    #[test]
+    fn with_unproven_edge_remains_a_gap_contract_error() {
+        let budget = SemanticBudget::default();
+        let cancellation = CancellationToken::default();
+        let mut start = start(&budget, &cancellation);
+        let metadata = start.session.metadata(start.entry).expect("metadata");
+        let target = start
+            .session
+            .add_point(&mut start.builder, metadata, Vec::new())
+            .expect("target");
+        for _ in 0..2 {
+            start
+                .session
+                .add_unproven_target_edge(
+                    &mut start.builder,
+                    start.entry,
+                    target,
+                    ControlEdgeKind::Normal,
+                    SemanticCapability::NormalControlFlow,
+                    "suppression by __exit__ is not proven",
+                )
+                .expect("unproven with edge");
+        }
+        let parts = finish(start, &cancellation);
+        assert_eq!(parts.gaps.len(), 2, "{parts:#?}");
+        let error = validation_error(parts, SemanticCapability::NormalControlFlow);
+        assert_eq!(error.kind(), SemanticIrErrorKind::GapContract);
+        assert!(error.detail().contains("duplicates gap"), "{error}");
+    }
+}
+
+#[cfg(test)]
 mod implicit_access_tests {
     use super::*;
 
@@ -5613,6 +5879,114 @@ mod compound_update_write_tests {
                 && edge.target_point == write
                 && edge.kind == ControlEdgeKind::Normal
         }));
+    }
+    #[test]
+    fn shell_command_records_gaps_and_schedules_parts_without_result_flows() {
+        struct Hooks<'a> {
+            session: ProcedureLoweringSession<'a>,
+            terminal: ProgramPointId,
+            result: ValueId,
+            scheduled: Vec<u8>,
+            next: Option<ControlTarget>,
+        }
+        impl<'a> ShellCommandHooks<'a> for Hooks<'a> {
+            type Part = u8;
+            type Error = ProcedureLoweringError;
+            fn session(&mut self) -> &mut ProcedureLoweringSession<'a> {
+                &mut self.session
+            }
+            fn terminal_point(
+                &mut self,
+                _: &mut ProcedureCfgBuilder,
+            ) -> Result<ProgramPointId, Self::Error> {
+                Ok(self.terminal)
+            }
+            fn result_value(
+                &mut self,
+                _: &mut ProcedureCfgBuilder,
+            ) -> Result<ValueId, Self::Error> {
+                Ok(self.result)
+            }
+            fn gap_details(&self) -> ShellCommandGapDetails {
+                ShellCommandGapDetails {
+                    call_kind: SemanticGapKind::Unsupported,
+                    call_detail: "call",
+                    exception_detail: "exception",
+                    value_detail: "output",
+                }
+            }
+            fn schedule_parts(
+                &mut self,
+                _: &mut ProcedureCfgBuilder,
+                _: ProgramPointId,
+                parts: &[u8],
+                next: ControlTarget,
+            ) -> Result<(), Self::Error> {
+                self.scheduled.extend_from_slice(parts);
+                self.next = Some(next);
+                Ok(())
+            }
+        }
+        let budget = SemanticBudget::default();
+        let cancellation = CancellationToken::default();
+        let mut start = start(&budget, &cancellation);
+        let terminal = point(&mut start);
+        let next = point(&mut start);
+        let result = value(&mut start, terminal);
+        let mut hooks = Hooks {
+            session: start.session,
+            terminal,
+            result,
+            scheduled: Vec::new(),
+            next: None,
+        };
+        lower_shell_command_expression(
+            &mut hooks,
+            &mut start.builder,
+            start.entry,
+            ControlTarget::normal(next),
+            &[1, 2, 3],
+        )
+        .unwrap();
+        assert_eq!(hooks.scheduled, [1, 2, 3]);
+        let scheduled_target = hooks.next.unwrap();
+        assert_eq!(scheduled_target.point, terminal);
+        assert_eq!(scheduled_target.kind, ControlEdgeKind::Normal);
+        let ir = start.builder.finish_with_work(&cancellation).unwrap().0;
+        assert_eq!(
+            ir.gaps
+                .iter()
+                .map(|gap| (gap.subject, gap.capability, gap.kind, gap.detail.as_ref()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    SemanticGapSubject::Point,
+                    SemanticCapability::Calls,
+                    SemanticGapKind::Unsupported,
+                    "call"
+                ),
+                (
+                    SemanticGapSubject::Point,
+                    SemanticCapability::ExceptionalControlFlow,
+                    SemanticGapKind::Unknown,
+                    "exception"
+                ),
+                (
+                    SemanticGapSubject::Value(result),
+                    SemanticCapability::Values,
+                    SemanticGapKind::Unknown,
+                    "output"
+                ),
+            ]
+        );
+        assert!(
+            ir.control_edges
+                .iter()
+                .any(|edge| edge.source_point == terminal
+                    && edge.target_point == next
+                    && edge.kind == ControlEdgeKind::Normal)
+        );
+        assert!(ir.points.iter().flat_map(|point| &point.events).all(|event| !matches!(event.effect, SemanticEffect::ValueFlow { target, .. } if target == result)));
     }
 }
 

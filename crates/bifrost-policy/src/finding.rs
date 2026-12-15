@@ -184,7 +184,9 @@ pub use brokk_bifrost_policy_api::PolicyWorkReport;
 
 pub use brokk_bifrost_policy_api::{DiscardedSelectorGap, DiscardedSourceInventory};
 
-pub use brokk_bifrost_policy_api::{PolicyWorkMetric, PolicyWorkUnit};
+pub use brokk_bifrost_policy_api::{
+    PolicyWorkMetric, PolicyWorkUnit, is_physical_source_work_metric,
+};
 
 /// Append the same all-lane accounting vocabulary for every policy surface.
 /// The fixed metric set keeps report retention independent of counter values.
@@ -210,7 +212,16 @@ pub(crate) fn append_semantic_budget_metrics(
             ("resident_peak", resident.get(dimension)),
             ("root_work_peak", root_work.get(dimension)),
         ] {
-            let name = format!("{prefix}.semantic_{category}_{}", dimension.label());
+            let suffix = match (dimension, category) {
+                (Dimension::SourceBytes, "cumulative") => {
+                    brokk_bifrost_policy_api::SEMANTIC_CUMULATIVE_SOURCE_BYTES.to_owned()
+                }
+                (Dimension::SourceBytes, "root_work_peak") => {
+                    brokk_bifrost_policy_api::SEMANTIC_ROOT_WORK_PEAK_SOURCE_BYTES.to_owned()
+                }
+                _ => format!("semantic_{category}_{}", dimension.label()),
+            };
+            let name = format!("{prefix}.{suffix}");
             if metrics.iter().any(|metric| metric.name() == name) {
                 continue;
             }
@@ -1402,6 +1413,8 @@ mod tests {
             Vec::new(),
             false,
             vec![PolicyIncompleteReason::PipelineRowBudget],
+            None,
+            None,
         )
         .unwrap()
     }
@@ -1508,6 +1521,8 @@ mod tests {
             ],
             true,
             vec![PolicyIncompleteReason::PartialDiscovery],
+            None,
+            None,
         )
         .unwrap();
         run.set_obligations(&[blocked], false, 0, &PolicyBudget::default())
@@ -2512,6 +2527,8 @@ mod tests {
                 Vec::new(),
                 false,
                 Vec::new(),
+                None,
+                None,
             )
             .unwrap_err(),
             ReportValueError::EmptyCollection {
@@ -2527,6 +2544,8 @@ mod tests {
                 Vec::new(),
                 false,
                 vec![PolicyIncompleteReason::Cancelled],
+                None,
+                None,
             )
             .is_err()
         );
@@ -2543,6 +2562,8 @@ mod tests {
                 PolicyIncompleteReason::Cancelled,
                 PolicyIncompleteReason::Cancelled,
             ],
+            None,
+            None,
         )
         .unwrap();
         let bounded = projected.group_key().unwrap();

@@ -105,6 +105,7 @@ pub(crate) fn lower_occurrence_assert(assertion: &OccurrenceAssert) -> Relationa
     };
     RelationalPlanIr {
         assertions: vec![IrAssertion {
+            declared_inconclusive: None,
             id: assertion.id.clone(),
             relation: grouped.id,
             group,

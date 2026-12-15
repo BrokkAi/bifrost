@@ -1735,6 +1735,13 @@ that query; `(join ...)` relates two bindings by equal-typed registered fields;
 `(group ...)` groups the joined rows by
 registered fields and computes named `(aggregate ...)` values; and `(assert
 :group NAME :value NAME :cardinality ...)` bounds one aggregate in every group.
+
+A row assertion may add `:on-violation (inconclusive :reason "...")` to
+record each violating group as an inconclusive obligation rather than a
+finding. The reason is required, nonblank, at most 512 UTF-8 bytes, and must
+be a single line without control or bidi characters. A group that satisfies
+the assertion adds no obligation. This syntax requires policy schema 8.
+
 A group that violates its assertion becomes one finding anchored at the exact
 source ranges of the rows that produced it. A binding the query engine had to
 truncate makes the run inconclusive, never clean; the run's diagnostics then

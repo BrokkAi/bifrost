@@ -981,7 +981,9 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     // Reloading preserved planner statistics runs ANALYZE sqlite_schema on that connection.
     // Migration 0600 rebuilds the reference-range index on the migration-owned connection.
     // Migration 0601 installs Rust selection epoch triggers on the migration-owned connection.
-    ("bifrost-core/src/cache_db.rs", Ddl, 18, OwnConnection),
+    // Migration 0602 adds the nullable semantic IR publication summary on that connection.
+    // Migration 0603 adds a nullable per-range body count on the owned schema connection.
+    ("bifrost-core/src/cache_db.rs", Ddl, 20, OwnConnection),
     ("bifrost-mcp/src/revision_record.rs", Transaction, 1, NotSql),
     (
         "bifrost-store/src/analyzer/store/candidate_isolation.rs",

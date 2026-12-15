@@ -303,6 +303,8 @@ pub(super) enum PythonMemberRow {
 pub(super) struct PythonDeclaredMemberRow {
     pub(super) property: LoweredMemberOwnerProperty,
     keyword_parameter: bool,
+    annotation_only_field: bool,
+    shared_class_slot: bool,
     provider: HierarchyProviderKey,
     kind: u32,
     receiver: ResolutionSlotValue,
@@ -588,6 +590,7 @@ pub(super) fn member_rows(
         }
     }
     let mut reaching = None;
+    let mut inventory_complete = read.is_exhausted();
     let mut annotation_only = Vec::new();
     if let (Some(ordinal), Some(key)) = (owner.ordinal(), owner.local_key()) {
         let mount = half
@@ -645,7 +648,10 @@ pub(super) fn member_rows(
                 return Ok(Read::Cancelled(dictionary_completion.combine(&reason)));
             }
             dictionary_completion = dictionary_completion.combine(&state.selection.completion);
-            if state.selection.open {
+            let conditional_binding = !state.selection.selected.is_empty()
+                && (!state.selection.residual.is_empty() || !state.selection.unbound.is_empty());
+            inventory_complete &= !state.selection.open && !conditional_binding;
+            if state.selection.open || conditional_binding {
                 dictionary_completion =
                     dictionary_completion.combine(&ResolutionCompletion::incomplete([
                         ResolutionIncompleteReason::UnsupportedSemantic(owner),
@@ -683,7 +689,7 @@ pub(super) fn member_rows(
             provider: provider.clone(),
             visit: HierarchyProviderVisit::Observed,
             completion: dictionary_completion.clone(),
-            inventory_complete: Some(read.is_exhausted()),
+            inventory_complete: Some(inventory_complete),
         });
     if !half.rendered_order.replace(true)
         && let Some(order) = route.selection.order
@@ -866,6 +872,8 @@ pub(super) fn member_rows(
                 selected.push(PythonDeclaredMemberRow {
                     property: property.clone(),
                     keyword_parameter: false,
+                    annotation_only_field: false,
+                    shared_class_slot: false,
                     provider: provider.clone(),
                     kind: 6,
                     receiver: *receiver,
@@ -933,6 +941,8 @@ pub(super) fn member_rows(
             selected.push(PythonDeclaredMemberRow {
                 property: property.clone(),
                 keyword_parameter,
+                annotation_only_field: missing_runtime_binding && !keyword_parameter,
+                shared_class_slot: false,
                 provider: provider.clone(),
                 kind,
                 receiver: *receiver,
@@ -941,6 +951,33 @@ pub(super) fn member_rows(
                 operations: std::rc::Rc::clone(&effects),
                 completion: row_completion.clone(),
             });
+        }
+    }
+    let is_instance_field = |property: &LoweredMemberOwnerProperty| {
+        property.kind()
+            == brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::Field
+            && property.access()
+                == brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberAccess::Instance
+    };
+    let mut class_dict_definitions = crate::hash::HashSet::default();
+    for row in &selected {
+        if !is_instance_field(&row.property) && !row.annotation_only_field {
+            class_dict_definitions.insert(row.property.definition());
+        }
+    }
+    let multiple_reaching_events = reaching.as_ref().is_some_and(|events| {
+        let mut unique = crate::hash::HashSet::default();
+        events.iter().any(Option::is_none)
+            || events.iter().any(|event| {
+                unique.insert(*event);
+                unique.len() > 1
+            })
+    });
+    if class_dict_definitions.len() > 1 || multiple_reaching_events {
+        for row in &mut selected {
+            if !is_instance_field(&row.property) && !row.annotation_only_field {
+                row.shared_class_slot = true;
+            }
         }
     }
     Ok(Read::Ready {
@@ -1740,6 +1777,7 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        let mut class_object_mutated = false;
         for operation in row.operations.iter() {
             for (key, answer) in &answers {
                 if Some(key.reference) == operation.receiver
@@ -1787,6 +1825,7 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                     )?;
                     completion = completion.combine(&effect);
                     if class_object {
+                        class_object_mutated = true;
                         binding = MemberBinding::Unknown;
                         completion =
                             completion
@@ -1864,17 +1903,44 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
             authored_name(self.rules.ready, row.property.owner_definition())?,
             row.kind
         ));
-        // Python instance lookup prefers data descriptors, then instance
-        // fields, then ordinary class dictionary entries. Each category uses
-        // the shared MRO ordering within it; class-object rows omit fields.
-        let category = if role == PythonAccessRole::Property
-            && matches!(row.receiver, ResolutionSlotValue::Runtime { .. })
-        {
-            0
+        // CPython first reduces class-dictionary entries (properties and ordinary
+        // entries) by MRO position in group 0, and instance fields in group 1.
+        // Between groups, a surviving data descriptor (0) beats an instance
+        // field (1), which beats a surviving non-data class entry (2).
+        // Annotation-only declarations are not class-dictionary bindings.
+        // They rank below every proven runtime binding (property 0,
+        // instance field 1, proven non-data class entry 2) at Fixed(3),
+        // while remaining incomparable with unproven Unknown rows.
+        // Descriptor precedence depends on the proven class-dictionary role, not
+        // receiver binding: e.g. an undecorated `def k(): pass` has `Unknown`
+        // binding on an instance read because it lacks a receiver parameter, yet
+        // it is still a proven non-data descriptor that loses to `self.k`.
+        // The between-groups pass in `member_access.rs` compares every
+        // surviving row of one group against every surviving row of another
+        // group from one `eligible` snapshot; rows that tie within group 0
+        // (multiple reaching bindings on one owner's class slot) must never
+        // carry different comparable between-group keys, so
+        // `shared_class_slot` maps every group-0 row of that owner to
+        // `AccessKey::Unknown`.
+        let between_groups = if row.annotation_only_field {
+            AccessKey::Fixed(3)
         } else if instance_field {
-            1
+            AccessKey::Fixed(1)
+        } else if row.keyword_parameter
+            || !matches!(row.receiver, ResolutionSlotValue::Runtime { .. })
+        {
+            AccessKey::Fixed(2)
+        } else if class_object_mutated || row.shared_class_slot {
+            AccessKey::Unknown
         } else {
-            2
+            match role {
+                PythonAccessRole::Property => AccessKey::Fixed(0),
+                PythonAccessRole::Function
+                | PythonAccessRole::ClassMethod
+                | PythonAccessRole::StaticMethod => AccessKey::Fixed(2),
+                PythonAccessRole::Value if ordinary_nested_class => AccessKey::Fixed(2),
+                PythonAccessRole::Value | PythonAccessRole::Unknown => AccessKey::Unknown,
+            }
         };
         Ok(AccessRowPoll::Ready(Read::ready(Box::new(AccessFacts {
             member_owner,
@@ -1889,9 +1955,15 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                     })
             }),
             alternative: AccessAlternativeId(root),
-            group: AccessGroupId(category),
+            group: AccessGroupId(if row.annotation_only_field {
+                2
+            } else if instance_field {
+                1
+            } else {
+                0
+            }),
             within_group: Box::new([key]),
-            between_groups: Box::new([AccessKey::Fixed(category)]),
+            between_groups: Box::new([between_groups]),
             provider: row.provider.clone(),
             occurrence: row.provider.occurrence(),
             binding,

@@ -81,9 +81,10 @@ use brokk_bifrost_core::hash::HashMap;
 use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_python::bindings::{
     PythonDirectScopeBinding, PythonDirectScopeBindingKind, PythonLexicalNameResolution,
-    PythonLexicalScopeInventory, is_comprehension, python_capture_unstable_name,
-    python_comprehension_binds_name_at_bounded, python_direct_scope_bindings_bounded,
-    python_module_or_class_scope_binds_name_bounded, python_semantic_name,
+    PythonLexicalScopeInventory, is_comprehension, python_callable_receiver_binding_is_stable,
+    python_capture_unstable_name, python_comprehension_binds_name_at_bounded,
+    python_direct_scope_bindings_bounded, python_module_or_class_scope_binds_name_bounded,
+    python_receiver_canonical_name, python_receiver_canonical_name_for, python_semantic_name,
     python_semantic_name_for, python_type_parameters, python_type_parameters_bind_name_bounded,
 };
 use brokk_bifrost_python::imports::{
@@ -3516,19 +3517,33 @@ fn instance_field_proofs(
     exception_builtin_proof: bool,
     object_builtin_proof: bool,
 ) -> HashMap<Box<str>, HashSet<Box<str>>> {
-    let mut proofs = HashMap::default();
+    let mut proofs = HashMap::<Box<str>, _>::default();
     let mut stack = vec![prepared.tree().root_node()];
     while let Some(node) = stack.pop() {
         if node.kind() == "class_definition"
-            && let Some((class_name, fields)) =
-                class_field_proof(node, source, exception_builtin_proof, object_builtin_proof)
-            && proofs.insert(class_name.clone(), fields).is_some()
+            && let Some(name) = node.child_by_field_name("name")
+            && let Some(raw_name) = node_text(source, name)
         {
-            proofs.remove(&class_name);
+            let key = brokk_bifrost_core::text_utils::nfkc_normalize(raw_name)
+                .into_owned()
+                .into_boxed_str();
+            match proofs.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                    occupied.insert(None);
+                }
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(class_field_proof(
+                        node,
+                        source,
+                        exception_builtin_proof,
+                        object_builtin_proof,
+                    ));
+                }
+            }
         }
         stack.extend(named_children(node).into_iter().rev());
     }
-    proofs
+    proofs.into_values().flatten().collect()
 }
 
 fn direct_builtin_exception_subclass(
@@ -3640,6 +3655,10 @@ fn class_field_proof<'tree>(
         .then(|| (class_name, HashSet::default()));
     };
     let receiver = python_first_parameter_name(initializer, source)?;
+    if !python_callable_receiver_binding_is_stable(initializer, source, &receiver) {
+        return None;
+    }
+    let receiver_canonical = python_receiver_canonical_name_for(&receiver, initializer, source);
     let init_body = initializer.child_by_field_name("body")?;
     let mut fields = HashSet::default();
     // Only direct assignments in the initializer body establish a field on
@@ -3661,7 +3680,7 @@ fn class_field_proof<'tree>(
                 )
                 && object.kind() == "identifier"
                 && attribute.kind() == "identifier"
-                && node_text(source, object) == Some(receiver.as_ref())
+                && python_receiver_canonical_name(object, source) == receiver_canonical
                 && let Some(field) = node_text(source, attribute)
             {
                 fields.insert(field.into());
@@ -6246,6 +6265,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )?;
         }
         if definition_has_runtime_evaluation(node, defines_class) {
+            if self.callable.kind() != "module" {
+                self.session.record_gap(
+                    builder,
+                    entry,
+                    SemanticGapSubject::Point,
+                    SemanticCapability::LocalFlow,
+                    SemanticGapKind::Unsupported,
+                    "definition-time expressions are not lowered",
+                )?;
+            }
             self.session.record_gap(
                 builder,
                 entry,
@@ -15574,6 +15603,184 @@ def run():
                 .any(|gap| gap.capability == SemanticCapability::DynamicDispatch),
             "a proven builtin str call must not publish a dispatch gap"
         );
+    }
+
+    #[test]
+    #[hardwon("#21280: rebound initializer receiver falsely proved instance fields")]
+    fn rebound_initializer_has_no_field_proof() {
+        for annotation in ["", "    x: Widget\n"] {
+            let source = format!(
+                "class C:\n{annotation}    def __init__(self, other):\n        self = other\n        self.x = Widget()\n"
+            );
+            let tree = parse(&source);
+            let class = first_node_of_kind(&tree, "class_definition");
+            assert!(class_field_proof(class, &source, true, false).is_none());
+        }
+    }
+
+    #[test]
+    #[hardwon("#21280: nested shadowing must not withdraw initializer field proof")]
+    fn stable_initializer_keeps_field_proof() {
+        for annotation in ["", "    x: Widget\n"] {
+            for body in [
+                "pass",
+                "self: Other",
+                "def inner(self):\n            self = other",
+                "def inner():\n            global self\n            self = other",
+            ] {
+                let source = format!(
+                    "class C:\n{annotation}    def __init__(self, other):\n        {body}\n        self.x = Widget()\n"
+                );
+                let tree = parse(&source);
+                let class = first_node_of_kind(&tree, "class_definition");
+                let (_, fields) =
+                    class_field_proof(class, &source, true, false).expect("stable receiver proof");
+                assert!(fields.contains("x"), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#21280: private-mangled receiver rebinding aliases share one lexical slot")]
+    fn private_rebound_initializer_has_no_field_proof() {
+        for (receiver, binding) in [("__self", "_C__self"), ("_C__self", "__self")] {
+            let source = format!(
+                "class C:\n    def __init__({receiver}, other):\n        {binding} = other\n        {receiver}.x = Widget()\n"
+            );
+            let tree = parse(&source);
+            let class = first_node_of_kind(&tree, "class_definition");
+            assert!(
+                class_field_proof(class, &source, true, false).is_none(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#21280: canonical receiver and scoped nonlocal prove safe initializer fields")]
+    fn canonical_receiver_and_scoped_nonlocal_field_proof() {
+        for source in [
+            "class C:\n    def __init__(\u{ff53}\u{ff45}\u{ff4c}\u{ff46}):\n        caf\u{e9} = 1\n        self.x = Widget()\n",
+            "class C:\n    def __init__(self):\n        def inner(self):\n            def deeper():\n                nonlocal self\n        self.x = Widget()\n",
+        ] {
+            let tree = parse(source);
+            let class = first_node_of_kind(&tree, "class_definition");
+            assert!(
+                class_field_proof(class, source, true, false)
+                    .unwrap()
+                    .1
+                    .contains("x"),
+                "{source}"
+            );
+        }
+        let source = "class \u{ff23}:\n    def __init__(_C__self, other):\n        __self = other\n        _C__self.x = Widget()\n";
+        let tree = parse(source);
+        assert!(
+            class_field_proof(
+                first_node_of_kind(&tree, "class_definition"),
+                source,
+                true,
+                false
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#21280: prefix declaration remains searchable when whole initializer proof is unavailable"
+    )]
+    fn receiver_prefix_is_searchable_without_whole_initializer_proof() {
+        use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
+        let source = "class C:\n    def __init__(self, other):\n        self.x = 1\n        self = other\n        self.y = 2\n";
+        let tree = parse(source);
+        assert!(
+            class_field_proof(
+                first_node_of_kind(&tree, "class_definition"),
+                source,
+                true,
+                false
+            )
+            .is_none()
+        );
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("prefix.py"), source).unwrap();
+        let analyzer =
+            PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+        analyzer
+            .prepare_native_environment_for_test(&CancellationToken::new())
+            .unwrap();
+        let x = analyzer.search_definitions("x", true);
+        let y = analyzer.search_definitions("y", true);
+        assert!(x.iter().any(|unit| unit.short_name() == "C.x"), "{x:?}");
+        assert!(!y.iter().any(|unit| unit.short_name() == "C.y"), "{y:?}");
+    }
+
+    #[test]
+    #[hardwon("#21280: failed and duplicate class proofs must poison the bare class name")]
+    fn duplicate_class_names_never_publish_a_field_proof() {
+        let rejected = "class C:\n    def __init__(self, other):\n        self = other\n        self.x = Widget()\n";
+        let local = "def make():\n    class C:\n        def __init__(self):\n            self.x = Widget()\n";
+        let valid = "class C:\n    def __init__(self):\n        self.x = Widget()\n";
+        let nfkc_local = "def make():\n    class \u{ff23}:\n        def __init__(self):\n            self.x = Widget()\n";
+        let proof = |source: &str| {
+            let prepared = PreparedSyntaxTree::new(
+                PreparedSyntaxSource::Exact(Arc::<str>::from(source)),
+                parse(source),
+                compute_line_starts(source),
+                LanguageDialect::Standard(Language::Python),
+                PreparedSourceOrigin::Disk,
+            );
+            instance_field_proofs(&prepared, source, true, false)
+        };
+        let unique = proof(valid);
+        assert!(
+            unique.get("C").is_some_and(|fields| fields.contains("x")),
+            "{unique:?}"
+        );
+        for source in [
+            format!("{rejected}{local}"),
+            format!("{local}{rejected}"),
+            format!("{valid}{valid}{valid}"),
+            format!("{rejected}{nfkc_local}"),
+        ] {
+            let proofs = proof(&source);
+            assert!(
+                !proofs.contains_key("C") && !proofs.contains_key("\u{ff23}"),
+                "{source}: {proofs:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#21280: parenthesized annotation is not a receiver write or nested local")]
+    fn parenthesized_receiver_annotations_respect_scope() {
+        for (body, stable) in [
+            ("(self): Other\n        self.x = Widget()", true),
+            ("((self)): Other\n        self.x = Widget()", true),
+            ("(self): Other = other\n        self.x = Widget()", false),
+            (
+                "def inner():\n            (self): Other\n            def deeper():\n                nonlocal self\n                self = other\n        self.x = Widget()",
+                false,
+            ),
+            (
+                "def inner():\n            ((self)): Other\n            def deeper():\n                nonlocal self\n                self = other\n        self.x = Widget()",
+                false,
+            ),
+            (
+                "def inner():\n            self: Other\n            def deeper():\n                nonlocal self\n                self = other\n        self.x = Widget()",
+                true,
+            ),
+        ] {
+            let source = format!("class C:\n    def __init__(self, other):\n        {body}\n");
+            let tree = parse(&source);
+            let class = first_node_of_kind(&tree, "class_definition");
+            assert_eq!(
+                class_field_proof(class, &source, true, false).is_some(),
+                stable,
+                "{source}"
+            );
+        }
     }
 
     #[test]

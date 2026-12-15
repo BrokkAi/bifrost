@@ -135,6 +135,8 @@ impl GuardBindingReason {
 /// carrier stability from value preservation along outgoing transfers (#12805).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GuardSliceCallUse {
+    /// This call is the selected guard predicate.
+    pub is_selected_predicate_call: bool,
     /// Whether this call is a strictly terminal sink observation in the
     /// accepting slice (in `observation_set`, no address operand, no later uses
     /// of `binding_aliases`, and its result does not propagate).
@@ -1601,6 +1603,7 @@ impl<'a> GuardBindingProof<'a> {
                         call.id,
                         target,
                         GuardSliceCallUse {
+                            is_selected_predicate_call: candidate.call == Some(call.id),
                             is_terminal_sink,
                             result_propagates,
                             in_accepting_slice,

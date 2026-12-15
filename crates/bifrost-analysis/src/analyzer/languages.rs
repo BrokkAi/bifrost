@@ -82,7 +82,7 @@ use crate::analyzer::semantic::ValueTypePredicate;
 
 use crate::analyzer::store::LimitedQueryRows;
 use crate::analyzer::store::resolution_operation::native_units::ProjectedNativeMemberContext;
-use crate::analyzer::topology::{TopologySupport, WorkspaceTopology};
+use crate::analyzer::topology::{TopologyProvider, TopologySupport, WorkspaceTopology};
 
 use crate::analyzer::usages::get_definition::BoundedResolution;
 use crate::analyzer::usages::get_definition::DefinitionLookupOutcome;
@@ -1118,6 +1118,109 @@ pub fn directory_link_retention_budget(
     caches.retention_budget()
 }
 
+#[derive(Clone, Copy)]
+pub struct FileInitializerCallBarriers {
+    pub kinds: &'static [&'static str],
+    pub additional_boundary: Option<fn(&str) -> bool>,
+    pub allow_anonymous_class_arguments: bool,
+    pub reject_first_class_callable: bool,
+    pub reject_defined_operands: bool,
+}
+
+/// Prove executable file ownership from an exact whole call and its raw
+/// ancestors. A wrong barrier table can only omit a caller; it cannot promote a
+/// deferred call. PHP anonymous-class constructor arguments are the sole
+/// crossing exception because their evaluation belongs to the enclosing file.
+pub fn file_initializer_call_node_is_owned(
+    language: Language,
+    tree: &tree_sitter::Tree,
+    call_range: Range,
+    callee_range: Range,
+    barriers: FileInitializerCallBarriers,
+    cancellation: Option<&crate::cancellation::CancellationToken>,
+) -> bool {
+    use crate::analyzer::usages::get_definition::{ExactCallReference, exact_call_for_call};
+
+    let root = tree.root_node();
+    let expected_root = if language == Language::Python {
+        "module"
+    } else {
+        "program"
+    };
+    if cancellation.is_some_and(crate::cancellation::CancellationToken::is_cancelled)
+        || root.has_error()
+        || root.kind() != expected_root
+    {
+        return false;
+    }
+    let Some(call) = exact_call_for_call(tree, language, &call_range) else {
+        return false;
+    };
+    let ExactCallReference::Resolvable(reference) = call.reference else {
+        return false;
+    };
+    // Tree-sitter uses zero-based lines while facts use one-based lines;
+    // exact byte spans identify the same callee in both representations.
+    if reference.start_byte != callee_range.start_byte
+        || reference.end_byte != callee_range.end_byte
+    {
+        return false;
+    }
+    if barriers.reject_first_class_callable
+        && call
+            .node
+            .child_by_field_name("arguments")
+            // PHP object_creation_expression carries arguments as a named child.
+            .or_else(|| {
+                let mut cursor = call.node.walk();
+                call.node
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind() == "arguments")
+            })
+            .is_some_and(|arguments| {
+                let mut cursor = arguments.walk();
+                arguments
+                    .named_children(&mut cursor)
+                    .any(|argument| argument.kind() == "variadic_placeholder")
+            })
+    {
+        return false;
+    }
+    let mut child = call.node;
+    while let Some(parent) = child.parent() {
+        if cancellation.is_some_and(crate::cancellation::CancellationToken::is_cancelled) {
+            return false;
+        }
+        if parent.id() == root.id() {
+            return true;
+        }
+        if barriers.allow_anonymous_class_arguments
+            && parent.kind() == "anonymous_class"
+            && child.kind() == "arguments"
+        {
+            child = parent;
+            continue;
+        }
+        if barriers.kinds.contains(&parent.kind())
+            || barriers
+                .additional_boundary
+                .is_some_and(|boundary| boundary(parent.kind()))
+        {
+            return false;
+        }
+        if barriers.reject_defined_operands
+            && parent.kind() == "unary"
+            && parent
+                .child_by_field_name("operator")
+                .is_some_and(|operator| operator.kind() == "defined?")
+        {
+            return false;
+        }
+        child = parent;
+    }
+    false
+}
+
 pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send + Sync {
     fn positional_width(
         &self,
@@ -1878,6 +1981,28 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _charge: &mut dyn FnMut(usize) -> bool,
     ) -> LockSyntaxFacts {
         LockSyntaxFacts::default()
+    }
+
+    /// Whether an unindexed enclosing unit can represent an executable file
+    /// initializer in this file. The syntax proof is still required.
+    fn allows_file_scope_caller_enclosing(
+        &self,
+        _file: &ProjectFile,
+        _enclosing: &CodeUnit,
+    ) -> bool {
+        false
+    }
+
+    /// Prove that an exact call executes in the file initializer, not a nested
+    /// declaration body. The default refuses every language.
+    fn call_node_is_file_initializer_owned(
+        &self,
+        _tree: &tree_sitter::Tree,
+        _call_range: Range,
+        _callee_range: Range,
+        _cancellation: Option<&crate::cancellation::CancellationToken>,
+    ) -> bool {
+        false
     }
 
     /// The native incoming-call reader can certify complete caller inventories.
@@ -5810,6 +5935,7 @@ fn build_model_providers() -> impl Iterator<Item = &'static dyn BuildModelProvid
 /// layering (#4452).
 #[doc(hidden)]
 pub trait BuildModelProvider: Send + Sync {
+    fn provider(&self) -> TopologyProvider;
     /// The axes this provider answers from build evidence.
     fn support(&self) -> &'static TopologySupport;
 
@@ -5827,10 +5953,10 @@ pub trait BuildModelProvider: Send + Sync {
 /// The topology of the analyzed workspace as every registered build model
 /// that applies to it declares it ([`WorkspaceTopology::fold`]).
 pub fn workspace_topology(analyzer: &dyn IAnalyzer) -> WorkspaceTopology {
-    WorkspaceTopology::fold(build_model_providers().filter_map(|provider| {
+    WorkspaceTopology::fold_providers(build_model_providers().filter_map(|provider| {
         provider
             .topology(analyzer)
-            .map(|topology| (provider.support(), topology))
+            .map(|topology| (provider.provider(), provider.support(), topology))
     }))
 }
 

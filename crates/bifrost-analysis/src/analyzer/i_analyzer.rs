@@ -28,6 +28,36 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// Map the complete known dependency-evidence vocabulary to publisher domains.
+/// Unknown or empty selections must retain every delegate.
+pub fn dependency_evidence_languages_for_ecosystems(
+    ecosystems: &[String],
+) -> Option<Vec<crate::analyzer::Language>> {
+    use crate::analyzer::Language;
+    if ecosystems.is_empty() {
+        return None;
+    }
+    let mut languages = Vec::new();
+    for ecosystem in ecosystems {
+        let domain: &[Language] = match ecosystem.as_str() {
+            "cargo" | "rust-toolchain" => &[Language::Rust],
+            "npm" | "npm-toolchain" => &[Language::JavaScript, Language::TypeScript],
+            "maven" | "jvm-toolchain" => &[Language::Java, Language::Kotlin, Language::Scala],
+            "go-module" | "go-toolchain" => &[Language::Go],
+            "composer" | "php-toolchain" => &[Language::Php],
+            "rubygems" | "ruby-toolchain" => &[Language::Ruby],
+            "nuget" => &[Language::CSharp],
+            _ => return None,
+        };
+        for language in domain {
+            if !languages.contains(language) {
+                languages.push(*language);
+            }
+        }
+    }
+    Some(languages)
+}
+
 /// In-memory declaration placement witness for a selected workspace view.
 #[doc(hidden)]
 pub trait DeclarationPlacementReadiness: Send + Sync {
@@ -6099,6 +6129,29 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         Ok(Vec::new())
     }
 
+    /// Read locations, conservatively retaining all ecosystems by default.
+    fn dependency_file_locations_for_ecosystems(
+        &self,
+        _ecosystems: &[String],
+    ) -> brokk_bifrost_store_api::error::Result<
+        Vec<(
+            String,
+            crate::analyzer::semantic_model::DependencyEvidenceLocation,
+        )>,
+    > {
+        self.dependency_file_locations()
+    }
+
+    /// Read evidence, conservatively retaining all ecosystems by default.
+    fn dependency_file_evidence_for_ecosystems(
+        &self,
+        _ecosystems: &[String],
+    ) -> brokk_bifrost_store_api::error::Result<
+        crate::analyzer::semantic_model::DependencyFileEvidence,
+    > {
+        self.dependency_file_evidence()
+    }
+
     /// Read bounded static dependency facts from this immutable store selection.
     /// This method must never discover files or prepare dependency artifacts.
     fn dependency_file_evidence(
@@ -11669,6 +11722,140 @@ mod request_model_view_activation_tests {
         SemanticModelOverlayStatus as Status, SemanticModelWarmStage as Stage,
     };
     use brokk_bifrost_test_macros::hardwon;
+
+    struct UnscopedEvidenceAnalyzer {
+        inner: crate::analyzer::MultiAnalyzer,
+    }
+    impl super::CodeUnitIndex for UnscopedEvidenceAnalyzer {
+        fn project(&self) -> &dyn crate::analyzer::Project {
+            self.inner.project()
+        }
+        fn languages(&self) -> std::collections::BTreeSet<crate::Language> {
+            std::collections::BTreeSet::from([crate::Language::Rust])
+        }
+        fn all_declarations(&self) -> Box<dyn Iterator<Item = super::CodeUnit> + '_> {
+            self.inner.all_declarations()
+        }
+        fn search_definitions(
+            &self,
+            pattern: &str,
+            auto_quote: bool,
+        ) -> std::collections::BTreeSet<super::CodeUnit> {
+            self.inner.search_definitions(pattern, auto_quote)
+        }
+        fn enclosing_code_unit(
+            &self,
+            file: &super::ProjectFile,
+            range: &super::Range,
+        ) -> Option<super::CodeUnit> {
+            self.inner.enclosing_code_unit(file, range)
+        }
+        fn enclosing_code_unit_for_lines(
+            &self,
+            file: &super::ProjectFile,
+            start: usize,
+            end: usize,
+        ) -> Option<super::CodeUnit> {
+            self.inner.enclosing_code_unit_for_lines(file, start, end)
+        }
+        fn get_skeleton(&self, unit: &super::CodeUnit) -> Option<String> {
+            self.inner.get_skeleton(unit)
+        }
+        fn get_skeleton_header(&self, unit: &super::CodeUnit) -> Option<String> {
+            self.inner.get_skeleton_header(unit)
+        }
+        fn get_sources(
+            &self,
+            unit: &super::CodeUnit,
+            comments: bool,
+        ) -> std::collections::BTreeSet<String> {
+            self.inner.get_sources(unit, comments)
+        }
+    }
+    impl super::IAnalyzer for UnscopedEvidenceAnalyzer {
+        fn update_with_listing(
+            &self,
+            _: &BTreeSet<ProjectFile>,
+            _: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+        ) -> Self {
+            unimplemented!()
+        }
+        fn update_all(&self) -> Self {
+            unimplemented!()
+        }
+        fn is_access_expression(&self, _: &ProjectFile, _: usize, _: usize) -> bool {
+            false
+        }
+        fn find_nearest_declaration(
+            &self,
+            _: &ProjectFile,
+            _: usize,
+            _: usize,
+            _: &str,
+        ) -> Option<DeclarationInfo> {
+            None
+        }
+        fn dependency_file_evidence(
+            &self,
+        ) -> brokk_bifrost_store_api::error::Result<
+            crate::analyzer::semantic_model::DependencyFileEvidence,
+        > {
+            use crate::analyzer::semantic_model::{
+                DependencyEvidenceGap, DependencyEvidenceGapKind, DependencyFileEvidence,
+            };
+            Ok(DependencyFileEvidence {
+                gaps: vec![DependencyEvidenceGap {
+                    kind: DependencyEvidenceGapKind::Missing,
+                    build_file: "package.json".into(),
+                    byte_range: 0..0,
+                    message: "npm".into(),
+                }],
+                ..Default::default()
+            })
+        }
+        fn dependency_file_locations(
+            &self,
+        ) -> brokk_bifrost_store_api::error::Result<
+            Vec<(
+                String,
+                crate::analyzer::semantic_model::DependencyEvidenceLocation,
+            )>,
+        > {
+            Ok(vec![(
+                "npm".into(),
+                crate::analyzer::semantic_model::DependencyEvidenceLocation {
+                    start_line: 1,
+                    start_column: 1,
+                    end_line: 1,
+                    end_column: 2,
+                    slice_sha256: [0; 32],
+                },
+            )])
+        }
+    }
+    #[test]
+    #[hardwon("#21506: unknown wrappers must retain unscoped evidence and locations")]
+    fn dependency_file_evidence_21506_default_is_unscoped() {
+        let analyzer = UnscopedEvidenceAnalyzer {
+            inner: crate::analyzer::MultiAnalyzer::default(),
+        };
+        let ecosystems = ["cargo".to_string()];
+        assert_eq!(
+            analyzer
+                .dependency_file_evidence_for_ecosystems(&ecosystems)
+                .unwrap()
+                .gaps[0]
+                .message,
+            "npm"
+        );
+        assert_eq!(
+            analyzer
+                .dependency_file_locations_for_ecosystems(&ecosystems)
+                .unwrap()[0]
+                .0,
+            "npm"
+        );
+    }
 
     struct MismatchedAnalyzer {
         inner: crate::analyzer::MultiAnalyzer,

@@ -2013,7 +2013,10 @@ impl<'a> GoNativePointRequest<'a> {
             });
         };
         let epoch = brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::resolution_epoch(go);
-        if !go.summary_context_ready(go.inner.analyzer_store(), epoch)? {
+        if !go.summary_context_ready(go.inner.analyzer_store(), epoch, cancellation)? {
+            if cancellation.is_cancelled() {
+                return Ok(GoNativePointRequestOpen::Cancelled);
+            }
             return Ok(GoNativePointRequestOpen::Unavailable {
                 kind: "resolution_not_prepared",
                 message: "Go summaries have not been prepared for the selected view".into(),

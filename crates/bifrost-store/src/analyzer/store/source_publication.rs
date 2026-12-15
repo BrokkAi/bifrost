@@ -976,11 +976,11 @@ fn write_prepared_blob_rows_tx(
     }
     if !super::row_batch::insert_typed_rows_iter(
         tx,
-        "INSERT OR IGNORE INTO unit_ranges(blob_id, lang, unit_key, ordinal, start_byte, end_byte, start_line, end_line) VALUES",
-        "(?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO unit_ranges(blob_id, lang, unit_key, ordinal, start_byte, end_byte, start_line, end_line, body_normalized_token_count) VALUES",
+        "(?, ?, ?, ?, ?, ?, ?, ?, ?)",
         blob.ranges.iter().map(|row| {
             (
-                blob_id, lang, &row.0, &row.1, &row.2, &row.3, &row.4, &row.5,
+                blob_id, lang, &row.0, &row.1, &row.2, &row.3, &row.4, &row.5, &row.6,
             )
         }),
         cancellation,

@@ -507,7 +507,8 @@ fn attach_decorators(sink: &mut RoleSink<'_>, declaration: Node<'_>) {
     }
 }
 
-pub(super) fn is_case_class(node: Node<'_>) -> bool {
+#[doc(hidden)]
+pub fn is_case_class(node: Node<'_>) -> bool {
     node.kind() == "class_definition"
         && (0..node.child_count())
             .filter_map(|index| node.child(index))

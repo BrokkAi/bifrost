@@ -40,6 +40,10 @@ impl<K: Eq + Hash, V: Clone> RequestContextMemo<K, V> {
         self.entries.borrow().get(key).cloned()
     }
 
+    pub(super) fn inspect<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Option<R> {
+        self.entries.borrow().get(key).map(f)
+    }
+
     /// Attach a request-owned projection to an existing admitted preparation.
     /// Absence is an invariant failure, never permission to derive again.
     pub(super) fn update(&self, key: &K, update: impl FnOnce(&mut V)) {

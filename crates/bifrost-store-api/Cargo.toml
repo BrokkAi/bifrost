@@ -21,12 +21,12 @@ test-support = ["brokk-bifrost-semantic-api/test-support"]
 randomized-hash = ["brokk-bifrost-semantic-api/randomized-hash"]
 
 [dependencies]
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.17.0" }
-brokk-bifrost-semantic-api = { path = "../bifrost-semantic-api", version = "=0.17.0" }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.17.1" }
+brokk-bifrost-semantic-api = { path = "../bifrost-semantic-api", version = "=0.17.1" }
 git2 = { version = "0.20.2", default-features = false }
 uuid = { version = "1.23.0", features = ["v4"] }
 workspace-hack.workspace = true
 
 [dev-dependencies]
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.17.0", features = ["test-support"] }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.17.1", features = ["test-support"] }
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }

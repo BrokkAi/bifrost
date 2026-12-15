@@ -30,6 +30,7 @@ pub(crate) struct ReplayObservation {
 pub(crate) struct CandidateReplay {
     pub outcome: ExplanationOutcome,
     pub observations: Vec<ReplayObservation>,
+    pub publishing_assertion: Option<PolicyAssertId>,
 }
 
 /// Replay a lowered left-deep plan. The source row indexes are the candidate's
@@ -128,10 +129,16 @@ pub(crate) fn replay_candidate_ir_with_may_evidence(
         return Ok(CandidateReplay {
             outcome,
             observations,
+            publishing_assertion: None,
         });
     }
 
     let mut verdicts = Vec::new();
+    let mut publishing_assertion = None;
+    let track_publishing_assertion = plan
+        .assertions
+        .iter()
+        .any(|assertion| assertion.declared_inconclusive.is_some());
     for relation in &plan.relations {
         let IrRelationOp::Group {
             input,
@@ -286,7 +293,7 @@ pub(crate) fn replay_candidate_ir_with_may_evidence(
                 let (tuple_witnessed, may_blocked) = tuple.map_or((false, false), |tuple| {
                     evidence_is_witnessed(tuple.witness_sound, may_reasons, may_evidence)
                 });
-                let outcome = if let Some(RowScalar::Integer(value)) = actual {
+                let mut outcome = if let Some(RowScalar::Integer(value)) = actual {
                     let passes = cardinality_satisfied_by(assertion.cardinality, *value);
                     if !candidate_witnessed {
                         ExplanationOutcome::Unknown
@@ -317,6 +324,12 @@ pub(crate) fn replay_candidate_ir_with_may_evidence(
                     ExplanationOutcome::Unknown
                 };
                 let withheld_may = outcome == ExplanationOutcome::Unknown && may_blocked;
+                let declared = outcome == ExplanationOutcome::Satisfied
+                    && assertion.declared_inconclusive.is_some();
+                if declared {
+                    outcome = ExplanationOutcome::Unknown;
+                    reasons.push(PolicyIncompleteReason::DeclaredInconclusive);
+                }
                 if withheld_may {
                     reasons.push(PolicyIncompleteReason::CapabilityIncomplete);
                 }
@@ -326,10 +339,27 @@ pub(crate) fn replay_candidate_ir_with_may_evidence(
                 reasons.sort();
                 reasons.dedup();
                 verdicts.push(outcome);
-                let mut detail = format!(
+                if track_publishing_assertion
+                    && outcome == ExplanationOutcome::Satisfied
+                    && publishing_assertion.is_none()
+                {
+                    publishing_assertion = Some(assertion.id.clone());
+                }
+                let mut detail = if declared {
+                    format!(
+                        "{}; violation declared inconclusive by the policy; ",
+                        assertion
+                            .declared_inconclusive
+                            .as_deref()
+                            .expect("declared reason")
+                    )
+                } else {
+                    String::new()
+                };
+                detail.push_str(&format!(
                     "assertion {}; group key {key:?}; aggregate {actual:?}; cardinality {:?}; outcome describes whether a violation is established",
                     assertion.id, assertion.cardinality
-                );
+                ));
                 if let Some(DefiniteLowerBoundVerdict::Violated(definite_value)) = definite_verdict
                     && candidate_witnessed
                 {
@@ -380,6 +410,7 @@ pub(crate) fn replay_candidate_ir_with_may_evidence(
     Ok(CandidateReplay {
         outcome,
         observations,
+        publishing_assertion,
     })
 }
 

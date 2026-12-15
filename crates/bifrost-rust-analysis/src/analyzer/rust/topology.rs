@@ -26,7 +26,8 @@ use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::{
     RustCargoFileOwnerRow, RustCargoFileOwners,
 };
 use brokk_bifrost_analysis::analyzer::topology::{
-    FileOwnership, FileOwnershipState, TopologyAxis, TopologyCompleteness, TopologyEntity,
+    FileOwnership, FileOwnershipState, TargetKindTag, TopologyAxis, TopologyBuildSystem,
+    TopologyCompleteness, TopologyDefiningLocation, TopologyEntity, TopologyEntityAttributes,
     TopologyEntityKind, TopologySupport, WorkspaceTopology,
 };
 use brokk_bifrost_core::hash::HashMap;
@@ -44,6 +45,9 @@ pub(crate) struct CargoBuildModel;
 pub(crate) static CARGO_BUILD_MODEL: CargoBuildModel = CargoBuildModel;
 
 impl BuildModelProvider for CargoBuildModel {
+    fn provider(&self) -> brokk_bifrost_analysis::analyzer::topology::TopologyProvider {
+        brokk_bifrost_analysis::analyzer::topology::TopologyProvider::Cargo
+    }
     fn support(&self) -> &'static TopologySupport {
         &CARGO_TOPOLOGY_SUPPORT
     }
@@ -111,29 +115,58 @@ fn cargo_topology(
     directories.sort();
     directories.dedup();
     let mut entities = Vec::with_capacity(directories.len() * 2);
+    let mut targets = HashMap::default();
+    let mut completeness = completeness;
     for directory in directories {
-        let project = member_entity(directory);
-        entities.push(TopologyEntity {
-            kind: TopologyEntityKind::Target,
-            name: project.name.clone(),
-            owner: Some(project.name.clone()),
-            root: project.root.clone(),
-            provenance: project.provenance.clone(),
-            completeness: TopologyCompleteness::Complete,
-        });
+        let Some(project) = member_entity(directory) else {
+            completeness = TopologyCompleteness::Incomplete;
+            continue;
+        };
+        let location = TopologyDefiningLocation::Target {
+            project_id: project.id().clone(),
+            target_kind: TargetKindTag::Default,
+        };
+        let Some(target) = TopologyEntity::new(
+            TopologyBuildSystem::Cargo,
+            &location,
+            "",
+            TopologyEntityAttributes {
+                kind: TopologyEntityKind::Target,
+                name: project.name.clone(),
+                owner_id: Some(project.id().clone()),
+                root: project.root.clone(),
+                provenance: project.provenance.clone(),
+                completeness: TopologyCompleteness::Complete,
+            },
+        ) else {
+            completeness = TopologyCompleteness::Incomplete;
+            continue;
+        };
+        targets.insert(
+            directory.clone(),
+            (target.id().clone(), target.name.clone()),
+        );
+        entities.push(target);
         entities.push(project);
     }
-    entities.sort_by(|left, right| (left.kind, &left.name).cmp(&(right.kind, &right.name)));
+    entities.sort_by(|left, right| {
+        (left.kind, &left.name, left.id()).cmp(&(right.kind, &right.name, right.id()))
+    });
 
     let mut ownership: Vec<FileOwnership> = claims
         .into_iter()
         .map(|(file, packages)| match packages.as_slice() {
             [] => FileOwnership::unowned(file, FileOwnershipState::Unresolved),
-            [directory] => FileOwnership {
-                target: Some(member_entity(directory).name),
-                source_set: None,
-                file,
-                state: FileOwnershipState::Owned,
+            [directory] => match targets.get(directory) {
+                Some((id, name)) => FileOwnership {
+                    target: Some(name.clone()),
+                    source_set: None,
+                    target_id: Some(id.clone()),
+                    source_set_id: None,
+                    file,
+                    state: FileOwnershipState::Owned,
+                },
+                None => FileOwnership::unowned(file, FileOwnershipState::Unresolved),
             },
             _ => FileOwnership::unowned(file, FileOwnershipState::Ambiguous),
         })

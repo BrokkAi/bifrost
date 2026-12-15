@@ -19,7 +19,7 @@ That produces a dependency like:
 
 ```toml
 [dependencies]
-brokk-bifrost = "0.17.0"
+brokk-bifrost = "0.17.1"
 ```
 
 For local development against a checkout, use a path dependency:
@@ -295,7 +295,7 @@ rejects it, and every request carries it again.
 | Operation | Stability | Support |
 | --- | --- | --- |
 | `structural.query` | stable | complete |
-| `experimental.semantic.control_flow` | experimental | complete |
+| `experimental.semantic.control_flow` | experimental | partial |
 | `experimental.semantic.value_dependence` | experimental | partial |
 | `experimental.semantic.typestate` | experimental, added in 1.1 | partial |
 

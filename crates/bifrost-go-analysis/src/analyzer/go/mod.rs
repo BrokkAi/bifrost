@@ -1009,10 +1009,19 @@ impl GoAnalyzer {
         &self,
         store: &Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore>,
         request: &GoReadinessVerification<'_>,
+        cancellation: &brokk_bifrost_core::CancellationToken,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<bool> {
-        const MAX_COMMIT_REVALIDATIONS: usize = 16;
-        for _ in 0..MAX_COMMIT_REVALIDATIONS {
+        const MAX_WITNESS_READ_FAILURES: usize = 16;
+        let mut witness_read_failures = 0usize;
+        loop {
+            if cancellation.is_cancelled() {
+                return Ok(false);
+            }
             let Some(witness_before) = store.publication_commit_witness() else {
+                witness_read_failures += 1;
+                if witness_read_failures >= MAX_WITNESS_READ_FAILURES {
+                    return Ok(false);
+                }
                 std::thread::yield_now();
                 continue;
             };
@@ -1041,12 +1050,19 @@ impl GoAnalyzer {
             }
             let mut receipts = self.summary_receipts.lock().unwrap();
             if request.epoch != brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::resolution_epoch(self) { return Ok(false) }
-            let witness_after = store.publication_commit_witness();
-            if witness_after != Some(witness_before) {
+            let Some(witness_after) = store.publication_commit_witness() else {
                 drop(receipts);
-                if witness_after.is_none() {
-                    std::thread::yield_now();
+                witness_read_failures += 1;
+                if witness_read_failures >= MAX_WITNESS_READ_FAILURES {
+                    return Ok(false);
                 }
+                std::thread::yield_now();
+                continue;
+            };
+            witness_read_failures = 0;
+            if witness_after != witness_before {
+                drop(receipts);
+                std::thread::sleep(std::time::Duration::from_millis(1));
                 continue;
             }
             let domains = match &request.update {
@@ -1102,14 +1118,17 @@ impl GoAnalyzer {
             }
             return Ok(true);
         }
-        Ok(false)
     }
 
     fn summary_context_ready(
         &self,
         store: &Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore>,
         epoch: &str,
+        cancellation: &brokk_bifrost_core::CancellationToken,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<bool> {
+        if cancellation.is_cancelled() {
+            return Ok(false);
+        }
         let snapshots = self.inner.selected_workspace_snapshots();
         let Some(snapshot) = snapshots.get("go") else {
             return Ok(false);
@@ -1193,6 +1212,7 @@ impl GoAnalyzer {
                     previous: previous.as_ref(),
                 },
             },
+            cancellation,
         )
     }
 
@@ -2639,7 +2659,9 @@ impl CodeUnitIndex for GoAnalyzer {
     fn declarations_for_files_answer(
         &self,
         files: &[ProjectFile],
-    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<Vec<CodeUnit>> {
+    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<
+        brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory,
+    > {
         self.inner.declarations_for_files_answer(files)
     }
 
@@ -2673,6 +2695,10 @@ impl CodeUnitIndex for GoAnalyzer {
 
     delegate_inner_methods! {
         fn ranges(&self, code_unit: &CodeUnit) -> Vec<brokk_bifrost_analysis::analyzer::Range>;
+    }
+
+    delegate_inner_methods! {
+        fn ranges_with_body_normalized_token_counts(&self, code_unit: &CodeUnit) -> Vec<(brokk_bifrost_analysis::analyzer::Range, Option<u32>)>;
     }
 
     fn ranges_with_limit(
@@ -3522,7 +3548,7 @@ impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillPr
         if cancellation.is_cancelled() {
             return Ok(false);
         }
-        self.summary_context_ready(store, epoch)
+        self.summary_context_ready(store, epoch, cancellation)
     }
     fn ensure_resolution_context(
         &self,
@@ -3699,7 +3725,11 @@ impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillPr
                     reconciliation_counts: &reconciliation_counts,
                 },
             },
+            cancel,
         )?;
+        if cancel.is_cancelled() {
+            return Ok(Outcome::Cancelled);
+        }
         if ready {
             Ok(Outcome::Ready)
         } else {

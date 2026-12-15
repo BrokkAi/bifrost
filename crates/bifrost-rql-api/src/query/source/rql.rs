@@ -1254,6 +1254,7 @@ fn validate_wrapper(
         | RqlForm::FlowSource
         | RqlForm::FlowTarget
         | RqlForm::TargetOf
+        | RqlForm::FileTargetOwnershipOf
         | RqlForm::SourceSetOf
         | RqlForm::BuildConfigurationOf
         | RqlForm::TopologyEdgesOf

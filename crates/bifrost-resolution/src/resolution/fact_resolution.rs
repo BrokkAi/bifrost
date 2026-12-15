@@ -16512,6 +16512,21 @@ impl SelectedFactOperationBlueprint {
         self
     }
 
+    #[doc(hidden)]
+    pub fn shares_selected_demand_state(&self, state: &Arc<SelectedDemandState>) -> bool {
+        self.demand_state
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, state))
+    }
+
+    #[doc(hidden)]
+    pub fn charge_owned_retained(
+        &self,
+        heap: &mut brokk_bifrost_store_api::cache_budget::RetainedHeap,
+    ) {
+        self.publication.charge_owned_retained(heap);
+    }
+
     pub fn context_token(&self) -> super::SelectedContextPathToken {
         self.publication.token
     }
@@ -29347,6 +29362,11 @@ pub struct FactEvaluation<'resources, 'source> {
     callable_candidate_applicability: BTreeMap<SemanticId, FactCallableCandidateApplicability>,
     call_target_boundary: ResolutionCompletion,
     application_completion: Option<ResolutionCompletion>,
+    // Affirmative access denials of Java qualified method invocations' callee
+    // candidates, by reference, seen by the main contextual pass of the
+    // current refinement. Present only during that pass; never retained
+    // across refinements or checkpoints.
+    call_access_denials: Option<HashMap<SemanticId, Vec<SemanticId>>>,
     receiver_target_evidence: BTreeMap<(SemanticId, SemanticId), ExplicitReceiverTargetEvidence>,
     // Pure member matches also cover non-invoking point lookups. Dispatch
     // evidence above retains its separate callable/category admission rules.
@@ -29587,6 +29607,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             callable_candidate_applicability: BTreeMap::new(),
             call_target_boundary: ResolutionCompletion::Complete,
             application_completion: None,
+            call_access_denials: None,
             receiver_target_evidence: BTreeMap::new(),
             receiver_level_matches: HashMap::default(),
             type_union_frontiers: HashSet::default(),
@@ -29837,6 +29858,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             callable_candidate_applicability,
             call_target_boundary,
             application_completion,
+            call_access_denials: _,
             receiver_target_evidence,
             receiver_level_matches,
             type_union_frontiers,
@@ -34992,12 +35014,45 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         else {
             return Ok(answers);
         };
-        if self
-            .apply_contextual_declaration_access(references, &mut answers, previous_states, true)?
-            .is_none()
-        {
+        // #20378: a Java qualified method invocation can lose an applicable
+        // candidate to access here and its accessible rival to applicability
+        // later. Observe this pass's affirmative denials so an empty final
+        // answer cannot certify absence.
+        // Every such call in this round is observed: a call used as another
+        // lookup's receiver is answered here, not as its own root.
+        let observed = references
+            .iter()
+            .copied()
+            .filter(|&reference| {
+                self.reference_site_metadata(reference).is_some_and(|site| {
+                    matches!(
+                        site.site_kind(),
+                        ResolutionSiteKind::MemberReference | ResolutionSiteKind::CallableReference
+                    ) && !site.unqualified()
+                }) && calls_by_reference
+                    .get(&reference)
+                    .is_some_and(|call| call.get(self.session).row().language() == Language::Java)
+            })
+            .map(|reference| (reference, Vec::new()))
+            .collect::<HashMap<_, _>>();
+        if !observed.is_empty() {
+            self.call_access_denials = Some(observed);
+        }
+        let main_access = self.apply_contextual_declaration_access(
+            references,
+            &mut answers,
+            previous_states,
+            true,
+        );
+        let mut access_denials = self.call_access_denials.take().unwrap_or_default();
+        if main_access?.is_none() {
             return Ok(answers);
         }
+        access_denials.retain(|_, denied| {
+            denied.sort_unstable();
+            denied.dedup();
+            !denied.is_empty()
+        });
         if calls_by_reference.get(&self.root).is_some_and(|call| {
             self.uses_term_family_binding(self.root, call.get(self.session).row().language())
         }) && answers.contains_key(&self.root)
@@ -35746,6 +35801,34 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             } else {
                 answers.insert(reference, entry.refine_same_lookup(answer));
             };
+        }
+        for &reference in references {
+            let Some(denied) = access_denials.get(&reference) else {
+                continue;
+            };
+            if !answers.get_entry(&reference).is_some_and(|entry| {
+                entry.answer.targets().is_empty()
+                    && entry.answer.completion() == &ResolutionCompletion::Complete
+            }) {
+                continue;
+            }
+            let completion = dedupe_access_denials(
+                self.hierarchy,
+                &self.access_denied_for_targets(reference, denied)?,
+            );
+            let entry = answers.remove(&reference).expect("observed answer");
+            let (answer, evidence) = entry.into_owned_answer();
+            let Some(answer) =
+                answer_with_guarded_witness_completion(answer, completion, &mut || {
+                    self.poll_cancelled()
+                })
+            else {
+                return Ok(answers);
+            };
+            answers.insert(
+                reference,
+                AnswerEntry::from_same_lookup_parts(Arc::new(answer), evidence),
+            );
         }
         if self.session.typed_source.selection_has_jvm_semantics() {
             for &reference in references {
@@ -55066,6 +55149,13 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         } else {
             completion
         };
+        if let Some(observed) = self
+            .call_access_denials
+            .as_mut()
+            .and_then(|observed| observed.get_mut(&reference))
+        {
+            observed.extend(access_denied.iter().copied());
+        }
         let completion = if !access_denied.is_empty() && retained_targets.is_empty() {
             dedupe_access_denials(
                 self.hierarchy,

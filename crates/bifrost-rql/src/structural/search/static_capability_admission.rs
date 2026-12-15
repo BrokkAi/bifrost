@@ -388,6 +388,7 @@ fn step_admitted_without_static_diagnostics(
         | QueryStep::GuardsOf
         | QueryStep::LocksHeldAt
         | QueryStep::TargetOf
+        | QueryStep::FileTargetOwnershipOf
         | QueryStep::SourceSetOf
         | QueryStep::TopologyEdgesOf
         | QueryStep::BuildConfigurationOf

@@ -1131,6 +1131,7 @@ impl UnitRowItemTerminal {
             | CodeQueryResultValue::PathSegment { .. }
             | CodeQueryResultValue::SourceSet { .. }
             | CodeQueryResultValue::BuildTarget { .. }
+            | CodeQueryResultValue::FileTargetOwnership { .. }
             | CodeQueryResultValue::TopologyEdge { .. }
             | CodeQueryResultValue::BuildConfiguration { .. }
             | CodeQueryResultValue::DependencyEvidence { .. }
@@ -1300,6 +1301,7 @@ fn row_path(value: &CodeQueryResultValue) -> &str {
         CodeQueryResultValue::CrossDomain { value } => &value.path,
         CodeQueryResultValue::SourceSet { value } => &value.build_file,
         CodeQueryResultValue::BuildTarget { value } => &value.build_file,
+        CodeQueryResultValue::FileTargetOwnership { value } => &value.path,
         CodeQueryResultValue::TopologyEdge { value } => &value.build_file,
         CodeQueryResultValue::BuildConfiguration { value } => &value.path,
         CodeQueryResultValue::Procedure { value } => &value.path,
@@ -1920,6 +1922,7 @@ mod tests {
             DetailedCodeQueryDomain::CallSite,
             DetailedCodeQueryDomain::CallShape,
             DetailedCodeQueryDomain::CallBinding,
+            DetailedCodeQueryDomain::FileTargetOwnership,
         ] {
             unit.domain = domain;
             assert!(matches!(

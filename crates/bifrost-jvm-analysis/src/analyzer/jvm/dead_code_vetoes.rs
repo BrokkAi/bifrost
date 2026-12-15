@@ -238,12 +238,9 @@ pub(crate) fn coverage(
             })
             .or(structural_reason)
             .or_else(|| {
-                let reason = match language {
-                    Language::Scala => scala_convention_callable(analyzer, &mut cache, candidate),
-                    Language::Java => java_record_component(analyzer, &mut cache, candidate)
-                        .or(facts.convention_reason),
-                    _ => facts.convention_reason,
-                };
+                let reason = super::convention_calls::dead_code_reason(
+                    analyzer, &mut cache, candidate, &facts,
+                );
                 reason.map(|reason| format!("dead-code veto: {reason}"))
             })
             .or_else(|| {
@@ -261,82 +258,6 @@ pub(crate) fn coverage(
         }
     }
     Ok(coverage)
-}
-
-/// Members a language convention may call without a spelled reference; shared
-/// by dead-code vetoes and usage completeness (#20443).
-/// Defaults, varargs and curried or inherited lists preclude a total-arity
-/// exclusion until shared applicability reaches this hook.
-pub(crate) fn scala_convention_callable(
-    analyzer: &dyn IAnalyzer,
-    cache: &mut FileCache,
-    candidate: &CodeUnit,
-) -> Option<&'static str> {
-    if language_for_file(candidate.source()) != Language::Scala {
-        return None;
-    }
-    let facts = decl_facts_of(analyzer, cache, Language::Scala, candidate);
-    if facts.convention_reason.is_some() {
-        return facts.convention_reason;
-    }
-    if !(candidate.is_function() || candidate.is_field()) {
-        return None;
-    }
-    let name =
-        brokk_bifrost_jvm::scala::resolution::scala_identifier_spelling(candidate.terminal_name());
-    let product_selector = name.strip_prefix('_').is_some_and(|digits| {
-        digits
-            .as_bytes()
-            .first()
-            .is_some_and(|digit| matches!(digit, b'1'..=b'9'))
-            && digits.bytes().all(|digit| digit.is_ascii_digit())
-    });
-    (product_selector
-        || matches!(
-            name,
-            "apply"
-                | "unapply"
-                | "unapplySeq"
-                | "update"
-                | "isEmpty"
-                | "get"
-                | "foreach"
-                | "map"
-                | "flatMap"
-                | "withFilter"
-                | "filter"
-                | "derived"
-                | "lengthCompare"
-                | "length"
-                | "drop"
-                | "toSeq"
-                | "unary_+"
-                | "unary_-"
-                | "unary_!"
-                | "unary_~"
-                | "selectDynamic"
-                | "applyDynamic"
-                | "applyDynamicNamed"
-                | "updateDynamic"
-        ))
-    .then_some("Scala method may be reached by a language convention")
-}
-
-/// Members a language convention may call without a spelled reference; shared
-/// by dead-code vetoes and usage completeness (#20443).
-pub(crate) fn java_record_component(
-    analyzer: &dyn IAnalyzer,
-    cache: &mut FileCache,
-    candidate: &CodeUnit,
-) -> Option<&'static str> {
-    if language_for_file(candidate.source()) != Language::Java || !candidate.is_field() {
-        return None;
-    }
-    decl_facts_of(analyzer, cache, Language::Java, candidate)
-        .convention_reason
-        .filter(|reason| {
-            *reason == "Java record component field is used by generated record members"
-        })
 }
 
 fn scan_cancelled() -> bool {
@@ -496,29 +417,43 @@ pub(super) struct DeclFacts {
     pub(super) possibly_abstract: Option<bool>,
     pub(super) sam_noninterface_owner: bool,
     /// Written annotation spellings, one segment list per annotation.
-    annotations: Vec<Vec<String>>,
+    pub(super) annotations: Vec<Vec<String>>,
     /// Written supertype spellings, one segment list per direct supertype.
     supertypes: Vec<Vec<String>>,
     /// Parameter type spellings from the AST, when a parameter list was
     /// readable. `None` means unreadable, distinct from proven-empty.
     param_types_ast: Option<Vec<String>>,
     has_public: bool,
-    has_private: bool,
-    has_internal: bool,
-    accessor_annotations: Vec<Vec<String>>,
-    scala_var: bool,
-    has_static: bool,
+    pub(super) has_private: bool,
+    pub(super) has_internal: bool,
+    pub(super) accessor_annotations: Vec<Vec<String>>,
+    pub(super) scala_var: bool,
+    pub(super) has_static: bool,
     has_final: bool,
     has_override_keyword: bool,
-    convention_reason: Option<&'static str>,
+    pub(super) convention_reason: Option<&'static str>,
     /// The node is a constructor declaration.
     pub(super) is_constructor: bool,
+    /// The Java method is an element declared directly in an annotation type.
+    pub(super) java_annotation_element: bool,
     /// Written field/property type spelling when readable.
     field_type: Option<String>,
     /// The node is a Scala `object_definition` (or Kotlin `object_declaration`).
     is_object: bool,
     /// The node could not be located at all.
-    unreadable: bool,
+    pub(super) unreadable: bool,
+    pub(super) scala_case_class_component: bool,
+    pub(super) scala_primary_constructor: bool,
+    pub(super) scala_extension_owner: bool,
+    pub(super) kotlin_override_member: bool,
+    pub(super) kotlin_member: bool,
+    pub(super) kotlin_data_component: bool,
+    pub(super) scala_symbolic: bool,
+    pub(super) jvm_parameter_count: Option<usize>,
+    pub(super) jvm_return_type: Option<String>,
+    pub(super) kotlin_extension: bool,
+    pub(super) java_super_constructor: Option<bool>,
+    kotlin_secondary_all_defaults: bool,
 }
 
 /// The first veto that applies to `candidate`, in rule order: candidate
@@ -713,6 +648,22 @@ fn resolve_annotation_identity(
 /// Identity resolution before the inert-shadow gate: qualified
 /// spelling, import binder, defining wildcard import, or language
 /// implicit import. See [`resolve_annotation_identity`] for the gate.
+fn annotation_import_binder<'a>(
+    imports: &'a [Import],
+    name: &str,
+) -> std::result::Result<Option<&'a [String]>, ()> {
+    let targets: HashSet<_> = imports
+        .iter()
+        .filter(|import| !import.wildcard && import.bound.as_deref() == Some(name))
+        .map(|import| import.target.as_slice())
+        .collect();
+    if targets.len() > 1 {
+        Err(())
+    } else {
+        Ok(targets.into_iter().next())
+    }
+}
+
 fn resolve_annotation_identity_unshadowed(
     analyzer: &dyn IAnalyzer,
     language: Language,
@@ -723,16 +674,8 @@ fn resolve_annotation_identity_unshadowed(
         return Some(written.join("."));
     }
     let simple = written.first()?;
-    let binder_targets: HashSet<String> = imports
-        .iter()
-        .filter(|import| !import.wildcard && import.bound.as_deref() == Some(simple.as_str()))
-        .map(|import| import.target.join("."))
-        .collect();
-    if binder_targets.len() > 1 {
-        return None;
-    }
-    if let Some(target) = binder_targets.into_iter().next() {
-        return Some(target);
+    if let Some(target) = annotation_import_binder(imports, simple).ok()? {
+        return Some(target.join("."));
     }
     let wildcard_targets: HashSet<String> = imports
         .iter()
@@ -1443,6 +1386,275 @@ pub(super) fn decl_facts_of(
             });
         node.map(|node| {
             let mut facts = extract_facts(language, node, source);
+            if matches!(language, Language::Kotlin | Language::Scala)
+                && (unit.is_function() || unit.is_class())
+                && !node.has_error()
+            {
+                let owner = match node.kind() {
+                    "class_declaration" | "class_definition" => Some(node),
+                    "primary_constructor" => node.parent(),
+                    "secondary_constructor" | "function_definition" => {
+                        node.parent().and_then(|body| body.parent())
+                    }
+                    _ => None,
+                };
+                if let Some(owner) = owner.filter(|owner| {
+                    matches!(owner.kind(), "class_declaration" | "class_definition")
+                        && !owner.has_error()
+                }) {
+                    let can_extend = match language {
+                        Language::Kotlin => {
+                            kotlin_has_modifier(owner, "open")
+                                || kotlin_has_modifier(owner, "abstract")
+                        }
+                        Language::Scala => {
+                            !brokk_bifrost_jvm::scala::ambient_use::scala_has_modifier(
+                                owner, "final",
+                            )
+                        }
+                        _ => unreachable!(),
+                    };
+                    if !can_extend {
+                        facts.java_super_constructor = Some(false);
+                    } else if language == Language::Kotlin {
+                        let constructor = match node.kind() {
+                            "primary_constructor" | "secondary_constructor" => Some(node),
+                            "class_declaration" => named_children(owner)
+                                .into_iter()
+                                .find(|n| n.kind() == "primary_constructor"),
+                            _ => None,
+                        };
+                        facts.java_super_constructor = match constructor {
+                            None if unit.is_class() => Some(
+                                !named_children(owner)
+                                    .into_iter()
+                                    .filter(|n| n.kind() == "class_body")
+                                    .flat_map(named_children)
+                                    .any(|n| n.kind() == "secondary_constructor"),
+                            ),
+                            Some(constructor) if kotlin_has_modifier(constructor, "private") => {
+                                Some(false)
+                            }
+                            Some(constructor) if constructor.kind() == "primary_constructor" => {
+                                let params: Vec<_> = named_children(constructor)
+                                    .into_iter()
+                                    .filter(|n| n.kind() == "class_parameter")
+                                    .collect();
+                                if unit.is_class() && !params.is_empty() {
+                                    Some(false)
+                                } else {
+                                    Some(params.iter().all(|p| {
+                                        brokk_bifrost_jvm::kotlin::syntax::kotlin_parameter_default(
+                                            *p,
+                                        )
+                                        .is_some()
+                                    }))
+                                }
+                            }
+                            Some(constructor) if constructor.kind() == "secondary_constructor" => {
+                                named_children(constructor)
+                                    .into_iter()
+                                    .find(|n| n.kind() == "function_value_parameters")
+                                    .map(|p| {
+                                        let params: Vec<_> = named_children(p)
+                                            .into_iter()
+                                            .filter(|n| n.kind() == "parameter")
+                                            .collect();
+                                        facts.kotlin_secondary_all_defaults = !params.is_empty()
+                                            && params.iter().all(|p| brokk_bifrost_jvm::kotlin::syntax::kotlin_parameter_default(*p).is_some());
+                                        params.is_empty()
+                                    })
+                            }
+                            _ => None,
+                        };
+                    } else if node.kind() == "function_definition" && facts.is_constructor {
+                        facts.java_super_constructor = if facts.has_private {
+                            Some(false)
+                        } else {
+                            Some(
+                                named_children(node)
+                                    .into_iter()
+                                    .filter(|n| n.kind() == "parameters")
+                                    .all(|list| {
+                                        named_children(list)
+                                            .into_iter()
+                                            .all(|n| n.kind() != "parameter")
+                                    }),
+                            )
+                        };
+                    } else if node.kind() == "class_definition" {
+                        let lists: Vec<_> = named_children(owner)
+                            .into_iter()
+                            .filter(|n| n.kind() == "class_parameters")
+                            .collect();
+                        let private = named_children(owner)
+                            .into_iter()
+                            .find(|n| n.kind() == "access_modifier")
+                            .is_some_and(|modifier| {
+                                subtree_has_leaf_text(modifier, source, "private")
+                            });
+                        facts.java_super_constructor = Some(
+                            !private
+                                && lists.iter().all(|list| {
+                                    named_children(*list)
+                                        .into_iter()
+                                        .all(|n| n.kind() != "class_parameter")
+                                })
+                                && (!unit.is_class() || lists.is_empty()),
+                        );
+                    }
+                }
+            }
+            if unit.is_function() && !node.has_error() {
+                let children = named_children(node);
+                match language {
+                    Language::Java if node.kind() == "method_declaration" => {
+                        facts.jvm_parameter_count =
+                            node.child_by_field_name("parameters").map(|p| {
+                                named_children(p)
+                                    .into_iter()
+                                    .filter(|child| {
+                                        matches!(
+                                            child.kind(),
+                                            "formal_parameter" | "spread_parameter"
+                                        )
+                                    })
+                                    .count()
+                            });
+                        facts.jvm_return_type = node
+                            .child_by_field_name("type")
+                            .map(|n| node_text(n, source).to_owned());
+                    }
+                    Language::Kotlin if node.kind() == "function_declaration" => {
+                        facts.jvm_parameter_count = children
+                            .iter()
+                            .find(|n| n.kind() == "function_value_parameters")
+                            .map(|p| {
+                                named_children(*p)
+                                    .into_iter()
+                                    .filter(|n| n.kind() == "parameter")
+                                    .count()
+                            });
+                        facts.kotlin_extension = node.child_by_field_name("receiver").is_some();
+                        facts.jvm_return_type =
+                            brokk_bifrost_jvm::kotlin::syntax::kotlin_declared_return_type_text(
+                                node, source,
+                            );
+                    }
+                    Language::Scala
+                        if matches!(
+                            node.kind(),
+                            "function_definition" | "function_declaration"
+                        ) =>
+                    {
+                        facts.jvm_parameter_count = Some(
+                            children
+                                .iter()
+                                .filter(|n| n.kind() == "parameters")
+                                .map(|p| {
+                                    named_children(*p)
+                                        .into_iter()
+                                        .filter(|n| {
+                                            matches!(n.kind(), "parameter" | "class_parameter")
+                                        })
+                                        .count()
+                                })
+                                .sum(),
+                        );
+                        facts.jvm_return_type = node
+                            .child_by_field_name("return_type")
+                            .map(|n| node_text(n, source).to_owned());
+                    }
+                    _ => {}
+                }
+            }
+            if language == Language::Kotlin && unit.is_field() && node.kind() == "class_parameter" {
+                facts.kotlin_data_component =
+                    node.parent().and_then(|p| p.parent()).is_some_and(|owner| {
+                        brokk_bifrost_jvm::kotlin::declarations::kotlin_is_data_class(owner, source)
+                    });
+            }
+            facts.scala_primary_constructor = language == Language::Scala
+                && unit.is_function()
+                && node.kind() == "class_definition";
+            if language == Language::Scala && (unit.is_function() || unit.is_field()) {
+                let declaration = if matches!(
+                    node.kind(),
+                    "function_definition"
+                        | "function_declaration"
+                        | "val_definition"
+                        | "val_declaration"
+                        | "var_definition"
+                        | "var_declaration"
+                ) {
+                    Some(node)
+                } else if unit.is_field() {
+                    let mut cursor = node.parent();
+                    let mut declaration = None;
+                    while let Some(current) = cursor {
+                        if matches!(
+                            current.kind(),
+                            "val_definition"
+                                | "val_declaration"
+                                | "var_definition"
+                                | "var_declaration"
+                        ) {
+                            declaration = Some(current);
+                            break;
+                        }
+                        if matches!(
+                            current.kind(),
+                            "block"
+                                | "template_body"
+                                | "class_definition"
+                                | "object_definition"
+                                | "trait_definition"
+                                | "function_definition"
+                                | "function_declaration"
+                        ) {
+                            break;
+                        }
+                        cursor = current.parent();
+                    }
+                    declaration
+                } else {
+                    None
+                };
+                if let Some(declaration) = declaration
+                    && let Some(parent) = declaration.parent()
+                {
+                    facts.scala_extension_owner = parent.kind() == "extension_definition"
+                        || (parent.kind() == "template_body"
+                            && parent.parent().is_some_and(|class| {
+                                class.kind() == "class_definition"
+                                    && brokk_bifrost_jvm::scala::ambient_use::scala_has_modifier(
+                                        class, "implicit",
+                                    )
+                            }));
+                }
+            }
+            if language == Language::Scala && unit.is_field() {
+                let mut cursor = Some(node);
+                while let Some(current) = cursor {
+                    if current.kind() == "class_parameter" {
+                        facts.scala_case_class_component = current
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .is_some_and(|owner| {
+                                owner.kind() == "full_enum_case"
+                                    || brokk_bifrost_jvm::scala::structural::is_case_class(owner)
+                            });
+                        break;
+                    }
+                    if matches!(
+                        current.kind(),
+                        "template_body" | "class_definition" | "function_definition"
+                    ) {
+                        break;
+                    }
+                    cursor = current.parent();
+                }
+            }
             // A containing declaration is not proof of this owner's kind.
             if !ranges.iter().any(|range| {
                 node.start_byte() == range.start_byte && node.end_byte() == range.end_byte
@@ -1477,8 +1689,67 @@ pub(super) fn decl_facts_of(
             .iter()
             .any(|m| m.callable_is_constructor());
     }
+    if facts.kotlin_secondary_all_defaults {
+        facts.java_super_constructor = convention_annotation(
+            analyzer,
+            cache,
+            unit,
+            Language::Kotlin,
+            &facts,
+            &["kotlin.jvm.JvmOverloads"],
+        );
+    }
     cache.decl_facts.insert(key, facts.clone());
     facts
+}
+
+pub(super) fn convention_annotation(
+    analyzer: &dyn IAnalyzer,
+    cache: &mut FileCache,
+    candidate: &CodeUnit,
+    language: Language,
+    facts: &DeclFacts,
+    names: &[&str],
+) -> Option<bool> {
+    if facts.annotations.is_empty() && facts.accessor_annotations.is_empty() {
+        return Some(false);
+    }
+    let annotations = facts.annotations.iter().chain(&facts.accessor_annotations);
+    let imports = cache.imports(analyzer, language, candidate.source());
+    let mut unknown = false;
+    for written in annotations {
+        let identity = if written.len() > 1 {
+            if let Ok(Some(target)) = annotation_import_binder(&imports, &written[0]) {
+                Some(
+                    target
+                        .iter()
+                        .chain(&written[1..])
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("."),
+                )
+            } else if annotation_import_binder(&imports, &written[0]).is_err() {
+                None
+            } else if matches!(written[0].as_str(), "scala" | "kotlin" | "java")
+                || analyzer
+                    .get_definitions(&written.join("."))
+                    .iter()
+                    .any(|d| d.is_class())
+            {
+                Some(written.join("."))
+            } else {
+                None
+            }
+        } else {
+            resolve_annotation_identity_unshadowed(analyzer, language, &imports, written)
+        };
+        match identity {
+            Some(identity) if names.contains(&identity.as_str()) => return Some(true),
+            Some(_) => {}
+            None => unknown = true,
+        }
+    }
+    if unknown { None } else { Some(false) }
 }
 
 const DECLARATION_KINDS: &[&str] = &[
@@ -1631,7 +1902,13 @@ fn modifiers_of(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
 }
 
 fn extract_java_facts(node: tree_sitter::Node<'_>, source: &str) -> DeclFacts {
-    let mut facts = DeclFacts::default();
+    let mut facts = DeclFacts {
+        java_annotation_element: node.kind() == "annotation_type_element_declaration"
+            && node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "annotation_type_body"),
+        ..DeclFacts::default()
+    };
     if node.kind() == "method_declaration"
         && node
             .child_by_field_name("parameters")
@@ -1701,6 +1978,11 @@ fn extract_kotlin_facts(node: tree_sitter::Node<'_>, source: &str) -> DeclFacts 
     if node.kind() == "function_declaration" && kotlin_has_modifier(node, "operator") {
         facts.convention_reason = Some("Kotlin operator function may be called by convention");
     }
+    facts.kotlin_member = node.kind() == "function_declaration"
+        && node
+            .parent()
+            .is_some_and(|parent| matches!(parent.kind(), "class_body" | "enum_class_body"));
+    facts.kotlin_override_member = facts.kotlin_member && kotlin_has_modifier(node, "override");
     if let Some(modifiers) = modifiers_of(node) {
         for child in named_children(modifiers) {
             match child.kind() {
@@ -1867,6 +2149,9 @@ fn extract_scala_facts(node: tree_sitter::Node<'_>, source: &str) -> DeclFacts {
         scala_var: matches!(node.kind(), "var_definition" | "var_declaration"),
         ..DeclFacts::default()
     };
+    facts.scala_symbolic = node
+        .child_by_field_name("name")
+        .is_some_and(|name| name.kind() == "operator_identifier");
     if matches!(
         scala_declaration_ambient_use(node),
         Some(

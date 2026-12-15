@@ -144,6 +144,8 @@ fn obligation_names_assertion_group_and_partition_coverage() {
             vec![PolicyCoveragePartition::new("function", "app.ts")],
             truncated,
             vec![PolicyIncompleteReason::PipelineRowBudget],
+            None,
+            None,
         )
         .unwrap();
         run.set_obligations(&[obligation], false, 0, &PolicyBudget::default())

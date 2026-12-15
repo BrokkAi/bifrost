@@ -164,7 +164,11 @@ fn tight_decode_reservation_refuses_before_any_jsonb_column_read() {
             } if ((table_name == "semantic_ir_publications"
                 && matches!(
                     column_name,
-                    "go_predeclared_builtins" | "texts" | "declaration_segments" | "locators"
+                    "go_predeclared_builtins"
+                        | "texts"
+                        | "declaration_segments"
+                        | "locators"
+                        | "exceeded_partial_flow_procedures"
                 ))
                 || (table_name == "semantic_ir_procedures" && column_name == "body"))
                 && !allowed.load(Ordering::SeqCst) =>
@@ -225,7 +229,8 @@ fn head_observation_does_not_read_reservations_or_documents() {
                     | "go_predeclared_builtins"
                     | "texts"
                     | "declaration_segments"
-                    | "locators",
+                    | "locators"
+                    | "exceeded_partial_flow_procedures",
             } => Authorization::Deny,
             _ => Authorization::Allow,
         },
@@ -8048,7 +8053,13 @@ fn staged_preparation_preserves_stored_cells_and_seal() {
     let staged_dangling = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         super::PreparedSemanticIr::stage(&parts, content, &cancellation)
             .unwrap()
-            .finish(&reference_artifact, &dangling_flows, row_fixture::EPOCH, 1)
+            .finish(
+                &reference_artifact,
+                &dangling_flows,
+                &[],
+                row_fixture::EPOCH,
+                1,
+            )
     }));
     assert!(
         old_dangling.is_err(),
@@ -8085,7 +8096,7 @@ fn staged_preparation_preserves_stored_cells_and_seal() {
         artifact.materialization_id(),
         reference_artifact.materialization_id()
     );
-    let staged = staged.finish(&artifact, &flows, row_fixture::EPOCH, 1);
+    let staged = staged.finish(&artifact, &flows, &[], row_fixture::EPOCH, 1);
     assert_eq!(staged.table_census(), legacy.table_census());
     let store = AnalyzerStore::open_ephemeral().unwrap();
     let (_, old_id) = row_fixture::insert(&store, "staged parity old", &legacy);
@@ -9186,5 +9197,124 @@ mod backfill_api {
                 "the published IR head survives the fence outcome"
             );
         }
+    }
+}
+
+#[test]
+fn exceeded_partial_flow_summary_is_sealed_and_validated() {
+    use super::SemanticIrHeadObservation;
+    use crate::analyzer::semantic::partial_flow::fixpoint::{
+        PartialFlowOutcome, ProcedurePartialFlows,
+    };
+    use brokk_bifrost_core::gitblob::BlobKey;
+    use row_fixture::{LANG, fixture, insert, prepare};
+
+    let store = AnalyzerStore::open_ephemeral().unwrap();
+    let mut fixture = fixture();
+    for flow in &mut fixture.flows {
+        *flow = ProcedurePartialFlows::without_flows(PartialFlowOutcome::Truncated);
+    }
+    fixture.flows[0] = ProcedurePartialFlows::without_flows(PartialFlowOutcome::ExceededBudget);
+    let (empty_oid, empty_id) = insert(&store, "empty exceeded summary", &prepare(&fixture));
+    let listed = super::PreparedSemanticIr::prepare_with_exceeded_partial_flows(
+        super::SemanticIrLoweringOutcome::Complete {
+            parts: fixture.parts.clone(),
+        },
+        Some(&fixture.flows),
+        &[0],
+        row_fixture::EPOCH,
+        fixture.scope.content,
+        row_fixture::SOURCE_BYTES,
+        Some(0),
+    );
+    let (oid, id) = insert(&store, "exceeded summary", &listed);
+    let key = BlobKey::unvaried(oid, LANG);
+    let fields = super::SemanticIrMountFields {
+        mount: fixture.scope.mount,
+        path: fixture.scope.path.clone(),
+        language: fixture.scope.language,
+    };
+    let decode =
+        |key: &BlobKey| store.read_semantic_ir_with_peak_admitted(key, &fields, &mut |_| Ok(()));
+    let (_, empty) = decode(&BlobKey::unvaried(empty_oid, LANG)).unwrap();
+    assert!(empty.unwrap().unwrap().2.is_empty());
+    let (head, rows) = decode(&key).unwrap();
+    let SemanticIrHeadObservation::Present {
+        row_digest: digest, ..
+    } = head
+    else {
+        panic!("expected present")
+    };
+    assert_eq!(&*rows.unwrap().unwrap().2, &[0]);
+    {
+        let conn = store.conn.lock().unwrap();
+        let (is_null, empty_bytes): (bool, i64) = conn.query_row("SELECT exceeded_partial_flow_procedures IS NULL, decoded_reservation_bytes FROM semantic_ir_publications WHERE blob_id=?1", [empty_id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert!(is_null);
+        let listed_bytes: i64 = conn
+            .query_row(
+                "SELECT decoded_reservation_bytes FROM semantic_ir_publications WHERE blob_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(listed_bytes > empty_bytes);
+        conn.execute("UPDATE semantic_ir_publications SET exceeded_partial_flow_procedures=jsonb('[]') WHERE blob_id=?1", [id]).unwrap();
+        assert_ne!(super::sealed_publication_digest(&conn, id).unwrap(), digest);
+    }
+    for invalid in [
+        "[]",
+        "{}",
+        "[0,0]",
+        "[1,0]",
+        "[-1]",
+        "[4294967296]",
+        "[99999]",
+        "null",
+    ] {
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("UPDATE semantic_ir_publications SET exceeded_partial_flow_procedures=jsonb(?1) WHERE blob_id=?2", rusqlite::params![invalid, id]).unwrap();
+        }
+        assert!(matches!(
+            store.semantic_ir_head_observation(&key).unwrap(),
+            SemanticIrHeadObservation::Present { .. }
+        ));
+        assert!(decode(&key).is_err(), "invalid summary {invalid}");
+    }
+    {
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        conn.execute("UPDATE semantic_ir_publications SET exceeded_partial_flow_procedures=x'ff' WHERE blob_id=?1", [id]).unwrap();
+    }
+    assert!(matches!(
+        store.semantic_ir_head_observation(&key).unwrap(),
+        SemanticIrHeadObservation::Present { .. }
+    ));
+    assert!(
+        decode(&key)
+            .unwrap_err()
+            .to_string()
+            .contains(&format!("semantic IR blob {id}:"))
+    );
+}
+
+#[test]
+fn fixed_limit_summary_rejects_unlisted_or_misaligned_outcomes() {
+    use crate::analyzer::semantic::partial_flow::fixpoint::{
+        PartialFlowOutcome, ProcedurePartialFlows,
+    };
+    let flows = [
+        ProcedurePartialFlows::without_flows(PartialFlowOutcome::ExceededBudget),
+        ProcedurePartialFlows::without_flows(PartialFlowOutcome::Truncated),
+    ];
+    assert!(super::exceeded_partial_flow_summary(Some(&flows), &[0], 2).is_some());
+    for indices in [&[1][..], &[0, 0][..], &[2][..]] {
+        assert!(
+            std::panic::catch_unwind(|| {
+                super::exceeded_partial_flow_summary(Some(&flows), indices, 2)
+            })
+            .is_err()
+        );
     }
 }

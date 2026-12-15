@@ -19,6 +19,7 @@ use crate::analyzer::model::{
 };
 use crate::analyzer::project::Project;
 use crate::analyzer::query_batch::LimitedQueryRows;
+use crate::hash::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -117,6 +118,27 @@ pub fn definition_tie_break_key(code_unit: &CodeUnit) -> (String, String, String
         code_unit.signature().unwrap_or("").to_ascii_lowercase(),
         format!("{:?}", code_unit.kind()),
     )
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileDeclarationsInventory {
+    pub units: Vec<CodeUnit>,
+    pub refused: Vec<crate::analyzer::query_batch::KnownNonIndexedFile>,
+}
+
+impl FileDeclarationsInventory {
+    pub fn into_complete_units(
+        self,
+    ) -> Result<Vec<CodeUnit>, crate::analyzer::query_read_incomplete::QueryReadIncomplete> {
+        if let Some(file) = self.refused.first() {
+            return Err(
+                crate::analyzer::query_read_incomplete::QueryReadIncomplete::SemanticEvidenceGap(
+                    format!("source admission refused for `{}`", file.path().display()).into(),
+                ),
+            );
+        }
+        Ok(self.units)
+    }
 }
 
 pub trait CodeUnitIndex: Send + Sync {
@@ -328,14 +350,35 @@ pub trait CodeUnitIndex: Send + Sync {
     fn declarations_for_files_answer(
         &self,
         files: &[ProjectFile],
-    ) -> crate::analyzer::query_read_incomplete::LookupOutcome<Vec<CodeUnit>> {
-        // In-memory and compatibility indexes retain their typed inventory contract.
-        // Persisted analyzers override this with indexed file reads.
-        crate::analyzer::query_read_incomplete::LookupOutcome::Found(
-            self.all_declarations()
-                .filter(|unit| files.contains(unit.source()))
+    ) -> crate::analyzer::query_read_incomplete::LookupOutcome<FileDeclarationsInventory> {
+        use crate::analyzer::query_batch::KnownNonIndexedReason;
+        let requested: HashMap<&std::path::Path, &ProjectFile> =
+            files.iter().map(|file| (file.rel_path(), file)).collect();
+        let mut refused = self
+            .known_refused_sources()
+            .into_iter()
+            .filter_map(|(_, entry)| {
+                let KnownNonIndexedReason::SourceAdmissionRefused { blob_oid, .. } = entry.reason()
+                else {
+                    return None;
+                };
+                let file = requested.get(entry.path())?;
+                (self.indexed_blob_oid(file) == Some(*blob_oid)).then_some(entry)
+            })
+            .collect::<Vec<_>>();
+        refused.sort();
+        refused.dedup();
+        crate::analyzer::query_read_incomplete::LookupOutcome::Found(FileDeclarationsInventory {
+            units: self
+                .all_declarations()
+                .filter(|unit| {
+                    requested
+                        .get(unit.source().rel_path())
+                        .is_some_and(|file| *file == unit.source())
+                })
                 .collect(),
-        )
+            refused,
+        })
     }
 
     fn get_all_declarations(&self) -> Vec<CodeUnit> {
@@ -538,6 +581,17 @@ pub trait CodeUnitIndex: Send + Sync {
 
     fn ranges(&self, _code_unit: &CodeUnit) -> Vec<Range> {
         Vec::new()
+    }
+
+    /// Physical declaration ranges and their optional indexed body counts.
+    fn ranges_with_body_normalized_token_counts(
+        &self,
+        code_unit: &CodeUnit,
+    ) -> Vec<(Range, Option<u32>)> {
+        self.ranges(code_unit)
+            .into_iter()
+            .map(|range| (range, None))
+            .collect()
     }
 
     /// The innermost declaration whose range encloses `range`, or `None` when

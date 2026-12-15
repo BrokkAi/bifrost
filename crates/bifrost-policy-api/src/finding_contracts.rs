@@ -47,12 +47,14 @@ pub enum PolicyIncompleteReason {
     /// The remedy is to call `update_paths` and retry; the run stays
     /// inconclusive until then.
     StaleWorkspaceMembership,
+    DeclaredInconclusive,
 }
 
 impl PolicyIncompleteReason {
     /// Explanation for a reason whose producer did not record an origin.
     pub const fn fallback_gap_cause(self) -> &'static str {
         match self {
+            Self::DeclaredInconclusive => "The policy declares this violation inconclusive.",
             Self::Cancelled => "Analysis was cancelled; no source location was recorded.",
             Self::DeadlineExceeded => {
                 "The analysis deadline expired; no source location was recorded."
@@ -147,6 +149,7 @@ impl PolicyIncompleteReason {
     /// The stable snake_case tag, byte-identical to the serde serialization.
     pub const fn label(self) -> &'static str {
         match self {
+            Self::DeclaredInconclusive => "declared_inconclusive",
             Self::Cancelled => "cancelled",
             Self::DeadlineExceeded => "deadline_exceeded",
             Self::QueryResultLimit => "query_result_limit",

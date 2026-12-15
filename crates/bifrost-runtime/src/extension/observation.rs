@@ -403,7 +403,7 @@ impl ExtensionWorkspace {
                 }],
                 SemanticRelationScope::Procedure,
                 vec![SemanticRelationKind::ControlFlow],
-                SemanticDirection::Outgoing,
+                SemanticDirection::Both,
                 relation_limits,
             )
             .map_err(|e| ExtensionError::InvalidRequest(e.to_string().into()))?;

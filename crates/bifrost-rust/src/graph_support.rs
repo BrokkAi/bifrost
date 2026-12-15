@@ -560,6 +560,8 @@ pub enum RustProofCause {
     GeneratedSurface(RustGeneratedSurfaceReason),
     /// Union query roots are not yet fully supported by the hierarchy.
     UnsupportedUnionRoot,
+    /// Trait supertype clauses have not yet been resolved by this hierarchy.
+    UnsupportedTraitSupertypes,
 }
 
 /// Recorded facts that leave a declaration's generated surface open.

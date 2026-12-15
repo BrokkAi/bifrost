@@ -1,4 +1,8 @@
-use crate::bindings::{PythonLexicalScopeInventory, python_direct_scope_bindings_bounded};
+use crate::bindings::{
+    PythonLexicalScopeInventory, PythonReceiverStability, python_callable_receiver_stability,
+    python_direct_scope_bindings_bounded, python_receiver_canonical_name,
+    python_receiver_canonical_name_for,
+};
 use crate::imports::{python_import_infos_from_node, python_import_syntaxes_from_node};
 use crate::syntax::{
     PythonOverloadDecoratorBindings, PythonOverloadDecoratorName, expression_name_node,
@@ -808,7 +812,7 @@ pub struct Scope {
     /// function) has no `code_unit` of its own to read `.fq()` from.
     fq: FqName,
     code_unit: Option<CodeUnit>,
-    method_receiver: Option<String>,
+    method_receiver: Option<(String, PythonReceiverStability)>,
     // Frames share one scope inventory rather than copying directive names.
     globals: Rc<HashSet<String>>,
 }
@@ -1488,7 +1492,18 @@ where
                     .last()
                     .is_some_and(|parent| parent.kind == ScopeKind::Class)
                     .then(|| python_instance_method_receiver_name(node, self.source))
-                    .flatten(),
+                    .flatten()
+                    .and_then(|receiver| {
+                        let stability =
+                            python_callable_receiver_stability(node, self.source, &receiver);
+                        (stability != PythonReceiverStability::Unstable).then(|| {
+                            (
+                                python_receiver_canonical_name_for(&receiver, node, self.source)
+                                    .into_owned(),
+                                stability,
+                            )
+                        })
+                    }),
                 globals: scope_global_names(node, self.source),
             });
             return DeclarationChildren {
@@ -1547,6 +1562,7 @@ where
             self.visit_instance_attribute_assignment(
                 *left,
                 scope,
+                assignment.end_byte(),
                 assignment.kind() == "augmented_assignment"
                     || assignment.child_by_field_name("right").is_some(),
             );
@@ -1643,6 +1659,7 @@ where
         &mut self,
         left: Node<'_>,
         scope: &[Scope],
+        assignment_end: usize,
         runtime_write: bool,
     ) {
         let Some(function) = scope
@@ -1651,9 +1668,13 @@ where
         else {
             return;
         };
-        let Some(receiver) = function.method_receiver.as_deref() else {
+        let Some((receiver, stability)) = function.method_receiver.as_ref() else {
             return;
         };
+        if matches!(stability, PythonReceiverStability::PrefixBeforeByte(cutoff) if assignment_end > *cutoff)
+        {
+            return;
+        }
         let Some(parent) = scope
             .get(scope.len().saturating_sub(2))
             .filter(|scope| scope.kind == ScopeKind::Class)
@@ -2464,7 +2485,7 @@ fn collect_direct_self_assigned_attributes<'tree>(
                     continue;
                 };
                 if object.kind() != "identifier"
-                    || py_node_text(object, source).trim() != receiver_name
+                    || python_receiver_canonical_name(object, source) != receiver_name
                 {
                     continue;
                 }
@@ -2590,6 +2611,323 @@ mod primary_tests {
             source,
             &tree,
         )
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21280: rebound receiver writes published instance fields"
+    )]
+    fn rebound_receivers_do_not_publish_fields() {
+        for binding in [
+            "self = other",
+            "self.x = (self := other)",
+            "def inner(self=(self := other)): pass",
+            "class Inner:\n            self = 1\n            def deeper():\n                nonlocal self\n                self = other",
+            "def outer():\n            global self\n            self = 1\n            def deeper():\n                nonlocal self\n                self = other",
+            "self: Other\n        self = other",
+            "(self): Other = other",
+            "def inner():\n            (self): Other\n            def deeper():\n                nonlocal self\n                self = other",
+            "def inner():\n            ((self)): Other\n            def deeper():\n                nonlocal self\n                self = other",
+            "(self, _) = pair",
+            "self = alias = other",
+            "[*self, _] = pair",
+            "self += other",
+            "for self in xs: pass",
+            "with ctx() as self: pass",
+            "try: pass\n        except Exception as self: pass",
+            "(self := other)",
+            "[self := other for _ in xs]",
+            "del self",
+            "def self(): pass",
+            "class self: pass",
+            "import os as self",
+            "import self",
+            "from m import self",
+            "type self = int",
+            "try: pass\n        except* Exception as self: pass",
+            "ｓｅｌｆ = other",
+            "def inner():\n            nonlocal ｓｅｌｆ",
+            "match other:\n            case self: pass",
+            "match other:\n            case _ as self: pass",
+            "def inner():\n            nonlocal self\n            self = other",
+            "for _ in xs:\n            self.x = Widget()\n            self = other",
+            "for _ in xs: self.x = Widget(); self = other",
+        ] {
+            let source = format!(
+                "class C:\n    def __init__(self, other):\n        {binding}\n        self.x = Widget()\n"
+            );
+            let parsed = parse(&source);
+            assert!(
+                !parsed
+                    .ranges
+                    .keys()
+                    .any(|unit| unit.kind() == CodeUnitType::Field && unit.terminal_name() == "x"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21280: non-rebinding shadows must retain receiver fields"
+    )]
+    fn receiver_shadowing_and_bare_annotation_remain_stable() {
+        for body in [
+            "pass",
+            "caf\u{e9} = 1",
+            "def inner(self):\n            def deeper():\n                nonlocal self\n                self = other",
+            "def inner():\n            self: Other\n            def deeper():\n                nonlocal self\n                self = other",
+            "self: Other",
+            "(self): Other",
+            "((self)): Other",
+            "def inner(self):\n            self = other",
+            "def inner():\n            global self\n            self = other",
+        ] {
+            let source = format!(
+                "class C:\n    def __init__(self, other):\n        {body}\n        self.x = Widget()\n"
+            );
+            let parsed = parse(&source);
+            assert!(
+                parsed
+                    .ranges
+                    .keys()
+                    .any(|unit| unit.kind() == CodeUnitType::Field && unit.terminal_name() == "x"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21280: rebound writes contaminated other methods' field witnesses"
+    )]
+    fn rebound_writes_do_not_promote_annotations_or_replace_valid_writes() {
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberAccess;
+        for annotation in ["", "    x: Widget\n"] {
+            let source = format!(
+                "class C:\n{annotation}    def bad(self, other):\n        self = other\n        self.x = Bad()\n"
+            );
+            let parsed = parse(&source);
+            let facts = &parsed.resolution_facts;
+            assert!(
+                !facts.member_owners.iter().any(|owner| {
+                    let site = facts.sites[owner.member.index()];
+                    &source[site.start_byte..site.end_byte] == "x"
+                        && owner.access == ResolutionMemberAccess::Instance
+                }),
+                "{source}"
+            );
+        }
+        let good = "    def __init__(self):\n        self.x = Good()\n";
+        let bad = "    def bad(self, other):\n        self = other\n        self.x = Bad()\n";
+        for annotation in ["", "    x: Widget\n"] {
+            for (first, second) in [(good, bad), (bad, good)] {
+                let source = format!("class C:\n{annotation}{first}{second}");
+                let parsed = parse(&source);
+                let facts = &parsed.resolution_facts;
+                let member = facts
+                    .member_owners
+                    .iter()
+                    .find(|owner| {
+                        let site = facts.sites[owner.member.index()];
+                        &source[site.start_byte..site.end_byte] == "x"
+                            && owner.access == ResolutionMemberAccess::Instance
+                    })
+                    .expect("stable receiver field")
+                    .member;
+                let output = facts.declaration_type_slots.iter().find(|row| row.declaration == member && row.role == brokk_bifrost_core::analyzer::resolution_facts::DeclarationTypeRole::Value).expect("field value").slot;
+                let write_value = |expression: &str| {
+                    let offset = source.find(expression).unwrap() + "self.".len();
+                    facts
+                        .python_receiver_writes
+                        .iter()
+                        .find(|write| facts.sites[write.site.index()].start_byte == offset)
+                        .expect("attribute write fact")
+                        .value
+                        .expect("initializer")
+                };
+                let reaches = |input| {
+                    let mut pending = vec![input];
+                    let mut seen = HashSet::default();
+                    while let Some(slot) = pending.pop() {
+                        if slot == output {
+                            return true;
+                        }
+                        if seen.insert(slot) {
+                            pending.extend(
+                                facts
+                                    .type_transfers
+                                    .iter()
+                                    .filter(|row| row.input == slot)
+                                    .map(|row| row.output),
+                            );
+                        }
+                    }
+                    false
+                };
+                assert!(reaches(write_value("self.x = Good()")), "{source}");
+                assert!(!reaches(write_value("self.x = Bad()")), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21280: private-mangled receiver rebinding aliases share one lexical slot"
+    )]
+    fn private_receiver_mangling_respects_scope() {
+        for (receiver, body, stable) in [
+            (
+                "__self",
+                "_C__self = other\n        __self.x = Widget()",
+                false,
+            ),
+            (
+                "_C__self",
+                "__self = other\n        _C__self.x = Widget()",
+                false,
+            ),
+            (
+                "__self",
+                "def inner():\n            nonlocal _C__self\n            _C__self = other\n        __self.x = Widget()",
+                false,
+            ),
+            ("self", "__tmp = 1\n        self.x = Widget()", true),
+            (
+                "__self",
+                "class Inner:\n            def f():\n                nonlocal __self\n        __self.x = Widget()",
+                true,
+            ),
+            (
+                "self",
+                "_ = [1 for self in xs]\n        self.x = Widget()",
+                true,
+            ),
+        ] {
+            let source =
+                format!("class C:\n    def __init__({receiver}, other, xs):\n        {body}\n");
+            let parsed = parse(&source);
+            let field = parsed
+                .ranges
+                .keys()
+                .any(|unit| unit.kind() == CodeUnitType::Field && unit.terminal_name() == "x");
+            assert_eq!(field, stable, "{source}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#21280: receiver entry prefix survives later rebinding")]
+    fn receiver_entry_prefix_keeps_only_its_initializers() {
+        use brokk_bifrost_core::analyzer::resolution_facts::{
+            DeclarationTypeRole, ResolutionMemberAccess,
+        };
+        for body in [
+            "self.x = Good()\n        self = other\n        self.y = Bad()",
+            "self.x = Good()\n        self = other\n        self.x = Bad()",
+            "self.x = Good(); self = other; self.y = Bad()",
+            "self.x = Good(); self = other; self.x = Bad()",
+            "self.x = Good()\n        def inner():\n            nonlocal self\n            self = other\n        inner()\n        self.y = Bad()",
+        ] {
+            for inline in [false, true] {
+                if inline && body.contains('\n') {
+                    continue;
+                }
+                let source = if inline {
+                    format!("class C:\n    def __init__(self, other): {body}\n")
+                } else {
+                    format!("class C:\n    def __init__(self, other):\n        {body}\n")
+                };
+                let parsed = parse(&source);
+                let facts = &parsed.resolution_facts;
+                let field = facts
+                    .member_owners
+                    .iter()
+                    .find(|row| {
+                        let site = facts.sites[row.member.index()];
+                        &source[site.start_byte..site.end_byte] == "x"
+                            && row.access == ResolutionMemberAccess::Instance
+                    })
+                    .expect("prefix field")
+                    .member;
+                assert!(
+                    !parsed
+                        .ranges
+                        .keys()
+                        .any(|unit| unit.kind() == CodeUnitType::Field
+                            && unit.terminal_name() == "y"),
+                    "{source}"
+                );
+                let output = facts
+                    .declaration_type_slots
+                    .iter()
+                    .find(|row| row.declaration == field && row.role == DeclarationTypeRole::Value)
+                    .unwrap()
+                    .slot;
+                let reaches = |needle: &str| {
+                    let offset = source.find(needle).unwrap() + "self.".len();
+                    let input = facts
+                        .python_receiver_writes
+                        .iter()
+                        .find(|write| facts.sites[write.site.index()].start_byte == offset)
+                        .unwrap()
+                        .value
+                        .unwrap();
+                    let mut pending = vec![input];
+                    let mut seen = HashSet::default();
+                    while let Some(slot) = pending.pop() {
+                        if slot == output {
+                            return true;
+                        }
+                        if seen.insert(slot) {
+                            pending.extend(
+                                facts
+                                    .type_transfers
+                                    .iter()
+                                    .filter(|row| row.input == slot)
+                                    .map(|row| row.output),
+                            );
+                        }
+                    }
+                    false
+                };
+                assert!(reaches("self.x = Good()"), "{source}");
+                if body.contains("self.x = Bad()") {
+                    assert!(!reaches("self.x = Bad()"), "{source}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21280: receiver canonical names preserve equivalent spellings"
+    )]
+    fn receiver_canonical_spelling_and_shadowing() {
+        for (class, receiver, body, expected) in [
+            ("C", "caf\u{e9}", "caf\u{e9}.x = Widget()", true),
+            (
+                "C",
+                "\u{ff53}\u{ff45}\u{ff4c}\u{ff46}",
+                "self.x = Widget()",
+                true,
+            ),
+            ("C", "__self", "_C__self.x = Widget()", true),
+            (
+                "\u{ff23}",
+                "_C__self",
+                "__self = other\n        _C__self.x = Widget()",
+                false,
+            ),
+        ] {
+            let source =
+                format!("class {class}:\n    def __init__({receiver}, other):\n        {body}\n");
+            let parsed = parse(&source);
+            let present = parsed
+                .ranges
+                .keys()
+                .any(|unit| unit.kind() == CodeUnitType::Field && unit.terminal_name() == "x");
+            assert_eq!(present, expected, "{source}");
+        }
     }
 
     #[test]

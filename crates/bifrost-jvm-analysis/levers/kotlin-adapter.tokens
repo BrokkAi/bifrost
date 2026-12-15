@@ -23,3 +23,5 @@
 19123-kotlin-trailing-lambda-last-formal
 18958-kotlin-enclosing-formal-captures
 20269-kotlin-program-point-ast-identity
+21601-jvm-native-declaration-only
+21737-kotlin-simple-template

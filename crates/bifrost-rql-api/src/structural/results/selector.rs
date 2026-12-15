@@ -24,6 +24,7 @@ pub struct SelectorCallArgumentFacts {
 #[derive(Debug, Clone, Serialize)]
 pub struct SelectorCallBindingFacts {
     pub has_source_target: bool,
+    pub workspace_declaration_proven: bool,
     pub id: String,
     pub site_id: String,
     pub site_ast_id: String,

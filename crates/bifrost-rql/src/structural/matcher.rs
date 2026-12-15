@@ -733,11 +733,99 @@ struct PatternEvalContext<'a> {
     /// from the pattern alone and keyed by its address, which is stable while
     /// the query is borrowed.
     each_exports: crate::hash::HashMap<*const Pattern, Rc<std::collections::HashSet<String>>>,
+    /// Two bits per containment slot and node, scoped to this file.
+    containment_memo: Option<&'a mut ContainmentMemo>,
+    containment_eligible: [bool; 4],
     /// Nesting depth of `each` patterns being evaluated; bindings are charged
     /// to `each_budget` only when it is nonzero.
     each_depth: usize,
     cancellation: Option<&'a CancellationToken>,
     max_examined_facts: u64,
+}
+
+const CONTAINMENT_MEMO_CAPACITY: usize = 256;
+
+struct ContainmentMemo {
+    nodes: [u32; CONTAINMENT_MEMO_CAPACITY],
+    bits: [u8; CONTAINMENT_MEMO_CAPACITY],
+    len: usize,
+}
+
+impl ContainmentMemo {
+    fn new() -> Self {
+        Self {
+            nodes: [0; CONTAINMENT_MEMO_CAPACITY],
+            bits: [0; CONTAINMENT_MEMO_CAPACITY],
+            len: 0,
+        }
+    }
+
+    fn prune_for_candidate(&mut self, facts: &FileFacts, id: u32) {
+        let mut kept = 0;
+        for index in 0..self.len {
+            let node = self.nodes[index];
+            if node < id && id < facts.subtree_end(node) {
+                self.nodes[kept] = node;
+                self.bits[kept] = self.bits[index];
+                kept += 1;
+            }
+        }
+        self.len = kept;
+    }
+
+    fn get(&self, node: u32, slot: ContainmentSlot) -> Option<bool> {
+        let idx = self.nodes[..self.len].binary_search(&node).ok()?;
+        match (self.bits[idx] >> ((slot as usize) * 2)) & 3 {
+            0 => None,
+            1 => Some(false),
+            2 => Some(true),
+            _ => unreachable!("invalid containment memo value"),
+        }
+    }
+
+    fn insert(&mut self, node: u32, slot: ContainmentSlot, matched: bool) {
+        let shift = (slot as usize) * 2;
+        let value = if matched { 2u8 } else { 1u8 };
+        match self.nodes[..self.len].binary_search(&node) {
+            Ok(index) => self.bits[index] = (self.bits[index] & !(3 << shift)) | (value << shift),
+            Err(pos) => {
+                if pos == CONTAINMENT_MEMO_CAPACITY {
+                    return;
+                }
+                let keep_end = self.len.min(CONTAINMENT_MEMO_CAPACITY - 1);
+                self.nodes.copy_within(pos..keep_end, pos + 1);
+                self.bits.copy_within(pos..keep_end, pos + 1);
+                self.len = (self.len + 1).min(CONTAINMENT_MEMO_CAPACITY);
+                self.nodes[pos] = node;
+                self.bits[pos] = value << shift;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ContainmentSlot {
+    Inside = 0,
+    NotInside = 1,
+    InsideDecl = 2,
+    InsideIteration = 3,
+}
+
+fn containment_memo_eligible(pattern: &Pattern) -> bool {
+    let mut pending = vec![pattern];
+    while let Some(p) = pending.pop() {
+        if p.capture.is_some()
+            || p.each.is_some()
+            || !p.visibility.is_empty()
+            || p.parameter_type.is_some()
+            || p.qualifying_type.is_some()
+            || p.local_value.is_some()
+        {
+            return false;
+        }
+        pending.extend(p.nested_patterns());
+    }
+    true
 }
 
 /// `each` and `argument-mode` work polls cancellation once per this many units.
@@ -857,10 +945,27 @@ pub(crate) fn match_query_candidates(
     max_examined_facts: u64,
     mut admit: impl FnMut(&FactMatch) -> bool,
 ) -> Vec<FactMatch> {
+    let candidates = candidates.into_iter();
     let mut matches = Vec::new();
     let comment_blocks = query
         .constrains_comment_block_text()
         .then(|| CommentBlockRelation::for_file(facts, examined_facts));
+    let containment_eligible = [
+        query.inside.as_ref().is_some_and(containment_memo_eligible),
+        query
+            .not_inside
+            .as_ref()
+            .is_some_and(containment_memo_eligible),
+        query
+            .inside_decl
+            .as_ref()
+            .is_some_and(containment_memo_eligible),
+        query
+            .inside_iteration
+            .as_ref()
+            .is_some_and(containment_memo_eligible),
+    ];
+    let mut containment_memo = ContainmentMemo::new();
     let mut context = PatternEvalContext {
         qualifying_type_requested: seed_constrains_qualifying_type(query),
         examined_facts,
@@ -873,6 +978,8 @@ pub(crate) fn match_query_candidates(
         each_budget: EachCaptureBudget::default(),
         capture_refusals: 0,
         each_exports: crate::hash::HashMap::default(),
+        containment_memo: Some(&mut containment_memo),
+        containment_eligible,
         each_depth: 0,
         cancellation,
         max_examined_facts,
@@ -891,6 +998,11 @@ pub(crate) fn match_query_candidates(
         debug_assert!((id as usize) < facts.nodes().len());
         debug_assert!(previous.is_none_or(|previous| previous < id));
         previous = Some(id);
+        context
+            .containment_memo
+            .as_deref_mut()
+            .expect("file memo")
+            .prune_for_candidate(facts, id);
         if matches.len() >= max_matches {
             break;
         }
@@ -952,7 +1064,14 @@ pub(crate) fn match_query_candidates(
             let mut qualifying_unknown = unknown;
             if let Some(inside) = &query.inside {
                 let (matched, undecided) = probe_candidate_constraint(probe, || {
-                    eval_containment(inside, facts, id, &mut captures, context)
+                    eval_containment(
+                        inside,
+                        ContainmentSlot::Inside,
+                        facts,
+                        id,
+                        &mut captures,
+                        context,
+                    )
                 });
                 if !matched {
                     return;
@@ -1008,8 +1127,16 @@ pub(crate) fn match_query_candidates(
                 let incomplete = context.incomplete;
                 let previous_budget = context.each_budget;
                 let (absent, undecided) = probe_candidate_constraint(probe, || {
-                    incomplete
-                        .negate(|| eval_containment(not_inside, facts, id, &mut discarded, context))
+                    incomplete.negate(|| {
+                        eval_containment(
+                            not_inside,
+                            ContainmentSlot::NotInside,
+                            facts,
+                            id,
+                            &mut discarded,
+                            context,
+                        )
+                    })
                 });
                 context.each_budget = previous_budget;
                 if !absent {
@@ -1323,8 +1450,96 @@ fn ordered_roles_match(
 
 /// Does some strict ancestor of `node` match `pattern`? The nearest matching
 /// ancestor wins (its captures are kept).
+fn eval_containment_pattern(
+    pattern: &Pattern,
+    slot: ContainmentSlot,
+    facts: &FileFacts,
+    node: u32,
+    captures: &mut Vec<CaptureBinding>,
+    context: &mut PatternEvalContext<'_>,
+) -> bool {
+    if context.incomplete.stop_state() != MatcherStop::Running {
+        context.incomplete.note_stopped_probe();
+        return false;
+    }
+    if context.each_depth != 0 || !context.containment_eligible[slot as usize] {
+        return eval_pattern(pattern, facts, node, captures, context);
+    }
+    let cached = context
+        .containment_memo
+        .as_deref()
+        .and_then(|memo| memo.get(node, slot));
+    if let Some(matched) = cached {
+        if *context.examined_facts >= context.max_examined_facts {
+            context
+                .incomplete
+                .record_gap(MatcherGap::FactBudget, facts, facts.node(node).span());
+            context
+                .incomplete
+                .record_fact_budget(*context.examined_facts, context.max_examined_facts);
+            context.poll_cancellation();
+            return false;
+        }
+        *context.examined_facts = context.examined_facts.saturating_add(1);
+        if context.cancelled_at(*context.examined_facts) {
+            return false;
+        }
+        return matched;
+    }
+    let incomplete = context.incomplete;
+    let flags = incomplete.flags();
+    let before = flags.map(|flag| flag.replace(false));
+    let lengths = (
+        incomplete.role_coverage_gaps.borrow().len(),
+        incomplete.count_gaps.borrow().len(),
+        incomplete.uncertified_role_absences.borrow().len(),
+        incomplete.gap_files.borrow().len(),
+        incomplete.gap_sites.borrow().len(),
+        incomplete.qualifying_type_sites.borrow().len(),
+    );
+    let refusals = (
+        incomplete.fact_budget_refusal.get(),
+        incomplete.capture_budget_refusal.get(),
+        context.capture_refusals,
+    );
+    let mut scratch = Vec::new();
+    let matched = eval_pattern(pattern, facts, node, &mut scratch, context);
+    assert!(
+        scratch.is_empty(),
+        "capture-free containment emitted a capture"
+    );
+    let any_flag = flags.iter().any(|flag| flag.get());
+    for (flag, previous) in flags.iter().zip(before) {
+        flag.set(flag.get() || previous);
+    }
+    if !any_flag
+        && lengths
+            == (
+                incomplete.role_coverage_gaps.borrow().len(),
+                incomplete.count_gaps.borrow().len(),
+                incomplete.uncertified_role_absences.borrow().len(),
+                incomplete.gap_files.borrow().len(),
+                incomplete.gap_sites.borrow().len(),
+                incomplete.qualifying_type_sites.borrow().len(),
+            )
+        && refusals
+            == (
+                incomplete.fact_budget_refusal.get(),
+                incomplete.capture_budget_refusal.get(),
+                context.capture_refusals,
+            )
+        && incomplete.stop_state() == MatcherStop::Running
+        && incomplete.gap_sites_isolated.get() == 0
+        && let Some(memo) = context.containment_memo.as_deref_mut()
+    {
+        memo.insert(node, slot, matched);
+    }
+    matched
+}
+
 fn eval_containment(
     pattern: &Pattern,
+    slot: ContainmentSlot,
     facts: &FileFacts,
     node: u32,
     captures: &mut Vec<CaptureBinding>,
@@ -1344,7 +1559,9 @@ fn eval_containment(
         ancestors,
         captures,
         context,
-        |ancestor, captures, context| eval_pattern(pattern, facts, ancestor, captures, context),
+        |ancestor, captures, context| {
+            eval_containment_pattern(pattern, slot, facts, ancestor, captures, context)
+        },
     )
 }
 
@@ -1389,7 +1606,14 @@ fn eval_declaration_containment(
         context,
         |ancestor, captures, context| {
             if !iteration {
-                return eval_pattern(pattern, facts, ancestor, captures, context);
+                return eval_containment_pattern(
+                    pattern,
+                    ContainmentSlot::InsideDecl,
+                    facts,
+                    ancestor,
+                    captures,
+                    context,
+                );
             }
             let site = facts.node(node).span();
             if !charge_examined_fact(context, facts, site) {
@@ -1418,7 +1642,14 @@ fn eval_declaration_containment(
                 return false;
             }
             let checkpoint = captures.len();
-            if !eval_pattern(pattern, facts, ancestor, captures, context) {
+            if !eval_containment_pattern(
+                pattern,
+                ContainmentSlot::InsideIteration,
+                facts,
+                ancestor,
+                captures,
+                context,
+            ) {
                 return false;
             }
             match role.map(|target| target.role) {
@@ -1503,6 +1734,8 @@ pub(crate) fn match_owner_pattern_with_name(
         each_budget: EachCaptureBudget::default(),
         capture_refusals: 0,
         each_exports: crate::hash::HashMap::default(),
+        containment_memo: None,
+        containment_eligible: [false; 4],
         each_depth: 0,
         cancellation: inputs.cancellation,
         max_examined_facts: inputs.max_examined_facts,
@@ -2751,7 +2984,11 @@ fn eval_target(
         index,
         name,
     } = indexed;
-    let name = name.or_else(|| target.name.map(|name| name.text(facts.source())));
+    let name = if target.role == Role::Operator {
+        Some(target.span.text(facts.source()))
+    } else {
+        name.or_else(|| target.name.map(|name| name.text(facts.source())))
+    };
     eval_with_rollback(captures, context, |captures, context| {
         pattern.index.is_none_or(|expected| {
             index.is_some_and(|index| u32::try_from(index).ok() == Some(expected))
@@ -2974,6 +3211,14 @@ mod gap_site_tests {
     }
 
     fn nested_block_calls(depth: usize, calls: usize) -> FileFacts {
+        nested_calls_with_ancestor(depth, calls, NormalizedKind::Block)
+    }
+
+    fn nested_calls_with_ancestor(
+        depth: usize,
+        calls: usize,
+        ancestor_kind: NormalizedKind,
+    ) -> FileFacts {
         use brokk_bifrost_core::analyzer::source_facts::{
             SourceOccurrence, SourceOccurrenceId, SourceOccurrenceProvenance,
         };
@@ -2996,7 +3241,7 @@ mod gap_site_tests {
             .collect();
         let mut nodes = (0..depth)
             .map(|id| NormalizedNode {
-                kind: NormalizedKind::Block,
+                kind: ancestor_kind,
                 secondary_kind: None,
                 boolean_value: None,
                 parent: id
@@ -3157,6 +3402,205 @@ mod gap_site_tests {
                 Vec::new(),
             ),
         )
+    }
+
+    #[test]
+    fn containment_memo_does_not_cache_incomplete_count() {
+        use brokk_bifrost_rql_api::query::{CodeQuery, CodeQueryPlanSource};
+        let facts = nested_calls_with_ancestor(1, 2, NormalizedKind::Class);
+        let query =
+            CodeQuery::from_sexp("(not-inside (class (count :members (method) :min 1)) (call))")
+                .unwrap();
+        let CodeQueryPlanSource::Seed(seed) = &query.plan.source else {
+            panic!("expected seed")
+        };
+        let incomplete = CallableSignatureIncomplete::default();
+        let mut examined = 0;
+        let matches = match_query_candidates(
+            seed,
+            &facts,
+            1..3,
+            usize::MAX,
+            &mut examined,
+            None,
+            None,
+            None,
+            None,
+            &incomplete,
+            &[],
+            None,
+            u64::MAX,
+            |_| true,
+        );
+        assert!(matches.is_empty());
+        assert_eq!(incomplete.count_gaps.borrow().len(), 2);
+        assert!(incomplete.role_coverage_incomplete.get());
+    }
+
+    #[test]
+    fn containment_memo_hit_respects_exact_fact_budget_under_negation() {
+        use brokk_bifrost_rql_api::query::{CodeQuery, CodeQueryPlanSource};
+        let facts = nested_block_calls(1, 2);
+        let query = CodeQuery::from_sexp("(not-inside (function) (call))").unwrap();
+        let CodeQueryPlanSource::Seed(seed) = &query.plan.source else {
+            panic!("expected seed")
+        };
+        for (limit, expected, refused) in [(4, 2, false), (3, 1, true)] {
+            let incomplete = CallableSignatureIncomplete::default();
+            let mut examined = 0;
+            let matches = match_query_candidates(
+                seed,
+                &facts,
+                1..3,
+                usize::MAX,
+                &mut examined,
+                None,
+                None,
+                None,
+                None,
+                &incomplete,
+                &[],
+                None,
+                limit,
+                |_| true,
+            );
+            assert_eq!(matches.len(), expected);
+            assert_eq!(incomplete.fact_budget_refusal.get().is_some(), refused);
+            assert_eq!(examined, if refused { 3 } else { 4 });
+        }
+    }
+
+    #[test]
+    fn containment_memo_deep_sibling_prunes_and_keeps_outer_slots() {
+        use brokk_bifrost_core::analyzer::source_facts::{
+            SourceOccurrence, SourceOccurrenceId, SourceOccurrenceProvenance,
+        };
+        use brokk_bifrost_core::analyzer::structural::facts::NormalizedNode;
+        use brokk_bifrost_rql_api::query::{CodeQuery, CodeQueryPlanSource};
+        const TOTAL: usize = 519;
+        let occurrences = (0..TOTAL)
+            .map(|id| SourceOccurrence {
+                range: Range {
+                    start_byte: id,
+                    end_byte: id + 1,
+                    start_line: 1,
+                    end_line: 1,
+                },
+                provenance: SourceOccurrenceProvenance::PrimaryNode,
+            })
+            .collect();
+        let nodes = (0..TOTAL)
+            .map(|id| {
+                let (parent, subtree_end) = match id {
+                    0 => (None, TOTAL),
+                    1 => (Some(0), 260),
+                    2..=257 => (Some(id - 1), 260),
+                    258..=259 => (Some(257), id + 1),
+                    260 => (Some(0), TOTAL),
+                    261..=516 => (Some(id - 1), TOTAL),
+                    _ => (Some(516), id + 1),
+                };
+                NormalizedNode {
+                    kind: if id == 1 {
+                        NormalizedKind::Function
+                    } else if matches!(id, 258 | 259 | 517 | 518) {
+                        NormalizedKind::Call
+                    } else {
+                        NormalizedKind::Block
+                    },
+                    secondary_kind: None,
+                    boolean_value: None,
+                    parent: parent.map(|id| id as u32),
+                    subtree_end: subtree_end as u32,
+                    occurrence: SourceOccurrenceId::new(id as u32),
+                    assignment_shape: None,
+                    parenthesized: None,
+                    integer_literal_value: None,
+                    duplicate_key: None,
+                    is_async: None,
+                    unsafe_context: None,
+                    declaration_attributes: None,
+                    string_value: None,
+                    construct: None,
+                    call_site: None,
+                    name: None,
+                    extra_names: Vec::new(),
+                }
+            })
+            .collect();
+        let facts = FileFacts::from_source_and_rows(
+            "x".repeat(TOTAL),
+            SourceFactRows::new(occurrences, Vec::new()),
+            StructuralFactRows::new(
+                nodes,
+                CompactRows::from_parts(vec![0; TOTAL + 1], Vec::new()),
+                CompactRows::from_parts(vec![0; TOTAL + 1], Vec::new()),
+                Vec::new(),
+            ),
+        );
+        let mut memo = ContainmentMemo::new();
+        for node in (0..258).rev() {
+            memo.insert(node, ContainmentSlot::Inside, true);
+            memo.insert(node, ContainmentSlot::NotInside, false);
+        }
+        assert_eq!(memo.len, CONTAINMENT_MEMO_CAPACITY);
+        assert_eq!(memo.nodes[0], 0);
+        assert_eq!(memo.nodes[255], 255);
+        assert_eq!(memo.get(256, ContainmentSlot::Inside), None);
+        memo.prune_for_candidate(&facts, 259);
+        assert_eq!(memo.get(0, ContainmentSlot::Inside), Some(true));
+        assert_eq!(memo.get(0, ContainmentSlot::NotInside), Some(false));
+        assert_eq!(memo.get(256, ContainmentSlot::Inside), None);
+        memo.prune_for_candidate(&facts, 517);
+        assert_eq!(memo.len, 1);
+        assert_eq!(memo.get(0, ContainmentSlot::Inside), Some(true));
+        assert_eq!(memo.get(1, ContainmentSlot::Inside), None);
+        memo.insert(260, ContainmentSlot::Inside, false);
+        assert_eq!(memo.get(260, ContainmentSlot::Inside), Some(false));
+        assert_eq!(memo.get(260, ContainmentSlot::NotInside), None);
+        memo.insert(260, ContainmentSlot::NotInside, true);
+        assert_eq!(memo.get(260, ContainmentSlot::Inside), Some(false));
+        assert_eq!(memo.get(260, ContainmentSlot::NotInside), Some(true));
+        for (source, expected) in [
+            ("(inside (function) (call))", vec![258, 259]),
+            ("(not-inside (function) (call))", vec![517, 518]),
+            (
+                "(inside (block) (not-inside (function) (call)))",
+                vec![517, 518],
+            ),
+        ] {
+            let query = CodeQuery::from_sexp(source).unwrap();
+            let CodeQueryPlanSource::Seed(seed) = &query.plan.source else {
+                panic!("expected seed")
+            };
+            let mut examined = 0;
+            let incomplete = CallableSignatureIncomplete::default();
+            let matches = match_query_candidates(
+                seed,
+                &facts,
+                [258, 259, 517, 518],
+                usize::MAX,
+                &mut examined,
+                None,
+                None,
+                None,
+                None,
+                &incomplete,
+                &[],
+                None,
+                u64::MAX,
+                |_| true,
+            );
+            assert_eq!(
+                matches
+                    .iter()
+                    .map(|matched| matched.node)
+                    .collect::<Vec<_>>(),
+                expected,
+                "{source}"
+            );
+            assert_eq!(incomplete.stop_state(), MatcherStop::Running);
+        }
     }
 
     fn run_inside_iteration(

@@ -208,10 +208,11 @@ fn native_coverage(value: &PipelineValue) -> Option<Cause> {
         PipelineValue::SourceSet(value) | PipelineValue::BuildTarget(value) => extent(
             value.row().completeness.is_complete() && value.topology.completeness().is_complete(),
         ),
+        PipelineValue::FileTargetOwnership(_) => extent(true),
         PipelineValue::TopologyEdge(value) => extent(value.completeness().is_complete()),
         PipelineValue::BuildConfiguration(value) => extent(value.row.file_status != "unknown"),
-        PipelineValue::StateEvent(value) => extent(value.derivation().completeness.is_complete()),
-        PipelineValue::FlowRelation(value) => extent(value.completeness().is_complete()),
+        PipelineValue::StateEvent(value) => extent(value.published_axes.iter().all(|axis| value.derivation().completeness.covers(axis))),
+        PipelineValue::FlowRelation(value) => extent(value.published_axes.iter().all(|axis| value.completeness().covers(axis))),
         PipelineValue::RewritePath(value) => extent(
             value.file_paths.completeness.covers(value.row().domain)
                 && value.row().outcome.kind().label() == "converged",

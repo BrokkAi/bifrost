@@ -565,6 +565,9 @@ pub(super) fn render_pipeline_item(
         PipelineValue::SourceSet(value) => CodeQueryResultValue::SourceSet {
             value: Box::new(topology_rows::public_source_set(&value)),
         },
+        PipelineValue::FileTargetOwnership(value) => CodeQueryResultValue::FileTargetOwnership {
+            value: Box::new(value.row.clone()),
+        },
         PipelineValue::BuildTarget(value) => CodeQueryResultValue::BuildTarget {
             value: Box::new(topology_rows::public_build_target(&value)),
         },
@@ -1022,6 +1025,7 @@ pub(super) fn render_trace_value_ref(
         PipelineTraceValue::LockHeld(value) => locks::result_ref(value),
         PipelineTraceValue::SourceSet(value) => topology_rows::source_set_ref(value),
         PipelineTraceValue::BuildTarget(value) => topology_rows::build_target_ref(value),
+        PipelineTraceValue::FileTargetOwnership(value) => value.result_ref(),
         PipelineTraceValue::TopologyEdge(value) => topology_rows::topology_edge_ref(value),
         PipelineTraceValue::BuildConfiguration(value) => CodeQueryResultRef::BuildConfiguration {
             id: value.row.id.clone(),

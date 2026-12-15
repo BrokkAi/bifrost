@@ -834,12 +834,33 @@ impl SelectedResolutionOperation<'_, '_> {
     }
 
     pub(super) fn record_go_package_inventory_state(&self, inventory: &GoPackageInventoryState) {
+        let mut changed = false;
         let mut complete = self.ready.go_package_inventory_complete.borrow_mut();
-        *complete = Some(complete.unwrap_or(false) || inventory.complete);
+        let next = Some(complete.unwrap_or(false) || inventory.complete);
+        if *complete != next {
+            *complete = next;
+            changed = true;
+        }
         drop(complete);
         let mut fragments = self.ready.go_package_inventory_fragments.borrow_mut();
         for (&fragment, &is_complete) in &inventory.fragments {
-            *fragments.entry(fragment).or_insert(true) &= is_complete;
+            match fragments.entry(fragment) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(is_complete);
+                    changed = true;
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let next = *entry.get() && is_complete;
+                    if *entry.get() != next {
+                        entry.insert(next);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        drop(fragments);
+        if changed {
+            self.go_prepared_contexts.invalidate_blueprint_witnesses();
         }
     }
 

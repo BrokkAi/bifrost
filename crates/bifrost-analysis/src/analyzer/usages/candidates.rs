@@ -24,7 +24,7 @@ use std::sync::Mutex;
 
 const JVM_LANGUAGES: [Language; 3] = [Language::Java, Language::Scala, Language::Kotlin];
 
-fn cross_language_jvm_candidate(
+pub(super) fn cross_language_jvm_candidate(
     target: &CodeUnit,
     target_language: Language,
     candidate_language: Language,

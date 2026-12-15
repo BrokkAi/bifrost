@@ -184,6 +184,10 @@ enum NativeLanguageDemand<'a> {
     Go {
         demand: Box<go_named::GoDemandContext>,
         receiver_overlay: Option<crate::analyzer::resolution::SelectedReceiverSlotOverride>,
+        blueprint: Option<
+            crate::analyzer::resolution::snapshot_api::SelectedFactResolutionBlueprintHandle,
+        >,
+        package_inventory: Box<go_context::GoPackageInventoryState>,
     },
     Python {
         environment: &'a super::python_unit_summaries::PythonSelectedEnvironment,
@@ -17455,6 +17459,53 @@ impl SelectedResolutionOperation<'_, '_> {
                 cancelled_completion(),
             ));
         }
+        let go_witness = if let NativeLanguageDemand::Go {
+            demand,
+            blueprint,
+            package_inventory,
+            ..
+        } = &language_demand
+        {
+            let key = if let Some(mount) = self
+                .mount_table()
+                .mount_for_path("go", locator.relative_path())?
+            {
+                self.go_source_role_for_mount(demand.context_id, mount.ordinal(), cancellation)?
+                    .map(|role| {
+                        self.go_file_preparation_key(
+                            demand.context_id,
+                            mount.ordinal(),
+                            locator.relative_path(),
+                            &role,
+                        )
+                    })
+            } else {
+                None
+            };
+            let matching_key = key.filter(|key| {
+                self.go_prepared_contexts
+                    .inspect(key, |prepared| {
+                        prepared.blueprint.is_none()
+                            && prepared.context.same_publication_inputs(&context)
+                            && prepared.package_inventory.complete == package_inventory.complete
+                            && prepared.package_inventory.fragments == package_inventory.fragments
+                    })
+                    .unwrap_or(false)
+            });
+            let candidate = matching_key.as_ref().and_then(|key| {
+                self.reusable_go_blueprint_for_key(
+                    key,
+                    blueprint.as_ref(),
+                    &context,
+                    package_inventory,
+                )
+            });
+            let publication_inputs = (matching_key.is_some() && candidate.is_none())
+                .then(|| (context.clone(), package_inventory.as_ref().clone()));
+            Some((publication_inputs, matching_key, candidate))
+        } else {
+            None
+        };
         let context = match self.prepare_context(context, cancellation, context_metrics)? {
             SelectedResolutionContextValidationOutcome::Ready(context) => context,
             SelectedResolutionContextValidationOutcome::Cancelled => {
@@ -17487,30 +17538,66 @@ impl SelectedResolutionOperation<'_, '_> {
             let observed_lexical = SeamProfiled::observing(&persisted_lexical);
             let observed_typed = SeamProfiled::observing(&persisted_typed);
             let memo = family.map(|_| &self.jvm_context_blueprints);
-            let construction = ready.collect_blueprint_with_projection_memo(
-                context,
-                memo,
-                cancellation,
-                &ResolutionSession::unbounded(),
-            )?;
-            let blueprint = match construction {
-                ConcreteFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
-                ConcreteFactOperationBlueprintConstruction::Cancelled {
-                    cancellation_completion,
-                    ..
-                } => {
-                    return Ok(SelectedResolutionOperationOutcome::Cancelled(
+            let mut owned_blueprint = None;
+            let handle: Option<
+                crate::analyzer::resolution::snapshot_api::SelectedFactResolutionBlueprintHandle,
+            > = if let Some(blueprint) = go_witness
+                .as_ref()
+                .and_then(|(_, _, candidate)| candidate.as_ref())
+            {
+                Some(std::sync::Arc::clone(blueprint))
+            } else {
+                let built = match ready.collect_blueprint_with_projection_memo(
+                    context,
+                    memo,
+                    cancellation,
+                    &ResolutionSession::unbounded(),
+                )? {
+                    ConcreteFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
+                    ConcreteFactOperationBlueprintConstruction::Cancelled {
                         cancellation_completion,
-                    ));
+                        ..
+                    } => {
+                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                            cancellation_completion,
+                        ));
+                    }
+                };
+                if go_witness.is_some() {
+                    Some(std::sync::Arc::new(built))
+                } else {
+                    owned_blueprint = Some(built);
+                    None
                 }
             };
+            let blueprint = if let Some(handle) = &handle {
+                concrete_fact_blueprint(handle.as_ref())?
+            } else {
+                owned_blueprint
+                    .as_ref()
+                    .expect("non-Go blueprint was built")
+            };
             if matches!(
-                ready.register_context(&blueprint, cancellation)?,
+                ready.register_context(blueprint, cancellation)?,
                 ContextRegistrationOutcome::Cancelled
             ) {
                 return Ok(SelectedResolutionOperationOutcome::Cancelled(
                     cancelled_completion(),
                 ));
+            }
+            if cancellation.is_cancelled() || session.is_stopped() {
+                return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                    cancelled_completion(),
+                ));
+            }
+            if let Some((Some((context, inventory)), Some(key), _)) = go_witness {
+                let handle = handle.as_ref().expect("Go blueprint has a handle");
+                self.record_go_published_blueprint(
+                    key,
+                    std::sync::Arc::clone(handle),
+                    context,
+                    inventory,
+                );
             }
             let located = if locator.storage_language() == "java" {
                 ready.lookup_java_definition_locator(&persisted_lexical, locator, cancellation)?
@@ -17589,7 +17676,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     if family.is_some() {
                         self.with_jvm_forward_operation(
                             locator.storage_language(),
-                            &blueprint,
+                            blueprint,
                             &observed_lexical,
                             &observed_typed,
                             locator.relative_path(),
@@ -17601,7 +17688,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 if let Some(override_) = self.java_qualified_super_override(
                                     jvm_demand::JvmForwardOperationContext {
                                         storage_language: locator.storage_language(),
-                                        blueprint: &blueprint,
+                                        blueprint,
                                         caller_path: locator.relative_path(),
                                         import_gaps: &[],
                                         lexical: &observed_lexical,
@@ -17625,7 +17712,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         assert_eq!(locator.storage_language(), "go");
                         self.with_go_forward_operation(
                             GoForwardOperationContext {
-                                blueprint: &blueprint,
+                                blueprint,
                                 demand: *demand,
                                 caller_path: locator.relative_path(),
                                 lexical: &observed_lexical,
@@ -17644,7 +17731,7 @@ impl SelectedResolutionOperation<'_, '_> {
                             Some(artifacts) => self.with_python_forward_operation_using_artifacts(
                                 environment.summary,
                                 environment.python_version,
-                                &blueprint,
+                                blueprint,
                                 session,
                                 cancellation,
                                 artifacts,
@@ -17657,7 +17744,7 @@ impl SelectedResolutionOperation<'_, '_> {
                             None => self.with_python_forward_operation(
                                 environment.summary,
                                 environment.python_version,
-                                &blueprint,
+                                blueprint,
                                 session,
                                 cancellation,
                                 |operation, provider, _, _, _, external_imports, _, _| {
@@ -17709,7 +17796,7 @@ impl SelectedResolutionOperation<'_, '_> {
                             prepared.as_ref(),
                             NativeDemandPointRequest {
                                 ready,
-                                blueprint: &blueprint,
+                                blueprint,
                                 lexical: &observed_lexical,
                                 paths: &persisted_lexical,
                                 typed: &observed_typed,

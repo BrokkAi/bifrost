@@ -123,7 +123,7 @@ pub const RUST_ARTIFACT_APPROXIMATION_MIN_SCHEMA_VERSION: u32 = 28;
 /// Latest supported pack schema, including reviewed storage-exclusivity claims
 /// (#12805) above interior mutability and Rust generic-parameter kinds in 45.
 pub const SEMANTIC_MODEL_LATEST_SUPPORTED_SCHEMA_VERSION: u32 =
-    JVM_ENCLOSING_TYPE_PARAMETERS_MIN_SCHEMA_VERSION;
+    PROCEDURE_CALLABLE_FORMALS_MIN_SCHEMA_VERSION;
 /// First schema with explicit JVM enclosing type parameter scopes.
 pub const JVM_ENCLOSING_TYPE_PARAMETERS_MIN_SCHEMA_VERSION: u32 = 51;
 /// First schema with reviewed Rust declaration parameter bounds.
@@ -232,6 +232,7 @@ pub const SEMANTIC_MODEL_SUPPORTED_SCHEMA_VERSIONS: &[u32] = &[
     RUBY_MEMBER_DOMAIN_SYMBOLS_MIN_SCHEMA_VERSION,
     DECLARATION_TYPE_PARAMETER_BOUNDS_MIN_SCHEMA_VERSION,
     JVM_ENCLOSING_TYPE_PARAMETERS_MIN_SCHEMA_VERSION,
+    PROCEDURE_CALLABLE_FORMALS_MIN_SCHEMA_VERSION,
 ];
 /// #10572: distinct class finality requires schema 43.
 pub const CLASS_FINALITY_MIN_SCHEMA_VERSION: u32 = 43;
@@ -243,6 +244,8 @@ pub const CALLABLE_VALUES_MIN_SCHEMA_VERSION: u32 = 10;
 pub const PROCEDURE_FORMALS_MIN_SCHEMA_VERSION: u32 = 11;
 /// Directional rest-formal kinds first appeared in schema fourteen.
 pub const PROCEDURE_VARIADIC_FORMALS_MIN_SCHEMA_VERSION: u32 = 14;
+/// Callable procedure formal markers first appear in schema 52.
+pub const PROCEDURE_CALLABLE_FORMALS_MIN_SCHEMA_VERSION: u32 = 52;
 /// Assembly definition identity first appeared in schema twenty.
 pub const ASSEMBLY_IDENTITY_MIN_SCHEMA_VERSION: u32 = 20;
 /// Type forwarding records first appeared in schema twenty.
@@ -1780,7 +1783,7 @@ mod compatibility_tests {
             (2..=22)
                 .chain([
                     26, 27, 28, 29, 30, 31, 32, 35, 37, 38, 39, 40, 41, 43, 44, 45, 46, 47, 48, 49,
-                    50
+                    50, 51
                 ])
                 .chain([SEMANTIC_MODEL_LATEST_SUPPORTED_SCHEMA_VERSION])
                 .collect::<Vec<_>>()

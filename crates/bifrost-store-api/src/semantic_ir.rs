@@ -5,7 +5,7 @@ use brokk_bifrost_semantic_api::analyzer::semantic::{
 /// Decoded whole-artifact rows and their recorded peak, or a typed admission refusal.
 #[doc(hidden)]
 pub type AdmittedSemanticIrRows = std::result::Result<
-    (Vec<ProcedureSemanticsParts>, u64),
+    (Vec<ProcedureSemanticsParts>, u64, Box<[u32]>),
     brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
 >;
 

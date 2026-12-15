@@ -30,6 +30,20 @@ use crate::structural::GO_STRUCTURAL_SPEC;
 
 pub use brokk_bifrost_core::analyzer::common::node_source_text as go_node_text;
 
+fn is_go_trailing_comma(node: Node<'_>) -> bool {
+    if node.kind() != "," {
+        return false;
+    }
+    let mut sibling = node.next_sibling();
+    while let Some(next) = sibling {
+        if next.kind() != "comment" {
+            return matches!(next.kind(), ")" | "}" | "]");
+        }
+        sibling = next.next_sibling();
+    }
+    false
+}
+
 /// The generic receiver base and positional binder syntax, after pointer wrappers.
 /// Receiver arguments declare names rather than referring to package type names.
 pub fn go_generic_receiver_type(mut kind: Node<'_>) -> Option<Node<'_>> {
@@ -1224,6 +1238,7 @@ enum GoPrimaryFrame<'tree> {
     },
     Exit {
         native_exit: bool,
+        node: Node<'tree>,
     },
 }
 
@@ -1250,7 +1265,7 @@ fn walk_go_primary_tree<'source, 'file, 'parsed, 'structural>(
                     TreeWalkAction::Skip => (false, false),
                     TreeWalkAction::Stop => break,
                 };
-                stack.push(GoPrimaryFrame::Exit { native_exit });
+                stack.push(GoPrimaryFrame::Exit { native_exit, node });
                 let mut cursor = node.walk();
                 let children = node
                     .children(&mut cursor)
@@ -1261,7 +1276,7 @@ fn walk_go_primary_tree<'source, 'file, 'parsed, 'structural>(
                     .collect::<Vec<_>>();
                 stack.extend(children.into_iter().rev());
             }
-            GoPrimaryFrame::Exit { native_exit } => state.exit_node(native_exit),
+            GoPrimaryFrame::Exit { native_exit, node } => state.exit_node(node, native_exit),
         }
     }
 }
@@ -1355,6 +1370,14 @@ where
     source_imports: Vec<SourceImportFact>,
     generic_imports: Vec<SourceImportId>,
     source_declaration_units: Vec<(SourceDeclarationId, CodeUnit)>,
+    body_count: Option<(
+        Node<'structural>,
+        usize,
+        CodeUnit,
+        brokk_bifrost_core::analyzer::Range,
+        brokk_bifrost_core::analyzer::tree_walk::BodyLeafCounter,
+        bool,
+    )>,
 }
 
 impl<'source, 'file, 'parsed, 'structural> GoPrimaryParseState<'source, 'file, 'parsed, 'structural>
@@ -1392,10 +1415,29 @@ where
             source_imports: Vec::new(),
             generic_imports: Vec::new(),
             source_declaration_units: Vec::new(),
+            body_count: None,
         }
     }
 
     fn enter_node(&mut self, node: Node<'structural>, native_active: bool) -> TreeWalkAction {
+        if let Some((body, _, _, _, counter, active)) = &mut self.body_count {
+            if node.id() == body.id() {
+                *active = true;
+            }
+            if *active {
+                let outer_delimiter = matches!(node.kind(), "{" | "}")
+                    && (node.start_byte() == body.start_byte()
+                        || node.end_byte() == body.end_byte());
+                let skip = matches!(node.kind(), "comment" | ";")
+                    || outer_delimiter
+                    || is_go_trailing_comma(node);
+                let atomic = matches!(
+                    node.kind(),
+                    "interpreted_string_literal" | "raw_string_literal" | "rune_literal"
+                );
+                counter.enter(node, skip, atomic);
+            }
+        }
         self.native.capture_source_node(node);
         match node.kind() {
             "identifier" | "type_identifier" | "field_identifier" | "package_identifier" => {
@@ -1475,7 +1517,7 @@ where
 
     fn register_declaration(
         &mut self,
-        node: Node<'_>,
+        node: Node<'structural>,
         context: GoDeclarationContext,
     ) -> GoDeclarationContext {
         // Recovery invalidates declaration-owner ancestry, while ordinary
@@ -1636,11 +1678,11 @@ where
         }
     }
 
-    fn enter_import_declaration<'tree>(
+    fn enter_import_declaration(
         &mut self,
-        node: Node<'tree>,
+        node: Node<'structural>,
         context: GoDeclarationContext,
-        specs: &[GoImportSpecSyntax<'tree, 'source>],
+        specs: &[GoImportSpecSyntax<'structural, 'source>],
     ) -> GoDeclarationContext {
         assert_eq!(node.kind(), "import_declaration");
         if !matches!(&context, GoDeclarationContext::TopLevel) {
@@ -1702,7 +1744,11 @@ where
         self.native.source_type_id(container)
     }
 
-    fn register_function(&mut self, node: Node<'_>, parent: Option<CodeUnit>) -> Option<CodeUnit> {
+    fn register_function(
+        &mut self,
+        node: Node<'structural>,
+        parent: Option<CodeUnit>,
+    ) -> Option<CodeUnit> {
         let file_scope = parent.is_none();
         let name_node = node.child_by_field_name("name")?;
         let name = go_node_text(name_node, self.source).trim();
@@ -1780,10 +1826,25 @@ where
                 body,
                 file_scope,
             });
+        if !node.has_error()
+            && !node.is_missing()
+            && let Some(body) = node.child_by_field_name("body")
+            && !body.has_error()
+            && !body.is_missing()
+        {
+            self.body_count = Some((
+                body,
+                node.id(),
+                code_unit.clone(),
+                brokk_bifrost_core::analyzer::tree_walk::node_range(node),
+                brokk_bifrost_core::analyzer::tree_walk::BodyLeafCounter::new(),
+                false,
+            ));
+        }
         Some(code_unit)
     }
 
-    fn register_method(&mut self, node: Node<'_>) {
+    fn register_method(&mut self, node: Node<'structural>) {
         let Some(receiver) = node.child_by_field_name("receiver") else {
             return;
         };
@@ -2304,7 +2365,28 @@ where
         });
     }
 
-    fn exit_node(&mut self, native_exit: bool) {
+    fn exit_node(&mut self, node: Node<'structural>, native_exit: bool) {
+        if let Some((_, _, _, _, counter, true)) = &mut self.body_count {
+            counter.exit();
+        }
+        if self
+            .body_count
+            .as_ref()
+            .is_some_and(|(body, declaration, _, _, _, active)| {
+                (*active && body.id() == node.id()) || *declaration == node.id()
+            })
+        {
+            let (body, _, unit, range, counter, active) =
+                self.body_count.take().expect("Go body state");
+            if active
+                && body.id() == node.id()
+                && let Some(count) = counter.finish()
+            {
+                self.parsed
+                    .body_normalized_token_counts
+                    .insert((unit, range), count);
+            }
+        }
         if native_exit {
             self.native.exit();
         }
@@ -2453,6 +2535,49 @@ mod coordinated_producer_tests {
             .join("bifrost-go-producer-tests");
         let file = ProjectFile::new(root, "sample.go");
         parse_go_file_with_package_name(&file, source, &tree, "p".to_string(), "p".to_string())
+    }
+
+    #[test]
+    fn body_tokens_ignore_format_comments_and_spelling() {
+        fn count(source: &str, name: &str) -> Option<u32> {
+            let parsed = parse(source);
+            let unit = parsed
+                .declarations()
+                .iter()
+                .find(|unit| unit.identifier() == name)?;
+            let range = parsed.ranges.get(unit)?.first()?;
+            parsed
+                .body_normalized_token_counts
+                .get(&(unit.clone(), *range))
+                .copied()
+        }
+        let short = "package p\nfunc f(x int) int { s := \"a\"; return x + len(s) + 1 }\n";
+        let long = "package p\n// outside\nfunc f(longParameter int) int {\n // inside\n longName := \"different contents\\n\"\n return longParameter + len(longName) + 123456\n}\n";
+        assert_eq!(count(short, "f"), count(long, "f"));
+        assert!(count(short, "f").is_some_and(|count| count > 0));
+        for (single, multi) in [
+            ("g(x)", "g(\n x, // trailing\n)"),
+            ("g(a, b)", "g(\n a,\n b,\n)"),
+            ("S{a: 1}", "S{\n a: 1,\n}"),
+        ] {
+            let source = |body| format!("package p\nfunc f() {{ _ = {body} }}\n");
+            let single = count(&source(single), "f");
+            assert!(single.is_some());
+            assert_eq!(single, count(&source(multi), "f"));
+        }
+        assert_eq!(count("package p\nfunc empty() {}", "empty"), Some(0));
+        assert_eq!(count("package p\nfunc asmOnly(x int) int", "asmOnly"), None);
+        assert_eq!(
+            count("package p\nfunc broken() { var x = }", "broken"),
+            None
+        );
+        assert!(
+            count(
+                "package p\nfunc (r R) m() { _ = func() { println(1) } }",
+                "m"
+            )
+            .is_some_and(|count| count > 0)
+        );
     }
 
     #[test]

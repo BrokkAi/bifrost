@@ -119,7 +119,8 @@ followed by keyword options and predicate forms:
   `(loop)`, is valid.
 - `:ROLE VALUE` constrains a [role](#roles). A single-target role takes a pattern or a
   string. The string is shorthand for `(name "...")`, so `:callee "run"` equals
-  `:callee (name "run")`. A list role takes `[PATTERN ...]`. `:kwargs` takes
+  `:callee (name "run")`. A quoted `:operator` value matches the operator token's
+  exact source text. A list role takes `[PATTERN ...]`. `:kwargs` takes
   `[(ARGNAME PATTERN) ...]`, for example `:kwargs [(shell (boolean_literal))]`.
 - `:PROPERTY VALUE` and `(PREDICATE ...)` are two spellings of the same constraint.
   `(function :name "run")` equals `(function (name "run"))`.

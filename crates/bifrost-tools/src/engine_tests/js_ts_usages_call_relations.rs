@@ -424,16 +424,17 @@ export function caller(): void { moduleFunction(); }
         let enclosing = CodeUnit::new(file.clone(), CodeUnitType::Field, "", "value");
         let hit = UsageHit::new(file, 1, 0, 6, enclosing, 1.0, "target()");
 
-        assert_eq!(
+        assert!(matches!(
             project_incoming_call_hit(
                 &analyzer,
                 &mut CallSyntaxCache::default(),
                 &target,
                 hit,
                 UsageProof::Proven,
+                None,
             ),
-            Err(IncomingCallOmission::CallerUnavailable)
-        );
+            Err((IncomingCallOmission::SyntaxUnavailable, None))
+        ));
     }
     #[test]
     fn incoming_projection_reports_unavailable_structured_call_syntax() {
@@ -442,16 +443,17 @@ export function caller(): void { moduleFunction(); }
         let caller = CodeUnit::new(file.clone(), CodeUnitType::Function, "", "caller");
         let hit = UsageHit::new(file, 1, 0, 6, caller, 1.0, "target()");
 
-        assert_eq!(
+        assert!(matches!(
             project_incoming_call_hit(
                 &analyzer,
                 &mut CallSyntaxCache::default(),
                 &target,
                 hit,
                 UsageProof::Proven,
+                None,
             ),
-            Err(IncomingCallOmission::SyntaxUnavailable)
-        );
+            Err((IncomingCallOmission::SyntaxUnavailable, None))
+        ));
     }
     #[test]
     fn incoming_projection_omission_replaces_ambiguity_advisory() {
@@ -463,7 +465,7 @@ export function caller(): void { moduleFunction(); }
             target.fq_name().to_string(),
         )];
 
-        append_incoming_projection_omission(&mut diagnostics, &target, 1);
+        append_incoming_projection_omission(&mut diagnostics, &target, 1, Vec::new());
 
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(

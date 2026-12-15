@@ -652,3 +652,5 @@ pub(crate) fn prepare_python_resolution(
         "{result:?}"
     );
 }
+
+mod file_initializer_call_relations;

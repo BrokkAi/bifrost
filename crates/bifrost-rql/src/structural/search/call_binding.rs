@@ -39,6 +39,7 @@ use crate::analyzer::lexical_definitions::{
     FormalParameterLayout, FormalParameterPassingMode, FormalParameterSlot, FormalVariadicKind,
     receiver_is_declared_parameter,
 };
+use crate::analyzer::resolution::ResolutionCompletion;
 use crate::analyzer::semantic::UnmaterializedExternalTarget;
 use crate::analyzer::semantic::{ClassIdentity, LengthDelimitedDigest, MemberDeclaration};
 use crate::analyzer::semantic_model::selected_model_callable;
@@ -339,6 +340,7 @@ impl CallBindingIdentityRequest {
 /// rendering of the target the report named.
 #[derive(Debug, Clone)]
 pub(super) struct CallBindingSiteValue {
+    pub(super) workspace_declaration_proven: bool,
     pub(super) report: Arc<CallBindingReport>,
     /// The exact call-shape report that supplied the actual argument rows.
     pub(super) shape: CallShapeValue,
@@ -4140,6 +4142,7 @@ pub(super) fn call_binding_expansions(
         dispatch.status = DispatchStatus::Unproven;
         dispatch.coverage_status = crate::analyzer::semantic::CandidateCoverage::Open;
     }
+    let target_is_resolved_source = matches!(target, CallBindingTarget::Resolved { .. });
     let mut report = call_binding_report(analyzer, &file, &shape.report, target, cancellation);
     if let Some(original_gap) = native_resolution_gap.as_ref() {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
@@ -4545,7 +4548,37 @@ pub(super) fn call_binding_expansions(
             }
         }
     }
+    let workspace_declaration_proven = target_is_resolved_source
+        && source_target.is_some()
+        && declaration.is_some()
+        && target_origin == Some("source")
+        && signature_id.is_some()
+        && formal_layout_id.is_some()
+        && native_resolution_gap.is_none()
+        && incomplete_callee_diagnostics.is_none()
+        && binding_is_complete
+        && report.coverage == CallBindingCoverage::Exhaustive
+        && lookup.as_ref().is_some_and(|lookup| {
+            lookup.outcome.status == DefinitionLookupStatus::Resolved
+                && !lookup.structure_unavailable
+                && !lookup.truncated
+                && !lookup.unproven_link_unit
+                && lookup.outcome.incomplete_evidence.is_none()
+                && lookup.outcome.lexical_definition.is_none()
+                && lookup.outcome.modeled_definitions.is_empty()
+                && lookup.outcome.diagnostics.is_empty()
+                && lookup.exact_external_call.is_none()
+                && lookup.binding_external_call.is_none()
+                && lookup.native_resolution.as_ref().is_none_or(|native| {
+                    matches!(native.completion, ResolutionCompletion::Complete)
+                })
+                && source_target.as_ref().is_some_and(|target| {
+                    !lookup.outcome.definitions.is_empty()
+                        && lookup.outcome.definitions.iter().all(|unit| unit == target)
+                })
+        });
     let site = CallBindingSiteValue {
+        workspace_declaration_proven,
         report,
         shape: shape.clone(),
         target: declaration,

@@ -5141,10 +5141,18 @@ pub mod rust_departing_root_tests {
             // #21098's selection-stable prelude read adds its freshness triple
             // to each of the ten per-search executions: +30 statements and
             // +30 decoded rows (each PRAGMA decodes one version row).
+            // #21581 (in #21595) replaces the quadratic
+            // `temp_shadows_main_relation` lower(name) join with separate linear
+            // TEMP and MAIN table/view name scans on cold capture. The scans
+            // decode 113 TEMP and 485 MAIN names (598 rows) in two statements,
+            // replacing one EXISTS statement that decoded one row: +1 cold-search
+            // statement and +597 decoded rows. The schema lease caches the result
+            // for unchanged TEMP rows and main schema, so warm captures run
+            // neither scan and the warm/repeat pins below stay unchanged.
             if cfg!(debug_assertions) {
-                (331, 274, 459, 596)
+                (331, 274, 460, 1193)
             } else {
-                (328, 271, 459, 596)
+                (328, 271, 460, 1193)
             },
             "production Rust cold point SQL changed; the crate-key open and row-backed point search have exact statement and decoded-row counts"
         );

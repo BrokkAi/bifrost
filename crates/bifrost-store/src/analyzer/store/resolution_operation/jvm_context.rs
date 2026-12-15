@@ -910,6 +910,12 @@ impl JvmImportContextSnapshotState for StoreJvmImportContextSnapshot {
             if let Some(jvm) = &obligation.jvm_acquisition {
                 heap.add(jvm.gap.dependency_id.capacity() + jvm.spelling.capacity());
                 heap.add(jvm.gap.partial_pack_id.as_ref().map_or(0, String::capacity));
+                heap.add(
+                    jvm.gap
+                        .partial_pack_digest
+                        .as_ref()
+                        .map_or(0, String::capacity),
+                );
                 use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGapCause;
                 match &jvm.gap.cause {
                     JvmDependencyGapCause::Unresolved(probes) => {
@@ -5737,16 +5743,10 @@ impl SelectedResolutionOperation<'_, '_> {
             "the recipe spells the lookup the decision answers"
         );
         if let Some(decision) = prepared.simple_type_name_decisions.get(&reference) {
-            if prepared.source.semantic_language() == Language::Java
-                && matches!(
-                    self.ready.jvm_model_services(),
-                    super::JvmModelServices::Available { .. }
-                )
-                && matches!(
-                    self.jvm_acquisition(prepared, cancellation)?,
-                    brokk_bifrost_resolution::operation::services::SelectedJvmAcquisitionRead::Stop
-                )
-            {
+            // The acquisition answer is fixed for this operation's captured
+            // models. Its only Stop cause is cancellation, so a cached
+            // decision does not run the acquisition read again.
+            if cancellation.is_cancelled() {
                 return Ok(None);
             }
             debug_assert_eq!(
@@ -7221,7 +7221,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     "{}:{}:{:?}:{:?}:{}:{}",
                     dependency.dependency_id,
                     dependency.cause_label(),
-                    dependency.partial_pack_id,
+                    dependency.partial_pack_digest,
                     tier,
                     site.start_byte(),
                     site.end_byte()
@@ -12540,12 +12540,18 @@ impl SelectedResolutionOperation<'_, '_> {
         let (result, receipt) = recorder.recording.capture(&mut read);
         result?;
         let answer = answer.expect("successful JVM acquisition read");
-        if !matches!(
+        // A model-backed acquisition answer is fixed for this operation. Its
+        // receipt can still be non-reusable (a scope-less caller captures the
+        // read as a fresh outer request), but replaying that receipt preserves
+        // its refusals and unattributed reads. Keep Complete and Gaps so a
+        // reference-dense file does not reacquire once per type reference.
+        // Opens and stops stay uncached: the reader owns their freshness.
+        let cacheable = !matches!(
             answer,
             SelectedJvmAcquisitionRead::Stop | SelectedJvmAcquisitionRead::Open(_)
-        ) && recorder.recording.reusable(receipt.as_ref())
-            && !cancellation.is_cancelled()
-        {
+        ) && (models.is_some() || recorder.recording.reusable(receipt.as_ref()))
+            && !cancellation.is_cancelled();
+        if cacheable {
             let gap_bytes = match &answer {
                 SelectedJvmAcquisitionRead::Gaps(gaps) => gaps.iter().map(|gap| {
                     use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGapCause;
@@ -12554,7 +12560,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         JvmDependencyGapCause::ArtifactUnread { path, code } => path.as_os_str().len() + code.capacity(),
                         _ => 0,
                     };
-                    gap.dependency_id.capacity() + gap.partial_pack_id.as_ref().map_or(0, String::capacity) + std::mem::size_of_val(gap) + probes
+                    gap.dependency_id.capacity() + gap.partial_pack_id.as_ref().map_or(0, String::capacity) + gap.partial_pack_digest.as_ref().map_or(0, String::capacity) + std::mem::size_of_val(gap) + probes
                 }).sum(),
                 _ => 0,
             };
@@ -12591,6 +12597,12 @@ impl SelectedResolutionOperation<'_, '_> {
         else {
             return Ok(false);
         };
+        // Only an authored on-demand type import can compete with a java.lang
+        // default target in this finalizer. The same-package acquisition rung
+        // carries its own tier in the simple-type-name decision instead.
+        if !prepared.binders.iter().any(jvm_on_demand_import) {
+            return Ok(false);
+        }
         let Some(&lookup) = prepared.java_on_demand_type_lookups.get(&reference) else {
             return Ok(false);
         };

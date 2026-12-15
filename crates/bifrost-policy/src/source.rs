@@ -867,23 +867,38 @@ fn keyword_completion(
 pub(crate) fn required_policy_schema_for_selector(
     query: &brokk_bifrost_rql_api::query::CodeQuery,
 ) -> u32 {
-    if query.uses_row_envelope_path_fields() {
-        return super::schema::CODE_ROW_PATH_SCHEMA_VERSION;
-    }
+    let mut required = if query.uses_row_envelope_path_fields() {
+        super::schema::CODE_ROW_PATH_SCHEMA_VERSION
+    } else {
+        1
+    };
     let mut pending = vec![&query.plan];
     while let Some(plan) = pending.pop() {
         if plan.steps.iter().any(|step| {
+            matches!(
+                step,
+                brokk_bifrost_rql_api::query::QueryStep::FileTargetOwnershipOf
+            )
+        }) {
+            return super::schema::FILE_TARGET_OWNERSHIP_SCHEMA_VERSION;
+        }
+        if plan.steps.iter().any(|step| {
             matches!(step, brokk_bifrost_rql_api::query::QueryStep::ResolvedValue(filter) if filter.access.is_some())
         }) {
-            return 5;
+            required = required.max(5);
         }
         pending.extend(plan.source.child_plans());
     }
-    1
+    required
 }
 
 pub(crate) fn selector_schema_feature(version: u32) -> (&'static str, &'static str) {
-    if version >= super::schema::CODE_ROW_PATH_SCHEMA_VERSION {
+    if version >= super::schema::FILE_TARGET_OWNERSHIP_SCHEMA_VERSION {
+        (
+            "file-target-ownership-schema-version",
+            "file target ownership",
+        )
+    } else if version >= super::schema::CODE_ROW_PATH_SCHEMA_VERSION {
         ("code-row-path-schema-version", "code-row path")
     } else {
         (
@@ -1050,7 +1065,10 @@ fn policy_document_required_schema_version(document: &RqlpDocument) -> u32 {
         RqlpDocument::EndpointSet { definition } => taint_has_port(&definition.spec, projected),
         RqlpDocument::DeclarationSelection { .. } => false,
     };
-    if has_field {
+    if matches!(document, RqlpDocument::Policy { definition } if matches!(&definition.analysis, PolicyAnalysis::Assertion { spec } if spec.relational.as_ref().is_some_and(|plan| plan.assertions.iter().any(|assertion| assertion.declared_inconclusive.is_some()))))
+    {
+        8
+    } else if has_field {
         super::schema::FIELD_PORT_SCHEMA_VERSION
     } else if matches!(document, RqlpDocument::Policy { definition } if definition.metadata.certainty_reason.is_some())
     {
@@ -1182,6 +1200,16 @@ impl Decoder {
                 ));
             }
             self.selector_required_schema = self.selector_required_schema.max(required);
+        }
+        if policy_document_required_schema_version(&document) >= 8
+            && schema_resolution.origin == SchemaVersionOrigin::Explicit
+            && schema_resolution.version < 8
+        {
+            return Err(source_error(
+                "on-violation-schema-version",
+                expr.range.clone(),
+                "on-violation inconclusive requires policy schema 8 or newer",
+            ));
         }
         if schema_resolution.origin == SchemaVersionOrigin::ImplicitCompatible {
             // Infer only from decoded constructs, so an additive syntax
@@ -7733,7 +7761,19 @@ fn decode_row_assertion(expr: &Expr) -> Result<RowAssertion, PolicySourceError> 
             },
         )?,
     };
+    let declared_inconclusive = fields.get("on-violation").map(|value| {
+        let record = RecordCursor::parse(value, PolicyRecord::DeclaredInconclusive,
+            DecodeContext::policy(PolicyAnalysisKind::Assertion))?;
+        let reason = record.required("reason");
+        let text = expect_string(reason, "inconclusive reason", brokk_bifrost_policy_api::MAX_DECLARED_CERTAINTY_REASON_BYTES)?;
+        if !brokk_bifrost_policy_api::valid_declared_certainty_reason(&text) {
+            return Err(source_error("invalid-inconclusive-reason", reason.range.clone(),
+                "inconclusive reason must be nonblank, single-line, and contain no control or bidi characters"));
+        }
+        Ok(text)
+    }).transpose()?;
     Ok(RowAssertion {
+        declared_inconclusive,
         id,
         group,
         aggregate,
@@ -7844,6 +7884,7 @@ fn lower_selected_in_winning_tier(
         source_range: Some(expr.range.clone()),
     });
     assertions.push(RowAssertion {
+        declared_inconclusive: None,
         id,
         group,
         aggregate,
@@ -8934,6 +8975,52 @@ mod tests {
     }
 
     #[test]
+    fn declared_inconclusive_row_assertion_validation() {
+        let base = r#"(policy :id "test.inconclusive" :name "Test" :message "M" :severity warning
+          :analysis (analysis :type assertion
+            (bind :name read :query (rql (occurrences :role [value_reference])))
+            (group :name g :by (read.ast_id) (aggregate :name n :op count))
+            (assert :group g :value n :cardinality (exactly 0) REPLACE)))"#;
+        let declared = base.replace(
+            "REPLACE",
+            r#":on-violation (inconclusive :reason "reason")"#,
+        );
+        assert_eq!(parse(&declared).unwrap().schema_resolution().version, 8);
+        assert_eq!(
+            parse(&base.replace("REPLACE", ""))
+                .unwrap()
+                .schema_resolution()
+                .version,
+            1
+        );
+        let pinned = declared.replacen("(policy", "(policy :schema-version 7", 1);
+        assert_eq!(
+            parse(&pinned).unwrap_err().diagnostic.code,
+            "on-violation-schema-version"
+        );
+        for invalid in [
+            ":on-violation (inconclusive)",
+            r#":on-violation (inconclusive :reason "")"#,
+            r#":on-violation (inconclusive :reason "   ")"#,
+            r#":on-violation (inconclusive :reason "line\nnext")"#,
+            ":on-violation (inconclusive :reason 1)",
+            r#":on-violation inconclusive :reason "reason""#,
+            r#":on-violation (inconclusive :reason "a" :reason "b")"#,
+            ":on-violation (inconclusive :reason \"control\u{0007}character\")",
+        ] {
+            assert!(
+                parse(&base.replace("REPLACE", invalid)).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
+        let too_long = format!(
+            r#":on-violation (inconclusive :reason "{}")"#,
+            "a".repeat(513)
+        );
+        assert!(parse(&base.replace("REPLACE", &too_long)).is_err());
+    }
+
+    #[test]
     fn policy_certainty_schema_and_reason_validation() {
         let base = r#"(policy :id "test.certainty" :name "Test" :message "M" :severity warning :analysis (analysis :type match :selector (rql (call))))"#;
         let declared = base.replace(
@@ -8954,6 +9041,25 @@ mod tests {
             assert!(parse(&text).is_err(), "accepted {invalid:?}");
         }
         assert!(parse(&declared.replace("(possible :reason", "(definite :reason")).is_err());
+    }
+
+    #[test]
+    #[hardwon("#21011: file target ownership requires policy schema seven")]
+    fn file_target_ownership_requires_schema_seven() {
+        let query = "(rql (file-target-ownership-of (file-of (language python (call)))))";
+        let source = format!(
+            r#"(policy :id "test.ownership" :name "Ownership" :message "m" :severity warning :analysis (analysis :type assertion (bind :name owners :query {query})))"#
+        );
+        assert_eq!(parse(&source).unwrap().schema_resolution().version, 7);
+        for version in 1..=6 {
+            let old = source.replacen("(policy", &format!("(policy :schema-version {version}"), 1);
+            assert_eq!(
+                parse(&old).unwrap_err().diagnostic.code,
+                "file-target-ownership-schema-version"
+            );
+        }
+        let new = source.replacen("(policy", "(policy :schema-version 7", 1);
+        assert_eq!(parse(&new).unwrap().schema_resolution().version, 7);
     }
 
     #[test]
@@ -10621,7 +10727,7 @@ mod tests {
                 .version,
             1
         );
-        for version in [1, 2, 3, 4, 5, 6] {
+        for version in [1, 2, 3, 4, 5, 6, 7] {
             let pinned = accepted.replacen(
                 "(policy ",
                 &format!("(policy :schema-version {version} "),

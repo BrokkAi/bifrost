@@ -512,7 +512,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             } else {
                 (self.receiver, ValueFlowKind::Receiver)
             }
-        } else if node.kind() == "simple_identifier" {
+        } else if is_identifier_read(node.kind()) {
             let Some(name) = node_text(self.prepared.source(), node) else {
                 return Ok(());
             };

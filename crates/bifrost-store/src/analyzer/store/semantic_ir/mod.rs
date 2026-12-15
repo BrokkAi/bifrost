@@ -27,7 +27,9 @@ use rusqlite::{OptionalExtension, ToSql, TransactionBehavior, params};
 
 use super::{AnalyzerStore, Result, StoreError};
 use crate::CancellationToken;
-use crate::analyzer::semantic::partial_flow::fixpoint::ProcedurePartialFlows;
+use crate::analyzer::semantic::partial_flow::fixpoint::{
+    PartialFlowOutcome, ProcedurePartialFlows,
+};
 use crate::analyzer::semantic::service::SemanticAdapterIdentity;
 use crate::analyzer::semantic::{
     ContentIdentity, GoPredeclaredBuiltin, LengthDelimitedDigest, ProcedureId,
@@ -65,6 +67,7 @@ pub struct PreparedSemanticIr {
     detail: Option<String>,
     budget: Option<SemanticBudgetExceeded>,
     procedure_count: usize,
+    exceeded_partial_flow_procedures: Option<String>,
     /// JSON array of builtin names, stored as JSONB.
     go_predeclared_builtins: String,
     stored: StoredIr,
@@ -92,6 +95,7 @@ impl StagedSemanticIr {
         self,
         artifact: &SemanticArtifact,
         flows: &[ProcedurePartialFlows],
+        fixed_limit_exceeded: &[u32],
         producer_epoch: &str,
         source_bytes: usize,
     ) -> PreparedSemanticIr {
@@ -102,6 +106,8 @@ impl StagedSemanticIr {
             "artifact content changed"
         );
         assert_eq!(artifact.slot_count(), self.procedure_count);
+        let exceeded_partial_flow_procedures =
+            exceeded_partial_flow_summary(Some(flows), fixed_limit_exceeded, self.procedure_count);
         let (rows, base) = self.rows.finish(artifact, flows);
         #[cfg(any(test, feature = "test-support"))]
         let census = {
@@ -118,6 +124,7 @@ impl StagedSemanticIr {
             detail: None,
             budget: None,
             procedure_count: self.procedure_count,
+            exceeded_partial_flow_procedures,
             go_predeclared_builtins: builtin_names(artifact.go_predeclared_builtin_assumptions()),
             stored: stored::store_compacted(&rows, base),
             candidate_stored: self.candidate_stored,
@@ -126,6 +133,36 @@ impl StagedSemanticIr {
             census,
         }
     }
+}
+
+fn exceeded_partial_flow_summary(
+    flows: Option<&[ProcedurePartialFlows]>,
+    fixed_limit_exceeded: &[u32],
+    procedure_count: usize,
+) -> Option<String> {
+    assert!(
+        fixed_limit_exceeded
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+    );
+    if let Some(flows) = flows {
+        assert_eq!(
+            flows.len(),
+            procedure_count,
+            "partial flows align with encoded procedures"
+        );
+        for &index in fixed_limit_exceeded {
+            assert!((index as usize) < procedure_count);
+            assert_eq!(
+                flows[index as usize].outcome,
+                PartialFlowOutcome::ExceededBudget
+            );
+        }
+    } else {
+        assert!(fixed_limit_exceeded.is_empty());
+    }
+    (!fixed_limit_exceeded.is_empty())
+        .then(|| serde_json::to_string(fixed_limit_exceeded).expect("indices serialize"))
 }
 
 fn builtin_names<'a>(builtins: impl IntoIterator<Item = &'a GoPredeclaredBuiltin>) -> String {
@@ -236,6 +273,48 @@ impl PreparedSemanticIr {
         source_bytes: usize,
         construction_peak: Option<u64>,
     ) -> Self {
+        Self::prepare_with_fixed(
+            outcome,
+            partial_flows,
+            &[],
+            producer_epoch,
+            content,
+            source_bytes,
+            construction_peak,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn prepare_with_exceeded_partial_flows(
+        outcome: SemanticIrLoweringOutcome,
+        partial_flows: Option<&[ProcedurePartialFlows]>,
+        fixed_limit_exceeded: &[u32],
+        producer_epoch: &str,
+        content: ContentIdentity,
+        source_bytes: usize,
+        construction_peak: Option<u64>,
+    ) -> Self {
+        Self::prepare_with_fixed(
+            outcome,
+            partial_flows,
+            fixed_limit_exceeded,
+            producer_epoch,
+            content,
+            source_bytes,
+            construction_peak,
+        )
+    }
+
+    fn prepare_with_fixed(
+        outcome: SemanticIrLoweringOutcome,
+        partial_flows: Option<&[ProcedurePartialFlows]>,
+        fixed_limit_exceeded: &[u32],
+        producer_epoch: &str,
+        content: ContentIdentity,
+        source_bytes: usize,
+        construction_peak: Option<u64>,
+    ) -> Self {
         assert!(!producer_epoch.is_empty());
         assert!(
             partial_flows.is_none()
@@ -247,6 +326,7 @@ impl PreparedSemanticIr {
         let mut budget = None;
         let mut procedure_count = 0;
         let mut go_predeclared_builtins = "[]".to_owned();
+        let mut exceeded_partial_flow_procedures = None;
         let mut stored = StoredIr::default();
         let mut candidate_stored = StoredIr::default();
         let mut candidates = Vec::new();
@@ -259,6 +339,11 @@ impl PreparedSemanticIr {
                     validate_footprint_coverage(procedure, || false);
                 }
                 procedure_count = parts.len();
+                exceeded_partial_flow_procedures = exceeded_partial_flow_summary(
+                    partial_flows,
+                    fixed_limit_exceeded,
+                    procedure_count,
+                );
                 let (candidate_rows, candidate_records) =
                     encode::encode_candidates(&parts, content);
                 candidates = candidate_records;
@@ -289,6 +374,7 @@ impl PreparedSemanticIr {
             detail,
             budget,
             procedure_count,
+            exceeded_partial_flow_procedures,
             go_predeclared_builtins,
             stored,
             candidate_stored,
@@ -323,7 +409,11 @@ impl PreparedSemanticIr {
             + self.producer_epoch.len()
             + self.content.as_bytes().len()
             + self.detail.as_ref().map_or(0, String::len)
-            + self.go_predeclared_builtins.len();
+            + self.go_predeclared_builtins.len()
+            + self
+                .exceeded_partial_flow_procedures
+                .as_ref()
+                .map_or(0, String::len);
         head + self.stored.payload_bytes()
             + self.candidate_stored.payload_bytes()
             + self.candidates.len()
@@ -432,9 +522,9 @@ pub fn insert_semantic_ir_tx(
            blob_id, lang, producer_epoch, content_digest, source_bytes, outcome, detail,
            budget_dimension, budget_limit, budget_attempted, procedure_count, logical_rows,
            payload_bytes, publication_state, go_predeclared_builtins, texts,
-           declaration_segments, locators, construction_peak
+           declaration_segments, locators, construction_peak, exceeded_partial_flow_procedures
          ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'building',
-                  jsonb(?14), jsonb(?15), jsonb(?16), jsonb(?17), ?18)",
+                  jsonb(?14), jsonb(?15), jsonb(?16), jsonb(?17), ?18, CASE WHEN ?19 IS NULL THEN NULL ELSE jsonb(?19) END)",
     )?
     .execute(params![
         blob_id,
@@ -459,6 +549,7 @@ pub fn insert_semantic_ir_tx(
             .map(i64::try_from)
             .transpose()
             .map_err(|_| StoreError::new("semantic IR construction peak exceeds i64"))?,
+        prepared.exceeded_partial_flow_procedures,
     ])?;
     {
         let mut statement = tx.prepare_cached(
@@ -548,6 +639,7 @@ pub fn insert_semantic_ir_tx(
             prepared.stored.locators.as_str(),
         ]
         .into_iter()
+        .chain(prepared.exceeded_partial_flow_procedures.as_deref())
         .chain(
             prepared
                 .stored
@@ -564,7 +656,7 @@ pub fn insert_semantic_ir_tx(
                 .ok_or_else(|| StoreError::new("semantic JSON node count overflow"))
         })?;
         let (text_bytes, procedures): (i64, i64) = tx.query_row(
-            "SELECT length(go_predeclared_builtins) + length(texts) + length(declaration_segments) + length(locators) +
+            "SELECT length(go_predeclared_builtins) + length(texts) + length(declaration_segments) + length(locators) + coalesce(length(exceeded_partial_flow_procedures), 0) +
                     (SELECT coalesce(sum(length(body)), 0) FROM semantic_ir_procedures WHERE blob_id=?1),
                     (SELECT count(*) FROM semantic_ir_procedures WHERE blob_id=?1)
                FROM semantic_ir_publications WHERE blob_id=?1",
@@ -611,6 +703,53 @@ pub fn reseal_publication_for_test(conn: &mut rusqlite::Connection, blob_id: i64
     Ok(())
 }
 
+/// Mark one stored procedure as budget-stopped and reseal its publication for a test.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn mark_procedure_exceeded_partial_flow_for_test(
+    store: &AnalyzerStore,
+    procedure_index: u32,
+    listed_in_summary: bool,
+) -> Result<()> {
+    let mut conn = store.conn.lock().unwrap();
+    mark_procedure_exceeded_partial_flow_on_connection_for_test(
+        &mut conn,
+        procedure_index,
+        listed_in_summary,
+    )
+}
+
+/// Mark one stored procedure using an independent connection to a persistent store.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn mark_procedure_exceeded_partial_flow_at_path_for_test(
+    path: &std::path::Path,
+    procedure_index: u32,
+    listed_in_summary: bool,
+) -> Result<()> {
+    let mut conn = rusqlite::Connection::open(path)?;
+    mark_procedure_exceeded_partial_flow_on_connection_for_test(
+        &mut conn,
+        procedure_index,
+        listed_in_summary,
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn mark_procedure_exceeded_partial_flow_on_connection_for_test(
+    conn: &mut rusqlite::Connection,
+    procedure_index: u32,
+    listed_in_summary: bool,
+) -> Result<()> {
+    let count: i64 = conn.query_row("SELECT count(*) FROM semantic_ir_procedures WHERE procedure=?1 AND partial_flows IS NOT NULL", [procedure_index], |row| row.get(0))?;
+    assert_eq!(count, 1, "test fixture must select exactly one blob");
+    let blob_id: i64 = conn.query_row("SELECT blob_id FROM semantic_ir_procedures WHERE procedure=?1 AND partial_flows IS NOT NULL", [procedure_index], |row| row.get(0))?;
+    let changed = conn.execute("UPDATE semantic_ir_procedures SET partial_flows=jsonb('[[],[],[[2,null,1,0,0,0,[]]]]') WHERE blob_id=?1 AND procedure=?2", params![blob_id, procedure_index])?;
+    assert_eq!(changed, 1);
+    conn.execute("UPDATE semantic_ir_publications SET exceeded_partial_flow_procedures=CASE WHEN ?1 THEN jsonb(json_array(?2)) ELSE NULL END, decoded_reservation_bytes=decoded_reservation_bytes+128 WHERE blob_id=?3", params![listed_in_summary, procedure_index, blob_id])?;
+    reseal_publication_for_test(conn, blob_id)
+}
+
 /// The relational columns of a procedure row, then its JSONB columns.
 const PROCEDURE_HEADER_COLUMNS: &str = "procedure, locator, lexical_parent, kind, is_async, \
     is_generator, is_static, is_synthetic, invocation, dispatch_extensibility, call_boundary, \
@@ -627,7 +766,7 @@ const PROCEDURE_HEADER_COLUMNS: &str = "procedure, locator, lexical_parent, kind
 /// tiny SHA-256 updates (#10379). The stored procedure rows hold the whole IR,
 /// so a row is one update however many facts it carries.
 fn sealed_publication_digest(tx: &rusqlite::Connection, blob_id: i64) -> Result<StableDigest> {
-    let mut digest = LengthDelimitedDigest::new(b"bifrost-semantic-ir-sealed-publication-rows-v3");
+    let mut digest = LengthDelimitedDigest::new(b"bifrost-semantic-ir-sealed-publication-rows-v4");
     let head_columns = [
         "lang",
         "producer_epoch",
@@ -647,6 +786,7 @@ fn sealed_publication_digest(tx: &rusqlite::Connection, blob_id: i64) -> Result<
         "locators",
         "construction_peak",
         "decoded_reservation_bytes",
+        "exceeded_partial_flow_procedures",
         "publication_state",
     ];
     // The digest describes the sealed head, so it hashes the state the seal
@@ -947,8 +1087,21 @@ fn read_semantic_ir_with_peak_admitted_in_snapshot(
             match admit(bytes) {
                 Err(error) => return Ok((observation, Some(Err(error)))),
                 Ok(()) => {
-                    decode::read_and_decode_admitted(tx, *blob_id, &fields.with_content(*content))?
-                        .map(|parts| Ok((parts, peak)))
+                    match decode::read_and_decode_admitted(
+                        tx,
+                        *blob_id,
+                        &fields.with_content(*content),
+                    )? {
+                        Some(parts) => {
+                            let summary = decode::read_exceeded_partial_flow_procedures(
+                                tx,
+                                *blob_id,
+                                parts.len(),
+                            )?;
+                            Some(Ok((parts, peak, summary)))
+                        }
+                        None => None,
+                    }
                 }
             }
         }
@@ -1136,7 +1289,10 @@ impl AnalyzerStore {
             self.read_semantic_ir_with_peak_admitted(key, fields, &mut |_| Ok(()))?;
         Ok((
             observation,
-            parts.map(|parts| parts.expect("unbounded admission cannot refuse")),
+            parts.map(|parts| {
+                let (parts, peak, _) = parts.expect("unbounded admission cannot refuse");
+                (parts, peak)
+            }),
         ))
     }
 

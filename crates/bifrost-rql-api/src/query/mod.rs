@@ -18,6 +18,147 @@ pub mod schema;
 pub mod sexp;
 mod source;
 
+use regex::Regex;
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum RegexOptions {
+    StringDefaults,
+}
+
+#[derive(Debug, Eq, Hash, PartialEq)]
+struct RegexCacheKey {
+    source: String,
+    options: RegexOptions,
+}
+
+type CachedRegex = Result<Regex, regex::Error>;
+
+struct RegexCache {
+    scopes: usize,
+    entries: HashMap<RegexCacheKey, CachedRegex>,
+}
+
+thread_local! {
+    static REGEX_CACHE: RefCell<Option<RegexCache>> = const { RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static REGEX_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Owns a scoped regex cache until dropped.
+#[must_use = "the cache lives until the guard is dropped"]
+pub struct RegexCacheScope {
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for RegexCacheScope {
+    fn drop(&mut self) {
+        REGEX_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let active = cache.as_mut().expect("regex cache scope remains active");
+            active.scopes -= 1;
+            if active.scopes == 0 {
+                *cache = None;
+            }
+        });
+    }
+}
+
+/// Share a regex cache with enclosing scopes on this thread until all guards drop.
+pub fn regex_cache_scope() -> RegexCacheScope {
+    REGEX_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let active = cache.get_or_insert_with(|| RegexCache {
+            scopes: 0,
+            entries: HashMap::new(),
+        });
+        active.scopes += 1;
+    });
+    RegexCacheScope {
+        _thread_bound: std::marker::PhantomData,
+    }
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn debug_assert_regex_cache_inactive() {
+    REGEX_CACHE
+        .with(|cache| debug_assert!(cache.borrow().is_none(), "regex decode pass must not nest"));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn reset_regex_compilation_count_for_tests() {
+    REGEX_COMPILATIONS.with(|count| count.set(0));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn regex_compilation_count_for_tests() -> usize {
+    REGEX_COMPILATIONS.with(|count| count.get())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn regex_cache_active_for_tests() -> bool {
+    REGEX_CACHE.with(|cache| cache.borrow().is_some())
+}
+
+fn compile_regex_uncached(source: &str) -> CachedRegex {
+    #[cfg(any(test, feature = "test-support"))]
+    REGEX_COMPILATIONS.with(|count| count.set(count.get() + 1));
+    Regex::new(source)
+}
+
+fn cached_regex(source: &str) -> Option<CachedRegex> {
+    let key = RegexCacheKey {
+        source: source.to_owned(),
+        options: RegexOptions::StringDefaults,
+    };
+    REGEX_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .and_then(|cache| cache.entries.get(&key).cloned())
+    })
+}
+
+/// Retain only patterns decoded into query objects; validation-only patterns
+/// are checked without insertion. A decode-pass scope retains only automata
+/// also held by that pass's decoded query, plus small cached errors; it ends
+/// with the pass and deliberately gives up cross-pass reuse.
+fn compile_regex_retained(source: &str) -> CachedRegex {
+    let cache_enabled = REGEX_CACHE.with(|cache| cache.borrow().is_some());
+    if !cache_enabled {
+        return compile_regex_uncached(source);
+    }
+    let key = RegexCacheKey {
+        source: source.to_owned(),
+        options: RegexOptions::StringDefaults,
+    };
+    if let Some(result) = cached_regex(source) {
+        return result;
+    }
+    let result = compile_regex_uncached(source);
+    REGEX_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .as_mut()
+            .expect("regex cache scope remains active")
+            .entries
+            .insert(key, result.clone());
+    });
+    result
+}
+
+fn check_regex(source: &str) -> CachedRegex {
+    cached_regex(source).unwrap_or_else(|| compile_regex_uncached(source))
+}
+
 fn child_path(path: &str, field: &str) -> String {
     if path.is_empty() {
         field.to_string()

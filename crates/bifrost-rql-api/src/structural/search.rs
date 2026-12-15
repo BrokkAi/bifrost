@@ -227,6 +227,7 @@ pub fn step_workspace_discovery_domain(step: &QueryStep) -> Option<WorkspaceDisc
         | QueryStep::RustPointerFindings
         | QueryStep::GuardsOf
         | QueryStep::TargetOf
+        | QueryStep::FileTargetOwnershipOf
         | QueryStep::SourceSetOf
         | QueryStep::TopologyEdgesOf
         | QueryStep::BuildConfigurationOf

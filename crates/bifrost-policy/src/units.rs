@@ -4090,42 +4090,54 @@ mod tests {
                   :selector (rql (language python (class)))))"#,
             "valid key-boundary policy",
         );
-        let policy = registry.policies().next().unwrap();
+        let caller_registry = crate::test_support::registry_with_policy(
+            "test:file-initializer-epoch",
+            r#"(policy :schema-version 1 :id "test.file-initializer-epoch" :name "Epoch" :message "Epoch"
+                :severity warning :analysis (analysis :type match :selector (rql :schema-version 1
+                  (language php (call-sites-to :proof proven (enclosing-decl (function :name "sink")))))))"#,
+            "file initializer caller key boundary",
+        );
         // A head one substrate change older keyed its units by the epoch
         // before the lever file's last token.
         {
             let old_epoch =
                 substrate_epoch_before_last_token(StableDigest::sha256("test-lowering"));
-            for models in [
-                brokk_bifrost_analysis::analyzer::i_analyzer::current_model_set_digest(None),
-                StableDigest::sha256("same active model set"),
-            ] {
-                let current = WorkspaceUnitInputs {
-                    model_read_digest:
-                        brokk_bifrost_analysis::analyzer::i_analyzer::current_model_set_digest(None),
-                    configuration: StableDigest::sha256("same configuration"),
-                    models,
-                    epoch: policy_substrate_epoch(StableDigest::sha256("test-lowering")),
-                };
-                let old = WorkspaceUnitInputs {
-                    model_read_digest:
-                        brokk_bifrost_analysis::analyzer::i_analyzer::current_model_set_digest(None),
-                    epoch: old_epoch,
-                    ..current
-                };
-                let current_key = current.unit_key(policy, UnitPartition::Whole);
-                let old_key = old.unit_key(policy, UnitPartition::Whole);
-                assert_eq!(current_key.models, old_key.models);
-                assert_ne!(
-                    row_key(&current_key),
-                    row_key(&old_key),
-                    "persisted unit lookup must miss an old substrate product"
-                );
-                assert_ne!(
-                    current.head_inputs(policy).epoch,
-                    old.head_inputs(policy).epoch,
-                    "aggregate evaluation/read verification must not reuse old substrate semantics"
-                );
+            for policy in registry.policies().chain(caller_registry.policies()) {
+                for models in [
+                    brokk_bifrost_analysis::analyzer::i_analyzer::current_model_set_digest(None),
+                    StableDigest::sha256("same active model set"),
+                ] {
+                    let current = WorkspaceUnitInputs {
+                        model_read_digest:
+                            brokk_bifrost_analysis::analyzer::i_analyzer::current_model_set_digest(
+                                None,
+                            ),
+                        configuration: StableDigest::sha256("same configuration"),
+                        models,
+                        epoch: policy_substrate_epoch(StableDigest::sha256("test-lowering")),
+                    };
+                    let old = WorkspaceUnitInputs {
+                        model_read_digest:
+                            brokk_bifrost_analysis::analyzer::i_analyzer::current_model_set_digest(
+                                None,
+                            ),
+                        epoch: old_epoch,
+                        ..current
+                    };
+                    let current_key = current.unit_key(policy, UnitPartition::Whole);
+                    let old_key = old.unit_key(policy, UnitPartition::Whole);
+                    assert_eq!(current_key.models, old_key.models);
+                    assert_ne!(
+                        row_key(&current_key),
+                        row_key(&old_key),
+                        "persisted unit lookup must miss an old substrate product"
+                    );
+                    assert_ne!(
+                        current.head_inputs(policy).epoch,
+                        old.head_inputs(policy).epoch,
+                        "aggregate evaluation/read verification must not reuse old substrate semantics"
+                    );
+                }
             }
         }
     }

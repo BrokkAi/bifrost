@@ -975,6 +975,31 @@ pub(super) fn callers_of(
         ));
         return callers;
     }
+    if callee
+        .handle
+        .semantics()
+        .locator()
+        .declaration()
+        .segments()
+        .last()
+        .is_some_and(|segment| {
+            segment.kind() == crate::analyzer::semantic::DeclarationSegmentKind::Initializer
+                && segment.name() == Some(crate::analyzer::semantic::FILE_INITIALIZER_SEGMENT_NAME)
+        })
+    {
+        // An includer cannot remove guards from this suffix, but it may add a
+        // distinct longer route selected by depth, entry, guard, or state filters.
+        let detail = "file initializer entry through include/import is not modeled";
+        callers
+            .opens
+            .push((GuardedPathOpenKind::IncompleteCallers, detail.to_owned()));
+        report.typed(
+            CodeQueryDiagnosticCode::CallRelationCandidatesOmitted,
+            Incompleteness::Content,
+            brokk_bifrost_core::bounded_prose!("guarded-paths: IncompleteCallers: {detail}"),
+        );
+        return callers;
+    }
     let Some(unit) = semantic.procedure_definition(callee) else {
         callers.opens.push((
             GuardedPathOpenKind::IncompleteCallers,

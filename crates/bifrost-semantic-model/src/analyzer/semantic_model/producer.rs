@@ -194,6 +194,15 @@ pub fn failed_artifact_production(
 pub fn required_schema_version(base: u32, shards: &[AuthoredShard]) -> u32 {
     let base = if shards.iter().any(|shard| {
         matches!(&shard.payload,
+            crate::analyzer::semantic_model::AuthoredPayload::ProcedureSummaries { summaries }
+                if summaries.iter().any(|summary| summary.target.formals.iter().any(|formal| formal.callable)))
+    }) {
+        base.max(crate::analyzer::semantic_model::model::PROCEDURE_CALLABLE_FORMALS_MIN_SCHEMA_VERSION)
+    } else {
+        base
+    };
+    let base = if shards.iter().any(|shard| {
+        matches!(&shard.payload,
             crate::analyzer::semantic_model::AuthoredPayload::DeclarationFacts { types, .. }
                 if types.iter().any(|fact| !fact.enclosing_type_parameters.is_empty()))
     }) {

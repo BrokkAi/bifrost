@@ -451,8 +451,8 @@ use rust_marker_impls::RustMarkerImplValue;
 use rust_pointer_safety::RustPointerFindingValue;
 use statement_reachability::StatementReachabilityValue;
 use topology_rows::{
-    TopologyEdgeKey, TopologyEdgeValue, TopologyEntityKey, TopologyEntityValue,
-    TopologyTraversalCache,
+    FileTargetOwnershipValue, TopologyEdgeKey, TopologyEdgeValue, TopologyEntityKey,
+    TopologyEntityValue, TopologyTraversalCache,
 };
 #[cfg(test)]
 mod admission_acceptance;
@@ -685,6 +685,7 @@ fn pipeline_value_leaf_retains_semantic_artifact(value: &PipelineValue) -> bool 
         | PipelineValue::PythonRuleFact(_)
         | PipelineValue::SourceSet(_)
         | PipelineValue::BuildTarget(_)
+        | PipelineValue::FileTargetOwnership(_)
         | PipelineValue::TopologyEdge(_)
         | PipelineValue::BuildConfiguration(_)
         | PipelineValue::RewritePath(_)
@@ -774,6 +775,7 @@ fn pipeline_trace_value_retains_semantic_artifact(value: &PipelineTraceValue) ->
         | PipelineTraceValue::PythonRuleFact(_)
         | PipelineTraceValue::SourceSet(_)
         | PipelineTraceValue::BuildTarget(_)
+        | PipelineTraceValue::FileTargetOwnership(_)
         | PipelineTraceValue::TopologyEdge(_)
         | PipelineTraceValue::BuildConfiguration(_)
         | PipelineTraceValue::RewritePath(_)
@@ -3232,6 +3234,7 @@ enum PipelineValue {
     LockHeld(Box<LockHeldValue>),
     SourceSet(Box<TopologyEntityValue>),
     BuildTarget(Box<TopologyEntityValue>),
+    FileTargetOwnership(Box<FileTargetOwnershipValue>),
     TopologyEdge(Box<TopologyEdgeValue>),
     BuildConfiguration(Box<build_configuration_rows::BuildConfigurationValue>),
     RewritePath(Box<RewritePathValue>),
@@ -3466,6 +3469,7 @@ enum PipelineKey {
     LockHeld(String),
     SourceSet(TopologyEntityKey),
     BuildTarget(TopologyEntityKey),
+    FileTargetOwnership(String, String),
     TopologyEdge(TopologyEdgeKey),
     BuildConfiguration(String),
     RewritePath(RewritePathKey),
@@ -3809,6 +3813,10 @@ impl PipelineValue {
             Self::LockHeld(value) => PipelineKey::LockHeld(value.row.id.clone()),
             Self::SourceSet(value) => PipelineKey::SourceSet(value.key()),
             Self::BuildTarget(value) => PipelineKey::BuildTarget(value.key()),
+            Self::FileTargetOwnership(value) => PipelineKey::FileTargetOwnership(
+                value.row.path.clone(),
+                value.row.target_id.clone(),
+            ),
             Self::TopologyEdge(value) => PipelineKey::TopologyEdge(value.key()),
             Self::BuildConfiguration(value) => PipelineKey::BuildConfiguration(value.key()),
             Self::RewritePath(value) => PipelineKey::RewritePath(value.key()),
@@ -4391,6 +4399,7 @@ enum PipelineTraceValue {
     LockHeld(Box<LockHeldValue>),
     SourceSet(Box<TopologyEntityValue>),
     BuildTarget(Box<TopologyEntityValue>),
+    FileTargetOwnership(Box<FileTargetOwnershipValue>),
     TopologyEdge(Box<TopologyEdgeValue>),
     BuildConfiguration(Box<build_configuration_rows::BuildConfigurationValue>),
     RewritePath(Box<RewritePathValue>),
@@ -13582,6 +13591,22 @@ fn detailed_evidence_for_pipeline_value(
             source_occurrence: None,
             runtime_keyed_read: None,
         },
+        PipelineValue::FileTargetOwnership(value) => DetailedCodeQueryEvidence {
+            selected_pattern_source: Default::default(),
+            result_index,
+            domain: DetailedCodeQueryDomain::FileTargetOwnership,
+            key: value.detailed_key(),
+            file: value.file.clone(),
+            byte_span: None,
+            identities: DetailedCodeQueryProvenanceIdentities::None,
+            stable_owner_candidate: None,
+            source_slice_sha256: None,
+            provenance: Vec::new(),
+            decorated_parameter: None,
+            call_path_evidence: None,
+            source_occurrence: None,
+            runtime_keyed_read: None,
+        },
         PipelineValue::TopologyEdge(value) => DetailedCodeQueryEvidence {
             selected_pattern_source: Default::default(),
             result_index,
@@ -14440,6 +14465,7 @@ fn terminal_source_file(value: &PipelineValue) -> Option<&ProjectFile> {
         PipelineValue::Guard(value) => Some(value.procedure.file()),
         PipelineValue::LockHeld(value) => Some(&value.file),
         PipelineValue::SourceSet(value) | PipelineValue::BuildTarget(value) => Some(value.file()),
+        PipelineValue::FileTargetOwnership(value) => Some(&value.file),
         PipelineValue::TopologyEdge(value) => Some(value.file()),
         PipelineValue::BuildConfiguration(value) => Some(value.file()),
         PipelineValue::RewritePath(value) => Some(value.file()),
@@ -14898,6 +14924,7 @@ macro_rules! collect_pipeline_source_files {
             $value_type::SourceSet(value) | $value_type::BuildTarget(value) => {
                 files.insert(value.file().clone());
             }
+            $value_type::FileTargetOwnership(value) => { files.insert(value.file.clone()); }
             $value_type::TopologyEdge(value) => {
                 files.insert(value.file().clone());
             }
@@ -15916,6 +15943,15 @@ fn detailed_trace_provenance_ref(
             identities: DetailedCodeQueryProvenanceIdentities::None,
             source_slice_sha256: None,
         },
+        PipelineTraceValue::FileTargetOwnership(value) => DetailedCodeQueryProvenanceRefEvidence {
+            domain: DetailedCodeQueryDomain::FileTargetOwnership,
+            key: value.detailed_key(),
+            file: value.file.clone(),
+            byte_span: None,
+            display_range: None,
+            identities: DetailedCodeQueryProvenanceIdentities::None,
+            source_slice_sha256: None,
+        },
         PipelineTraceValue::TopologyEdge(value) => DetailedCodeQueryProvenanceRefEvidence {
             domain: DetailedCodeQueryDomain::TopologyEdge,
             key: topology_rows::topology_edge_key(value),
@@ -16931,6 +16967,9 @@ fn pipeline_trace_value(value: &PipelineValue) -> Option<PipelineTraceValue> {
         PipelineValue::LockHeld(value) => Some(PipelineTraceValue::LockHeld(value.clone())),
         PipelineValue::SourceSet(value) => Some(PipelineTraceValue::SourceSet(value.clone())),
         PipelineValue::BuildTarget(value) => Some(PipelineTraceValue::BuildTarget(value.clone())),
+        PipelineValue::FileTargetOwnership(value) => {
+            Some(PipelineTraceValue::FileTargetOwnership(value.clone()))
+        }
         PipelineValue::TopologyEdge(value) => Some(PipelineTraceValue::TopologyEdge(value.clone())),
         PipelineValue::BuildConfiguration(value) => {
             Some(PipelineTraceValue::BuildConfiguration(value.clone()))

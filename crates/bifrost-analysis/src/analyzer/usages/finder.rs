@@ -265,6 +265,31 @@ type AdmittedUsagePlan = (
     Vec<crate::analyzer::QueryReadIncomplete>,
 );
 
+/// Java members a Scala subclass cannot reach (static or private), from recorded metadata.
+fn java_member_static_or_private(analyzer: &dyn IAnalyzer, target: &CodeUnit) -> bool {
+    use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
+    let metadata = analyzer.signature_metadata(target);
+    !metadata.is_empty()
+        && metadata.iter().all(|entry| {
+            if target.is_function() {
+                entry.callable_modifiers_recorded()
+                    && (entry.callable_is_static()
+                        || entry.callable_declared_visibility()
+                            == Some(DeclaredVisibility::Private))
+            } else {
+                entry.field_is_static()
+                    || entry.callable_declared_visibility() == Some(DeclaredVisibility::Private)
+            }
+        })
+}
+
+/// Per-query caller-language presence for the JVM member coverage guard.
+struct JvmMemberCoverage {
+    languages: [Option<(bool, bool)>; 3],
+    listing: Option<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+    captured_selection: bool,
+}
+
 /// The common reference engine.
 ///
 /// This type owns target-query planning, admission, cancellation, and language-plugin
@@ -541,7 +566,202 @@ impl<'a> ReferenceEngine<'a> {
             self.file_filter.as_ref(),
             &mut query,
         );
+        let mut coverage = None;
+        self.add_jvm_member_coverage(
+            analyzer,
+            overloads,
+            explicit_provider,
+            &mut coverage,
+            &mut query,
+        );
         query
+    }
+
+    fn add_jvm_member_coverage(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        targets: &[CodeUnit],
+        provider: Option<&dyn CandidateFileProvider>,
+        coverage: &mut Option<JvmMemberCoverage>,
+        query: &mut QueryResult,
+    ) {
+        if self.cancellation.is_cancelled() {
+            query.completion = UsageQueryCompletion::Cancelled;
+            return;
+        }
+        if query.completion != UsageQueryCompletion::Complete
+            || query.candidate_files_truncated
+            || query.candidate_files_budget_exhausted
+            || query.source_bytes_truncated
+            || query.source_byte_refusal.is_some()
+            || !matches!(
+                query.result,
+                FuzzyResult::Success { .. } | FuzzyResult::Incomplete { .. }
+            )
+        {
+            return;
+        }
+        let eligible: Vec<_> = targets
+            .iter()
+            .filter(|target| {
+                matches!(
+                    language_for_target(target),
+                    Language::Java | Language::Kotlin | Language::Scala
+                ) && (target.is_function() || target.is_field())
+            })
+            .collect();
+        if eligible.is_empty() {
+            return;
+        }
+        let coverage = coverage.get_or_insert_with(|| self.jvm_member_coverage(analyzer));
+        const JVM: [Language; 3] = [Language::Java, Language::Kotlin, Language::Scala];
+        for target in eligible {
+            let target_language = language_for_target(target);
+            let mut unsupported = Vec::new();
+            let mut unknown = false;
+            for (index, caller) in JVM.into_iter().enumerate() {
+                let scala_subclass_gap = target_language == Language::Java
+                    && caller == Language::Scala
+                    && !java_member_static_or_private(analyzer, target);
+                if caller == target_language
+                    || (!scala_subclass_gap
+                        && super::candidates::cross_language_jvm_candidate(
+                            target,
+                            target_language,
+                            caller,
+                        ))
+                {
+                    continue;
+                }
+                if coverage.languages[index].is_none() {
+                    let mut language_unknown = false;
+                    let present = self.jvm_language_in_scope(
+                        analyzer,
+                        provider,
+                        caller,
+                        coverage.listing.as_ref(),
+                        coverage.captured_selection,
+                        &mut language_unknown,
+                    );
+                    coverage.languages[index] = Some((present, language_unknown));
+                }
+                let (present, language_unknown) = coverage.languages[index].unwrap();
+                unknown |= language_unknown;
+                if present {
+                    unsupported.push(caller);
+                }
+            }
+            if self.cancellation.is_cancelled() {
+                query.completion = UsageQueryCompletion::Cancelled;
+                return;
+            }
+            if unknown || !unsupported.is_empty() {
+                append_usage_diagnostic(
+                    &mut query.result,
+                    crate::analyzer::usages::model::UsageAnalysisDiagnostic {
+                        fq_name: target.fq_name(),
+                        strategy: "jvm_cross_language_coverage".into(),
+                        reason_kind: "jvm_cross_language_member_unresolved".into(),
+                        reason: format!(
+                            "{target_language:?} member may have callers in unsupported JVM languages {unsupported:?}; source inventory or scope uncertain: {}",
+                            unknown
+                        ),
+                        execution_cause: unknown.then_some(DerivationExecutionCause::Provider),
+                        callsite_cap: None,
+                    },
+                );
+            }
+        }
+    }
+
+    fn jvm_file_in_scope(&self, file: &ProjectFile) -> Option<bool> {
+        let mut uncertain = false;
+        if let Some(filter) = &self.file_filter {
+            match filter(file) {
+                Ok(false) => return Some(false),
+                Err(_) => uncertain = true,
+                Ok(true) => {}
+            }
+        }
+        if let Some(excludes) = &self.excluded_test_files {
+            match excludes(file) {
+                Ok(true) => return Some(false),
+                Err(_) => uncertain = true,
+                Ok(false) => {}
+            }
+        }
+        if uncertain { None } else { Some(true) }
+    }
+
+    fn jvm_language_in_scope(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        provider: Option<&dyn CandidateFileProvider>,
+        language: Language,
+        listing: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+        captured_selection: bool,
+        unknown: &mut bool,
+    ) -> bool {
+        let membership = analyzer.generation_membership();
+        let explicit = provider.and_then(CandidateFileProvider::explicit_candidate_files);
+        if explicit.is_none() && listing.is_none() {
+            *unknown = true;
+            return false;
+        }
+        let files = explicit.into_iter().flat_map(|files| files.iter()).chain(
+            listing
+                .filter(|_| explicit.is_none())
+                .into_iter()
+                .flat_map(|listing| listing.files().iter()),
+        );
+        for file in files {
+            if self.cancellation.is_cancelled() {
+                return false;
+            }
+            if super::common::language_for_file(file) != language {
+                continue;
+            }
+            if captured_selection && membership.contains_selected_source(file) == Some(false) {
+                continue;
+            }
+            match self.jvm_file_in_scope(file) {
+                Some(true) => {
+                    *unknown = false;
+                    return true;
+                }
+                Some(false) => {}
+                None => *unknown = true,
+            }
+        }
+        false
+    }
+
+    fn jvm_member_coverage(&self, analyzer: &dyn IAnalyzer) -> JvmMemberCoverage {
+        let mut coverage = JvmMemberCoverage {
+            languages: [None; 3],
+            listing: None,
+            captured_selection: false,
+        };
+        // The removed indexed inventory recorded membership dependencies. Bind
+        // the same JVM scope, including languages absent in this generation.
+        if crate::analyzer::read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+            let key = analyzer.workspace_scope_read_key(&[
+                Language::Java,
+                Language::Kotlin,
+                Language::Scala,
+            ]);
+            analyzer.record_read(key);
+        }
+        let membership = analyzer.generation_membership();
+        coverage.captured_selection = membership.listing().is_ok();
+        coverage.listing = membership.listing().ok().cloned().or_else(|| {
+            analyzer
+                .project()
+                .cached_listing_if_available()
+                .ok()
+                .flatten()
+        });
+        coverage
     }
 
     fn add_refused_sources(
@@ -878,6 +1098,7 @@ impl<'a> ReferenceEngine<'a> {
                     })
                     .collect()
             };
+        let mut jvm_member_coverage = None;
         for (language, admitted) in groups {
             let relevant_filter_failures: Vec<_> = filter_failures
                 .iter()
@@ -975,6 +1196,13 @@ impl<'a> ReferenceEngine<'a> {
                         &mut result,
                     );
                 });
+                self.add_jvm_member_coverage(
+                    analyzer,
+                    std::slice::from_ref(&targets[target_index]),
+                    None,
+                    &mut jvm_member_coverage,
+                    &mut result,
+                );
                 let stop = (admission_stopped || batch_stopped || refusal_stopped)
                     .then_some(crate::analyzer::QueryReadIncomplete::ProviderNotPrepared);
                 answers[target_index] = Some((result, stop, stopped_work));

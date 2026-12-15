@@ -314,7 +314,15 @@ impl Reader<'_> {
                 .join("pyproject.toml");
             use brokk_bifrost_core::path_normalization::NormalizePath;
             let manifest = manifest.normalize();
-            let owner = python_project_entity(&manifest, name.as_ref()).id();
+            let Some(entity) = python_project_entity(&manifest, name.as_ref()) else {
+                self.gap(
+                    0..0,
+                    Gap::Unresolved,
+                    "project identity path is not a valid workspace-relative UTF-8 path",
+                );
+                continue;
+            };
+            let owner = entity.id().to_string();
             if let Some(dependencies) = package.get("dependencies") {
                 self.uv_references(dependencies, &owner, DependencyScope::Runtime, &[]);
             }

@@ -873,7 +873,22 @@
 # #20992: unrelated walk or owner declaration-list gaps no longer make
 # non-trait members incomplete; probe read gaps make them incomplete.
 20992-rust-non-trait-member-family-prewalk
+21386-go-fortest-method-family-fail-closed
+21280-python-rebound-receiver-fields
 21121-rust-ancestors-generated-surface
 # #21283: Kotlin recovered constructor property gaps.
 21283-kotlin-header-recovery
 21006-open-hierarchy-assertion-uncertainty
+# #20378: Java qualified calls retain affirmative access denials when final selection is empty.
+20378-access-denial-evidence
+21540-php-file-scope-initializer
+21527-trait-ancestors-fail-closed
+21563-python-mro-class-dict-group
+21606-php-closure-this-capture-gap
+21540-executable-file-initializer-callers
+
+# #21672: compatible StaticMemory gaps merge into one row.
+21672-shared-compatible-gap-merge
+21617-jvm-summary-bind-guard
+21619-php-backtick-shell-command
+21770-java-recovered-scope-visibility

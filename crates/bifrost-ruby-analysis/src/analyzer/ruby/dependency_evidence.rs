@@ -31,8 +31,8 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
     DependencyEvidenceKind, DependencyFileEvidence, DependencyFileEvidenceLimits,
 };
 use brokk_bifrost_analysis::analyzer::topology::{
-    DependencyScope, TopologyCompleteness, TopologyEntity, TopologyEntityKind, TopologyProvenance,
-    TopologyProvenanceKind,
+    DependencyScope, TopologyBuildSystem, TopologyCompleteness, TopologyEntity,
+    TopologyEntityAttributes, TopologyEntityKind, TopologyProvenance, TopologyProvenanceKind,
 };
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot;
@@ -75,18 +75,23 @@ pub(crate) fn is_ruby_bundle_input(path: &Path) -> bool {
 /// Shared topology identity convention for the bundle rooted at `directory`.
 /// Its identity is the directory alone, so the Gemfile, the lock and a
 /// gemspec beside them name one owner.
-pub fn ruby_bundle_project(directory: &Path, provenance: &Path) -> TopologyEntity {
-    TopologyEntity {
-        kind: TopologyEntityKind::BuildProject,
-        name: format!("rubygems:{}", portable_directory(directory)),
-        owner: None,
-        root: Some(directory.to_path_buf()),
-        provenance: vec![TopologyProvenance::new(
-            provenance,
-            TopologyProvenanceKind::ProjectDeclaration,
-        )],
-        completeness: TopologyCompleteness::Complete,
-    }
+pub fn ruby_bundle_project(directory: &Path, provenance: &Path) -> Option<TopologyEntity> {
+    TopologyEntity::project(
+        TopologyBuildSystem::RubyGems,
+        None,
+        "",
+        TopologyEntityAttributes {
+            kind: TopologyEntityKind::BuildProject,
+            name: format!("rubygems:{}", portable_directory(directory)),
+            owner_id: None,
+            root: Some(directory.to_path_buf()),
+            provenance: vec![TopologyProvenance::new(
+                provenance,
+                TopologyProvenanceKind::ProjectDeclaration,
+            )],
+            completeness: TopologyCompleteness::Complete,
+        },
+    )
 }
 
 fn portable_directory(directory: &Path) -> String {
@@ -226,7 +231,16 @@ pub(crate) fn collect_ruby_dependency_evidence(
         let Some(primary) = lockfile.or(gemfile).or(gemspecs.first().copied()) else {
             continue;
         };
-        let owner = ruby_bundle_project(directory, primary.path).id();
+        let Some(entity) = ruby_bundle_project(directory, primary.path) else {
+            collector.gap(
+                primary.path,
+                0..0,
+                DependencyEvidenceGapKind::Unresolved,
+                "project identity path is not a valid workspace-relative UTF-8 path",
+            );
+            continue;
+        };
+        let owner = entity.id().to_string();
         let mut runtime = false;
         if let Some(gemfile) = gemfile {
             runtime |= gemfile_rows(&mut collector, gemfile, &owner, !gemspecs.is_empty());
