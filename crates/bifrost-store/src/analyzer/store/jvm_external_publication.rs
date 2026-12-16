@@ -10,6 +10,8 @@ use brokk_bifrost_store_api::model_catalog::CatalogValue as Value;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter};
 use sha2::{Digest, Sha256};
 
+pub(super) const NON_EXHAUSTIVE_RECEIPT: &str = "non-exhaustive";
+
 fn projection_identity_from_lever(lever: [u8; 32]) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(b"jvm-external-projection-identity/v1");
@@ -73,6 +75,50 @@ pub(super) fn jvm_inventory_guarded_memo_sql(
     format!(
         "SELECT guarded.*, NOT EXISTS(SELECT 1 FROM json_each(?{providers_parameter}) selected LEFT JOIN jvm_external_provider_publications publication ON publication.provider_id=selected.value WHERE publication.publication_state IS NOT 'sealed' OR publication.projection_identity IS NOT ?{identity_parameter}) AS inventory_sealed FROM ({guarded}) guarded"
     )
+}
+
+/// Selected JVM declaration providers and independent artifact inventories.
+/// The latter remain in positive SQL and seal proofs because class jars can
+/// contribute members without an active semantic-model shard.
+pub(super) struct SelectedJvmInventoryProviders {
+    pub declarations: Vec<String>,
+    pub proofs: Vec<String>,
+    pub partial: bool,
+}
+
+pub(super) fn selected_jvm_inventory_providers(
+    models: Option<&crate::analyzer::semantic_model::ResolvedActiveSemanticModels>,
+    selected: &[String],
+) -> SelectedJvmInventoryProviders {
+    use crate::analyzer::semantic_model::Completeness;
+    let mut model_ids = std::collections::HashSet::new();
+    let mut declarations = Vec::new();
+    let mut partial = false;
+    if let Some(models) = models {
+        for shard in models.shards() {
+            let id = shard.inventory_provider_id();
+            model_ids.insert(id.clone());
+            if shard.is_jvm_declaration_provider() && selected.contains(&id) {
+                if !declarations.contains(&id) {
+                    declarations.push(id);
+                }
+                partial |= !shard.source_independently_enumerates_jvm_owners()
+                    || (!shard.extraction_deferred
+                        && shard.completeness() != Completeness::Complete);
+            }
+        }
+    }
+    let mut proofs = declarations.clone();
+    for id in selected {
+        if id != "jvm-intrinsic" && !model_ids.contains(id) && !proofs.contains(id) {
+            proofs.push(id.clone());
+        }
+    }
+    SelectedJvmInventoryProviders {
+        declarations,
+        proofs,
+        partial,
+    }
 }
 
 /// Sealed provider contents and independent catalog/intrinsic answers are
@@ -401,7 +447,7 @@ mod publication_transaction {
 pub(super) use publication_transaction::JvmExternalPublicationTransaction;
 
 /// Values use the target inventory table's column order, including provider_id.
-/// The caller reads these through its pinned catalog handle. No decoded shard is used.
+/// The caller projects either a pinned catalog handle or an owned exact artifact.
 pub use brokk_bifrost_resolution::store_jvm_python_api::JvmExternalProjection;
 
 fn read_certificate(
@@ -620,6 +666,7 @@ fn readback_matches(
         semantic_sha256: source.semantic_sha256.clone(),
         provider_id: source.provider_id.clone(),
         source_identity: source.source_identity.clone(),
+        exhaustive: source.exhaustive,
         owners: read_rows(
             tx,
             "jvm_external_owners",
@@ -648,6 +695,22 @@ fn readback_matches(
         && projection_digest(&actual)? == digest)
 }
 
+// The provider ID names the current projection identity; the receipt identity is
+// producer-neutral and fixed. Recheck all three in the same snapshot as the clock.
+fn read_receipts_in_snapshot(conn: &rusqlite::Connection, providers: &str) -> Result<Vec<String>> {
+    let mut statement = conn.prepare_cached("SELECT provider_id FROM jvm_external_provider_publications WHERE provider_id IN (SELECT value FROM json_each(?1)) AND projection_identity=?2 AND publication_state='uncertified' AND source_identity=?3")?;
+    Ok(statement
+        .query_map(
+            params![
+                providers,
+                jvm_external_projection_identity(),
+                NON_EXHAUSTIVE_RECEIPT
+            ],
+            |row| row.get(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 impl AnalyzerStore {
     /// A sealed certificate certifies the pure projection of this exact source.
     pub fn jvm_external_source_certified(
@@ -671,11 +734,24 @@ impl AnalyzerStore {
             .execute(move |conn| read_certificates_in_snapshot(conn, &providers))
     }
 
-    /// Capture the request clock only while all retained certificates still match.
+    /// Find current producer-neutral positive-only publications in one read.
+    pub fn jvm_external_uncertified_receipts(&self, providers: &[String]) -> Result<Vec<String>> {
+        let providers =
+            serde_json::to_string(providers).map_err(|error| StoreError::new(error.to_string()))?;
+        self.conn
+            .execute(move |conn| read_receipts_in_snapshot(conn, &providers))
+    }
+
+    /// Capture the request clock only while all retained publication evidence still matches.
     pub fn jvm_external_certified_generation(
         &self,
         mut certificates: Vec<JvmExternalCertificate>,
+        mut receipts: Vec<String>,
     ) -> Result<Option<i64>> {
+        receipts.sort_unstable();
+        receipts.dedup();
+        let receipt_providers =
+            serde_json::to_string(&receipts).map_err(|error| StoreError::new(error.to_string()))?;
         certificates.sort_unstable();
         certificates.dedup();
         let providers = serde_json::to_string(
@@ -691,6 +767,11 @@ impl AnalyzerStore {
             let mut current = read_certificates_in_snapshot(&tx, &providers)?;
             current.sort_unstable();
             if current != certificates {
+                return Ok(None);
+            }
+            let mut current_receipts = read_receipts_in_snapshot(&tx, &receipt_providers)?;
+            current_receipts.sort_unstable();
+            if current_receipts != receipts {
                 return Ok(None);
             }
             Ok(Some(generation))
@@ -724,8 +805,19 @@ impl AnalyzerStore {
 
     pub fn jvm_external_publication_status_with_certificate(
         &self,
-        source: JvmExternalProjection,
+        mut source: JvmExternalProjection,
     ) -> Result<(JvmExternalPublication, Option<JvmExternalCertificate>)> {
+        if !source.exhaustive {
+            source.source_identity = NON_EXHAUSTIVE_RECEIPT.to_owned();
+            return self.conn.execute(move |conn| {
+                let published: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM jvm_external_provider_publications WHERE provider_id=?1 AND publication_state='uncertified' AND projection_identity=?2 AND source_identity=?3)")?.query_row(params![source.provider_id, jvm_external_projection_identity(), source.source_identity], |row| row.get(0))?;
+                Ok(if published {
+                    (JvmExternalPublication::Uncertified, None)
+                } else {
+                    (JvmExternalPublication::Unavailable, None)
+                })
+            });
+        }
         let digest = projection_digest(&source)?;
         self.conn.execute(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
@@ -757,7 +849,81 @@ impl AnalyzerStore {
             .query_row([], |row| row.get(0))?)
     }
 
-    /// The source callback belongs to the pinned catalog handle. An absent source cannot certify absence.
+    /// Replace an uncertified inventory with one exact, positive-only projection.
+    /// Returns false if a sealed parent prevents replacement.
+    pub fn publish_jvm_external_receipted_projection(
+        &self,
+        source: JvmExternalProjection,
+        cancelled: impl Fn() -> bool + Send + 'static,
+    ) -> Result<bool> {
+        assert!(!source.exhaustive);
+        assert!(
+            source.source_identity == NON_EXHAUSTIVE_RECEIPT
+                || source.source_identity
+                    == format!("raw-java-class-jar-partial:v1:{}", source.semantic_sha256)
+        );
+        assert_eq!(
+            source.provider_id,
+            jvm_external_provider_id(&source.semantic_sha256)
+        );
+        for owner in &source.owners {
+            assert!(owner[2..6].iter().all(|value| *value == Value::Integer(0)));
+        }
+        for member in &source.members {
+            assert_eq!(member[8], Value::Integer(0));
+        }
+        let own_clock = own_jvm_inventory_publication_clock(self);
+        self.conn.execute(move |conn| {
+            let tx = JvmExternalPublicationTransaction::begin(conn, own_clock)?;
+            if cancelled() { return Err(StoreError::cancelled("JVM publication cancelled")); }
+            let existing: bool = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM jvm_external_provider_publications WHERE provider_id=?1 AND publication_state='uncertified' AND projection_identity=?2 AND source_identity=?3)")?.query_row(params![source.provider_id, jvm_external_projection_identity(), source.source_identity], |row| row.get(0))?;
+            if existing { return Ok(true); }
+            let sealed: bool = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM jvm_external_provider_publications WHERE provider_id=?1 AND publication_state='sealed')")?.query_row([&source.provider_id], |row| row.get(0))?;
+            if sealed { return Ok(false); }
+            let owner = super::sealed_families::Scope::new(&tx, super::sealed_families::Owner::JvmExternalInventory);
+            tx.prepare_cached("DELETE FROM jvm_external_provider_publications WHERE provider_id=?1")?.execute([&source.provider_id])?;
+            tx.prepare_cached("DELETE FROM jvm_external_owners WHERE provider_id=?1")?.execute([&source.provider_id])?;
+            tx.prepare_cached("INSERT INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state) VALUES(?1,?2,?3,?4,'uncertified')")?.execute(params![source.provider_id, source.semantic_sha256, source.source_identity, jvm_external_projection_identity()])?;
+            for (table, columns, placeholders, rows) in [
+                ("jvm_external_owners", OWNER_COLUMNS, "?1,?2,?3,?4,?5,?6,jsonb(?7)", &source.owners),
+                ("jvm_external_owner_members", MEMBER_COLUMNS, "?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,jsonb(?11),jsonb(?12),?13,jsonb(?14)", &source.members),
+                ("jvm_external_owner_supertypes", SUPERTYPE_COLUMNS, "?1,?2,?3,?4,jsonb(?5)", &source.supertypes),
+            ] {
+                let sql = format!("INSERT INTO {table}({columns}) VALUES({placeholders})");
+                let mut statement = tx.prepare_cached(&sql)?;
+                for row in rows {
+                    if cancelled() { return Err(StoreError::cancelled("JVM publication cancelled")); }
+                    assert_eq!(row.first(), Some(&Value::Text(source.provider_id.clone())));
+                    statement.execute(params_from_iter(row.iter().map(catalog_sql_value)))?;
+                }
+            }
+            if cancelled() { return Err(StoreError::cancelled("JVM publication cancelled")); }
+            owner.end();
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    /// Only an exact unsealed receipt authorizes reuse of positive rows.
+    pub fn jvm_external_partial_receipt(&self, provider: &str, receipt: &str) -> Result<bool> {
+        let provider = provider.to_owned();
+        let receipt = receipt.to_owned();
+        self.conn.execute(move |conn| {
+            Ok(conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM jvm_external_provider_publications WHERE provider_id=?1 AND publication_state='uncertified' AND projection_identity=?2 AND source_identity=?3)")?.query_row(params![provider, jvm_external_projection_identity(), receipt], |row| row.get(0))?)
+        })
+    }
+
+    /// Reuse a current seal or an exact unsealed receipt.
+    pub fn jvm_external_seal_or_receipt(&self, provider: &str, receipt: &str) -> Result<bool> {
+        let provider = provider.to_owned();
+        let receipt = receipt.to_owned();
+        self.conn.execute(move |conn| {
+            Ok(conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM jvm_external_provider_publications WHERE provider_id=?1 AND projection_identity=?2 AND (publication_state='sealed' OR (publication_state='uncertified' AND source_identity=?3)))")?.query_row(params![provider, jvm_external_projection_identity(), receipt], |row| row.get(0))?)
+        })
+    }
+
+    /// The source callback owns a pinned catalog handle or exact artifact bytes.
+    /// An absent source cannot certify absence.
     pub fn publish_jvm_external_projection(
         &self,
         source: impl FnOnce() -> Result<Option<JvmExternalProjection>>,
@@ -773,7 +939,7 @@ impl AnalyzerStore {
         source: impl FnOnce() -> Result<Option<JvmExternalProjection>>,
         cancelled: impl Fn() -> bool + Send + 'static,
     ) -> Result<(JvmExternalPublication, Option<JvmExternalCertificate>)> {
-        let Some(source) = source()? else {
+        let Some(mut source) = source()? else {
             return Ok((JvmExternalPublication::Unavailable, None));
         };
         assert_ne!(source.semantic_sha256, "jvm-intrinsic");
@@ -786,6 +952,25 @@ impl AnalyzerStore {
             for row in rows {
                 assert_eq!(row.first(), Some(&Value::Text(source.provider_id.clone())));
             }
+        }
+        if !source.exhaustive {
+            if cancelled() {
+                return Err(StoreError::cancelled("JVM publication cancelled"));
+            }
+            source.source_identity = NON_EXHAUSTIVE_RECEIPT.to_owned();
+            for owner in &mut source.owners {
+                owner[2..6].fill(Value::Integer(0));
+            }
+            for member in &mut source.members {
+                member[8] = Value::Integer(0);
+            }
+            return Ok(
+                if self.publish_jvm_external_receipted_projection(source, cancelled)? {
+                    (JvmExternalPublication::Uncertified, None)
+                } else {
+                    (JvmExternalPublication::Conflict, None)
+                },
+            );
         }
         let digest = projection_digest(&source)?;
         let own_clock = own_jvm_inventory_publication_clock(self);
@@ -867,12 +1052,185 @@ pub(super) fn clock_minter() -> brokk_bifrost_resolution::model_catalog::JvmInve
 mod tests {
     use super::*;
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21486: old projection tokens reused seals from before exhaustive publication"
+    )]
+    fn exhaustive_projection_token_rotates_old_provider_identity() {
+        let current = brokk_bifrost_core::lever_file!("jvm-external-projection.tokens");
+        let old = current.replace(
+            "21138-jvm-partial-pack-reader-trust-exhaustive\n",
+            "21138-jvm-partial-pack-reader-trust\n",
+        );
+        assert_ne!(old, current);
+        let old_identity = projection_identity_from_lever(
+            brokk_bifrost_core::lever_tokens::lever_identity("jvm-external-projection", &old),
+        );
+        assert_ne!(old_identity, jvm_external_projection_identity());
+        assert_ne!(
+            jvm_external_provider_id_for_identity("sha", &old_identity),
+            jvm_external_provider_id("sha"),
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "327a185c358a: unsealable workspace inventory was repeatedly read and never receipted"
+    )]
+    fn receipted_projection_is_reused_and_replaced_by_seal() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let source = |identity: &str| JvmExternalProjection {
+            semantic_sha256: "receipt-test".into(),
+            provider_id: jvm_external_provider_id("receipt-test"),
+            source_identity: identity.into(),
+            exhaustive: identity != NON_EXHAUSTIVE_RECEIPT,
+            owners: vec![],
+            members: vec![],
+            supertypes: vec![],
+        };
+        let provider = jvm_external_provider_id("receipt-test");
+        assert!(
+            store
+                .publish_jvm_external_receipted_projection(source(NON_EXHAUSTIVE_RECEIPT), || false)
+                .unwrap()
+        );
+        let generation = store.jvm_external_inventory_generation().unwrap();
+        assert!(
+            store
+                .publish_jvm_external_receipted_projection(source(NON_EXHAUSTIVE_RECEIPT), || false)
+                .unwrap()
+        );
+        assert_eq!(
+            generation,
+            store.jvm_external_inventory_generation().unwrap()
+        );
+        assert!(
+            store
+                .jvm_external_source_certificates(std::slice::from_ref(&provider))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .jvm_external_publication_status(source(NON_EXHAUSTIVE_RECEIPT))
+                .unwrap(),
+            JvmExternalPublication::Uncertified
+        );
+        assert_eq!(
+            store
+                .publish_jvm_external_projection(|| Ok(Some(source("seal"))), || false)
+                .unwrap(),
+            JvmExternalPublication::Available
+        );
+        assert!(
+            !store
+                .publish_jvm_external_receipted_projection(source(NON_EXHAUSTIVE_RECEIPT), || false)
+                .unwrap()
+        );
+        assert!(
+            store
+                .jvm_external_source_certificate(&provider, "seal")
+                .unwrap()
+                .is_some()
+        );
+    }
+
     fn legacy_types() -> Vec<crate::analyzer::semantic_model::TypeFact> {
         serde_json::from_value(serde_json::json!([{
             "id":"owner", "name":"p.C", "type_kind":"class", "visibility":"public",
             "locator":{"kind":"artifact","path":"fixture.jar","symbol":"p.C"}
         }]))
         .unwrap()
+    }
+
+    #[test]
+    fn partial_empty_projection_is_reusable_and_cannot_replace_seal() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let source = |identity: &str| JvmExternalProjection {
+            semantic_sha256: "partial-empty".into(),
+            provider_id: jvm_external_provider_id("partial-empty"),
+            source_identity: identity.into(),
+            exhaustive: !identity.starts_with("raw-java-class-jar-partial:v1:"),
+            owners: vec![],
+            members: vec![],
+            supertypes: vec![],
+        };
+        let partial = || {
+            let projection = source("raw-java-class-jar-partial:v1:partial-empty");
+            assert_eq!(
+                projection.source_identity,
+                format!(
+                    "raw-java-class-jar-partial:v1:{}",
+                    projection.semantic_sha256
+                )
+            );
+            projection
+        };
+        let provider = jvm_external_provider_id("partial-empty");
+        let before = store.jvm_external_inventory_generation().unwrap();
+        assert!(
+            store
+                .publish_jvm_external_receipted_projection(partial(), || false)
+                .unwrap()
+        );
+        let generation = store.jvm_external_inventory_generation().unwrap();
+        assert!(generation > before);
+        let (status, clock_generation) =
+            with_jvm_inventory_own_publications(&store, generation, || {
+                store
+                    .publish_jvm_external_receipted_projection(partial(), || false)
+                    .unwrap()
+            });
+        assert!(status);
+        assert_eq!(
+            store.jvm_external_inventory_generation().unwrap(),
+            generation
+        );
+        assert_eq!(clock_generation, generation);
+        assert!(
+            store
+                .jvm_external_partial_receipt(
+                    &provider,
+                    "raw-java-class-jar-partial:v1:partial-empty"
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .jvm_external_partial_receipt(&provider, "receip")
+                .unwrap()
+        );
+        assert!(
+            store
+                .jvm_external_source_certificates(std::slice::from_ref(&provider))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .publish_jvm_external_projection(|| Ok(Some(source("seal"))), || false)
+                .unwrap(),
+            JvmExternalPublication::Available
+        );
+        assert!(
+            !store
+                .publish_jvm_external_receipted_projection(partial(), || false)
+                .unwrap()
+        );
+        assert!(
+            store
+                .jvm_external_source_certificate(&provider, "seal")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !store
+                .jvm_external_partial_receipt(
+                    &provider,
+                    "raw-java-class-jar-partial:v1:partial-empty"
+                )
+                .unwrap()
+        );
     }
 
     #[test]
@@ -1120,13 +1478,14 @@ mod tests {
                     },
                     || {
                         let generation = store
-                            .jvm_external_certified_generation(vec![certificate.clone()])?
+                            .jvm_external_certified_generation(vec![certificate.clone()], vec![])?
                             .expect("the unchanged provider certificate is valid");
                         Ok(Arc::new(ReaderEntry(RequestRowReader {
                             derivation_extension: Default::default(),
                             certified_providers: std::collections::HashSet::from([certificate
                                 .provider_id
                                 .clone()]),
+                            uncertified_providers: Default::default(),
                             inventory_generation: Some(generation),
                             inventory_clock: Some(store.jvm_inventory_read_clock(generation)),
                             reader: Arc::new(UnusedCatalogRows),
@@ -1365,7 +1724,7 @@ mod tests {
         };
         let certificate = publish();
         let captured = store
-            .jvm_external_certified_generation(vec![certificate])
+            .jvm_external_certified_generation(vec![certificate], vec![])
             .unwrap()
             .unwrap();
         let read = |generation| {
@@ -1394,7 +1753,7 @@ mod tests {
         let certificate = publish();
         assert!(read(captured).unwrap_err().is_stale_resolution());
         let refreshed = store
-            .jvm_external_certified_generation(vec![certificate])
+            .jvm_external_certified_generation(vec![certificate], vec![])
             .unwrap()
             .unwrap();
         assert_eq!(read(refreshed).unwrap(), None); // Our publication and refreshed capture remain usable.
@@ -1481,6 +1840,7 @@ mod tests {
             semantic_sha256: "sha".into(),
             provider_id: jvm_external_provider_id("sha"),
             source_identity: "sha".into(),
+            exhaustive: true,
             owners: vec![vec![
                 Value::Text(jvm_external_provider_id("sha")),
                 Value::Text("p.C".into()),
@@ -1710,6 +2070,121 @@ mod tests {
         );
         let stored: Vec<u8> = store.read_conn().unwrap().query_row("SELECT projected_rows_sha256 FROM jvm_external_provider_publications WHERE provider_id=(SELECT provider_id FROM jvm_external_provider_publications WHERE semantic_sha256='sha')", [], |row| row.get(0)).unwrap();
         assert_eq!(stored, digest);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21486: eviction between receipt lookup and clock capture lost positive inventory"
+    )]
+    fn evicted_receipt_rejects_clock_until_positive_inventory_is_republished() {
+        use super::super::resolution_operation::{
+            nominal_rules::jvm_external_owner_relations, selected_jvm_declaration_owner,
+        };
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let publish = || {
+            assert_eq!(
+                store
+                    .publish_jvm_external_projection(
+                        || {
+                            let mut projection = source();
+                            projection.exhaustive = false;
+                            Ok(Some(projection))
+                        },
+                        || false
+                    )
+                    .unwrap(),
+                JvmExternalPublication::Uncertified
+            );
+        };
+        publish();
+        let provider = jvm_external_provider_id("sha");
+        let receipts = store
+            .jvm_external_uncertified_receipts(std::slice::from_ref(&provider))
+            .unwrap();
+        assert_eq!(receipts, vec![provider.clone()]);
+        let evicted = provider.clone();
+        store
+            .conn
+            .execute_fixture(move |conn| -> Result<()> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let owner = super::super::sealed_families::Scope::new(
+                    &tx,
+                    super::super::sealed_families::Owner::JvmExternalInventory,
+                );
+                tx.execute(
+                    "DELETE FROM jvm_external_provider_publications WHERE provider_id=?1",
+                    [&evicted],
+                )?;
+                owner.end();
+                tx.commit()?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .jvm_external_certified_generation(vec![], receipts.clone())
+                .unwrap(),
+            None
+        );
+        publish();
+        let generation = store
+            .jvm_external_certified_generation(vec![], receipts)
+            .unwrap()
+            .expect("republished receipt");
+        let found = store
+            .conn
+            .execute(move |conn| {
+                selected_jvm_declaration_owner(
+                    jvm_external_owner_relations(),
+                    conn,
+                    None,
+                    &[provider],
+                    "p.C",
+                    generation,
+                )
+            })
+            .unwrap();
+        assert!(
+            found.is_some(),
+            "the republished positive owner remains visible"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21486: cancellation could commit partial positive-only JVM inventory"
+    )]
+    fn cancelled_receipted_publication_rolls_back_rows_and_receipt() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let mut projection = source();
+        projection.exhaustive = false;
+        let before = store.jvm_external_inventory_generation().unwrap();
+        let error = store
+            .publish_jvm_external_projection(|| Ok(Some(projection)), {
+                let checks = std::sync::atomic::AtomicUsize::new(0);
+                move || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 3
+            })
+            .unwrap_err();
+        assert!(error.is_cancelled());
+        assert_eq!(store.jvm_external_inventory_generation().unwrap(), before);
+        store
+            .conn
+            .execute(|conn| -> Result<()> {
+                for table in [
+                    "jvm_external_provider_publications",
+                    "jvm_external_owners",
+                    "jvm_external_owner_members",
+                    "jvm_external_owner_supertypes",
+                ] {
+                    let count: i64 =
+                        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                            row.get(0)
+                        })?;
+                    assert_eq!(count, 0, "partial {table}");
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

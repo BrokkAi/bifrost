@@ -957,6 +957,7 @@ impl CodeUnitIndex for KotlinAnalyzer {
 
     delegate_inner_methods! {
         fn ranges(&self, code_unit: &CodeUnit) -> Vec<brokk_bifrost_analysis::analyzer::Range>;
+        fn ranges_with_body_normalized_token_counts(&self, code_unit: &CodeUnit) -> Vec<(brokk_bifrost_analysis::analyzer::Range, Option<u32>)>;
     }
 
     fn ranges_with_limit(

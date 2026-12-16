@@ -9159,7 +9159,7 @@ pub(crate) fn publish_model_outputs(
         .and_then(|caches| caches.semantic_models().inventory_store.get())
         .and_then(std::sync::Weak::upgrade);
     if let Some(store) = native_store.as_ref() {
-        publish_jvm_inventory_rows(store.as_ref(), active)?;
+        publish_jvm_inventory_rows(store.as_ref(), active, cancellation)?;
     }
     let Some(persistence) = persistence else {
         return Ok(());
@@ -9168,7 +9168,7 @@ pub(crate) fn publish_model_outputs(
         .as_ref()
         .is_none_or(|store| !Arc::ptr_eq(store, persistence.store))
     {
-        publish_jvm_inventory_rows(persistence.store.as_ref(), active)?;
+        publish_jvm_inventory_rows(persistence.store.as_ref(), active, cancellation)?;
     }
     Ok(())
 }
@@ -9228,13 +9228,21 @@ fn publish_active_models_at_catalog_read(
 pub(crate) fn publish_jvm_inventory_rows(
     store: &AnalyzerStore,
     active: &ResolvedActiveSemanticModels,
+    cancellation: &CancellationToken,
 ) -> Result<(), crate::analyzer::semantic_model::CatalogError> {
     store
-        .publish_jvm_external_owner_inventories_from_activation(active)
+        .publish_jvm_external_owner_inventories_from_activation_with_cancellation(
+            active,
+            cancellation,
+        )
         .map_err(|error| {
-            crate::analyzer::semantic_model::CatalogError::Integrity(format!(
-                "JVM external owner publication failed: {error}"
-            ))
+            if error.is_cancelled() {
+                crate::analyzer::semantic_model::CatalogError::Cancelled
+            } else {
+                crate::analyzer::semantic_model::CatalogError::Integrity(format!(
+                    "JVM external owner publication failed: {error}"
+                ))
+            }
         })
 }
 

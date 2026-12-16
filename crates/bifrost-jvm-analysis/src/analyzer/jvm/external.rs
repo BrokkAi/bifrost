@@ -927,6 +927,8 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    static CLASS_JAR_PRODUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CLASS_JAR_RECORD_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static EXTERNAL_INDEX_ARTIFACT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -7359,6 +7361,40 @@ fn inventory_index_memo(
     registry.insert(budget.owner_id(), Arc::downgrade(&region));
     region
 }
+// Raw class-file projections have a different producer and input contract from
+// source archives and catalog packs, even when their ZIP bytes are identical.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn test_raw_class_jar_identity(sha256: &str) -> (String, String) {
+    raw_class_jar_identity(sha256)
+}
+
+fn raw_class_jar_identity(sha256: &str) -> (String, String) {
+    let limits = ArtifactProducerLimits::default();
+    let mut hash = CanonicalHasher::new(b"jvm-raw-class-jar-input-v1");
+    hash.field("kind", b"JavaClassJar");
+    hash.field("artifact_sha256", sha256.as_bytes());
+    hash.field("producer", super::jvm_pack_producer_version().as_bytes());
+    hash.field(
+        "max_artifact_bytes",
+        &limits.max_artifact_bytes.to_le_bytes(),
+    );
+    for (name, value) in [
+        ("max_records", limits.max_records),
+        ("max_signature_depth", limits.max_signature_depth),
+        ("max_diagnostics", limits.max_diagnostics),
+        (
+            "max_diagnostic_message_bytes",
+            limits.max_diagnostic_message_bytes,
+        ),
+    ] {
+        hash.field(name, &(value as u64).to_le_bytes());
+    }
+    let semantic = lower_hex_string(&hash.finish());
+    let source = format!("raw-java-class-jar-complete:v1:{semantic}");
+    (semantic, source)
+}
+
 fn publish_java_inventory_production(
     store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
     digest: &str,
@@ -7375,12 +7411,101 @@ fn publish_java_inventory_production(
     {
         return Ok(None);
     }
+    if kind == ExternalArtifactKind::JavaClassJar
+        && production.completeness
+            == brokk_bifrost_analysis::analyzer::semantic_model::Completeness::Complete
+        && production.loss_report.exhaustive
+        && production.loss_report.losses.is_empty()
+        && let Some(pack) = production.pack.as_ref()
+        && pack.completeness
+            == brokk_bifrost_analysis::analyzer::semantic_model::Completeness::Complete
+        && let [shard] = pack.shards.as_slice()
+        && let AuthoredPayload::DeclarationFacts { types, members, .. } = &shard.payload
+    {
+        use brokk_bifrost_analysis::analyzer::store::jvm_external_inventory::jvm_external_projection;
+        use brokk_bifrost_analysis::analyzer::store::jvm_external_publication::JvmExternalPublication;
+        let (semantic, source) = raw_class_jar_identity(digest);
+        let provider = jvm_external_provider_id(&semantic);
+        let projection = jvm_external_projection(
+            semantic,
+            source.clone(),
+            types.iter(),
+            members.iter(),
+            true,
+            &Default::default(),
+        )?;
+        let mut projection = Some(projection);
+        let (status, certificate) = store.publish_jvm_external_projection_with_certificate(
+            &mut || Ok(projection.take()),
+            Box::new(|| false),
+        )?;
+        // This reader returns certificates only for the current projection
+        // identity. Compare the full returned certificate as well as its source.
+        let current = store.jvm_external_source_certificates(std::slice::from_ref(&provider))?;
+        let valid = match status {
+            JvmExternalPublication::Available => certificate.is_some_and(|c| {
+                c.provider_id == provider && c.source_identity == source && current.contains(&c)
+            }),
+            JvmExternalPublication::Uncertified => certificate.is_none(),
+            JvmExternalPublication::Unavailable | JvmExternalPublication::Conflict => false,
+        };
+        return Ok(Some(if valid {
+            brokk_bifrost_analysis::analyzer::store::jvm_external_inventory::JvmExternalInventoryWrite::Written
+        } else {
+            brokk_bifrost_analysis::analyzer::store::jvm_external_inventory::JvmExternalInventoryWrite::Sealed
+        }));
+    }
+    if kind == ExternalArtifactKind::JavaClassJar
+        && production.completeness
+            == brokk_bifrost_analysis::analyzer::semantic_model::Completeness::Partial
+        && !source_loss_stopped
+        && production.suppressed_diagnostics.total() == 0
+        && production
+            .diagnostics
+            .iter()
+            .all(super::producer_codes::reusable_class_diagnostic)
+        && let Some(pack) = production.pack.as_ref()
+        && let [shard] = pack.shards.as_slice()
+        && let AuthoredPayload::DeclarationFacts { types, members, .. } = &shard.payload
+    {
+        use brokk_bifrost_analysis::analyzer::store::jvm_external_inventory::JvmExternalInventoryWrite;
+        use brokk_bifrost_analysis::analyzer::store::jvm_external_inventory::jvm_external_projection;
+        let (semantic, _) = raw_class_jar_identity(digest);
+        let receipt = format!("raw-java-class-jar-partial:v1:{semantic}");
+        let projection = jvm_external_projection(
+            semantic,
+            receipt,
+            types.iter(),
+            members.iter(),
+            false,
+            &Default::default(),
+        )?;
+        assert_eq!(
+            projection.source_identity,
+            format!(
+                "raw-java-class-jar-partial:v1:{}",
+                projection.semantic_sha256
+            )
+        );
+        return Ok(Some(
+            if store.publish_jvm_external_receipted_projection(projection)? {
+                JvmExternalInventoryWrite::Written
+            } else {
+                JvmExternalInventoryWrite::Sealed
+            },
+        ));
+    }
     let mut result = None;
     if let Some(pack) = production.pack {
         for shard in pack.shards {
             if let AuthoredPayload::DeclarationFacts { types, members, .. } = shard.payload {
+                let semantic = if kind == ExternalArtifactKind::JavaClassJar {
+                    raw_class_jar_identity(digest).0
+                } else {
+                    digest.to_owned()
+                };
                 let outcome = store.publish_jvm_external_inventory_facts(
-                    digest.to_owned(),
+                    semantic,
                     &mut types.iter(),
                     &mut members.iter(),
                     production.completeness
@@ -9258,7 +9383,12 @@ impl JvmExternalDeclarationIndex {
                             module: resolved.module.clone(), artifact: exact.clone(),
                         });
                         let kind = if is_source_jar(path) { ExternalArtifactKind::JavaSourceJar } else { ExternalArtifactKind::JavaClassJar };
-                        let provider_id = jvm_external_provider_id(exact.sha256());
+                        let semantic = if kind == ExternalArtifactKind::JavaClassJar {
+                            raw_class_jar_identity(exact.sha256()).0
+                        } else {
+                            exact.sha256().to_owned()
+                        };
+                        let provider_id = jvm_external_provider_id(&semantic);
                         artifacts.push(SelectedExternalArtifactRecord {
                             path: path.to_path_buf(),
                             kind,
@@ -9360,13 +9490,15 @@ impl JvmExternalDeclarationIndex {
         // Discovery publishes through an independent writer, so it cannot
         // share a read snapshot with its existence probes. Sample before all
         // probes and row reads: racing publication only causes another rebuild.
-        let inventory_generation = store.jvm_external_inventory_generation()?;
+        let initial_generation = store.jvm_external_inventory_generation()?;
         let mut sealed_providers = Vec::new();
+        let mut class_certificates = Vec::new();
+        let mut foreign_seal_candidates = Vec::new();
         let mut producer_diagnostics_suppressed = false;
         let mut source_loss_budget_exhausted = false;
         let mut producer_execution_diagnostics = Vec::new();
         let limits = ArtifactProducerLimits::default();
-        let selection = Self::select_external_inventory::<
+        let mut selection = Self::select_external_inventory::<
             brokk_bifrost_analysis::analyzer::store::StoreError,
         >(
             config,
@@ -9377,7 +9509,41 @@ impl JvmExternalDeclarationIndex {
                 let kind = selected.kind;
                 let exact = selected.exact;
                 let provider = selected.provider_id;
-                let exists = store.jvm_inventory_provider_exists(&provider)?;
+                let is_class = kind == ExternalArtifactKind::JavaClassJar;
+                // The producer refuses non-UTF-8 filenames before reading bytes.
+                // A previously certified input must obey that same gate.
+                let valid_filename = exact
+                    .path()
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some();
+                let expected_source = is_class.then(|| raw_class_jar_identity(exact.sha256()).1);
+                let expected_certificate =
+                    || -> brokk_bifrost_analysis::analyzer::store::Result<_> {
+                        let source = expected_source.as_deref().expect("class source");
+                        Ok(store
+                            .jvm_external_source_certificates(std::slice::from_ref(&provider))?
+                            .into_iter()
+                            .find(|certificate| certificate.source_identity == source))
+                    };
+                let existing = if valid_filename && is_class {
+                    expected_certificate()?
+                } else {
+                    None
+                };
+                let exists = if is_class {
+                    existing.is_some()
+                        || (valid_filename
+                            && store.jvm_external_partial_receipt(
+                                &provider,
+                                &format!(
+                                    "raw-java-class-jar-partial:v1:{}",
+                                    raw_class_jar_identity(exact.sha256()).0
+                                ),
+                            )?)
+                } else {
+                    store.jvm_inventory_provider_exists(&provider)?
+                };
                 if !exists {
                     let request = ArtifactProductionRequest {
                         path: path.to_path_buf(),
@@ -9402,6 +9568,19 @@ impl JvmExternalDeclarationIndex {
                         },
                     };
                     let mut source_loss_stopped = false;
+                    #[cfg(test)]
+                    if is_class {
+                        CLASS_JAR_PRODUCTIONS.set(CLASS_JAR_PRODUCTIONS.get() + 1);
+                    }
+                    #[cfg(test)]
+                    let limits = if is_class {
+                        ArtifactProducerLimits {
+                            max_records: CLASS_JAR_RECORD_LIMIT.get().unwrap_or(limits.max_records),
+                            ..limits
+                        }
+                    } else {
+                        limits
+                    };
                     let production = JavaJarPackProducer
                         .produce_loaded_artifact_with_source_loss_stop(
                             &request,
@@ -9432,9 +9611,60 @@ impl JvmExternalDeclarationIndex {
                         sealed_providers.push(provider.clone());
                     }
                 }
+                if is_class {
+                    let certificate = if valid_filename {
+                        expected_certificate()?
+                    } else {
+                        None
+                    };
+                    if let Some(certificate) = certificate {
+                        class_certificates.push(certificate);
+                    } else if !store
+                        .jvm_external_source_certificates(std::slice::from_ref(&provider))?
+                        .is_empty()
+                    {
+                        foreign_seal_candidates.push(provider.clone());
+                    }
+                }
                 Ok(())
             },
         )?;
+        // A foreign seal cannot supply rows or proofs unless another path to
+        // the same provider earned its class certificate in this pass.
+        sealed_providers.extend(foreign_seal_candidates.into_iter().filter(|provider| {
+            !class_certificates
+                .iter()
+                .any(|certificate| &certificate.provider_id == provider)
+        }));
+        // With no class certificate, preserve the original pre-publication
+        // generation so the first fill cannot retain a stale receipt. For a
+        // certified class, capture its certificate and generation atomically.
+        let inventory_generation = if class_certificates.is_empty()
+            || selection.provider_ids.iter().any(|provider| {
+                !class_certificates
+                    .iter()
+                    .any(|certificate| &certificate.provider_id == provider)
+            }) {
+            // Other selected providers can include positive-only receipts. Preserve the
+            // generation sampled before their publication/read rather than capture a
+            // later generation without retaining their exact receipt evidence.
+            initial_generation
+        } else {
+            match store.jvm_external_certified_generation(class_certificates.clone(), vec![])? {
+                Some(generation) => generation,
+                None => {
+                    sealed_providers.extend(
+                        class_certificates
+                            .iter()
+                            .map(|certificate| certificate.provider_id.clone()),
+                    );
+                    store.jvm_external_inventory_generation()?
+                }
+            }
+        };
+        selection
+            .provider_ids
+            .retain(|provider| !sealed_providers.contains(provider));
         let budget = store.retention_budget();
         let memo = inventory_index_memo(budget);
         let base = Self::build_for_project_budgeted(config, project, budget);
@@ -12949,16 +13179,10 @@ impl<'a> JvmExternalDeclarations<'a> {
     /// member-type inventory and supertype edges. An unresolved edge or a type
     /// two packs publish refuses, which fails closed.
     ///
-    /// A partial pack does not by itself refuse. The JDK pack is partial
-    /// whenever any of its declarations lost a fact. When its extraction
-    /// accounting names every loss as a declaration-scoped gap
-    /// (`pack_names_every_loss`), a type that no gap names, and whose
-    /// `Type.name` no gap names, lost nothing this proof reads (#14133; the
-    /// same narrowing as #10388 and #3130). A partial pack without such
-    /// accounting still refuses.
+    /// Every provider in the closure must be complete, with any required
+    /// loss receipt accounted for and no loss touching the queried surface.
     pub(crate) fn jdk_owner_has_no_member_type(&self, owner_fqn: &str, name: &str) -> bool {
         use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Open;
-        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelSurfaceGap;
         let Some(overlay) = self.packs.as_ref() else {
             return false;
         };
@@ -12994,21 +13218,13 @@ impl<'a> JvmExternalDeclarations<'a> {
         {
             return false;
         }
-        if !surface.gaps.iter().all(|gap| match gap {
-            SemanticModelSurfaceGap::PartialType { qualified_name } => {
-                overlay.gapped(qualified_name).is_none()
-                    && surface
-                        .closure
-                        .iter()
-                        .filter(|record| &record.qualified_name == qualified_name)
-                        .all(|record| overlay.pack_names_every_loss(&record.provenance.pack_digest))
-            }
-            SemanticModelSurfaceGap::UnresolvedEdge(_)
-            | SemanticModelSurfaceGap::AmbiguousType { .. } => false,
-        }) {
+        if !surface.gaps.is_empty() {
             return false;
         }
         surface.closure.iter().all(|declaring| {
+            if !inherited_invocation::owner_inventory_intact(self, declaring, Some(name)) {
+                return false;
+            }
             // A v48 JVM inventory explicitly owns the nested-type census.
             // Redaction or a producer gap may withdraw it independently of
             // hierarchy coverage and whole-pack completeness.
@@ -13556,10 +13772,12 @@ impl<'a> JvmExternalDeclarations<'a> {
                         call_shapes_incomplete = true;
                         continue;
                     };
-                    if !symbol.callable_family_complete
+                    if symbol.provenance.completeness
+                        != brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelCompleteness::Complete
+                        || (!symbol.callable_family_complete
                         && !(declaring.jvm_owner_family_enumerated
                             && symbol.provenance.completeness
-                                == brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelCompleteness::Complete)
+                                == brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelCompleteness::Complete))
                     {
                         call_shapes_incomplete = true;
                     }
@@ -23809,6 +24027,17 @@ verified_raw_artifacts: Vec::new(),
         brokk_bifrost_analysis::analyzer::semantic_model::catalog::SemanticPackCatalog,
         brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRequest,
     ) {
+        model_types_activation_fixture_with_completeness(types, open_receipt, "complete")
+    }
+
+    fn model_types_activation_fixture_with_completeness(
+        types: Vec<serde_json::Value>,
+        open_receipt: bool,
+        completeness: &str,
+    ) -> (
+        brokk_bifrost_analysis::analyzer::semantic_model::catalog::SemanticPackCatalog,
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRequest,
+    ) {
         use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
             SemanticPackCatalog, SessionPackSource, SessionPackSourceKind,
         };
@@ -23838,7 +24067,7 @@ verified_raw_artifacts: Vec::new(),
                 "name": "jdk", "requirement": ">=17.0.0"
             }]},
             "provenance": {"source": "test:inline", "revision": "issue-10194"},
-            "license": "Apache-2.0", "completeness": "complete",
+            "license": "Apache-2.0", "completeness": completeness,
             "safety": {"generated_code_only": false, "review_required": false},
             "shards": [{"id": "decls", "activation": [{
                 "toolchain": {"name": "jdk", "version": ">=17.0.0"},
@@ -24641,6 +24870,309 @@ verified_raw_artifacts: Vec::new(),
         assert!(missing.is_none() && path.hides(None));
         let (local, path) = declarations.pack_member(&owner, "local", JvmMemberKind::Field);
         assert!(local.is_some() && !path.hides(local.as_ref()));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21138: a partial provider cannot close a missing name or an earlier precedence tier"
+    )]
+    fn partial_model_missing_names_keep_precedence_open() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            SemanticModelResolutionOutcome, resolve_active_semantic_models,
+        };
+        use brokk_bifrost_jvm::proof::{
+            JvmActiveSemanticModel, JvmModelDisposition, JvmNameProof, JvmRetainedExternalIndex,
+            model_disposition_over_tiers, prove_against_active_model,
+        };
+        let (catalog, request) = model_types_activation_fixture_with_completeness(
+            vec![model_type("java.lang.Present", &[], &[])],
+            false,
+            "partial",
+        );
+        let cancellation = CancellationToken::default();
+        let active = match resolve_active_semantic_models(&catalog, &request, &cancellation) {
+            SemanticModelResolutionOutcome::Ready(active) => Arc::new(active),
+            other => panic!("fixture activation must be ready: {other:#?}"),
+        };
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = crate::analyzer::java::JavaAnalyzer::from_project(
+            brokk_bifrost_core::analyzer::project::TestProject::new(root.path(), Language::Java),
+        );
+        let overlay = Arc::new(
+            SemanticModelOverlay::build(
+                &analyzer,
+                &active,
+                &cancellation,
+                64 << 20,
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap(),
+        );
+        let model = super::super::JvmOverlayModel {
+            analyzer: &analyzer,
+            overlay: Some(overlay),
+            truncated_discovery: false,
+        };
+        assert_eq!(
+            model.qualified_name_disposition("java.lang.Present"),
+            JvmModelDisposition::Unique
+        );
+        for missing in ["java.lang.Missing", "java.lang.Present.missing"] {
+            assert_eq!(
+                model.qualified_name_disposition(missing),
+                JvmModelDisposition::Open
+            );
+            assert!(matches!(
+                prove_against_active_model(JvmRetainedExternalIndex::Complete, &model, || {
+                    model_disposition_over_tiers(&model, [missing])
+                }),
+                JvmNameProof::Incomplete(_)
+            ));
+        }
+        assert_eq!(
+            model_disposition_over_tiers(&model, ["earlier.Missing", "java.lang.Present"]).unwrap(),
+            JvmModelDisposition::Open
+        );
+        assert!(matches!(
+            prove_against_active_model(JvmRetainedExternalIndex::Complete, &model, || {
+                model_disposition_over_tiers(&model, ["java.lang.Present"])
+            }),
+            JvmNameProof::ExternalIndexed
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21138: a named extraction gap was replaced by a generic partial-pack boundary"
+    )]
+    fn partial_model_named_gap_survives_tier_lookup() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            SemanticModelResolutionOutcome, resolve_active_semantic_models,
+        };
+        use brokk_bifrost_jvm::proof::model_disposition_over_tiers;
+        let (catalog, request) = model_types_activation_fixture_with_completeness(
+            vec![model_type("java.lang.Present", &[], &[])],
+            false,
+            "partial",
+        );
+        let cancellation = CancellationToken::default();
+        let SemanticModelResolutionOutcome::Ready(mut active) =
+            resolve_active_semantic_models(&catalog, &request, &cancellation)
+        else {
+            panic!("fixture activates")
+        };
+        let spelling = "java.lang.Missing";
+        active.extraction_gaps.push(Arc::new(
+            brokk_bifrost_analysis::analyzer::semantic_model::ActivePackExtractionGap {
+                pack_id: "test.partial".into(),
+                declaration: spelling.into(),
+                reason: "fixture loss".into(),
+            },
+        ));
+        active
+            .extraction_gaps_by_declaration
+            .insert(spelling.into(), vec![0]);
+        let active = Arc::new(active);
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = crate::analyzer::java::JavaAnalyzer::from_project(
+            brokk_bifrost_core::analyzer::project::TestProject::new(root.path(), Language::Java),
+        );
+        let overlay = Arc::new(
+            SemanticModelOverlay::build(
+                &analyzer,
+                &active,
+                &cancellation,
+                64 << 20,
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap(),
+        );
+        let model = super::super::JvmOverlayModel {
+            analyzer: &analyzer,
+            overlay: Some(overlay),
+            truncated_discovery: false,
+        };
+        let gap = model_disposition_over_tiers(&model, [spelling])
+            .expect_err("named extraction gap must survive");
+        assert_eq!(gap.declaration, spelling);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21138: a partial JVM summary-only shard blocked a later declaration tier"
+    )]
+    fn partial_summary_shard_does_not_block_later_declaration_tier() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            SessionPackSource, SessionPackSourceKind,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            SemanticModelResolutionOutcome, resolve_active_semantic_models,
+        };
+        use brokk_bifrost_jvm::proof::{JvmModelDisposition, model_disposition_over_tiers};
+        let (catalog, request) =
+            model_types_activation_fixture(vec![model_type("java.lang.Present", &[], &[])]);
+        // Built inline: this source-owned test projects with the public crate, so it
+        // must not read the private repository-root fixture corpus.
+        let json = serde_json::json!({
+            "schema_version": 11,
+            "pack_id": "test.partial-summary",
+            "version": "1.0.0",
+            "producer": {"name": "bifrost-test", "version": "1.0.0"},
+            "language": "java",
+            "ecosystem": "jdk",
+            "compatibility": {"toolchains": []},
+            "provenance": {"source": "test-only partial summary shard", "revision": "test"},
+            "license": "MIT",
+            "completeness": "partial",
+            "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [{
+                "id": "handle-summary",
+                "activation": [{}],
+                "payload": {
+                    "kind": "procedure_summaries",
+                    "summaries": [{
+                        "id": "summary.handle.constructor",
+                        "target": {
+                            "path": "com/example/res/Handle.class",
+                            "symbol": "com.example.res.Handle.<init>()",
+                            "has_receiver": false,
+                            "parameter_count": 0
+                        },
+                        "completeness": "partial",
+                        "normal_result_count": 1,
+                        "transfers": [],
+                        "effects": [{
+                            "kind": "allocation",
+                            "event": "handle-construction",
+                            "output": {"kind": "normal_return"}
+                        }],
+                        "ordinary_heap_unchanged": false,
+                        "no_concurrency_effects": false
+                    }]
+                }
+            }]
+        });
+        let pack = brokk_bifrost_semantic_model::analyzer::semantic_model::compile_source(
+            brokk_bifrost_semantic_model::analyzer::semantic_model::SourceFormat::Json,
+            &serde_json::to_vec(&json).unwrap(),
+            &brokk_bifrost_semantic_model::analyzer::semantic_model::CompilerOptions::default(),
+        )
+        .unwrap();
+        catalog
+            .register_session_pack(
+                &pack,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::Embedded,
+                    source_id: "test:summary".into(),
+                },
+            )
+            .unwrap();
+        let cancellation = CancellationToken::default();
+        let SemanticModelResolutionOutcome::Ready(active) =
+            resolve_active_semantic_models(&catalog, &request, &cancellation)
+        else {
+            panic!("fixture activates")
+        };
+        assert!(active.shards().iter().any(|shard| shard.request_owned()
+            && shard.descriptor.payload_kind
+                == brokk_bifrost_analysis::analyzer::semantic_model::PayloadKind::ProcedureSummaries
+            && shard.completeness()
+                == brokk_bifrost_analysis::analyzer::semantic_model::Completeness::Partial));
+        let active = Arc::new(active);
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = crate::analyzer::java::JavaAnalyzer::from_project(
+            brokk_bifrost_core::analyzer::project::TestProject::new(root.path(), Language::Java),
+        );
+        let overlay = Arc::new(
+            SemanticModelOverlay::build(
+                &analyzer,
+                &active,
+                &cancellation,
+                64 << 20,
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap(),
+        );
+        let model = super::super::JvmOverlayModel {
+            analyzer: &analyzer,
+            overlay: Some(overlay),
+            truncated_discovery: false,
+        };
+        assert_eq!(
+            model_disposition_over_tiers(&model, ["earlier.Missing", "java.lang.Present"]).unwrap(),
+            JvmModelDisposition::Unique
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21138: a later wildcard miss erased an earlier named Kotlin extraction gap"
+    )]
+    fn kotlin_wildcard_gap_survives_later_miss_and_match() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_core::analyzer::model::{ImportInfo, StructuredImportPath};
+        use brokk_bifrost_core::analyzer::query_token::QueryScope;
+        use brokk_bifrost_jvm::kotlin::types::{KotlinNameScope, kotlin_type_name_proof};
+        use brokk_bifrost_jvm::proof::{
+            JvmActiveSemanticModel, JvmModelDisposition, JvmNameProof, JvmPackExtractionGap,
+            JvmProofGap,
+        };
+        struct Model;
+        impl JvmActiveSemanticModel for Model {
+            fn is_published(&self) -> bool {
+                true
+            }
+            fn discovery_truncated(&self) -> bool {
+                false
+            }
+            fn qualified_name_disposition(&self, fqn: &str) -> JvmModelDisposition {
+                if fqn == "c.Missing" {
+                    JvmModelDisposition::Unique
+                } else {
+                    JvmModelDisposition::Absent
+                }
+            }
+            fn extraction_gap(&self, fqn: &str) -> Option<JvmPackExtractionGap> {
+                (fqn == "a.Missing").then(|| JvmPackExtractionGap {
+                    pack_id: "fixture".into(),
+                    declaration: fqn.into(),
+                })
+            }
+        }
+        let imports = ["a", "b", "c"].map(|name| ImportInfo {
+            raw_snippet: format!("import {name}.*"),
+            is_wildcard: true,
+            is_global: false,
+            identifier: None,
+            alias: None,
+            path: Some(StructuredImportPath {
+                segments: vec![name.into()],
+                kind: None,
+                lexical_prefixes: Vec::new(),
+                lexical_scopes: Vec::new(),
+                declaration_start_byte: 0,
+            }),
+            binder_span: None,
+        });
+        let scope = KotlinNameScope {
+            package_name: "client",
+            imports: &imports,
+            scope_owners: Vec::new(),
+        };
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = crate::analyzer::kotlin::KotlinAnalyzer::from_project(
+            brokk_bifrost_core::analyzer::project::TestProject::new(root.path(), Language::Kotlin),
+        );
+        let query = AnalyzerQueryScope::new(&analyzer);
+        let result =
+            kotlin_type_name_proof(&analyzer, query.token(), &scope, "Missing", None, &Model);
+        assert!(
+            matches!(result, JvmNameProof::Incomplete(JvmProofGap::PackExtraction(ref gap)) if gap.declaration == "a.Missing"),
+            "{result:?}"
+        );
     }
 
     fn surface_over_model_types<'a>(
@@ -26456,7 +26988,8 @@ verified_raw_artifacts: Vec::new(),
             };
             *ordinal += 100;
         }
-        // A request's publication replaces the legacy projection and seals it.
+        // A foreign publication replaces the evicted projection. The next
+        // request must rebuild, but cannot trust that source's rows.
         let _request = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_read_ledger(
             &analyzer,
             Arc::new(brokk_bifrost_analysis::analyzer::read_ledger::ReadLedger::new()),
@@ -26465,9 +26998,10 @@ verified_raw_artifacts: Vec::new(),
             store
                 .publish_jvm_external_projection(
                     || Ok(Some(JvmExternalProjection {
-                        semantic_sha256: evict_uncertified_test_provider(&store, &provider),
+                        semantic_sha256: evict_test_provider(&store, &provider),
                         provider_id: provider.clone(),
                         source_identity: "request-publication".into(),
+                        exhaustive: true,
                         owners,
                         members,
                         supertypes: Vec::new(),
@@ -26496,18 +27030,19 @@ verified_raw_artifacts: Vec::new(),
         assert!(
             shapes(&second)
                 .iter()
-                .all(|shape| shape.inventory_identity.is_some())
+                .all(|shape| shape.inventory_identity.is_none())
         );
+        assert!(!second.inventory_providers.contains(&provider));
     }
 
     // Model eviction before publishing a replacement, never an in-place state transition.
-    fn evict_uncertified_test_provider(
+    fn evict_test_provider(
         store: &brokk_bifrost_store::analyzer::store::AnalyzerStore,
         provider: &str,
     ) -> String {
         let provider = provider.to_owned();
         store.conn.execute_fixture(move |conn| -> brokk_bifrost_analysis::analyzer::store::Result<String> {
-            let semantic_sha256 = conn.query_row("SELECT semantic_sha256 FROM jvm_external_provider_publications WHERE provider_id=?1 AND publication_state='uncertified'", [&provider], |row| row.get(0))?;
+            let semantic_sha256 = conn.query_row("SELECT semantic_sha256 FROM jvm_external_provider_publications WHERE provider_id=?1", [&provider], |row| row.get(0))?;
             conn.execute("DELETE FROM jvm_external_provider_publications WHERE provider_id=?1", [provider])?;
             Ok(semantic_sha256)
         }).unwrap()
@@ -26640,12 +27175,10 @@ verified_raw_artifacts: Vec::new(),
             store
                 .publish_jvm_external_projection(
                     || Ok(Some(JvmExternalProjection {
-                        semantic_sha256: evict_uncertified_test_provider(
-                            store,
-                            &index.inventory_providers[0]
-                        ),
+                        semantic_sha256: evict_test_provider(store, &index.inventory_providers[0]),
                         provider_id: index.inventory_providers[0].clone(),
                         source_identity: "receipt-publication".into(),
+                        exhaustive: true,
                         owners: Vec::new(),
                         members: Vec::new(),
                         supertypes: Vec::new(),
@@ -26668,7 +27201,14 @@ verified_raw_artifacts: Vec::new(),
     fn provider_sealed_between_requests_rebuilds_retained_inventory() {
         let root = tempfile::tempdir().unwrap();
         let jar = root.path().join("probe.jar");
-        probe_class_jar(&jar);
+        write_test_class_jar(&jar, &probe_registry_base_class_files());
+        let exact =
+            brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_artifact(
+                &jar,
+                &ArtifactProducerLimits::default(),
+            )
+            .unwrap();
+        let expected_source = raw_class_jar_identity(exact.sha256()).1;
         let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(
             &root.path().join("inventory.sqlite"),
         )
@@ -26717,13 +27257,22 @@ verified_raw_artifacts: Vec::new(),
             JvmExternalProjection, JvmExternalPublication,
         };
         let provider = retained.inventory_providers[0].clone();
+        assert!(
+            store
+                .jvm_external_source_certificates(std::slice::from_ref(&provider))
+                .unwrap()
+                .iter()
+                .any(|certificate| certificate.source_identity == expected_source),
+            "the retained input starts with a trusted complete seal"
+        );
         assert_eq!(
             store
                 .publish_jvm_external_projection(
                     || Ok(Some(JvmExternalProjection {
-                        semantic_sha256: evict_uncertified_test_provider(&store, &provider),
+                        semantic_sha256: evict_test_provider(&store, &provider),
                         provider_id: provider,
                         source_identity: "sealed-between-requests".into(),
+                        exhaustive: true,
                         owners: Vec::new(),
                         members: Vec::new(),
                         supertypes: Vec::new(),
@@ -26751,6 +27300,437 @@ verified_raw_artifacts: Vec::new(),
                     == crate::analyzer::jvm::producer_codes::JVM_INVENTORY_SEALED.code)
         );
         assert!(Arc::ptr_eq(&second, &get()));
+    }
+
+    #[test]
+    #[hardwon("#21138: class and source archive projections shared a provider identity")]
+    fn same_archive_bytes_with_class_and_source_suffixes_use_distinct_providers() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("probe.jar");
+        let source = root.path().join("probe-sources.jar");
+        probe_class_jar(&binary);
+        {
+            use std::io::Write;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&binary)
+                .unwrap();
+            let mut zip = zip::ZipWriter::new_append(file).unwrap();
+            zip.start_file(
+                "com/example/probe/Registry.java",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(b"package com.example.probe; public class Registry {}\n")
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        std::fs::copy(&binary, &source).unwrap();
+        let project = TestProject::new(root.path(), Language::Java);
+        let select = |path: &Path| {
+            let config = JvmAnalyzerConfig {
+                external_dependencies: JvmExternalDependencies {
+                    artifact_paths: vec![JvmExternalArtifact {
+                        artifact_path: path.to_owned(),
+                        source_artifact_path: None,
+                        coordinate: None,
+                        origin: JvmExternalArtifactOrigin::Explicit,
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            JvmExternalDeclarationIndex::select_external_inventory::<std::convert::Infallible>(
+                &config,
+                &project,
+                &manifest_scope(&project, &config),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .provider_ids
+        };
+        let binary_ids = select(&binary);
+        let source_ids = select(&source);
+        assert_eq!(binary_ids.len(), 1, "binary selection ran");
+        assert_eq!(source_ids.len(), 1, "source selection ran");
+        assert_ne!(binary_ids, source_ids);
+    }
+
+    #[test]
+    #[hardwon("#21138: warmed uncertified class inventories cannot close member proofs")]
+    fn raw_class_jar_reprojects_uncertified_inventory_across_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let jar = root.path().join("probe.jar");
+        let db = root.path().join("inventory.sqlite");
+        write_test_class_jar(&jar, &probe_registry_base_class_files());
+        let exact =
+            brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_artifact(
+                &jar,
+                &ArtifactProducerLimits::default(),
+            )
+            .unwrap();
+        let (semantic, source) = raw_class_jar_identity(exact.sha256());
+        let provider = jvm_external_provider_id(&semantic);
+        let project = TestProject::new(root.path(), Language::Java);
+        let analyzer = crate::analyzer::java::JavaAnalyzer::new(Arc::new(TestProject::new(
+            root.path(),
+            Language::Java,
+        )));
+        let config = JvmAnalyzerConfig {
+            external_dependencies: JvmExternalDependencies {
+                artifact_paths: vec![JvmExternalArtifact {
+                    artifact_path: jar,
+                    source_artifact_path: None,
+                    coordinate: None,
+                    origin: JvmExternalArtifactOrigin::Explicit,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        {
+            let store =
+                brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(&db).unwrap();
+            let types: Vec<brokk_bifrost_analysis::analyzer::semantic_model::TypeFact> = serde_json::from_value(serde_json::json!([{
+                "id":"owner", "name":"com.example.probe.Registry", "type_kind":"class", "visibility":"public",
+                "locator":{"kind":"artifact", "path":"old.jar", "symbol":"Registry"}
+            }])).unwrap();
+            store
+                .publish_jvm_external_inventory_facts(semantic, &types, &[], true)
+                .unwrap();
+            assert!(
+                store
+                    .jvm_external_source_certificate(&provider, &source)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        for _ in 0..2 {
+            let store =
+                brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(&db).unwrap();
+            let index = JvmExternalDeclarationIndex::build_for_project_with_inventory(
+                &config, &project, &store, &analyzer,
+            )
+            .unwrap();
+            assert!(index.inventory_providers.contains(&provider));
+            assert!(
+                store
+                    .jvm_external_source_certificate(&provider, &source)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                index.members_by_owner["com.example.probe.Registry"].members["register"]
+                    .call_shapes
+                    .iter()
+                    .any(|shape| shape.inventory_identity.is_some())
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#21467: raw Partial class JARs re-ran the producer on every warm discovery (#21138 r5 F2)"
+    )]
+    #[expect(clippy::disallowed_methods, reason = "fixture inspects inventory rows")]
+    fn raw_partial_class_jar_reuses_positive_inventory_across_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let jar = root.path().join("partial.jar");
+        let db = root.path().join("inventory.sqlite");
+        let mut classes = probe_registry_base_class_files()
+            .into_iter()
+            .collect::<Vec<_>>();
+        classes.push(TestClassFile {
+            internal_name: "p/Outer$Inner",
+            super_internal_name: "java/lang/Object",
+            methods: &[],
+            private_nested: false,
+        });
+        write_test_class_jar(&jar, &classes);
+        let exact =
+            brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_artifact(
+                &jar,
+                &ArtifactProducerLimits::default(),
+            )
+            .unwrap();
+        let request = ArtifactProductionRequest {
+            path: jar.clone(),
+            artifact_kind: ExternalArtifactKind::JavaClassJar,
+            pack_id: "bifrost.external.java".into(),
+            pack_version: env!("CARGO_PKG_VERSION").into(),
+            ecosystem: "maven".into(),
+            compatibility: Compatibility {
+                bifrost: None,
+                toolchains: vec![],
+            },
+            activation: vec![],
+            provenance: Provenance {
+                rust_artifact_approximation: None,
+                source: "local dependency artifact".into(),
+                revision: None,
+            },
+            license: "NOASSERTION".into(),
+            safety: Safety {
+                generated_code_only: false,
+                review_required: false,
+            },
+        };
+        let production = JavaJarPackProducer.produce_loaded_artifact(
+            &request,
+            &ArtifactProducerLimits::default(),
+            None,
+            &exact,
+        );
+        assert_eq!(
+            production.completeness,
+            brokk_bifrost_analysis::analyzer::semantic_model::Completeness::Partial
+        );
+        assert!(
+            production.diagnostics.is_empty(),
+            "{:?}",
+            production.diagnostics
+        );
+        assert_eq!(production.suppressed_diagnostics.total(), 0);
+        assert!(
+            matches!(production.pack.as_ref().unwrap().shards.as_slice(), [shard] if matches!(shard.payload, AuthoredPayload::DeclarationFacts { .. }))
+        );
+        let (semantic, complete) = raw_class_jar_identity(exact.sha256());
+        let receipt = format!("raw-java-class-jar-partial:v1:{semantic}");
+        let provider = jvm_external_provider_id(&semantic);
+        let project = TestProject::new(root.path(), Language::Java);
+        let analyzer = crate::analyzer::java::JavaAnalyzer::new(Arc::new(TestProject::new(
+            root.path(),
+            Language::Java,
+        )));
+        let config = JvmAnalyzerConfig {
+            external_dependencies: JvmExternalDependencies {
+                artifact_paths: vec![JvmExternalArtifact {
+                    artifact_path: jar,
+                    source_artifact_path: None,
+                    coordinate: None,
+                    origin: JvmExternalArtifactOrigin::Explicit,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        {
+            let store =
+                brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(&db).unwrap();
+            let types: Vec<brokk_bifrost_analysis::analyzer::semantic_model::TypeFact> = serde_json::from_value(serde_json::json!([{ "id":"fake", "name":"fake.Owner", "type_kind":"class", "visibility":"public", "locator":{"kind":"artifact", "path":"old.jar", "symbol":"Owner"} }])).unwrap();
+            store
+                .publish_jvm_external_inventory_facts(semantic.clone(), &types, &[], false)
+                .unwrap();
+        }
+        let before = CLASS_JAR_PRODUCTIONS.get();
+        for pass in 0..2 {
+            let store =
+                brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(&db).unwrap();
+            let index = JvmExternalDeclarationIndex::build_for_project_with_inventory(
+                &config, &project, &store, &analyzer,
+            )
+            .unwrap();
+            assert_eq!(CLASS_JAR_PRODUCTIONS.get(), before + 1, "pass {pass}");
+            assert!(index.inventory_providers.contains(&provider));
+            assert!(
+                store
+                    .jvm_external_partial_receipt(&provider, &receipt)
+                    .unwrap()
+            );
+            assert!(
+                store
+                    .jvm_external_source_certificate(&provider, &complete)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                index.members_by_owner["com.example.probe.Registry"]
+                    .members
+                    .contains_key("register")
+            );
+            let conn = store.read_conn().unwrap();
+            let (fake, coverage): (i64, bool) = conn.query_row("SELECT (SELECT count(*) FROM jvm_external_owners WHERE provider_id=?1 AND owner_fqn='fake.Owner'), (SELECT callables_complete FROM jvm_external_owners WHERE provider_id=?1 AND owner_fqn='com.example.probe.Registry')", [&provider], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!(fake, 0);
+            assert!(!coverage);
+        }
+    }
+
+    #[test]
+    fn capped_class_jar_is_produced_again_without_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let jar = root.path().join("capped.jar");
+        write_test_class_jar(&jar, &probe_registry_base_class_files());
+        let exact =
+            brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_artifact(
+                &jar,
+                &ArtifactProducerLimits::default(),
+            )
+            .unwrap();
+        let semantic = raw_class_jar_identity(exact.sha256()).0;
+        let provider = jvm_external_provider_id(&semantic);
+        let receipt = format!("raw-java-class-jar-partial:v1:{semantic}");
+        let config = JvmAnalyzerConfig {
+            external_dependencies: JvmExternalDependencies {
+                artifact_paths: vec![JvmExternalArtifact {
+                    artifact_path: jar,
+                    source_artifact_path: None,
+                    coordinate: None,
+                    origin: JvmExternalArtifactOrigin::Explicit,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let project = TestProject::new(root.path(), Language::Java);
+        let analyzer = crate::analyzer::java::JavaAnalyzer::new(Arc::new(TestProject::new(
+            root.path(),
+            Language::Java,
+        )));
+        let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+        let before = CLASS_JAR_PRODUCTIONS.get();
+        CLASS_JAR_RECORD_LIMIT.set(Some(1));
+        for pass in 0..2 {
+            JvmExternalDeclarationIndex::build_for_project_with_inventory(
+                &config, &project, &store, &analyzer,
+            )
+            .unwrap();
+            assert_eq!(CLASS_JAR_PRODUCTIONS.get(), before + pass + 1);
+            assert!(
+                !store
+                    .jvm_external_partial_receipt(&provider, &receipt)
+                    .unwrap()
+            );
+        }
+        CLASS_JAR_RECORD_LIMIT.set(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#21138: an invalid-filename alias of a certified class jar sealed the shared provider"
+    )]
+    fn invalid_filename_alias_does_not_seal_certified_class_provider() {
+        use brokk_bifrost_analysis::analyzer::store::jvm_external_publication::{
+            JvmExternalProjection, JvmExternalPublication,
+        };
+        use std::os::unix::ffi::OsStrExt;
+
+        for invalid_first in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let valid = root.path().join("probe.jar");
+            let invalid = root
+                .path()
+                .join(std::ffi::OsStr::from_bytes(b"probe-\xff.jar"));
+            write_test_class_jar(&valid, &probe_registry_base_class_files());
+            std::fs::copy(&valid, &invalid).unwrap();
+            let exact = brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_artifact(
+                &valid, &ArtifactProducerLimits::default(),
+            ).unwrap();
+            let (semantic, source) = raw_class_jar_identity(exact.sha256());
+            let provider = jvm_external_provider_id(&semantic);
+            let store =
+                brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+            let project = TestProject::new(root.path(), Language::Java);
+            let analyzer = crate::analyzer::java::JavaAnalyzer::new(Arc::new(TestProject::new(
+                root.path(),
+                Language::Java,
+            )));
+            let config = |paths: Vec<std::path::PathBuf>| JvmAnalyzerConfig {
+                external_dependencies: JvmExternalDependencies {
+                    artifact_paths: paths
+                        .into_iter()
+                        .map(|artifact_path| JvmExternalArtifact {
+                            artifact_path,
+                            source_artifact_path: None,
+                            coordinate: None,
+                            origin: JvmExternalArtifactOrigin::Explicit,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let paths = if invalid_first {
+                vec![invalid.clone(), valid.clone()]
+            } else {
+                vec![valid.clone(), invalid.clone()]
+            };
+            let both_config = config(paths);
+            let mut visited = Vec::new();
+            JvmExternalDeclarationIndex::select_external_inventory::<std::convert::Infallible>(
+                &both_config,
+                &project,
+                &manifest_scope(&project, &both_config),
+                |selected| {
+                    visited.push(selected.path.to_path_buf());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(visited.len(), 2);
+            assert!(visited.contains(&valid) && visited.contains(&invalid));
+            let index = JvmExternalDeclarationIndex::build_for_project_with_inventory(
+                &both_config,
+                &project,
+                &store,
+                &analyzer,
+            )
+            .unwrap();
+            assert!(index.inventory_providers.contains(&provider));
+            assert!(
+                store
+                    .jvm_external_source_certificate(&provider, &source)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                index.members_by_owner["com.example.probe.Registry"].members["register"]
+                    .call_shapes
+                    .iter()
+                    .any(|shape| shape.inventory_identity.is_some())
+            );
+            assert!(
+                !index
+                    .production_diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code
+                        == crate::analyzer::jvm::producer_codes::JVM_INVENTORY_SEALED.code)
+            );
+
+            assert_eq!(
+                store
+                    .publish_jvm_external_projection(
+                        || Ok(Some(JvmExternalProjection {
+                            semantic_sha256: evict_test_provider(&store, &provider),
+                            provider_id: provider.clone(),
+                            source_identity: "foreign-seal".into(),
+                            exhaustive: true,
+                            owners: Vec::new(),
+                            members: Vec::new(),
+                            supertypes: Vec::new(),
+                        })),
+                        || false,
+                    )
+                    .unwrap(),
+                JvmExternalPublication::Available
+            );
+            let index = JvmExternalDeclarationIndex::build_for_project_with_inventory(
+                &config(vec![invalid]),
+                &project,
+                &store,
+                &analyzer,
+            )
+            .unwrap();
+            assert!(!index.inventory_providers.contains(&provider));
+            assert!(
+                index
+                    .production_diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code
+                        == crate::analyzer::jvm::producer_codes::JVM_INVENTORY_SEALED.code)
+            );
+        }
     }
 
     #[test]
@@ -26789,9 +27769,10 @@ verified_raw_artifacts: Vec::new(),
                     store
                         .publish_jvm_external_projection(
                             || Ok(Some(JvmExternalProjection {
-                                semantic_sha256: selected.exact.sha256().to_owned(),
+                                semantic_sha256: raw_class_jar_identity(selected.exact.sha256()).0,
                                 provider_id: selected.provider_id,
                                 source_identity: "sealed-empty".into(),
+                                exhaustive: true,
                                 owners: Vec::new(),
                                 members: Vec::new(),
                                 supertypes: Vec::new(),
@@ -26813,7 +27794,7 @@ verified_raw_artifacts: Vec::new(),
             &config, &project, &store, &analyzer,
         )
         .expect("sealed inventory is an outcome, not a store error");
-        assert_eq!(index.inventory_providers.len(), 1);
+        assert!(index.inventory_providers.is_empty());
         let diagnostic = index
             .production_diagnostics
             .iter()
@@ -28931,7 +29912,8 @@ verified_raw_artifacts: Vec::new(),
         let coverage: (bool, bool, bool, bool) = conn.query_row(
             "SELECT callables_complete,values_complete,types_complete,supertypes_complete FROM jvm_external_owners WHERE provider_id=?1 AND owner_fqn='com.example.probe.Registry'",
             [provider], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap();
-        assert_eq!(coverage, (true, true, true, true));
+        // This fixture has an unsealed inventory, which cannot certify exhaustion.
+        assert_eq!(coverage, (false, false, false, false));
         let gaps = std::cell::RefCell::new(Vec::new());
         let declared = JvmExternalDeclarations::new(stored.as_ref(), None)
             .resolve_member_spelling(
@@ -30062,6 +31044,7 @@ verified_raw_artifacts: Vec::new(),
                             semantic_sha256: shard.manifest.semantic_sha256.clone(),
                             provider_id: jvm_external_provider_id(&shard.manifest.semantic_sha256),
                             source_identity: "sealed-empty".into(),
+                            exhaustive: true,
                             owners: Vec::new(),
                             members: Vec::new(),
                             supertypes: Vec::new(),

@@ -343,6 +343,28 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), KotlinLoweringError> {
+        // Keep composed conditions in the ordinary short-circuit lowering so
+        // each Boolean leaf retains its own source-mapped guard. RQL uses the
+        // leaf facts to qualify a composed condition, including leaves that
+        // become unreachable after an earlier constant decision.
+        if !matches!(
+            node.kind(),
+            "conjunction_expression"
+                | "disjunction_expression"
+                | "prefix_expression"
+                | "parenthesized_expression"
+        ) && let Some(value) = constants::folded_boolean(self, node)
+        {
+            let decision = self.point(builder, node, Vec::new())?;
+            self.edge(builder, entry, EdgeTarget::normal(decision))?;
+            return if value {
+                self.edge(builder, decision, when_true)?;
+                self.record_constant_guard(builder, decision, value, Some(when_true), None)
+            } else {
+                self.edge(builder, decision, when_false)?;
+                self.record_constant_guard(builder, decision, value, None, Some(when_false))
+            };
+        }
         match node.kind() {
             // A folded literal keeps exactly one arm, so an `if (false)` body
             // is never reachable. The guard row is what still says the branch
@@ -511,6 +533,33 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             point,
             predicate,
             subject,
+            arm(when_true),
+            arm(when_false),
+        )?;
+        Ok(())
+    }
+
+    /// Publish a proven Boolean with the exact same polarity used to select
+    /// the only CFG edge. The fold is evaluated once at condition dispatch.
+    fn record_constant_guard(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        value: bool,
+        when_true: Option<EdgeTarget>,
+        when_false: Option<EdgeTarget>,
+    ) -> Result<(), KotlinLoweringError> {
+        let arm = |target: Option<EdgeTarget>| {
+            target.map(|target| GuardArm {
+                target_point: target.point,
+                kind: target.kind,
+            })
+        };
+        self.session.add_guard_fact(
+            builder,
+            point,
+            GuardPredicate::ConstantBoolean { value },
+            None,
             arm(when_true),
             arm(when_false),
         )?;

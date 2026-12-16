@@ -645,6 +645,7 @@ impl ValueFlowCacheStatsSnapshot {
 /// giving one query an independent attribution scope.
 #[derive(Clone)]
 pub struct ValueFlowCache {
+    max_retained_bytes: u64,
     snapshots: CompleteValueCache<SnapshotKey, MemoizedSnapshot>,
     dispatch: CompleteValueCache<DispatchKey, MemoizedDispatch>,
     bindings: CompleteValueCache<BindingsKey, MemoizedBindings>,
@@ -660,12 +661,22 @@ impl Default for ValueFlowCache {
 impl ValueFlowCache {
     /// Build a cache that bounds each sub-cache to `max_retained_bytes`.
     pub fn new(max_retained_bytes: u64) -> Self {
+        Self::with_stats(max_retained_bytes, Arc::new(ValueFlowCacheStats::default()))
+    }
+
+    fn with_stats(max_retained_bytes: u64, stats: Arc<ValueFlowCacheStats>) -> Self {
         Self {
+            max_retained_bytes,
             snapshots: CompleteValueCache::new(max_retained_bytes, weigh_snapshot),
             dispatch: CompleteValueCache::new(max_retained_bytes, weigh_dispatch),
             bindings: CompleteValueCache::new(max_retained_bytes, weigh_bindings),
-            stats: Arc::new(ValueFlowCacheStats::default()),
+            stats,
         }
+    }
+
+    /// Build a private, empty cache preserving this cache's per-subcache byte limit.
+    pub(crate) fn isolated(&self) -> Self {
+        Self::with_stats(self.max_retained_bytes, Arc::clone(&self.stats))
     }
 
     /// Share retained entries while starting an independent counter scope.
@@ -677,6 +688,7 @@ impl ValueFlowCache {
     /// for the query that reports them.
     pub fn with_fresh_stats(&self) -> Self {
         Self {
+            max_retained_bytes: self.max_retained_bytes,
             snapshots: self.snapshots.clone(),
             dispatch: self.dispatch.clone(),
             bindings: self.bindings.clone(),
@@ -1038,6 +1050,11 @@ impl<'a> WorkspaceValueFlowProvider<'a> {
         cache: ValueFlowCache,
     ) -> Self {
         let dispatch_sessions = Arc::new(oracle.prepare_workspace_dispatch_pool());
+        let cache = if provider_behavior.is_reusable() {
+            cache
+        } else {
+            cache.isolated()
+        };
         Self {
             oracle,
             provider_behavior,
@@ -1046,6 +1063,12 @@ impl<'a> WorkspaceValueFlowProvider<'a> {
             dispatch_reads: None,
             retained_writes: Arc::new(AtomicBool::new(false)),
             refused: Arc::default(),
+        }
+    }
+
+    fn refuse_unattested_reuse(&self) {
+        if !self.provider_behavior.is_reusable() {
+            self.oracle.workspace().analyzer().refuse_read_reuse();
         }
     }
 
@@ -1216,6 +1239,7 @@ impl ValueFlowProvider for WorkspaceValueFlowProvider<'_> {
         context: &OracleCallContext,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<ValueFlowSnapshot>, SemanticProviderError> {
+        self.refuse_unattested_reuse();
         let projection = self
             .oracle
             .payload_projection_identity(procedure, request)?;
@@ -1336,6 +1360,7 @@ impl ValueFlowProvider for WorkspaceValueFlowProvider<'_> {
         call: &CallSiteHandle,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<DispatchResult>, SemanticProviderError> {
+        self.refuse_unattested_reuse();
         let key = DispatchKey::for_query(call, self.provider_behavior, *self.oracle.limits());
         if let Some(value) = RefusedFills::get(&self.refused.dispatch, &key) {
             if let Some(outcome) = self.admitted_hit(&value, request) {
@@ -1446,6 +1471,7 @@ impl ValueFlowProvider for WorkspaceValueFlowProvider<'_> {
         context: &OracleCallContext,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<DispatchResult>, SemanticProviderError> {
+        self.refuse_unattested_reuse();
         self.join_context_verdict(context);
         if context.calls().is_empty() && !context.was_truncated() {
             return self.resolve_call(call, request);
@@ -1477,6 +1503,7 @@ impl ValueFlowProvider for WorkspaceValueFlowProvider<'_> {
         context: &OracleCallContext,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<CallBindings>, SemanticProviderError> {
+        self.refuse_unattested_reuse();
         self.join_context_verdict(context);
         let key = BindingsKey::for_query(
             call,
@@ -2945,5 +2972,99 @@ mod tests {
         assert_eq!(cache.dispatch_hits(), 2);
         assert_eq!(cold_reads.observations(), cached_reads.observations());
         assert_eq!(cold_reads.observations().len(), 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21950: unattested value-flow cache isolation must preserve caller capacity and query stats"
+    )]
+    fn unattested_provider_isolates_cache_while_preserving_caller_capacity() {
+        let project = InlineTestProject::with_language(Language::TypeScript)
+            .file(
+                "flow.ts",
+                "function leaf(v: number) { return v; }\nexport function caller() { return leaf(1); }\n",
+            )
+            .file("tsconfig.json", " ".repeat(1024 * 1024 + 1))
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        assert!(workspace.analyzer().workspace_content_identity().is_none());
+
+        let cancellation = CancellationToken::new();
+        let mut materialization_budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("flow.ts"),
+                &mut SemanticRequest::new(&mut materialization_budget, &cancellation),
+            )
+            .expect("fixture semantic materialization")
+            .available_value()
+            .cloned()
+            .expect("fixture artifact");
+        let caller = artifact
+            .procedures()
+            .iter()
+            .find(|procedure| {
+                procedure
+                    .locator()
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|segment| segment.name())
+                    == Some("caller")
+            })
+            .and_then(|procedure| artifact.procedure_handle(procedure.id()))
+            .expect("fixture caller");
+        let call = caller
+            .semantics()
+            .call_sites()
+            .iter()
+            .find_map(|call| caller.call_site_handle(call.id))
+            .expect("fixture call");
+
+        let workspace_cache = ValueFlowCache::new(1);
+        let caller_cache = workspace_cache.with_fresh_stats();
+        let independent_fork = workspace_cache.with_fresh_stats();
+        let provider = WorkspaceValueFlowProvider::new(&workspace, caller_cache.clone());
+        assert!(!provider.provider_behavior.is_reusable());
+        assert_eq!(provider.cache.max_retained_bytes, 1);
+
+        let mut budget = SemanticBudget::default();
+        let first = provider
+            .resolve_call(&call, &mut SemanticRequest::new(&mut budget, &cancellation))
+            .expect("first resolve");
+        assert!(first.available_value().is_some());
+        // `artifact_bytes()` drives moka's pending maintenance so the 1-byte
+        // cap evicts immediately instead of retaining under the 32 MiB default.
+        assert_eq!(
+            provider.cache.artifact_bytes(),
+            0,
+            "1-byte isolated cache must evict instead of inheriting the 32 MiB default"
+        );
+        let second = provider
+            .resolve_call(&call, &mut SemanticRequest::new(&mut budget, &cancellation))
+            .expect("second resolve");
+        assert!(second.available_value().is_some());
+        assert_eq!(
+            provider.cache.dispatch_hits(),
+            0,
+            "1-byte isolated cache must preserve caller capacity rather than 32 MiB default"
+        );
+        assert_eq!(provider.cache.dispatch_misses(), 2);
+        assert_eq!(caller_cache.dispatch_misses(), 2);
+        assert_eq!(workspace_cache.dispatch_misses(), 0);
+        assert_eq!(independent_fork.dispatch_misses(), 0);
+
+        let workspace_cache = ValueFlowCache::default();
+        let query_cache = workspace_cache.with_fresh_stats();
+        for _ in 0..2 {
+            let provider = WorkspaceValueFlowProvider::new(&workspace, query_cache.clone());
+            let answer = provider
+                .resolve_call(&call, &mut SemanticRequest::new(&mut budget, &cancellation))
+                .expect("isolated resolve");
+            assert!(answer.available_value().is_some());
+        }
+        assert_eq!(query_cache.dispatch_hits(), 0);
+        assert_eq!(query_cache.dispatch_misses(), 2);
+        assert_eq!(workspace_cache.dispatch_misses(), 0);
     }
 }

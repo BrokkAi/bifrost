@@ -215,8 +215,9 @@ struct ProcedureSpec<'tree> {
     kind: ProcedureKind,
     properties: ProcedureProperties,
     returns_value: bool,
-    captures: Vec<(Box<str>, Node<'tree>)>,
+    captures: Vec<(Box<str>, Node<'tree>, bool)>,
     incomplete_captures: bool,
+    rebound_by_reference: std::collections::HashSet<Box<str>>,
     owns_recovered_syntax: bool,
     source_range_holes: Vec<SourceSpan>,
 }
@@ -338,6 +339,7 @@ fn enumerate_procedures<'tree>(
                         returns_value: false,
                         captures: Vec::new(),
                         incomplete_captures: false,
+                        rebound_by_reference: Default::default(),
                         owns_recovered_syntax: file_owns_recovery,
                         source_range_holes: Vec::new(),
                     }),
@@ -408,6 +410,7 @@ fn enumerate_procedures<'tree>(
                     returns_value,
                     captures: Vec::new(),
                     incomplete_captures: false,
+                    rebound_by_reference: Default::default(),
                     owns_recovered_syntax: false,
                     source_range_holes: Vec::new(),
                 })
@@ -640,10 +643,19 @@ fn inventory_php_captures<'tree>(
             for (name, node) in &demands[i] {
                 charge_prepass(inventory, cancellation)?;
                 if bindings[parent].contains(name) {
-                    specs[i].captures.push((name.clone(), *node));
+                    specs[i].captures.push((name.clone(), *node, false));
                     bindings[i].insert(name.clone());
                 } else {
                     specs[i].incomplete_captures = true;
+                }
+            }
+            for (name, node) in &reference_demands[i] {
+                charge_prepass(inventory, cancellation)?;
+                if bindings[parent].contains(name) {
+                    specs[i].captures.push((name.clone(), *node, true));
+                    specs[i].rebound_by_reference.insert(name.clone());
+                    specs[parent].rebound_by_reference.insert(name.clone());
+                    bindings[i].insert(name.clone());
                 }
             }
         } else if !demands[i].is_empty() {
@@ -1062,6 +1074,7 @@ struct LoweringContext<'tree, 'targets> {
     prepared: &'tree PreparedSyntaxTree,
     structural_node_index: Option<&'targets StructuralNodeIndex>,
     procedure_targets: &'targets HashMap<usize, &'targets ProcedureSpec<'tree>>,
+    rebound_by_reference: &'targets std::collections::HashSet<Box<str>>,
     session: ProcedureLoweringSession<'targets>,
     expression_values: HashMap<usize, ValueId>,
     parameters: HashMap<Box<str>, ValueId>,
@@ -1092,12 +1105,12 @@ struct LocalBinding {
     value: ValueId,
 }
 
-fn lower_procedure<'tree>(
+fn lower_procedure<'tree, 'targets>(
     prepared: &'tree PreparedSyntaxTree,
     classes: &'tree PhpClassInventory,
-    procedure_targets: &HashMap<usize, &ProcedureSpec<'tree>>,
-    structural_node_index: Option<&StructuralNodeIndex>,
-    spec: &ProcedureSpec<'tree>,
+    procedure_targets: &'targets HashMap<usize, &'targets ProcedureSpec<'tree>>,
+    structural_node_index: Option<&'targets StructuralNodeIndex>,
+    spec: &'targets ProcedureSpec<'tree>,
     budget: &SemanticBudget,
     cancellation: &CancellationToken,
 ) -> Result<(ProcedureSemanticsParts, SemanticWork), PhpLoweringError> {
@@ -1130,13 +1143,14 @@ fn lower_procedure<'tree>(
         spec.body,
         enclosing_class.as_deref(),
     );
-    for (name, _) in &spec.captures {
+    for (name, _, _) in &spec.captures {
         local_types.remove(name);
     }
     let mut context = LoweringContext {
         prepared,
         structural_node_index,
         procedure_targets,
+        rebound_by_reference: &spec.rebound_by_reference,
         session,
         expression_values: HashMap::default(),
         parameters: HashMap::default(),
@@ -1423,7 +1437,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let Some(parent) = spec.lexical_parent else {
             return Ok(());
         };
-        for (index, (name, reference)) in spec.captures.iter().enumerate() {
+        for (index, (name, reference, is_reference)) in spec.captures.iter().enumerate() {
             let metadata = self.session.add_value_mapping(builder, *reference)?;
             let value = self.session.add_value_with_metadata(
                 builder,
@@ -1460,6 +1474,18 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     value,
                 },
             );
+            if *is_reference {
+                self.session.add_gap_with_impacts_and_discharge(
+                    builder,
+                    entry,
+                    SemanticGapSubject::Value(value),
+                    SemanticCapability::Captures,
+                    SemanticGapImpacts::NONE,
+                    SemanticGapKind::Unsupported,
+                    SemanticGapDischarge::RebindAtCallOrSuspension,
+                    "a PHP by-reference capture may be rebound by another callable",
+                )?;
+            }
         }
         Ok(())
     }
@@ -1575,6 +1601,29 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         Ok(())
     }
 
+    fn implicit_closure_boundary(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+    ) -> Result<ProgramPointId, PhpLoweringError> {
+        let boundary = self.point(builder, node, Vec::new())?;
+        self.session
+            .add_target_edge(builder, entry, EdgeTarget::normal(boundary))?;
+        self.session.record_gap(
+            builder,
+            boundary,
+            SemanticGapSubject::Point,
+            SemanticCapability::Calls,
+            SemanticGapKind::Unsupported,
+            "PHP may run a by-reference closure implicitly before this read",
+        )?;
+        let read = self.point(builder, node, Vec::new())?;
+        self.session
+            .add_target_edge(builder, boundary, EdgeTarget::normal(read))?;
+        Ok(read)
+    }
+
     fn leaf_expression(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -1599,8 +1648,17 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             node,
             expression_value_kind(self.prepared.source(), node),
         )?;
-        self.emit_lexical_input_flow(builder, node, entry, value)?;
-        self.session.add_target_edge(builder, entry, next)
+        let read_point = if node.kind() == "variable_name"
+            && self
+                .rebound_by_reference
+                .contains(php_variable_name(self.prepared.source(), node))
+        {
+            self.implicit_closure_boundary(builder, node, entry)?
+        } else {
+            entry
+        };
+        self.emit_lexical_input_flow(builder, node, read_point, value)?;
+        self.session.add_target_edge(builder, read_point, next)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4811,9 +4869,39 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         entry: ProgramPointId,
         next: EdgeTarget,
     ) -> Result<(), PhpLoweringError> {
+        let target = self.procedure_targets.get(&node.id()).copied();
+        let entry = if target.is_some_and(|target| {
+            target.captures.iter().any(|(name, _, by_reference)| {
+                !by_reference && self.rebound_by_reference.contains(name)
+            })
+        }) {
+            self.implicit_closure_boundary(builder, node, entry)?
+        } else {
+            entry
+        };
         let result = self.expression_value(builder, node, SemanticValueKind::Callable)?;
         let metadata = self.metadata(entry)?;
-        let target = self.procedure_targets.get(&node.id()).copied();
+        // By-reference rebinding remains fail-closed until alias modeling (#19810, #19822).
+        let by_reference = php_closure_captures_by_reference(node);
+        if by_reference {
+            for (capture, is_reference) in anonymous_function_capture_entries(node) {
+                if is_reference
+                    && let Some((binding, _)) =
+                        self.binding_value(php_variable_name(self.prepared.source(), capture))
+                {
+                    self.session.add_gap_with_impacts_and_discharge(
+                        builder,
+                        entry,
+                        SemanticGapSubject::Value(binding),
+                        SemanticCapability::Captures,
+                        SemanticGapImpacts::NONE,
+                        SemanticGapKind::Unsupported,
+                        SemanticGapDischarge::RebindAtCallOrSuspension,
+                        "a PHP by-reference closure may rebind this binding when it runs",
+                    )?;
+                }
+            }
+        }
         let environment = if target.is_some_and(|target| !target.captures.is_empty()) {
             Some(self.session.add_allocation(
                 builder,
@@ -4847,14 +4935,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             },
         )?;
         if let (Some(target), Some(environment)) = (target, environment) {
-            for (index, (name, _)) in target.captures.iter().enumerate() {
+            for (index, (name, _, is_reference)) in target.captures.iter().enumerate() {
                 let (source, _) = self.binding_value(name).ok_or_else(|| {
                     PhpLoweringError::Invalid(format!(
                         "PHP captured binding {name} is absent in parent"
                     ))
                 })?;
                 let destination = lexical_capture_destination(false, index, "php")?;
-                self.session.add_capture(
+                let capture = self.session.add_capture(
                     builder,
                     entry,
                     result,
@@ -4862,13 +4950,25 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     environment,
                     CaptureSource::Value(source),
                     destination,
-                    CaptureMode::Value,
+                    if *is_reference {
+                        CaptureMode::Unknown
+                    } else {
+                        CaptureMode::Value
+                    },
                 )?;
+                if *is_reference {
+                    self.session.record_gap(
+                        builder,
+                        entry,
+                        SemanticGapSubject::Capture(capture),
+                        SemanticCapability::Captures,
+                        SemanticGapKind::Unknown,
+                        "PHP by-reference closure capture requires alias modeling",
+                    )?;
+                }
             }
         }
-        // By-reference rebinding remains fail-closed until alias modeling (#19810, #19822).
-        let by_reference = php_closure_captures_by_reference(node);
-        if target.is_none() || by_reference {
+        if target.is_none() {
             self.session.record_gap(
                 builder,
                 entry,
@@ -9295,8 +9395,17 @@ mod tests {
                 .iter()
                 .map(|p| p.captures.len())
                 .sum::<usize>(),
+            2,
+            "the arrow snapshots the name and its child captures it by reference"
+        );
+        assert_eq!(
+            relay_reference
+                .iter()
+                .flat_map(|p| &p.captures)
+                .filter(|c| c.mode == CaptureMode::Unknown)
+                .count(),
             1,
-            "the arrow snapshots the reference-use name for its child"
+            "only the by-reference capture is unknown"
         );
         let root_closure = lower_php("<?php $f = fn() => $missing;");
         assert!(

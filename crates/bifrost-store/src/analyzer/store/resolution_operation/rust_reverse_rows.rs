@@ -9832,7 +9832,7 @@ mod tests {
                     .iter()
                     .filter(|line| {
                         line.contains(
-                            "SEARCH candidate USING COVERING INDEX resolution_rust_reverse_gap_candidates_name (candidate_name=? AND namespace=? AND blob_id=?",
+                            "SEARCH candidate USING COVERING INDEX resolution_rust_reverse_gap_candidates_name (blob_id=? AND candidate_name=? AND namespace=?",
                         )
                     })
                     .count();
@@ -9863,7 +9863,7 @@ mod tests {
                 // The macro wildcard arm scans inputs once per host and then
                 // seeks the candidate and its reason by the complete site key.
                 let candidate = plan.iter().position(|line| line.contains(
-                    "SEARCH candidate USING COVERING INDEX resolution_rust_reverse_gap_candidates_name (candidate_name=? AND namespace=? AND blob_id=? AND site=?)"
+                    "SEARCH candidate USING COVERING INDEX resolution_rust_reverse_gap_candidates_name (blob_id=? AND candidate_name=? AND namespace=? AND site=?)"
                 )).unwrap_or_else(|| panic!("{state:?}: wildcard candidate seek missing: {plan:?}"));
                 let arm_start = plan[..candidate]
                     .iter()

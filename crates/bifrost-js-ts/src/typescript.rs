@@ -1696,6 +1696,191 @@ mod recovered_member_name_tests {
         parse_typescript_file(&file, source, &tree)
     }
 
+    #[test]
+    fn body_counts_cover_calls_arrows_and_signatures() {
+        let source = "function compact(x: number) { return g(x); }\nfunction expanded(long: number) { return g(\n long, // comment\n); }\nconst arrow = () => ({ a: 1 });\nfunction overload(x: string): string;\n";
+        let parsed = parse(source);
+        let count = |name: &str| {
+            let unit = parsed
+                .declarations()
+                .iter()
+                .find(|unit| unit.identifier() == name)
+                .unwrap();
+            parsed
+                .body_normalized_token_counts
+                .get(&(unit.clone(), parsed.ranges[unit][0]))
+                .copied()
+        };
+        assert!(count("compact").is_some());
+        assert_eq!(count("compact"), count("expanded"));
+        assert!(count("arrow").is_some_and(|value| value > 0));
+        assert_eq!(count("overload"), None);
+        let hole = parse("function f() { return [a, ,]; }");
+        let no_hole = parse("function f() { return [a,]; }");
+        let get = |p: &brokk_bifrost_core::analyzer::parsed_file::ParsedFile| {
+            let u = p.declarations().iter().find(|u| u.identifier() == "f")?;
+            p.body_normalized_token_counts
+                .get(&(u.clone(), p.ranges[u][0]))
+                .copied()
+        };
+        assert!(get(&hole).is_some());
+        assert_eq!(get(&hole), get(&no_hole));
+        let parse_tsx = |source: &str| {
+            let temp = tempfile::tempdir().unwrap();
+            let file = ProjectFile::new(temp.path().canonicalize().unwrap(), "fixture.tsx");
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_typescript::LANGUAGE_TSX.into())
+                .unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            parse_typescript_file(&file, source, &tree)
+        };
+        let jsx = |body: &str| {
+            get(&parse_tsx(&format!(
+                "function f() {{ return <div>{body}</div>; }}"
+            )))
+            .unwrap()
+        };
+        assert_eq!(jsx(""), jsx("   "));
+        assert_eq!(jsx(""), jsx("  \n  "));
+        assert_eq!(jsx(""), jsx("\r\n  "));
+        assert_eq!(jsx(""), jsx("{/*note*/}"));
+        assert!(jsx("{x}") > jsx(""));
+        assert!(jsx(",") > jsx(""));
+        assert!(jsx("{...props}") > jsx(""));
+        let tsx_stmt =
+            |statement: &str| get(&parse_tsx(&format!("function f() {{ {statement} }}"))).unwrap();
+        assert_eq!(tsx_stmt("type T = A"), tsx_stmt("type T = | A"));
+        assert_eq!(tsx_stmt("type T = A"), tsx_stmt("type T = & A"));
+        assert_eq!(
+            tsx_stmt("type T = A | B"),
+            tsx_stmt("type T = | /*c*/ A | B")
+        );
+        assert_eq!(
+            tsx_stmt("type T = A & B"),
+            tsx_stmt("type T = & /*c*/ A & B")
+        );
+        let a = parse("function f() { return /abc/.test(`short`); }");
+        let b = parse("function f() { return /longer-pattern/.test(`different contents`); }");
+        assert!(get(&a).is_some());
+        assert_eq!(get(&a), get(&b));
+        assert_eq!(get(&parse("function f() { return `a${x`; }")), None);
+        assert_eq!(get(&parse("function f() { type T = `a${X`; }")), None);
+        let count_expr =
+            |expr: &str| get(&parse(&format!("function f() {{ return {expr}; }}"))).unwrap();
+        assert_eq!(count_expr("`short`"), count_expr("`different contents`"));
+        assert_eq!(count_expr("``"), count_expr("`contents`"));
+        assert!(count_expr("`${compute(a + b)}`") > count_expr("`plain`"));
+        assert_eq!(count_expr("`short ${x}`"), count_expr("`longer text ${y}`"));
+        assert_eq!(
+            count_expr("`short ${x}`"),
+            count_expr("`longer text\\n ${y}`")
+        );
+        assert!(count_expr("`${() => compute(a + b)}`") > count_expr("`${x}`"));
+        let bare = count_expr("`${x}`");
+        for expression in ["`text${x}`", "`${x}text`", "`a\\nb${x}c\\nd`"] {
+            assert_eq!(bare, count_expr(expression), "{expression}");
+        }
+        let stmt =
+            |statement: &str| get(&parse(&format!("function f() {{ {statement} }}"))).unwrap();
+        assert_eq!(stmt("type T = A"), stmt("type T = | A"));
+        assert_eq!(stmt("type T = A"), stmt("type T = & A"));
+        assert_eq!(stmt("type T = A | B"), stmt("type T = | A | B"));
+        assert_eq!(stmt("type T = A & B"), stmt("type T = & A & B"));
+        assert!(stmt("type T = A | B | C") > stmt("type T = A | B"));
+        assert_eq!(stmt("return a | b"), stmt("return a + b"));
+        assert_eq!(stmt("type T = `x${A}y`"), stmt("type T = `${A}`"));
+        assert_eq!(stmt("type T = `hello`"), stmt("type T = ``"));
+        let ty = stmt("type T = { a: number; b: string }");
+        assert_eq!(ty, stmt("type T = { a: number, b: string }"));
+        assert_eq!(ty, stmt("type T = { a: number, b: string, }"));
+        let interface = stmt("interface I { a: number; b: string }");
+        assert_eq!(interface, stmt("interface I { a: number, b: string }"));
+        assert_eq!(interface, stmt("interface I { a: number, b: string, }"));
+        assert_eq!(
+            stmt("const id = <T>(x: T) => x"),
+            stmt("const id = <T,>(x: T) => x")
+        );
+        assert_eq!(stmt("let x: Foo<A, B>"), stmt("let x: Foo<\n A,\n B,\n>"));
+    }
+
+    #[test]
+    fn body_counts_cover_admitted_callable_initializers() {
+        fn assert_count(source: &str, name: &str) {
+            let parsed = parse(source);
+            let unit = parsed
+                .declarations()
+                .iter()
+                .find(|unit| unit.identifier() == name && unit.is_callable())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing callable {name} for {source}: {:?}",
+                        parsed.declarations()
+                    )
+                });
+            let range = parsed.ranges[unit][0];
+            assert!(
+                parsed
+                    .body_normalized_token_counts
+                    .get(&(unit.clone(), range))
+                    .is_some_and(|count| *count > 0),
+                "missing count for {name}"
+            );
+        }
+        assert_count("const obj = { f: (x) => x + 1 };", "f");
+        let parenthesized = parse("const f = ((x) => x + 1);");
+        let field = parenthesized
+            .declarations()
+            .iter()
+            .find(|unit| unit.identifier() == "f")
+            .unwrap();
+        assert!(field.is_field());
+        assert!(
+            !parenthesized
+                .body_normalized_token_counts
+                .contains_key(&(field.clone(), parenthesized.ranges[field][0]))
+        );
+        assert_count("export default function(x) { return x + 1 }", "default");
+        assert_count("export default (x) => x + 1", "default");
+        for (source, name) in [
+            ("const obj = { f: (x) => x + 1 };", "f"),
+            ("export default function(x) { return x + 1 }", "default"),
+            ("export default (x) => x + 1", "default"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let file = ProjectFile::new(temp.path(), "fixture.js");
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_javascript::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            let parsed = crate::javascript::parse_javascript_file(&file, source, &tree);
+            let unit = parsed
+                .declarations()
+                .iter()
+                .find(|unit| unit.identifier() == name && unit.is_callable())
+                .unwrap();
+            assert!(
+                parsed
+                    .body_normalized_token_counts
+                    .get(&(unit.clone(), parsed.ranges[unit][0]))
+                    .is_some_and(|count| *count > 0)
+            );
+        }
+        let class = parse("class C { f = (x) => x + 1; }");
+        for unit in class
+            .declarations()
+            .iter()
+            .filter(|unit| unit.identifier() == "f" && unit.is_callable())
+        {
+            assert!(
+                class
+                    .body_normalized_token_counts
+                    .contains_key(&(unit.clone(), class.ranges[unit][0]))
+            );
+        }
+    }
+
     /// `(identifier, is_field)` for every unit the parse minted, sorted so the
     /// assertions compare sets exactly.
     fn minted(

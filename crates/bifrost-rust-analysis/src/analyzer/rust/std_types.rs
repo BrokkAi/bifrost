@@ -12413,6 +12413,7 @@ mod statics_b {
         let analyzer = &brokk_bifrost_analysis::analyzer::MultiAnalyzer::default();
         let resolution = BoundedResolution::Complete {
             value: DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: Some(DefinitionLookupEvidence {
@@ -12465,6 +12466,7 @@ mod statics_b {
         let undeclared = SemanticId::for_test("request or unaudited stop");
         let resolution = |stops: Vec<SemanticId>| BoundedResolution::Complete {
             value: DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: Some(DefinitionLookupEvidence {
@@ -12536,6 +12538,7 @@ mod statics_b {
                 let nested = completed_proof(analyzer, None, || {
                     observe_proof_resolution(&BoundedResolution::Complete {
                         value: DefinitionLookupOutcome {
+                            selection_reason: None,
                             selected_sites: Vec::new(),
                             inventory_evidence: None,
                             incomplete_evidence: None,

@@ -7,6 +7,84 @@ projection and its commit history does not contain every source commit.
 
 ## [Unreleased]
 
+## [0.17.2] - 2026-12-16
+
+### Compatibility
+
+- Java, Kotlin and Scala lookups report a definite absence (missing owner,
+  member, family or package) only from a Complete external pack. Partial or
+  unsealed packs keep the lookup open with a reason (#21486, #21138). Two
+  copies of the same JVM declarations that differ only in their completeness
+  claims no longer make lookups such as `HashMap` ambiguous (#21647).
+- Release packs pass one admission decision on every path: verify, install
+  and startup reuse. A Complete pack with a nonzero loss ledger is now refused
+  (#21786).
+- Rust type ancestor answers for structs, enums, unions and aliases are now
+  incomplete, because `macro_rules!` can generate impls. Trait answers are
+  unchanged (#21106).
+- Ruby calls on modelled singleton owners, such as `Marshal.load` and
+  `Net::HTTP.get`, are reported as possible targets, never as exact bindings
+  (#21879, #21894).
+- JS/TS import resolution models the tsconfig `moduleResolution` modes. Mode
+  disagreement and `classic` resolution produce fail-closed import gaps, and
+  importer queries now report incomplete on persisted import-graph gaps
+  (#20012).
+- `(assignment :operator ...)` now matches in Python, PHP, Go, C++, Ruby,
+  Kotlin and Scala, where it previously matched nothing. Unsupported
+  kind/operator pairs report an unsupported diagnostic (#21723). Multi-token
+  operators such as Python `not in` use canonical names, and PHP keyword
+  operators match in any case (#21756).
+- Partial-flow fixpoint state is bounded at 512 MiB for producers and 2 GiB
+  for queries. Reaching the bound stops the flow as incomplete and preserves
+  boundary-member completeness (#21453).
+- The cache schema gains two migrations, for import-graph gaps and the Rust
+  reverse-gap candidate name index, and several language cache identities
+  rotate. The first analysis after upgrade recomputes the affected artifacts.
+
+### Added
+
+- `list_function_sources` reports `body_normalized_token_count` for Go,
+  Python, JS/TS, Java, Kotlin, Scala, Rust, C, C++ and C# (#21654).
+- `candidates-of` over an open selection reports incomplete, with a typed
+  reason label, instead of an empty answer (#21805).
+- Bounded local Python lambda invocations resolve to their lambda (#4683).
+
+### Changed
+
+- Kotlin prunes branches proven infeasible by immutable integer expressions
+  and keeps leaf guards when folding composed conditions (#21797, #21827).
+- JS/TS semantic IR emits hidden-call markers for implicit coercions,
+  template substitutions, JSX construction, computed property keys and
+  reference-based `delete`, making flow results more conservative at those
+  points (#21809).
+
+### Fixed
+
+- A UTF-16 `requirements.txt` or Latin-1 `setup.py` no longer fails the whole
+  scan (#21872).
+- Python structural queries no longer panic on `type(x()).state = y`
+  (#21684).
+- PHP closures that capture by reference no longer fail the whole taint run
+  (#21792).
+- Scala `private[x]` boundaries in files with a templated package clause no
+  longer abort the workspace query (#21789).
+- A tsconfig that extends an uninstalled npm preset no longer marks every
+  import indeterminate (#21941).
+- An absolute `--query-file` works under Windows short-name or symlinked
+  workspace roots (#21929).
+- Go nilness passes honor cancellation, so hosted checks no longer overrun
+  the rule deadline (#21582).
+- Python taint tracks `dict.items()` slots, singleton keys on fresh local
+  dictionaries, and list positions through local aliases (#21799, #21801,
+  #21802). Python member access no longer drops surviving class members,
+  `super()` fields or model descriptors, and store-side mutation inventory
+  attributes receiver writes correctly (#21554, #21641, #21642, #21644).
+- JS/TS models immutable module-level constant reads again, prunes infeasible
+  constant-index switch arms, and honours rebinding gaps at calls and
+  suspensions (#21808, #21800, #21794).
+- Rust `call-bindings` queries with small authored limits avoid speculative
+  prefetch and repeated call-target lookups (#21895).
+
 ## [0.17.1] - 2026-12-15
 
 ### Compatibility
@@ -44,6 +122,12 @@ projection and its commit history does not contain every source commit.
   `work.source_bytes` and `tiers`, which can vary with cache warmth (#21620).
 
 ### Fixed
+
+- Java, Kotlin and Scala lookups no longer report a definite absence for a class or member
+  that an external pack dropped from its indexed inventory. A pack whose inventory omits
+  a guarded declaration, a guarded member or a second declaration with the same name is
+  no longer treated as exhaustive, so those lookups now report incomplete. Previously an
+  installed pack could answer "absent" for them (#21138).
 
 - Procedure-effect coverage stays open when a selected summary declares
   execution that is not composed, or when a model executes a callback whose

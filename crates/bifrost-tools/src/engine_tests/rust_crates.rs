@@ -2415,7 +2415,7 @@ impl crate::OuterMarker for crate::outer::nested::X { fn from_outer_mount(&self)
     fn rust_hierarchy_preserves_mounted_trait_ancestors_member_families_and_implicit_callers() {
         use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, CodeUnitIndex, QueryScope};
         use brokk_bifrost_rust::hierarchy::{
-            RustMemberFamily, rust_direct_ancestors, rust_implicit_impl_callers_for_file,
+            RustMemberFamily, rust_direct_ancestors_answer, rust_implicit_impl_callers_for_file,
             rust_member_family_of,
         };
 
@@ -2461,10 +2461,20 @@ impl crate::OuterMarker for crate::outer::nested::X { fn from_outer_mount(&self)
                 .next()
                 .expect("mounted Worker::run");
 
-            let ancestors = rust_direct_ancestors(analyzer, scope.token(), &worker, &|| true)
-                .expect("direct ancestors");
+            let ancestors =
+                rust_direct_ancestors_answer(analyzer, scope.token(), &worker, &|| true)
+                    .expect("direct ancestors");
+            let boundary = brokk_bifrost_rust::graph_support::RustProofCause::GeneratedSurface(
+                brokk_bifrost_rust::graph_support::RustGeneratedSurfaceReason::UnexpandedImplBoundary,
+            );
+            match &ancestors.completion {
+                brokk_bifrost_rust::graph_support::RustProofCompletion::Open { first, rest } => {
+                    assert!(first == &boundary || rest.contains(&boundary));
+                }
+                _ => panic!("expected open ancestor proof"),
+            }
             assert_eq!(
-                ancestors,
+                ancestors.value.value,
                 vec![trait_unit.clone()],
                 "ancestor trait must carry mounted FQN"
             );

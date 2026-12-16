@@ -5,7 +5,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use crate::analyzer::semantic::partial_flow::FileLocalProjectionHost;
@@ -23,6 +23,7 @@ use crate::analyzer::semantic::partial_flow::ports::DirectAwaits;
 use crate::analyzer::semantic::partial_flow::ports::call_port_values;
 use crate::analyzer::semantic::partial_flow::ports::canonical_field_member_matches;
 
+#[cfg(test)]
 use crate::analyzer::semantic::partial_flow::ports::heap_ports_overlap;
 use crate::analyzer::semantic::partial_flow::ports::heap_selectors;
 
@@ -163,9 +164,636 @@ pub const MAX_CROSSED_CLASSES: usize = 16;
 // ten times the corpus maximum (3,000,173,770), rounded up with headroom.
 const MAX_PARTIAL_FLOW_FACT_VISITS: usize = 3_500_000_000;
 
+// Frozen per-procedure deterministic state-byte limits (#21453). Changing
+// either cap changes stored or queried stops and requires a
+// `semantic-ir-rows.tokens` entry. Both limits are independent frozen named
+// constants (never derived from each other at runtime).
+//
+// Three-mode calibration (2026-12-14, CI no-JDK, --profile measure,
+// BIFROST_PARALLELISM=1, creation-site witness accounting + checked linear/
+// nested/(5M+2)-bitmap preflight reserve + variable heap-port pricing;
+// Wasmtime `test_s390x_binemit` was not checked out locally during calibration):
+// - Mode 1 (producer, RETIRE_LOCAL_CARRIERS = true):
+//   * `demand_scheduler.rs::drive_scheduler_inner`: 76.59 MB (73.0 MiB)
+//   * 15 largest production `.rs` files in `crates/` (31,968 procedures):
+//     max 133.24 MB (127.1 MiB) in `fact_resolution.rs::evaluate_states_with_constructed`,
+//     0 ExceededBudget
+//   * 198 non-`vm.go` files of `lestrrat-go/jwx@v1.2.29` (2,122 procedures):
+//     max 1.54 MB in `encoder/opcode.go::Dump`, 0 ExceededBudget
+//   * 4 `goccy/go-json/internal/encoder/*/vm.go::Run` procedures: all 4 hit
+//     512 MiB deterministically at 129.89M visits (40.81 MB setup, 484.15 MB
+//     in_states, 8.99 MB worklist)
+//   * 512 MiB gives 4.03x headroom over the Mode 1 max and 7.01x over
+//     `drive_scheduler_inner`.
+//   * Concurrency bound: parse-time semantic IR backfill runs on a dedicated
+//     Rayon pool of width `default_parallelism()` (`core/analyzer/config.rs`),
+//     with in-flight lowerings capped at pool width (`backfill_flight.rs`),
+//     giving worst-case `default_parallelism() x 512 MiB` logical solver state.
+const MAX_PRODUCER_PARTIAL_FLOW_STATE_BYTES: usize = 512 * 1024 * 1024;
+
+// - Mode 2 / Mode 3 (query, RETIRE_LOCAL_CARRIERS = false, creation-site
+//   witnesses):
+//   * `demand_scheduler.rs::drive_scheduler_inner`: Mode 2 336.84 MB (321.2 MiB),
+//     Mode 3 creation-site 380.34 MB (362.7 MiB)
+//   * 15 largest `.rs` files top-7 union: max Mode 2 587.10 MB (559.9 MiB),
+//     Mode 3 creation-site 589.33 MB (562.0 MiB) in `evaluate_states_with_constructed`
+//   * 198 non-`vm.go` jwx files: max Mode 2 3.10 MB, Mode 3 creation-site 4.21 MB
+//   * 2 GiB gives 3.64x headroom over Mode 3 max and 5.65x over
+//     `drive_scheduler_inner`.
+//   * Concurrency bound: policy batches default to `min(parallelism, 8)`
+//     (`policy/parallel.rs`, overridable via `BIFROST_POLICY_PARALLELISM`) and
+//     MCP `flow_query` runs synchronously per request (`x 2 GiB` logical),
+//     workspace overrides, call masks, active barrier filters, edge kills,
+//     killed conditional partitions and foreign mounts bypass the stored stop
+//     and remain bounded by the 2 GiB query cap. Unfiltered file-local Base
+//     paths use the 512 MiB producer stop as a terminal admission rule through
+//     the stored exceeded_partial_flow_procedures summary.
+const MAX_QUERY_PARTIAL_FLOW_STATE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+// Frozen canonical logical-byte weights for deterministic fixpoint memory
+// accounting (#21453). Never use runtime `size_of`, `.capacity()`, `Arc`
+// refcounts, RSS, or file/mount path lengths in stop decisions. Each constant
+// is guarded below against native struct growth so layout changes cannot
+// silently move persisted stops without a lever token.
+const FACT_KEY_AND_NODE_LOGICAL_BYTES: usize = 104;
+const CROSSED_HEADER_LOGICAL_BYTES: usize = 16;
+const CROSSED_SET_HEADER_LOGICAL_BYTES: usize = 16;
+const CROSSED_WORD_LOGICAL_BYTES: usize = 8;
+const WITNESS_HEADER_LOGICAL_BYTES: usize = 16;
+const WITNESS_STEP_LOGICAL_BYTES: usize = 32;
+const DIRTY_SEED_LOGICAL_BYTES: usize = 4;
+const WORKLIST_HEAP_ENTRY_LOGICAL_BYTES: usize = 16;
+const WORKLIST_STACK_ENTRY_LOGICAL_BYTES: usize = 8;
+const SEED_ENTRY_LOGICAL_BYTES: usize = 16;
+const SETUP_PORT_LOGICAL_BYTES: usize = 64;
+const SETUP_SELECTOR_LOGICAL_BYTES: usize = 64;
+const IMPLICIT_TARGET_LOGICAL_BYTES: usize = 4;
+const OUTPUT_FLOW_RECORD_LOGICAL_BYTES: usize = 64;
+const OUTPUT_DISCHARGED_GAP_LOGICAL_BYTES: usize = 32;
+const OUTPUT_CALL_ID_LOGICAL_BYTES: usize = 4;
+const FINALIZATION_PORT_INDEX_LOGICAL_BYTES: usize = 64;
+
+const _: () = {
+    assert!(
+        FACT_KEY_AND_NODE_LOGICAL_BYTES
+            >= 32 + std::mem::size_of::<(u32, u32)>() + std::mem::size_of::<Fact>()
+    );
+    assert!(
+        FACT_KEY_AND_NODE_LOGICAL_BYTES
+            >= 32 + std::mem::size_of::<(u32, ExtraTarget)>() + std::mem::size_of::<Fact>()
+    );
+    assert!(CROSSED_HEADER_LOGICAL_BYTES >= 2 * std::mem::size_of::<usize>());
+    assert!(CROSSED_SET_HEADER_LOGICAL_BYTES >= std::mem::size_of::<Box<[u64]>>());
+    assert!(CROSSED_WORD_LOGICAL_BYTES >= std::mem::size_of::<u64>());
+    assert!(WITNESS_HEADER_LOGICAL_BYTES >= 2 * std::mem::size_of::<usize>());
+    assert!(WITNESS_STEP_LOGICAL_BYTES >= std::mem::size_of::<WitnessStep>());
+    assert!(DIRTY_SEED_LOGICAL_BYTES >= std::mem::size_of::<u32>());
+    assert!(WORKLIST_HEAP_ENTRY_LOGICAL_BYTES >= std::mem::size_of::<Reverse<(usize, usize)>>());
+    assert!(WORKLIST_STACK_ENTRY_LOGICAL_BYTES >= std::mem::size_of::<usize>());
+    assert!(SEED_ENTRY_LOGICAL_BYTES >= std::mem::size_of::<(u32, u32, bool)>());
+    assert!(IMPLICIT_TARGET_LOGICAL_BYTES >= std::mem::size_of::<u32>());
+    assert!(OUTPUT_FLOW_RECORD_LOGICAL_BYTES >= std::mem::size_of::<PartialFlow>());
+    assert!(OUTPUT_FLOW_RECORD_LOGICAL_BYTES >= std::mem::size_of::<ExtraFlow>());
+    assert!(OUTPUT_CALL_ID_LOGICAL_BYTES >= std::mem::size_of::<CallSiteId>());
+};
+
+fn crossed_logical_bytes(crossed: &Crossed) -> Option<usize> {
+    let words = crossed.sets.first().map_or(0, |set| set.len());
+    let per_set = words
+        .checked_mul(CROSSED_WORD_LOGICAL_BYTES)?
+        .checked_add(CROSSED_SET_HEADER_LOGICAL_BYTES)?;
+    crossed
+        .sets
+        .len()
+        .checked_mul(per_set)?
+        .checked_add(CROSSED_HEADER_LOGICAL_BYTES)
+}
+
+fn crossed_materialized_bytes(crossed: &Crossed) -> Option<usize> {
+    let popcount = crossed.sets.iter().try_fold(0usize, |acc, set| {
+        let bits = set
+            .iter()
+            .fold(0usize, |sum, word| sum + word.count_ones() as usize);
+        acc.checked_add(bits)
+    })?;
+    crossed
+        .sets
+        .len()
+        .checked_mul(CROSSED_SET_HEADER_LOGICAL_BYTES)?
+        .checked_add(popcount.checked_mul(OUTPUT_CALL_ID_LOGICAL_BYTES)?)
+}
+
+fn witness_logical_bytes(witness: &Witness) -> Option<usize> {
+    let Some(steps) = witness.as_deref() else {
+        return Some(0);
+    };
+    steps
+        .len()
+        .checked_mul(WITNESS_STEP_LOGICAL_BYTES)?
+        .checked_add(WITNESS_HEADER_LOGICAL_BYTES)
+}
+
+fn fact_entry_logical_bytes(fact: &Fact) -> Option<usize> {
+    FACT_KEY_AND_NODE_LOGICAL_BYTES.checked_add(crossed_logical_bytes(&fact.crossed)?)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct StateBytesBreakdown {
+    setup: usize,
+    in_states: usize,
+    active_live: usize,
+    flows: usize,
+    worklist: usize,
+    witness_created: usize,
+}
+
+impl StateBytesBreakdown {
+    fn total(self) -> Option<usize> {
+        self.setup
+            .checked_add(self.in_states)?
+            .checked_add(self.active_live)?
+            .checked_add(self.flows)?
+            .checked_add(self.worklist)?
+            .checked_add(self.witness_created)
+    }
+}
+
+// Deterministic logical solver-state bound, independent of native layout,
+// allocator behavior, and paths; this is not a physical RSS ceiling.
+// Persistent multiplicative state is charged exactly: in_states, active_live,
+// flows, dynamic worklist queues, seeds, implicit targets, edge kills,
+// unique ports including selector text, created witnesses, final output,
+// its boundary port-census index, and discharged-gap output keys.
+// A checked one-time reserve covers procedure-local linear and nested setup
+// and worst-case crossed-call bitmap scratch through the final proof census.
+// Borrowed lowered semantics and value flow, allocator and B-tree slack,
+// callee-sized direct_formal_store_fields/file_local_procedure_relations/
+// written_heap_ports projections
+// under SemanticBudget, and downstream SQLite encoding are outside this bound.
+// SemanticBudget::producer() (#12363) separately budgets lowering.
+#[derive(Debug, Clone)]
+struct FixpointStateBudget {
+    limit_bytes: usize,
+    current: StateBytesBreakdown,
+    peak_bytes: usize,
+    peak_breakdown: StateBytesBreakdown,
+    finalization_output_bytes: usize,
+}
+
+#[must_use = "setup byte charge must be released to FixpointStateBudget"]
+struct SetupCharge {
+    bytes: usize,
+}
+
+impl SetupCharge {
+    fn zero() -> Self {
+        Self { bytes: 0 }
+    }
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+    fn admit(
+        &mut self,
+        amount: usize,
+        budget: &mut FixpointStateBudget,
+        traversal: &SemanticExecutionBudget,
+    ) -> Result<(), BudgetRefusal> {
+        budget.add_setup_bytes(amount, traversal)?;
+        self.bytes = self.bytes.checked_add(amount).expect("admitted setup fits");
+        Ok(())
+    }
+    fn absorb(&mut self, mut other: Self) {
+        let transferred = std::mem::take(&mut other.bytes);
+        self.bytes = self
+            .bytes
+            .checked_add(transferred)
+            .expect("admitted setup fits");
+    }
+    fn split(&mut self, amount: usize) -> Self {
+        self.bytes = self
+            .bytes
+            .checked_sub(amount)
+            .expect("charged setup exists");
+        Self { bytes: amount }
+    }
+    fn refund_partial(&mut self, amount: usize, budget: &mut FixpointStateBudget) {
+        self.split(amount).release(budget);
+    }
+    fn release(mut self, budget: &mut FixpointStateBudget) {
+        budget.sub_setup(self.bytes);
+        self.bytes = 0;
+    }
+    fn disarm_for_abort(mut self) {
+        self.bytes = 0;
+    }
+}
+#[cfg(debug_assertions)]
+impl Drop for SetupCharge {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            debug_assert_eq!(self.bytes, 0, "setup charge leaked");
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StateBudgetStopSnapshot {
+    current_total: usize,
+    peak_bytes: usize,
+    peak_breakdown: StateBytesBreakdown,
+    finalization_output_bytes: usize,
+    limit_bytes: usize,
+}
+
+enum SolveAbort<E> {
+    QueryBudget,
+    TraversalLimit,
+    StateBudget {
+        snapshot: StateBudgetStopSnapshot,
+        site: &'static str,
+        zero_fact_visits: bool,
+    },
+    Filter(E),
+}
+
+impl FixpointStateBudget {
+    fn new(limit_bytes: usize) -> Self {
+        Self {
+            limit_bytes,
+            current: StateBytesBreakdown::default(),
+            peak_bytes: 0,
+            peak_breakdown: StateBytesBreakdown::default(),
+            finalization_output_bytes: 0,
+        }
+    }
+
+    fn stop_snapshot(&self) -> StateBudgetStopSnapshot {
+        StateBudgetStopSnapshot {
+            current_total: self.current_total(),
+            peak_bytes: self.peak_bytes,
+            peak_breakdown: self.peak_breakdown,
+            finalization_output_bytes: self.finalization_output_bytes,
+            limit_bytes: self.limit_bytes,
+        }
+    }
+    fn abort<E>(&self, site: &'static str) -> SolveAbort<E> {
+        SolveAbort::StateBudget {
+            snapshot: self.stop_snapshot(),
+            site,
+            zero_fact_visits: false,
+        }
+    }
+    fn abort_overflow<E>(
+        &self,
+        traversal: &SemanticExecutionBudget,
+        site: &'static str,
+    ) -> SolveAbort<E> {
+        let _refusal = traversal.refuse_local_limit();
+        self.abort(site)
+    }
+    fn admit<E>(
+        &mut self,
+        bytes: usize,
+        traversal: &SemanticExecutionBudget,
+        site: &'static str,
+    ) -> Result<(), SolveAbort<E>> {
+        self.add_setup_bytes(bytes, traversal)
+            .map_err(|_| self.abort(site))
+    }
+    fn admit_count<E>(
+        &mut self,
+        count: usize,
+        unit_bytes: usize,
+        traversal: &SemanticExecutionBudget,
+        site: &'static str,
+    ) -> Result<(), SolveAbort<E>> {
+        self.add_setup_count(count, unit_bytes, traversal)
+            .map_err(|_| self.abort(site))
+    }
+
+    fn current_total(&self) -> usize {
+        self.current.total().unwrap_or(usize::MAX)
+    }
+
+    fn apply_pool_delta(
+        &mut self,
+        pool: impl FnOnce(&mut StateBytesBreakdown) -> &mut usize,
+        added: usize,
+        removed: usize,
+        traversal: &SemanticExecutionBudget,
+    ) -> Result<(), BudgetRefusal> {
+        self.apply_pool_and_witness_delta(pool, added, removed, 0, traversal)
+    }
+
+    fn apply_pool_and_witness_delta(
+        &mut self,
+        pool: impl FnOnce(&mut StateBytesBreakdown) -> &mut usize,
+        added: usize,
+        removed: usize,
+        witness_created: usize,
+        traversal: &SemanticExecutionBudget,
+    ) -> Result<(), BudgetRefusal> {
+        let mut next = self.current;
+        let field = pool(&mut next);
+        debug_assert!(
+            *field >= removed,
+            "fixpoint state budget underflow: current={} removed={}",
+            *field,
+            removed
+        );
+        *field -= removed;
+        let Some(updated) = field.checked_add(added) else {
+            return Err(traversal.refuse_local_limit());
+        };
+        *field = updated;
+        if witness_created > 0 {
+            let Some(updated_witness) = next.witness_created.checked_add(witness_created) else {
+                return Err(traversal.refuse_local_limit());
+            };
+            next.witness_created = updated_witness;
+        }
+        let Some(total) = next.total() else {
+            return Err(traversal.refuse_local_limit());
+        };
+        if total > self.limit_bytes {
+            if total > self.peak_bytes {
+                self.peak_bytes = total;
+                self.peak_breakdown = next;
+            }
+            return Err(traversal.refuse_local_limit());
+        }
+        self.current = next;
+        if total > self.peak_bytes {
+            self.peak_bytes = total;
+            self.peak_breakdown = self.current;
+        }
+        Ok(())
+    }
+
+    fn add_setup_count(
+        &mut self,
+        count: usize,
+        unit_bytes: usize,
+        traversal: &SemanticExecutionBudget,
+    ) -> Result<(), BudgetRefusal> {
+        let Some(bytes) = count.checked_mul(unit_bytes) else {
+            return Err(traversal.refuse_local_limit());
+        };
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.apply_pool_delta(|pools| &mut pools.setup, bytes, 0, traversal)
+    }
+
+    fn add_setup_bytes(
+        &mut self,
+        bytes: usize,
+        traversal: &SemanticExecutionBudget,
+    ) -> Result<(), BudgetRefusal> {
+        self.apply_pool_delta(|pools| &mut pools.setup, bytes, 0, traversal)
+    }
+
+    fn sub_setup(&mut self, bytes: usize) {
+        debug_assert!(
+            self.current.setup >= bytes,
+            "fixpoint setup budget underflow: current={} removed={}",
+            self.current.setup,
+            bytes
+        );
+        self.current.setup -= bytes;
+    }
+
+    fn add_worklist_count(
+        &mut self,
+        count: usize,
+        unit_bytes: usize,
+        traversal: &SemanticExecutionBudget,
+    ) -> Result<(), BudgetRefusal> {
+        let Some(bytes) = count.checked_mul(unit_bytes) else {
+            return Err(traversal.refuse_local_limit());
+        };
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.apply_pool_delta(|pools| &mut pools.worklist, bytes, 0, traversal)
+    }
+
+    fn sub_worklist(&mut self, bytes: usize) {
+        debug_assert!(
+            self.current.worklist >= bytes,
+            "fixpoint worklist budget underflow: current={} removed={}",
+            self.current.worklist,
+            bytes
+        );
+        self.current.worklist -= bytes;
+    }
+
+    fn transfer_in_states_to_active_live(&mut self, bytes: usize) {
+        debug_assert!(
+            self.current.in_states >= bytes,
+            "fixpoint in_states transfer underflow: current={} moved={}",
+            self.current.in_states,
+            bytes
+        );
+        self.current.in_states -= bytes;
+        self.current.active_live += bytes;
+    }
+
+    fn add_active_live(
+        &mut self,
+        bytes: usize,
+        traversal: &SemanticExecutionBudget,
+    ) -> Result<(), BudgetRefusal> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.apply_pool_delta(|pools| &mut pools.active_live, bytes, 0, traversal)
+    }
+
+    fn sub_active_live(&mut self, bytes: usize) {
+        debug_assert!(
+            self.current.active_live >= bytes,
+            "fixpoint active_live underflow: current={} removed={}",
+            self.current.active_live,
+            bytes
+        );
+        self.current.active_live -= bytes;
+    }
+
+    fn apply_in_states_delta(
+        &mut self,
+        added: usize,
+        removed: usize,
+        witness_created: usize,
+        traversal: &SemanticExecutionBudget,
+    ) -> Result<(), BudgetRefusal> {
+        self.apply_pool_and_witness_delta(
+            |pools| &mut pools.in_states,
+            added,
+            removed,
+            witness_created,
+            traversal,
+        )
+    }
+
+    fn apply_active_live_delta(
+        &mut self,
+        added: usize,
+        removed: usize,
+        witness_created: usize,
+        traversal: &SemanticExecutionBudget,
+    ) -> Result<(), BudgetRefusal> {
+        self.apply_pool_and_witness_delta(
+            |pools| &mut pools.active_live,
+            added,
+            removed,
+            witness_created,
+            traversal,
+        )
+    }
+
+    fn apply_flows_delta(
+        &mut self,
+        added: usize,
+        removed: usize,
+        witness_created: usize,
+        traversal: &SemanticExecutionBudget,
+    ) -> Result<(), BudgetRefusal> {
+        self.apply_pool_and_witness_delta(
+            |pools| &mut pools.flows,
+            added,
+            removed,
+            witness_created,
+            traversal,
+        )
+    }
+
+    fn check_finalization_output(
+        &mut self,
+        output_bytes: usize,
+        traversal: &SemanticExecutionBudget,
+    ) -> Result<(), BudgetRefusal> {
+        self.finalization_output_bytes = output_bytes;
+        let Some(total) = self
+            .current
+            .total()
+            .and_then(|cur| cur.checked_add(output_bytes))
+        else {
+            return Err(traversal.refuse_local_limit());
+        };
+        if total > self.peak_bytes {
+            self.peak_bytes = total;
+            self.peak_breakdown = self.current;
+        }
+        if total > self.limit_bytes {
+            return Err(traversal.refuse_local_limit());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct FactMap<K> {
+    map: BTreeMap<K, Fact>,
+    bytes: usize,
+}
+
+impl<K: Ord> FactMap<K> {
+    fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            bytes: 0,
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(feature = "test-support")]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    #[cfg(debug_assertions)]
+    fn recompute_bytes(&self) -> usize {
+        self.map
+            .values()
+            .map(|fact| fact_entry_logical_bytes(fact).expect("admitted fact fits usize"))
+            .sum()
+    }
+}
+
+fn record_state_budget_stop_metrics(
+    traversal: &SemanticExecutionBudget,
+    budget: StateBudgetStopSnapshot,
+    site: &'static str,
+    procedure: &ProcedureHandle,
+) {
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = (budget.peak_breakdown, budget.finalization_output_bytes);
+    #[cfg(any(test, feature = "test-support"))]
+    record_fixpoint_test_metrics(|metrics| {
+        metrics.fact_visits = traversal.work().traversal_steps;
+        metrics.peak_state_bytes = budget.peak_bytes;
+        metrics.peak_setup_bytes = budget.peak_breakdown.setup;
+        metrics.peak_in_states_bytes = budget.peak_breakdown.in_states;
+        metrics.peak_active_live_bytes = budget.peak_breakdown.active_live;
+        metrics.peak_flows_bytes = budget.peak_breakdown.flows;
+        metrics.peak_worklist_bytes = budget.peak_breakdown.worklist;
+        metrics.finalization_output_bytes = budget.finalization_output_bytes;
+        #[cfg(test)]
+        {
+            metrics.stop_current_bytes = budget.current_total;
+            metrics.stop_site = site;
+        }
+        metrics.witness_created_bytes = budget.peak_breakdown.witness_created;
+    });
+    brokk_bifrost_core::profiling::note_with(|| {
+        format!(
+            "partial_flows.fixpoint outcome=ExceededBudget reason=state_bytes site={site} state_bytes={} peak_state_bytes={} limit_bytes={} facts_visited={} flows=0 procedure={:?}",
+            budget.current_total,
+            budget.peak_bytes,
+            budget.limit_bytes,
+            traversal.work().traversal_steps,
+            procedure.semantics().locator(),
+        )
+    });
+}
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static FIXPOINT_LIMIT_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_PARTIAL_FLOW_FACT_VISITS) };
+    static PRODUCER_STATE_LIMIT_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_PRODUCER_PARTIAL_FLOW_STATE_BYTES) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn producer_state_limit() -> usize {
+    PRODUCER_STATE_LIMIT_FOR_TEST.with(std::cell::Cell::get)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn producer_state_limit() -> usize {
+    MAX_PRODUCER_PARTIAL_FLOW_STATE_BYTES
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn with_producer_state_budget_for_test<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PRODUCER_STATE_LIMIT_FOR_TEST.with(|current| current.set(self.0));
+        }
+    }
+    let old = PRODUCER_STATE_LIMIT_FOR_TEST.with(|current| current.replace(limit));
+    let _restore = Restore(old);
+    run()
 }
 
 /// Temporarily lower the fixed traversal limit for a producer regression.
@@ -213,7 +841,7 @@ pub fn join_crossed(left: &[Box<[CallSiteId]>], right: &[Box<[CallSiteId]>]) -> 
 
 /// Live facts at one program point, keyed by `(carrier, seed)`. The map is
 /// ordered by carrier so that the facts on one carrier form a range.
-type Facts = BTreeMap<(u32, u32), Fact>;
+type Facts = FactMap<(u32, u32)>;
 
 /// The derivation of one fact: the seed's marker and each relation application
 /// that produced it, in order. Empty-by-`None` unless witnesses are recorded.
@@ -523,6 +1151,22 @@ impl SolvedPartialFlows {
             ..Self::stopped_by_query_budget()
         }
     }
+    fn stopped_after_traversal(
+        traversal: &SemanticExecutionBudget,
+        callee_stopped: bool,
+        cancellation: &CancellationToken,
+    ) -> Self {
+        let exhausted = traversal.work().exhausted;
+        #[cfg(any(test, feature = "test-support"))]
+        if exhausted && callee_stopped {
+            record_fixpoint_test_metrics(|metrics| metrics.fixed_limit_after_callee_stop += 1);
+        }
+        if exhausted && !callee_stopped && !cancellation.is_cancelled() {
+            Self::stopped_by_fixed_limit()
+        } else {
+            Self::stopped_by_query_budget()
+        }
+    }
 }
 
 /// The exact value of a carrier, if it denotes one. A storage location's
@@ -553,30 +1197,65 @@ pub fn observation_value(endpoint: &ValueFlowEndpoint) -> Option<ValueId> {
     }
 }
 
-/// Dense carrier index over the endpoints the fixpoint can see.
+/// Dense carrier index with one endpoint copy per unique carrier.
 #[derive(Default)]
 struct Carriers {
-    ids: HashMap<ValueFlowEndpoint, u32>,
+    buckets: HashMap<u64, CarrierBucket>,
     endpoints: Vec<ValueFlowEndpoint>,
 }
-
+enum CarrierBucket {
+    One(u32),
+    Many(Vec<u32>),
+}
 impl Carriers {
-    /// Intern a carrier. A formal binding has one carrier, its port, so a
-    /// `Value` naming a parameter or receiver is interned as that port. Capture
-    /// relations name the captured parameter by value, where other relations
-    /// and the entry seeds name it by port.
-    fn intern(&mut self, endpoint: &ValueFlowEndpoint) -> u32 {
-        let canonical = match endpoint {
-            ValueFlowEndpoint::Value(value) => ValueFlowEndpoint::for_value(value.clone()),
-            _ => endpoint.clone(),
-        };
-        if let Some(&id) = self.ids.get(&canonical) {
+    fn hash(endpoint: &ValueFlowEndpoint) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        endpoint.hash(&mut hasher);
+        hasher.finish()
+    }
+    fn lookup(&self, hash: u64, endpoint: &ValueFlowEndpoint) -> Option<u32> {
+        match self.buckets.get(&hash)? {
+            CarrierBucket::One(id) => (self.endpoints[*id as usize] == *endpoint).then_some(*id),
+            CarrierBucket::Many(ids) => ids
+                .iter()
+                .copied()
+                .find(|id| self.endpoints[*id as usize] == *endpoint),
+        }
+    }
+    fn intern_with_hash(&mut self, endpoint: ValueFlowEndpoint, hash: u64) -> u32 {
+        if let Some(id) = self.lookup(hash, &endpoint) {
             return id;
         }
         let id = u32::try_from(self.endpoints.len()).expect("a procedure's carrier count fits u32");
-        self.endpoints.push(canonical.clone());
-        self.ids.insert(canonical, id);
+        self.endpoints.push(endpoint);
+        match self.buckets.entry(hash) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(CarrierBucket::One(id));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => match entry.get_mut() {
+                CarrierBucket::One(first) => {
+                    *entry.get_mut() = CarrierBucket::Many(vec![*first, id])
+                }
+                CarrierBucket::Many(ids) => ids.push(id),
+            },
+        }
         id
+    }
+    fn intern(&mut self, endpoint: &ValueFlowEndpoint) -> u32 {
+        if let ValueFlowEndpoint::Value(value) = endpoint {
+            return self.intern_owned(ValueFlowEndpoint::for_value(value.clone()));
+        }
+        let hash = Self::hash(endpoint);
+        self.lookup(hash, endpoint)
+            .unwrap_or_else(|| self.intern_with_hash(endpoint.clone(), hash))
+    }
+    fn intern_owned(&mut self, endpoint: ValueFlowEndpoint) -> u32 {
+        let canonical = match endpoint {
+            ValueFlowEndpoint::Value(value) => ValueFlowEndpoint::for_value(value),
+            other => other,
+        };
+        let hash = Self::hash(&canonical);
+        self.intern_with_hash(canonical, hash)
     }
 }
 
@@ -741,7 +1420,7 @@ impl ObservationFilter for PassThrough {
 }
 
 /// Query-scoped worklist observations for the pending-frontier regressions.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub struct FixpointTestMetrics {
     pub peak_pending_taken_maps: usize,
@@ -750,11 +1429,31 @@ pub struct FixpointTestMetrics {
     pub transfers: Vec<(ProgramPointId, usize, bool)>,
     pub stale_heap_entries: usize,
     pub fact_visits: usize,
+    pub peak_state_bytes: usize,
+    pub peak_setup_bytes: usize,
+    pub peak_in_states_bytes: usize,
+    pub peak_active_live_bytes: usize,
+    pub peak_flows_bytes: usize,
+    pub peak_worklist_bytes: usize,
+    pub finalization_output_bytes: usize,
+    #[cfg(test)]
+    finalization_port_count: usize,
+    #[cfg(test)]
+    finalization_flow_bytes: usize,
+    #[cfg(test)]
+    stop_current_bytes: usize,
+    #[cfg(test)]
+    stop_site: &'static str,
+    pub witness_created_bytes: usize,
     pub callee_budget_stops: usize,
     pub fixed_limit_after_callee_stop: usize,
+    /// Call-table rows examined while classifying extra seed placement.
+    pub extra_seed_call_rows: usize,
+    /// After-effects seeds processed during setup.
+    pub extra_seed_after_effects: usize,
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static FIXPOINT_TEST_METRICS: std::cell::RefCell<Option<FixpointTestMetrics>> = const {
         std::cell::RefCell::new(None)
@@ -762,7 +1461,7 @@ thread_local! {
 }
 
 /// Measure a solve on this thread without sharing counters between tests.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn with_fixpoint_test_metrics<T>(solve: impl FnOnce() -> T) -> (T, FixpointTestMetrics) {
     struct Reset;
     impl Drop for Reset {
@@ -783,7 +1482,7 @@ pub fn with_fixpoint_test_metrics<T>(solve: impl FnOnce() -> T) -> (T, FixpointT
     (result, metrics)
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 fn record_fixpoint_test_metrics(record: impl FnOnce(&mut FixpointTestMetrics)) {
     FIXPOINT_TEST_METRICS.with(|metrics| {
         if let Some(metrics) = metrics.borrow_mut().as_mut() {
@@ -839,6 +1538,11 @@ pub fn compare_producer_partial_flows(
                 &[],
                 GuardProjectionMode::LegacyAutomatic,
                 CallProjectionMasks::default(),
+                if PRUNE {
+                    MAX_PRODUCER_PARTIAL_FLOW_STATE_BYTES
+                } else {
+                    MAX_QUERY_PARTIAL_FLOW_STATE_BYTES
+                },
                 &mut PassThrough,
                 &mut request,
             )
@@ -850,6 +1554,58 @@ pub fn compare_producer_partial_flows(
         solve::<false>(procedure, snapshot, max_fact_visits),
         solve::<true>(procedure, snapshot, max_fact_visits),
     ]
+}
+
+/// Solve one procedure under an explicit state-byte limit, carrier-retirement
+/// toggle, and witness setting for calibration and boundary tests.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_partial_flows_with_state_budget(
+    procedure: &ProcedureHandle,
+    snapshot: &ValueFlowSnapshot,
+    extra_seeds: &[ExtraSeed],
+    observations: &[ExtraObservation],
+    record_witnesses: bool,
+    retire_local_carriers: bool,
+    max_state_bytes: usize,
+    request: &mut SemanticRequest<'_>,
+) -> ExtendedPartialFlows {
+    let solved = if retire_local_carriers {
+        compute_partial_flows_filtered_impl::<PassThrough, false, true>(
+            procedure,
+            snapshot,
+            extra_seeds,
+            observations,
+            record_witnesses,
+            &[],
+            &[],
+            GuardProjectionMode::LegacyAutomatic,
+            CallProjectionMasks::default(),
+            max_state_bytes,
+            &mut PassThrough,
+            request,
+        )
+    } else {
+        compute_partial_flows_filtered_impl::<PassThrough, false, false>(
+            procedure,
+            snapshot,
+            extra_seeds,
+            observations,
+            record_witnesses,
+            &[],
+            &[],
+            GuardProjectionMode::LegacyAutomatic,
+            CallProjectionMasks::default(),
+            max_state_bytes,
+            &mut PassThrough,
+            request,
+        )
+    };
+    match solved {
+        Ok(solved) => solved.result,
+        Err(never) => match never {},
+    }
 }
 
 /// Compare the eager solver with the original retaining, rank-heap solver.
@@ -896,6 +1652,7 @@ pub fn compare_partial_flows_with_reference<F: ObservationFilter>(
         &[],
         GuardProjectionMode::LegacyAutomatic,
         CallProjectionMasks::default(),
+        MAX_QUERY_PARTIAL_FLOW_STATE_BYTES,
         filter,
         &mut reference_request,
     )?
@@ -912,6 +1669,7 @@ pub fn compare_partial_flows_with_reference<F: ObservationFilter>(
         &[],
         GuardProjectionMode::LegacyAutomatic,
         CallProjectionMasks::default(),
+        MAX_QUERY_PARTIAL_FLOW_STATE_BYTES,
         filter,
         request,
     )?
@@ -988,13 +1746,16 @@ struct Fixpoint<'a, 'r, F> {
     start: Crossed,
     carriers: Carriers,
     ports: PortTable,
+    interned_ports_count: usize,
+    interned_port_bytes: usize,
+    preflight_reserve_bytes: usize,
     witnesses: bool,
     /// The port of each seed key below `builtin_seeds.len()`: the procedure's
     /// own input seeds. Seed keys from `builtin_seeds.len()` on are extra
     /// seeds, numbered from zero.
     builtin_seeds: Vec<PortId>,
     /// Facts reaching each target, by seed key.
-    flows: BTreeMap<(u32, ExtraTarget), Fact>,
+    flows: FactMap<(u32, ExtraTarget)>,
     steps: Vec<Vec<RelationStep>>,
     /// The output port of each capture binding of the procedure.
     capture_outs: HashMap<CaptureId, PortId>,
@@ -1021,6 +1782,94 @@ struct Fixpoint<'a, 'r, F> {
     in_states: Vec<Facts>,
     worklist: Worklist,
     taken_subtree_sizes: Vec<usize>,
+    state_budget: FixpointStateBudget,
+    #[cfg(debug_assertions)]
+    debug_witness_created: std::cell::Cell<usize>,
+}
+
+struct FinalizationParts {
+    traversal: SemanticExecutionBudget,
+    ports: PortTable,
+    interned_ports_count: usize,
+    interned_port_bytes: usize,
+    builtin_seeds: Vec<PortId>,
+    solved_flows: FactMap<(u32, ExtraTarget)>,
+    state_budget: FixpointStateBudget,
+}
+
+impl<F> Fixpoint<'_, '_, F> {
+    /// Consumes the solver and drops all propagation maps, worklists, and
+    /// non-port setup collections BEFORE resetting their accounted charges so
+    /// dense `Crossed::calls()` output admission never overlaps with retained
+    /// solver memory.
+    fn into_finalization_parts(self) -> FinalizationParts {
+        let Self {
+            traversal,
+            ports,
+            interned_ports_count,
+            interned_port_bytes,
+            preflight_reserve_bytes,
+            builtin_seeds,
+            flows: solved_flows,
+            mut state_budget,
+            in_states,
+            worklist,
+            before_seeds,
+            continuation_seeds,
+            implicit_targets,
+            edge_kills,
+            carriers,
+            steps,
+            capture_outs,
+            calls,
+            retain_entry,
+            before_observations,
+            after_observations,
+            observation_only,
+            feasibility,
+            local_carrier_lifetime,
+            taken_subtree_sizes,
+            start,
+            request: _,
+            filter: _,
+            semantics: _,
+            interference_ownership: _,
+            witnesses: _,
+            #[cfg(debug_assertions)]
+                debug_witness_created: _,
+        } = self;
+        drop(in_states);
+        drop(worklist);
+        drop(before_seeds);
+        drop(continuation_seeds);
+        drop(implicit_targets);
+        drop(edge_kills);
+        drop(carriers);
+        drop(steps);
+        drop(capture_outs);
+        drop(calls);
+        drop(retain_entry);
+        drop(before_observations);
+        drop(after_observations);
+        drop(observation_only);
+        drop(feasibility);
+        drop(local_carrier_lifetime);
+        drop(taken_subtree_sizes);
+        drop(start);
+        state_budget.current.in_states = 0;
+        state_budget.current.active_live = 0;
+        state_budget.current.worklist = 0;
+        state_budget.current.setup = preflight_reserve_bytes + interned_port_bytes;
+        FinalizationParts {
+            traversal,
+            ports,
+            interned_ports_count,
+            interned_port_bytes,
+            builtin_seeds,
+            solved_flows,
+            state_budget,
+        }
+    }
 }
 
 /// The points of one fixpoint that still owe a transfer, and the seeds each
@@ -1036,6 +1885,8 @@ struct Worklist {
     /// The seed keys whose facts changed in each point's entry state, or
     /// whose seeds the point has not applied yet, since it last transferred.
     dirty: Vec<Vec<u32>>,
+    /// Total raw pre-dedup entries across all `dirty` vectors.
+    dirty_len: usize,
     /// Whether the point has a pending heap entry. Taking the point clears
     /// it, so an entry the stack overtook is skipped when it pops.
     queued: Vec<bool>,
@@ -1049,36 +1900,70 @@ impl Worklist {
         Self {
             ranks,
             dirty: vec![Vec::new(); point_count],
+            dirty_len: 0,
             queued: vec![false; point_count],
             heap: BinaryHeap::new(),
             stack: Vec::new(),
         }
     }
 
-    fn mark_dirty(&mut self, index: usize, seeds: impl IntoIterator<Item = u32>) {
-        self.dirty[index].extend(seeds);
+    fn mark_dirty(
+        &mut self,
+        index: usize,
+        seeds: impl IntoIterator<Item = u32>,
+        budget: &mut FixpointStateBudget,
+        traversal: &SemanticExecutionBudget,
+    ) -> Result<(), BudgetRefusal> {
+        for seed in seeds {
+            budget.add_worklist_count(1, DIRTY_SEED_LOGICAL_BYTES, traversal)?;
+            self.dirty[index].push(seed);
+            self.dirty_len += 1;
+        }
+        Ok(())
     }
 
     /// Queue a retained point in the rank heap, once while it is pending.
-    fn schedule(&mut self, index: usize) {
+    fn schedule(
+        &mut self,
+        index: usize,
+        budget: &mut FixpointStateBudget,
+        traversal: &SemanticExecutionBudget,
+    ) -> Result<(), BudgetRefusal> {
         if !self.queued[index] {
+            budget.add_worklist_count(1, WORKLIST_HEAP_ENTRY_LOGICAL_BYTES, traversal)?;
             self.queued[index] = true;
             self.heap.push(Reverse((self.ranks[index], index)));
         }
+        Ok(())
     }
 
     /// Queue taken points to drain before the heap pops again; the last one
     /// pushed is taken first.
-    fn push_taken(&mut self, indices: impl IntoIterator<Item = usize>) {
-        self.stack.extend(indices);
+    fn push_taken(
+        &mut self,
+        indices: Vec<usize>,
+        budget: &mut FixpointStateBudget,
+        traversal: &SemanticExecutionBudget,
+    ) -> Result<(), BudgetRefusal> {
+        if !indices.is_empty() {
+            budget.add_worklist_count(
+                indices.len(),
+                WORKLIST_STACK_ENTRY_LOGICAL_BYTES,
+                traversal,
+            )?;
+            self.stack.extend(indices);
+        }
+        Ok(())
     }
 
     /// The next point to transfer, and whether it came from the taken stack.
-    fn next(&mut self) -> Option<(usize, bool)> {
+    fn next(&mut self, budget: &mut FixpointStateBudget) -> Option<(usize, bool)> {
         if let Some(index) = self.stack.pop() {
+            budget.sub_worklist(WORKLIST_STACK_ENTRY_LOGICAL_BYTES);
             return Some((index, true));
         }
         while let Some(Reverse((_, index))) = self.heap.pop() {
+            budget.sub_worklist(WORKLIST_HEAP_ENTRY_LOGICAL_BYTES);
             if self.queued[index] {
                 return Some((index, false));
             }
@@ -1089,50 +1974,111 @@ impl Worklist {
     }
 
     /// Take a point for transfer: it is no longer pending, and its dirty
-    /// seeds, sorted and deduplicated, are returned.
-    fn take(&mut self, index: usize) -> Vec<u32> {
+    /// seeds, sorted and deduplicated, are returned. The active deduplicated
+    /// seed buffer remains charged in `budget.worklist` until `transfer`
+    /// releases it.
+    fn take(&mut self, index: usize, budget: &mut FixpointStateBudget) -> (Vec<u32>, usize) {
         self.queued[index] = false;
         let mut seeds = std::mem::take(&mut self.dirty[index]);
+        let raw_len = seeds.len();
+        self.dirty_len -= raw_len;
         seeds.sort_unstable();
         seeds.dedup();
-        seeds
+        let active_len = seeds.len();
+        budget.sub_worklist((raw_len - active_len) * DIRTY_SEED_LOGICAL_BYTES);
+        (seeds, active_len)
+    }
+
+    #[cfg(debug_assertions)]
+    fn recompute_bytes(&self) -> usize {
+        let dirty_entries: usize = self.dirty.iter().map(Vec::len).sum();
+        debug_assert_eq!(self.dirty_len, dirty_entries);
+        dirty_entries * DIRTY_SEED_LOGICAL_BYTES
+            + self.heap.len() * WORKLIST_HEAP_ENTRY_LOGICAL_BYTES
+            + self.stack.len() * WORKLIST_STACK_ENTRY_LOGICAL_BYTES
     }
 }
 
-/// Join one fact into a map. A fact already present keeps its derivation
+/// Join one fact into a tracked map, enforcing the deterministic state-byte
+/// budget before committing growth. A fact already present keeps its derivation
 /// unless the incoming fact is uncertain and the present one is not, so the
 /// derivation of an uncertain fact is always an uncertain path. The crossed
 /// calls of both are joined. `witness` is called only when the derivation
-/// changes.
-fn join<K: Ord>(
-    facts: &mut BTreeMap<K, Fact>,
+/// changes and returns `Some((freshly_created_bytes, witness_builder))` (or `None` on
+/// logical-byte overflow).
+#[allow(clippy::too_many_arguments)]
+fn join_tracked<K: Ord, W: FnOnce() -> Witness>(
+    facts: &mut FactMap<K>,
     key: K,
     uncertain: bool,
     crossed: &Crossed,
-    witness: impl FnOnce() -> Witness,
-) -> bool {
-    match facts.entry(key) {
+    witness: impl FnOnce() -> Option<(usize, W)>,
+    traversal: &SemanticExecutionBudget,
+    budget: &mut FixpointStateBudget,
+    apply_delta: fn(
+        &mut FixpointStateBudget,
+        usize,
+        usize,
+        usize,
+        &SemanticExecutionBudget,
+    ) -> Result<(), BudgetRefusal>,
+) -> Result<bool, BudgetRefusal> {
+    match facts.map.entry(key) {
         std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(Fact {
+            let Some((created_bytes, make_witness)) = witness() else {
+                return Err(traversal.refuse_local_limit());
+            };
+            let added = FACT_KEY_AND_NODE_LOGICAL_BYTES
+                .checked_add(
+                    crossed_logical_bytes(crossed).ok_or_else(|| traversal.refuse_local_limit())?,
+                )
+                .ok_or_else(|| traversal.refuse_local_limit())?;
+            apply_delta(budget, added, 0, created_bytes, traversal)?;
+            let fact = Fact {
                 uncertain,
                 crossed: crossed.clone(),
-                witness: witness(),
-            });
-            true
+                witness: make_witness(),
+            };
+            facts.bytes += added;
+            entry.insert(fact);
+            Ok(true)
         }
         std::collections::btree_map::Entry::Occupied(mut entry) => {
             let fact = entry.get_mut();
-            let mut changed = false;
-            if let Some(joined) = fact.crossed.join(crossed) {
+            let joined_crossed = fact.crossed.join(crossed);
+            let promote_uncertain = uncertain && !fact.uncertain;
+            if joined_crossed.is_none() && !promote_uncertain {
+                return Ok(false);
+            }
+            let Some(old_bytes) = fact_entry_logical_bytes(fact) else {
+                return Err(traversal.refuse_local_limit());
+            };
+            let (next_witness, created_bytes) = if promote_uncertain {
+                let Some((created, w)) = witness() else {
+                    return Err(traversal.refuse_local_limit());
+                };
+                (Some(w), created)
+            } else {
+                (None, 0)
+            };
+            let next_crossed_ref = joined_crossed.as_ref().unwrap_or(&fact.crossed);
+            let Some(new_bytes) = FACT_KEY_AND_NODE_LOGICAL_BYTES.checked_add(
+                crossed_logical_bytes(next_crossed_ref)
+                    .ok_or_else(|| traversal.refuse_local_limit())?,
+            ) else {
+                return Err(traversal.refuse_local_limit());
+            };
+            apply_delta(budget, new_bytes, old_bytes, created_bytes, traversal)?;
+            debug_assert!(facts.bytes >= old_bytes);
+            facts.bytes = facts.bytes - old_bytes + new_bytes;
+            if let Some(joined) = joined_crossed {
                 fact.crossed = joined;
-                changed = true;
             }
-            if uncertain && !fact.uncertain {
+            if let Some(w) = next_witness {
                 fact.uncertain = true;
-                fact.witness = witness();
-                changed = true;
+                fact.witness = w();
             }
-            changed
+            Ok(true)
         }
     }
 }
@@ -1141,17 +2087,200 @@ fn carrier_range(carrier: u32) -> std::ops::Range<(u32, u32)> {
     (carrier, 0)..(carrier + 1, 0)
 }
 
-fn remove_carrier(facts: &mut Facts, carrier: u32) {
+fn remove_carrier(facts: &mut Facts, carrier: u32) -> usize {
     let keys = facts
+        .map
         .range(carrier_range(carrier))
         .map(|(&key, _)| key)
         .collect::<Vec<_>>();
+    let mut removed_bytes = 0usize;
     for key in keys {
-        facts.remove(&key);
+        if let Some(fact) = facts.map.remove(&key) {
+            removed_bytes += fact_entry_logical_bytes(&fact).expect("admitted fact fits usize");
+        }
     }
+    debug_assert!(facts.bytes >= removed_bytes);
+    facts.bytes -= removed_bytes;
+    removed_bytes
+}
+
+fn take_carrier(facts: &mut Facts, carrier: u32) -> (Vec<(u32, Fact, usize)>, usize) {
+    let keys = facts
+        .map
+        .range(carrier_range(carrier))
+        .map(|(&key, _)| key)
+        .collect::<Vec<_>>();
+    let mut entries = Vec::with_capacity(keys.len());
+    let mut removed_bytes = 0usize;
+    for key in keys {
+        if let Some(fact) = facts.map.remove(&key) {
+            let bytes = fact_entry_logical_bytes(&fact).expect("admitted fact fits usize");
+            removed_bytes += bytes;
+            entries.push((key.1, fact, bytes));
+        }
+    }
+    debug_assert!(facts.bytes >= removed_bytes);
+    facts.bytes -= removed_bytes;
+    (entries, removed_bytes)
+}
+
+/// The witness of a fact that `base` derived and that a relation at
+/// `point` carried one step further. Invoked lazily inside `join_tracked`
+/// so witness allocations and creation-site bytes are charged only when
+/// an entry is inserted or promoted.
+fn extend_witness<'a>(
+    witnesses: bool,
+    endpoints: &'a [ValueFlowEndpoint],
+    base: &'a Witness,
+    point: ProgramPointId,
+    step: RelationStep,
+    #[cfg(debug_assertions)] debug_witness_created: &'a std::cell::Cell<usize>,
+) -> Option<(usize, impl FnOnce() -> Witness + 'a)> {
+    let created = if witnesses {
+        base.as_deref()
+            .map_or(0, <[WitnessStep]>::len)
+            .checked_add(1)?
+            .checked_mul(WITNESS_STEP_LOGICAL_BYTES)?
+            .checked_add(WITNESS_HEADER_LOGICAL_BYTES)?
+    } else {
+        0
+    };
+    Some((created, move || {
+        if !witnesses {
+            return None;
+        }
+        let mut steps = base
+            .as_deref()
+            .map_or_else(Vec::new, <[WitnessStep]>::to_vec);
+        steps.push(WitnessStep {
+            point,
+            event: step.event_index,
+            source: observation_value(&endpoints[step.source as usize]),
+            target: observation_value(&endpoints[step.target as usize]),
+            phase: ObservationPhase::AfterEffects,
+        });
+        #[cfg(debug_assertions)]
+        debug_witness_created.set(debug_witness_created.get() + created);
+        Some(Arc::from(steps))
+    }))
+}
+
+fn seed_witness<'a>(
+    witnesses: bool,
+    endpoints: &'a [ValueFlowEndpoint],
+    point: ProgramPointId,
+    carrier: u32,
+    phase: ObservationPhase,
+    #[cfg(debug_assertions)] debug_witness_created: &'a std::cell::Cell<usize>,
+) -> Option<(usize, impl FnOnce() -> Witness + 'a)> {
+    let created = if witnesses {
+        WITNESS_HEADER_LOGICAL_BYTES.checked_add(WITNESS_STEP_LOGICAL_BYTES)?
+    } else {
+        0
+    };
+    Some((created, move || {
+        if !witnesses {
+            return None;
+        }
+        #[cfg(debug_assertions)]
+        debug_witness_created.set(debug_witness_created.get() + created);
+        Some(Arc::from(vec![WitnessStep {
+            point,
+            event: SEED_EVENT,
+            source: None,
+            target: observation_value(&endpoints[carrier as usize]),
+            phase,
+        }]))
+    }))
 }
 
 impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
+    #[cfg(debug_assertions)]
+    fn assert_zero_drift(&self) {
+        let expected_in_states: usize = self
+            .in_states
+            .iter()
+            .map(|facts| {
+                let recomputed = facts.recompute_bytes();
+                debug_assert_eq!(facts.bytes(), recomputed, "in_states FactMap byte drift");
+                recomputed
+            })
+            .sum();
+        let expected_flows = self.flows.recompute_bytes();
+        debug_assert_eq!(
+            self.flows.bytes(),
+            expected_flows,
+            "flows FactMap byte drift"
+        );
+        let expected_worklist = self.worklist.recompute_bytes();
+        let recomputed_ports: usize = self
+            .ports
+            .as_slice()
+            .iter()
+            .map(|port| partial_flow_port_logical_bytes(port).expect("admitted port fits usize"))
+            .sum();
+        debug_assert_eq!(
+            self.interned_port_bytes, recomputed_ports,
+            "port byte drift"
+        );
+        debug_assert_eq!(self.interned_ports_count, self.ports.as_slice().len());
+        let expected_setup = self.preflight_reserve_bytes
+            + self.interned_port_bytes
+            + (self.before_seeds.iter().map(Vec::len).sum::<usize>()
+                + self.continuation_seeds.iter().map(Vec::len).sum::<usize>())
+                * SEED_ENTRY_LOGICAL_BYTES
+            + (self.implicit_targets.values().map(Vec::len).sum::<usize>()
+                + self.edge_kills.values().map(Vec::len).sum::<usize>())
+                * IMPLICIT_TARGET_LOGICAL_BYTES;
+        let expected_witness_created = self.debug_witness_created.get();
+        let mut distinct_live_witnesses = HashSet::new();
+        let mut distinct_live_witness_bytes = 0usize;
+        for fact in self
+            .in_states
+            .iter()
+            .flat_map(|facts| facts.map.values())
+            .chain(self.flows.map.values())
+        {
+            if let Some(steps) = &fact.witness {
+                let ptr = Arc::as_ptr(steps) as *const () as usize;
+                if distinct_live_witnesses.insert(ptr) {
+                    distinct_live_witness_bytes +=
+                        witness_logical_bytes(&fact.witness).expect("admitted witness fits usize");
+                }
+            }
+        }
+        debug_assert_eq!(self.state_budget.current.in_states, expected_in_states);
+        debug_assert_eq!(self.state_budget.current.active_live, 0);
+        debug_assert_eq!(self.state_budget.current.flows, expected_flows);
+        debug_assert_eq!(self.state_budget.current.worklist, expected_worklist);
+        debug_assert_eq!(self.state_budget.current.setup, expected_setup);
+        debug_assert_eq!(
+            self.state_budget.current.witness_created, expected_witness_created,
+            "witness_created pool drift"
+        );
+        if !self.witnesses {
+            debug_assert_eq!(self.state_budget.current.witness_created, 0);
+            debug_assert_eq!(distinct_live_witness_bytes, 0);
+        } else {
+            debug_assert!(
+                self.state_budget.current.witness_created >= distinct_live_witness_bytes,
+                "creation-site witness accounting ({}) fell below distinct live witnesses ({})",
+                self.state_budget.current.witness_created,
+                distinct_live_witness_bytes
+            );
+        }
+        debug_assert_eq!(
+            self.state_budget.current.total(),
+            Some(
+                expected_in_states
+                    + expected_flows
+                    + expected_worklist
+                    + expected_setup
+                    + expected_witness_created
+            )
+        );
+    }
+
     fn permits(
         &mut self,
         point: ProgramPointId,
@@ -1166,52 +2295,18 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
         )
     }
 
-    /// The witness of a fact that `base` derived and that a relation at
-    /// `point` with event `event` carried one step further.
-    fn extend(&self, base: &Witness, point: ProgramPointId, step: RelationStep) -> Witness {
-        if !self.witnesses {
-            return None;
-        }
-        let mut steps = base
-            .as_deref()
-            .map_or_else(Vec::new, <[WitnessStep]>::to_vec);
-        steps.push(WitnessStep {
-            point,
-            event: step.event_index,
-            source: observation_value(&self.carriers.endpoints[step.source as usize]),
-            target: observation_value(&self.carriers.endpoints[step.target as usize]),
-            phase: ObservationPhase::AfterEffects,
-        });
-        Some(Arc::from(steps))
-    }
-
-    /// The witness of a fact that a seed at `point` introduced.
-    fn seed_witness(
-        &self,
-        point: ProgramPointId,
-        carrier: u32,
-        phase: ObservationPhase,
-    ) -> Witness {
-        self.witnesses.then(|| {
-            Arc::from(vec![WitnessStep {
-                point,
-                event: SEED_EVENT,
-                source: None,
-                target: observation_value(&self.carriers.endpoints[carrier as usize]),
-                phase,
-            }])
-        })
-    }
-
-    fn record(&mut self, seed: u32, target: ExtraTarget, fact: Fact) {
-        let uncertain = fact.uncertain;
-        join(
+    fn record(&mut self, seed: u32, target: ExtraTarget, fact: &Fact) -> Result<(), BudgetRefusal> {
+        join_tracked(
             &mut self.flows,
             (seed, target),
-            uncertain,
+            fact.uncertain,
             &fact.crossed,
-            || fact.witness,
-        );
+            || Some((0, || fact.witness.clone())),
+            &self.traversal,
+            &mut self.state_budget,
+            FixpointStateBudget::apply_flows_delta,
+        )?;
+        Ok(())
     }
 
     /// Record every fact on `carrier` as reaching `target`.
@@ -1222,22 +2317,21 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
         phase: ObservationPhase,
         carrier: u32,
         target: ExtraTarget,
-    ) -> Result<(), F::Error> {
-        if live.range(carrier_range(carrier)).next().is_none() {
-            return Ok(());
+    ) -> Result<Result<(), BudgetRefusal>, F::Error> {
+        if live.map.range(carrier_range(carrier)).next().is_none() {
+            return Ok(Ok(()));
         }
         if !self.permits(point, phase, carrier)? {
-            remove_carrier(live, carrier);
-            return Ok(());
+            let removed = remove_carrier(live, carrier);
+            self.state_budget.sub_active_live(removed);
+            return Ok(Ok(()));
         }
-        let observed = live
-            .range(carrier_range(carrier))
-            .map(|(&(_, seed), fact)| (seed, fact.clone()))
-            .collect::<Vec<_>>();
-        for (seed, fact) in observed {
-            self.record(seed, target, fact);
+        for (&(_, seed), fact) in live.map.range(carrier_range(carrier)) {
+            if let Err(refusal) = self.record(seed, target, fact) {
+                return Ok(Err(refusal));
+            }
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     /// Record facts that reach an output port at an exit point. Return ports
@@ -1248,36 +2342,48 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
         live: &mut Facts,
         point: ProgramPointId,
         normal_exit: bool,
-    ) -> Result<(), F::Error> {
+    ) -> Result<Result<(), BudgetRefusal>, F::Error> {
         let mut current = None;
         let mut output = None;
-        let observed = live
-            .iter()
-            .map(|(&(carrier, seed), fact)| (carrier, seed, fact.clone()))
-            .collect::<Vec<_>>();
-        for (carrier, seed, fact) in observed {
+        let mut disallowed_carriers = Vec::new();
+        for (&(carrier, seed), fact) in &live.map {
             if current != Some(carrier) {
                 current = Some(carrier);
-                output = self.exit_output(carrier, normal_exit);
+                output = match self.exit_output(carrier, normal_exit) {
+                    Ok(output) => output,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
                 if output.is_some()
                     && !self.permits(point, ObservationPhase::BeforeEffects, carrier)?
                 {
-                    remove_carrier(live, carrier);
+                    disallowed_carriers.push(carrier);
                     output = None;
                 }
             }
-            if let Some(to) = output {
-                self.record(seed, ExtraTarget::Port(to), fact);
+            if let Some(to) = output
+                && let Err(refusal) = self.record(seed, ExtraTarget::Port(to), fact)
+            {
+                return Ok(Err(refusal));
             }
         }
-        Ok(())
+        for carrier in disallowed_carriers {
+            let removed = remove_carrier(live, carrier);
+            self.state_budget.sub_active_live(removed);
+        }
+        Ok(Ok(()))
     }
 
-    fn exit_output(&mut self, carrier: u32, normal_exit: bool) -> Option<PortId> {
+    fn exit_output(
+        &mut self,
+        carrier: u32,
+        normal_exit: bool,
+    ) -> Result<Option<PortId>, BudgetRefusal> {
         if self.observation_only.contains(&carrier) {
-            return None;
+            return Ok(None);
         }
-        let port = port_of_endpoint(&self.carriers.endpoints[carrier as usize])?;
+        let Some(port) = port_of_endpoint(&self.carriers.endpoints[carrier as usize]) else {
+            return Ok(None);
+        };
         let is_output = match port {
             PartialFlowPort::NormalReturn
             | PartialFlowPort::IndexedNormalReturn { .. }
@@ -1295,7 +2401,18 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
             }
             _ => false,
         };
-        is_output.then(|| self.ports.intern(port))
+        if !is_output {
+            return Ok(None);
+        }
+        intern_tracked_port(
+            &mut self.ports,
+            &mut self.interned_ports_count,
+            &mut self.interned_port_bytes,
+            port,
+            &mut self.state_budget,
+            &self.traversal,
+        )
+        .map(Some)
     }
 
     fn apply_relation(
@@ -1303,7 +2420,7 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
         live: &mut Facts,
         point: ProgramPointId,
         step: RelationStep,
-    ) -> Result<(), F::Error> {
+    ) -> Result<Result<(), BudgetRefusal>, F::Error> {
         let implicit_targets = self
             .implicit_targets
             .get(&step.target)
@@ -1312,46 +2429,106 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
         let targets = std::iter::once(step.target).chain(implicit_targets.iter().copied());
         if step.kill_target {
             for target in targets.clone() {
-                remove_carrier(live, target);
+                let removed = remove_carrier(live, target);
+                self.state_budget.sub_active_live(removed);
             }
         }
-        if live.range(carrier_range(step.source)).next().is_some()
+        if live.map.range(carrier_range(step.source)).next().is_some()
             && !self.permits(point, ObservationPhase::BeforeEffects, step.source)?
         {
-            remove_carrier(live, step.source);
+            let removed = remove_carrier(live, step.source);
+            self.state_budget.sub_active_live(removed);
         }
-        let generated = live
-            .range(carrier_range(step.source))
-            .map(|(&(_, seed), fact)| (seed, fact.clone()))
-            .collect::<Vec<_>>();
-        if step.invalidate_source {
-            remove_carrier(live, step.source);
+        let generated = if step.invalidate_source {
+            // Move source facts out of `live` without cloning, and keep their
+            // bytes charged in `active_live` until each moved fact is dropped.
+            let (moved, removed_bytes) = take_carrier(live, step.source);
             for target in self
                 .implicit_targets
                 .get(&step.source)
                 .into_iter()
                 .flatten()
             {
-                remove_carrier(live, *target);
+                let removed = remove_carrier(live, *target);
+                self.state_budget.sub_active_live(removed);
             }
-        }
-        if !generated.is_empty()
-            && !self.permits(point, ObservationPhase::AfterEffects, step.target)?
-        {
-            return Ok(());
-        }
-        for (seed, fact) in generated {
+            if moved.is_empty() {
+                debug_assert_eq!(removed_bytes, 0);
+                return Ok(Ok(()));
+            }
+            match self.permits(point, ObservationPhase::AfterEffects, step.target) {
+                Ok(true) => moved,
+                Ok(false) => {
+                    drop(moved);
+                    self.state_budget.sub_active_live(removed_bytes);
+                    return Ok(Ok(()));
+                }
+                Err(error) => {
+                    drop(moved);
+                    self.state_budget.sub_active_live(removed_bytes);
+                    return Err(error);
+                }
+            }
+        } else {
+            if live.map.range(carrier_range(step.source)).next().is_none()
+                || !self.permits(point, ObservationPhase::AfterEffects, step.target)?
+            {
+                return Ok(Ok(()));
+            }
+            // Admit the temporary snapshot's logical bytes before cloning so
+            // wide non-invalidating transfers stay inside the active-state cap.
+            let mut snapshot_bytes = 0usize;
+            for (_, fact) in live.map.range(carrier_range(step.source)) {
+                let Some(next_bytes) = fact_entry_logical_bytes(fact)
+                    .and_then(|bytes| snapshot_bytes.checked_add(bytes))
+                else {
+                    return Ok(Err(self.traversal.refuse_local_limit()));
+                };
+                snapshot_bytes = next_bytes;
+            }
+            if let Err(refusal) = self
+                .state_budget
+                .add_active_live(snapshot_bytes, &self.traversal)
+            {
+                return Ok(Err(refusal));
+            }
+            live.map
+                .range(carrier_range(step.source))
+                .map(|(&(_, seed), fact)| {
+                    let bytes = fact_entry_logical_bytes(fact).expect("admitted fact fits usize");
+                    (seed, fact.clone(), bytes)
+                })
+                .collect::<Vec<_>>()
+        };
+        for (seed, fact, fact_bytes) in generated {
             for target in targets.clone() {
-                join(
+                if let Err(refusal) = join_tracked(
                     live,
                     (target, seed),
                     fact.uncertain || step.uncertain,
                     &fact.crossed,
-                    || self.extend(&fact.witness, point, step),
-                );
+                    || {
+                        extend_witness(
+                            self.witnesses,
+                            &self.carriers.endpoints,
+                            &fact.witness,
+                            point,
+                            step,
+                            #[cfg(debug_assertions)]
+                            &self.debug_witness_created,
+                        )
+                    },
+                    &self.traversal,
+                    &mut self.state_budget,
+                    FixpointStateBudget::apply_active_live_delta,
+                ) {
+                    return Ok(Err(refusal));
+                }
             }
+            drop(fact);
+            self.state_budget.sub_active_live(fact_bytes);
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     /// Apply one point: its events in order, each event's relations in relation
@@ -1362,34 +2539,56 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
         point: ProgramPointId,
         mut live: Facts,
         seeds: &[u32],
-    ) -> Result<Facts, F::Error> {
+    ) -> Result<Result<Facts, BudgetRefusal>, F::Error> {
         let semantics = self.semantics;
         let index = point.index();
-        for (seed, carrier, uncertain) in self.before_seeds[index].clone() {
+        for i in 0..self.before_seeds[index].len() {
+            let (seed, carrier, uncertain) = self.before_seeds[index][i];
             if seeds.binary_search(&seed).is_err() {
                 continue;
             }
-            if self.permits(point, ObservationPhase::BeforeEffects, carrier)? {
-                let witness = self.seed_witness(point, carrier, ObservationPhase::BeforeEffects);
-                join(&mut live, (carrier, seed), uncertain, &self.start, || {
-                    witness
-                });
+            if self.permits(point, ObservationPhase::BeforeEffects, carrier)?
+                && let Err(refusal) = join_tracked(
+                    &mut live,
+                    (carrier, seed),
+                    uncertain,
+                    &self.start,
+                    || {
+                        seed_witness(
+                            self.witnesses,
+                            &self.carriers.endpoints,
+                            point,
+                            carrier,
+                            ObservationPhase::BeforeEffects,
+                            #[cfg(debug_assertions)]
+                            &self.debug_witness_created,
+                        )
+                    },
+                    &self.traversal,
+                    &mut self.state_budget,
+                    FixpointStateBudget::apply_active_live_delta,
+                )
+            {
+                return Ok(Err(refusal));
             }
         }
-        for (observation, carrier) in self.before_observations[index].clone() {
-            self.observe(
+        for i in 0..self.before_observations[index].len() {
+            let (observation, carrier) = self.before_observations[index][i];
+            if let Err(refusal) = self.observe(
                 &mut live,
                 point,
                 ObservationPhase::BeforeEffects,
                 carrier,
                 ExtraTarget::Observation(observation),
-            )?;
+            )? {
+                return Ok(Err(refusal));
+            }
         }
         let mut cursor = 0;
         for (event_index, event) in semantics.points()[index].events.iter().enumerate() {
             let event_index = u32::try_from(event_index).expect("an event index fits u32");
             if event.effect == SemanticEffect::MemoryInterference {
-                for (&(carrier, _), fact) in live.iter_mut() {
+                for (&(carrier, _), fact) in live.map.iter_mut() {
                     if let ValueFlowEndpoint::Location(location) =
                         &self.carriers.endpoints[carrier as usize]
                         && self.interference_ownership.may_modify(location)
@@ -1409,13 +2608,15 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
                     .map(|step| step.source)
                     .collect::<Vec<_>>();
                 for source in sources {
-                    self.observe(
+                    if let Err(refusal) = self.observe(
                         &mut live,
                         point,
                         ObservationPhase::BeforeEffects,
                         source,
                         ExtraTarget::Port(port),
-                    )?;
+                    )? {
+                        return Ok(Err(refusal));
+                    }
                 }
             }
             // A call is a boundary that keeps every fact live, including facts
@@ -1426,7 +2627,11 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
             while cursor < self.steps[index].len()
                 && self.steps[index][cursor].event_index == event_index
             {
-                self.apply_relation(&mut live, point, self.steps[index][cursor])?;
+                if let Err(refusal) =
+                    self.apply_relation(&mut live, point, self.steps[index][cursor])?
+                {
+                    return Ok(Err(refusal));
+                }
                 cursor += 1;
             }
         }
@@ -1436,20 +2641,44 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
             "every relation at a point names one of its events"
         );
         if point == semantics.normal_exit_point() {
-            self.observe_exit(&mut live, point, true)?;
-        } else if point == semantics.exceptional_exit_point() {
-            self.observe_exit(&mut live, point, false)?;
+            if let Err(refusal) = self.observe_exit(&mut live, point, true)? {
+                return Ok(Err(refusal));
+            }
+        } else if point == semantics.exceptional_exit_point()
+            && let Err(refusal) = self.observe_exit(&mut live, point, false)?
+        {
+            return Ok(Err(refusal));
         }
-        for (seed, carrier, uncertain) in self.continuation_seeds[index].clone() {
+        for i in 0..self.continuation_seeds[index].len() {
+            let (seed, carrier, uncertain) = self.continuation_seeds[index][i];
             if seeds.binary_search(&seed).is_err() {
                 continue;
             }
             if !self.permits(point, ObservationPhase::AfterEffects, carrier)? {
                 continue;
             }
-            join(&mut live, (carrier, seed), uncertain, &self.start, || {
-                self.seed_witness(point, carrier, ObservationPhase::AfterEffects)
-            });
+            if let Err(refusal) = join_tracked(
+                &mut live,
+                (carrier, seed),
+                uncertain,
+                &self.start,
+                || {
+                    seed_witness(
+                        self.witnesses,
+                        &self.carriers.endpoints,
+                        point,
+                        carrier,
+                        ObservationPhase::AfterEffects,
+                        #[cfg(debug_assertions)]
+                        &self.debug_witness_created,
+                    )
+                },
+                &self.traversal,
+                &mut self.state_budget,
+                FixpointStateBudget::apply_active_live_delta,
+            ) {
+                return Ok(Err(refusal));
+            }
         }
         // Invoke itself preserves facts; call-port composition handles the
         // call edge. Observe prepared inputs after all point-local relations
@@ -1467,31 +2696,38 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
             })
         {
             let observation = call.input_observation();
-            for (port, carrier) in self.calls[&call.id].observed.clone() {
-                self.observe(
+            for i in 0..self.calls[&call.id].observed.len() {
+                let (port, carrier) = self.calls[&call.id].observed[i];
+                if let Err(refusal) = self.observe(
                     &mut live,
                     observation.point(),
                     observation.phase(),
                     carrier,
                     ExtraTarget::Port(port),
-                )?;
+                )? {
+                    return Ok(Err(refusal));
+                }
             }
         }
-        for (observation, carrier) in self.after_observations[index].clone() {
-            self.observe(
+        for i in 0..self.after_observations[index].len() {
+            let (observation, carrier) = self.after_observations[index][i];
+            if let Err(refusal) = self.observe(
                 &mut live,
                 point,
                 ObservationPhase::AfterEffects,
                 carrier,
                 ExtraTarget::Observation(observation),
-            )?;
+            )? {
+                return Ok(Err(refusal));
+            }
         }
-        Ok(live)
+        Ok(Ok(live))
     }
 
     /// Push the point's output along each feasible successor edge, minus the
     /// guard kills of that edge, and re-queue every successor whose entry
-    /// state grew. Refuse before a fact visit would exceed a traversal ledger.
+    /// state grew. Refuse before a fact visit would exceed a traversal ledger
+    /// or before solver state would exceed the deterministic byte budget.
     fn propagate<const RETIRE_LOCAL_CARRIERS: bool>(
         &mut self,
         point: ProgramPointId,
@@ -1534,9 +2770,13 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
         {
             // Charge a fact that is dead on every outgoing edge once. Do
             // not scan it again at every arm of a wide branch.
-            for _ in out.extract_if(.., |&(carrier, _), _| {
+            for (_, fact) in out.map.extract_if(.., |&(carrier, _), _| {
                 lifetime.is_dead_before(carrier, first_rank)
             }) {
+                let removed = fact_entry_logical_bytes(&fact).expect("admitted fact fits usize");
+                debug_assert!(out.bytes >= removed);
+                out.bytes -= removed;
+                self.state_budget.sub_active_live(removed);
                 self.request.try_charge_execution_traversal(1)?;
                 self.traversal.try_charge_traversal(1)?;
             }
@@ -1556,7 +2796,7 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
             // from an edge-local clone while preserving its BTree order.
             // Keep replaying every edge visit: widening can discard an
             // incoming class at the cap, so a later visit must join it again.
-            for (&key, fact) in &out {
+            for (&key, fact) in &out.map {
                 self.request.try_charge_execution_traversal(1)?;
                 self.traversal.try_charge_traversal(1)?;
                 // A fact that is dead on this edge alone still took a
@@ -1572,15 +2812,23 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
                 // takes it whether or not it enters the callee.
                 let incoming_crossed = crossed_call.map(|call| fact.crossed.cross(call.index()));
                 let crossed = incoming_crossed.as_ref().unwrap_or(&fact.crossed);
-                if join(
+                if join_tracked(
                     &mut self.in_states[target.index()],
                     key,
                     fact.uncertain || edge_uncertain,
                     crossed,
-                    || fact.witness.clone(),
-                ) {
+                    || Some((0, || fact.witness.clone())),
+                    &self.traversal,
+                    &mut self.state_budget,
+                    FixpointStateBudget::apply_in_states_delta,
+                )? {
                     changed = true;
-                    self.worklist.mark_dirty(target.index(), [key.1]);
+                    self.worklist.mark_dirty(
+                        target.index(),
+                        [key.1],
+                        &mut self.state_budget,
+                        &self.traversal,
+                    )?;
                 }
             }
             #[cfg(feature = "test-support")]
@@ -1597,7 +2845,11 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
             }
             if changed {
                 if self.retain_entry[target.index()] {
-                    self.worklist.schedule(target.index());
+                    self.worklist.schedule(
+                        target.index(),
+                        &mut self.state_budget,
+                        &self.traversal,
+                    )?;
                 } else {
                     // A taken point has one predecessor, but several edges
                     // from it can contribute facts with different edge kills.
@@ -1610,7 +2862,11 @@ impl<F: ObservationFilter> Fixpoint<'_, '_, F> {
         // Dense point IDs break size ties; neither hashes nor addresses choose order.
         changed_taken
             .sort_unstable_by_key(|&index| Reverse((self.taken_subtree_sizes[index], index)));
-        self.worklist.push_taken(changed_taken);
+        self.worklist
+            .push_taken(changed_taken, &mut self.state_budget, &self.traversal)?;
+        let released = out.bytes();
+        drop(out);
+        self.state_budget.sub_active_live(released);
         Ok(())
     }
 }
@@ -1806,6 +3062,7 @@ pub fn compute_partial_flows_filtered<F: ObservationFilter>(
         &[],
         GuardProjectionMode::LegacyAutomatic,
         CallProjectionMasks::default(),
+        MAX_QUERY_PARTIAL_FLOW_STATE_BYTES,
         filter,
         request,
     )
@@ -1836,6 +3093,7 @@ pub fn compute_partial_flows_with_edge_kills<F: ObservationFilter>(
         extra_edge_kills,
         GuardProjectionMode::LegacyAutomatic,
         CallProjectionMasks::default(),
+        MAX_QUERY_PARTIAL_FLOW_STATE_BYTES,
         filter,
         request,
     )
@@ -1868,6 +3126,7 @@ pub fn compute_partial_flows_in_mode<F: ObservationFilter>(
         extra_edge_kills,
         guard_mode,
         CallProjectionMasks::default(),
+        MAX_QUERY_PARTIAL_FLOW_STATE_BYTES,
         filter,
         request,
     )
@@ -1899,10 +3158,438 @@ pub fn compute_partial_flows_in_mode_with_call_masks<F: ObservationFilter>(
         extra_edge_kills,
         guard_mode,
         call_masks,
+        MAX_QUERY_PARTIAL_FLOW_STATE_BYTES,
         filter,
         request,
     )
     .map(|solved| solved.result)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SelectorKey<'a> {
+    Field(&'a crate::analyzer::semantic::SemanticLocator),
+    Property(&'a str),
+    ConstantIndex(&'a str),
+    ExactIndex(ValueId),
+    AnyIndex,
+}
+impl<'a> SelectorKey<'a> {
+    fn from_heap_selector(selector: &'a HeapSelector) -> Self {
+        match selector {
+            HeapSelector::Field(field) => Self::Field(field),
+            HeapSelector::Property(name) => Self::Property(name),
+            HeapSelector::ConstantIndex(text) => Self::ConstantIndex(text),
+            HeapSelector::ExactIndex(value) => Self::ExactIndex(*value),
+            HeapSelector::AnyIndex => Self::AnyIndex,
+        }
+    }
+}
+fn format_u128_stack(mut value: u128, buf: &mut [u8; 40]) -> &str {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[pos..]).expect("decimal digits are UTF-8")
+}
+fn contains_location_member(
+    published: &HashSet<(&PartialFlowPort, SelectorKey<'_>)>,
+    root: &PartialFlowPort,
+    location: &MemoryLocationKind,
+) -> Option<bool> {
+    let mut digits = [0; 40];
+    let key = match location {
+        MemoryLocationKind::Field { member, .. } => SelectorKey::Field(member),
+        MemoryLocationKind::Property { key, .. } => SelectorKey::Property(key.as_str()),
+        MemoryLocationKind::Index {
+            constant_index: Some(index),
+            ..
+        } => SelectorKey::ConstantIndex(format_u128_stack(*index, &mut digits)),
+        MemoryLocationKind::Index {
+            constant_index: None,
+            ..
+        } => SelectorKey::AnyIndex,
+        _ => return None,
+    };
+    Some(published.contains(&(root, key)))
+}
+fn access_port_overlaps_heap_port(
+    root: &PartialFlowPort,
+    selectors: &[AccessSelector],
+    _tail: AccessPathTail,
+    written: &PartialFlowPort,
+) -> bool {
+    let PartialFlowPort::Heap {
+        root: written_root,
+        selectors: written_selectors,
+        ..
+    } = written
+    else {
+        return false;
+    };
+    root == written_root.as_ref()
+        && selectors
+            .iter()
+            .zip(written_selectors.iter())
+            .all(|(read, written)| {
+                if matches!(read, AccessSelector::Index(_))
+                    || matches!(
+                        written,
+                        HeapSelector::AnyIndex
+                            | HeapSelector::ExactIndex(_)
+                            | HeapSelector::ConstantIndex(_)
+                    )
+                {
+                    return true;
+                }
+                match (read, SelectorKey::from_heap_selector(written)) {
+                    (AccessSelector::Field(field), SelectorKey::Field(written)) => {
+                        canonical_field_member_matches(field.locator(), written)
+                    }
+                    (AccessSelector::Property(name), SelectorKey::Property(written)) => {
+                        name == written
+                    }
+                    _ => false,
+                }
+            })
+}
+
+fn heap_selectors_logical_bytes(selectors: &[HeapSelector]) -> Option<usize> {
+    selectors.iter().try_fold(0usize, |bytes, selector| {
+        let text = match selector {
+            HeapSelector::Property(text) | HeapSelector::ConstantIndex(text) => text.len(),
+            _ => 0,
+        };
+        bytes
+            .checked_add(SETUP_SELECTOR_LOGICAL_BYTES)?
+            .checked_add(text)
+    })
+}
+
+fn access_selectors_logical_bytes(selectors: &[AccessSelector]) -> Option<usize> {
+    selectors.iter().try_fold(0usize, |bytes, selector| {
+        let text = match selector {
+            AccessSelector::Property(name) => name.len(),
+            AccessSelector::Index(IndexSelector::Constant(index)) => {
+                if *index == 0 {
+                    1
+                } else {
+                    index.ilog10() as usize + 1
+                }
+            }
+            _ => 0,
+        };
+        bytes
+            .checked_add(SETUP_SELECTOR_LOGICAL_BYTES)?
+            .checked_add(text)
+    })
+}
+
+fn partial_flow_port_logical_bytes(port: &PartialFlowPort) -> Option<usize> {
+    let mut bytes = 0usize;
+    let mut current = port;
+    loop {
+        bytes = bytes.checked_add(SETUP_PORT_LOGICAL_BYTES)?;
+        match current {
+            PartialFlowPort::Heap {
+                root, selectors, ..
+            } => {
+                bytes = bytes.checked_add(heap_selectors_logical_bytes(selectors)?)?;
+                current = root;
+            }
+            _ => break,
+        }
+    }
+    bytes.checked_mul(2)
+}
+
+// Frozen logical weights; they cover multiple concurrent linear setup views.
+const SETUP_POINT_BYTES: usize = 256;
+const SETUP_EDGE_BYTES: usize = 64;
+const SETUP_ITEM_BYTES: usize = 64;
+const SETUP_NESTED_BYTES: usize = 64;
+const SETUP_BITMAP_DESCRIPTOR_BYTES: usize = 32;
+
+fn bitmap_scratch_bytes(call_count: usize) -> Option<usize> {
+    let words = call_count.div_ceil(64);
+    let per_bitmap = words
+        .checked_mul(CROSSED_WORD_LOGICAL_BYTES)?
+        .checked_add(CROSSED_SET_HEADER_LOGICAL_BYTES)?
+        .checked_add(SETUP_BITMAP_DESCRIPTOR_BYTES)?;
+    (5 * MAX_CROSSED_CLASSES + 2usize).checked_mul(per_bitmap)
+}
+
+fn endpoint_setup_bytes(endpoint: &ValueFlowEndpoint) -> Option<usize> {
+    let ValueFlowEndpoint::Location(location) = endpoint else {
+        return Some(0);
+    };
+    access_selectors_logical_bytes(location.path().selectors())
+}
+
+fn preflight_setup_bytes(
+    semantics: &ProcedureSemantics,
+    snapshot: &ValueFlowSnapshot,
+    seeds: &[ExtraSeed],
+    observations: &[ExtraObservation],
+    reads: &[ImplicitHeapRead],
+    kills: &[GuardEdgeKill],
+) -> Option<usize> {
+    let mut bytes = bitmap_scratch_bytes(semantics.call_sites().len())?;
+    let mut add = |count: usize, weight: usize| -> Option<()> {
+        bytes = bytes.checked_add(count.checked_mul(weight)?)?;
+        Some(())
+    };
+    add(semantics.points().len(), SETUP_POINT_BYTES)?;
+    add(semantics.control_edges().len(), SETUP_EDGE_BYTES)?;
+    for count in [
+        semantics.values().len(),
+        semantics.allocations().len(),
+        semantics.memory_locations().len(),
+        semantics.guard_facts().len(),
+        semantics.captures().len(),
+        snapshot.relations().len(),
+        semantics.call_sites().len(),
+        seeds.len(),
+        observations.len(),
+        reads.len(),
+        kills.len(),
+        semantics.certified_calls().len(),
+    ] {
+        add(count, SETUP_ITEM_BYTES)?;
+    }
+    for point in semantics.points() {
+        add(point.events.len(), SETUP_ITEM_BYTES)?;
+    }
+    for call in semantics.call_sites() {
+        add(call.arguments.len(), SETUP_NESTED_BYTES)?;
+        add(call.normal_results.len(), SETUP_NESTED_BYTES)?;
+    }
+    for certificate in semantics.certified_calls() {
+        use crate::analyzer::semantic::ir::ClosedCallTransferForm;
+        let slots = match certificate.transfer().form() {
+            ClosedCallTransferForm::StoreArgument { .. } => 1usize,
+            ClosedCallTransferForm::RemoveSlot { slot, len } => usize::try_from(len - slot).ok()?,
+        };
+        // Edges and overwritten slots, each copied into before/after setup.
+        add(slots.checked_mul(4)?, SETUP_NESTED_BYTES)?;
+    }
+    for receiver in snapshot.member_receivers() {
+        add(receiver.retained_entries(), SETUP_NESTED_BYTES)?;
+        for endpoint in receiver.storage() {
+            add(endpoint_setup_bytes(endpoint)?, 1)?;
+        }
+    }
+    for relation in snapshot.relations() {
+        add(endpoint_setup_bytes(&relation.source)?, 1)?;
+        add(endpoint_setup_bytes(&relation.target)?, 1)?;
+    }
+    for row in snapshot.payload_projection().replacements.iter() {
+        add(1, SETUP_NESTED_BYTES)?;
+        add(row.relations.len(), SETUP_NESTED_BYTES)?;
+        add(row.absent_variant_outputs.len(), SETUP_NESTED_BYTES)?;
+        for relation in row.relations.iter() {
+            add(endpoint_setup_bytes(&relation.source)?, 1)?;
+            add(endpoint_setup_bytes(&relation.target)?, 1)?;
+        }
+        for endpoint in row.absent_variant_outputs.iter() {
+            add(endpoint_setup_bytes(endpoint)?, 1)?;
+        }
+    }
+    for read in reads {
+        add(read.seed_carriers.len(), SETUP_NESTED_BYTES)?;
+    }
+    for endpoint in seeds
+        .iter()
+        .map(|x| &x.carrier)
+        .chain(observations.iter().map(|x| &x.carrier))
+        .chain(kills.iter().map(|x| &x.carrier))
+        .chain(
+            reads
+                .iter()
+                .flat_map(|x| x.seed_carriers.iter().map(|(carrier, _)| carrier)),
+        )
+    {
+        add(endpoint_setup_bytes(endpoint)?, 1)?;
+    }
+    for read in reads {
+        add(
+            access_selectors_logical_bytes(read.location.path().selectors())?,
+            1,
+        )?;
+    }
+    Some(bytes)
+}
+
+fn access_path_root_port(root: &AccessPathRoot) -> Option<PartialFlowPort> {
+    let result = match root {
+        AccessPathRoot::ProcedurePort(port) | AccessPathRoot::CaptureSlot(port) => {
+            match port.kind() {
+                ProcedurePortKind::Receiver => PartialFlowPort::Receiver,
+                ProcedurePortKind::Parameter { ordinal } => PartialFlowPort::Parameter { ordinal },
+                ProcedurePortKind::NormalReturn => PartialFlowPort::NormalReturn,
+                ProcedurePortKind::IndexedNormalReturn { ordinal } => {
+                    PartialFlowPort::IndexedNormalReturn { ordinal }
+                }
+                ProcedurePortKind::ExceptionalReturn => PartialFlowPort::ExceptionalReturn,
+                ProcedurePortKind::Capture { slot } => PartialFlowPort::Capture { slot },
+            }
+        }
+        AccessPathRoot::Value(value) => {
+            let semantics = value.procedure().semantics();
+            match semantics.value(value.id())?.kind {
+                SemanticValueKind::Parameter { ordinal, .. } => {
+                    PartialFlowPort::Parameter { ordinal }
+                }
+                SemanticValueKind::Receiver { .. } => PartialFlowPort::Receiver,
+                _ => semantics.call_sites().iter().find_map(|call| {
+                    if call.result == Some(value.id()) {
+                        Some(PartialFlowPort::CallResult {
+                            call: call.id,
+                            ordinal: None,
+                        })
+                    } else {
+                        call.normal_results
+                            .iter()
+                            .position(|id| *id == value.id())
+                            .map(|ordinal| PartialFlowPort::CallResult {
+                                call: call.id,
+                                ordinal: Some(u32::try_from(ordinal).expect("result count fits")),
+                            })
+                    }
+                })?,
+            }
+        }
+        AccessPathRoot::CallResult(result) => {
+            let call = result
+                .call()
+                .procedure()
+                .semantics()
+                .call_site(result.call().id())?;
+            let ordinal = if call.result == Some(result.result().id()) {
+                None
+            } else {
+                Some(
+                    u32::try_from(
+                        call.normal_results
+                            .iter()
+                            .position(|id| *id == result.result().id())?,
+                    )
+                    .expect("result count fits"),
+                )
+            };
+            PartialFlowPort::CallResult {
+                call: call.id,
+                ordinal,
+            }
+        }
+        _ => return None,
+    };
+    result.is_heap_root().then_some(result)
+}
+#[allow(clippy::too_many_arguments)]
+fn intern_access_heap<E>(
+    ports: &mut PortTable,
+    count: &mut usize,
+    bytes: &mut usize,
+    root: &PartialFlowPort,
+    selectors: &[AccessSelector],
+    tail: AccessPathTail,
+    budget: &mut FixpointStateBudget,
+    traversal: &SemanticExecutionBudget,
+) -> Result<PortId, SolveAbort<E>> {
+    let amount = access_selectors_logical_bytes(selectors)
+        .ok_or_else(|| budget.abort_overflow(traversal, "access_heap_overflow"))?;
+    let mut charge = SetupCharge::zero();
+    if charge.admit(amount, budget, traversal).is_err() {
+        charge.disarm_for_abort();
+        return Err(budget.abort("access_heap_setup"));
+    }
+    let heap = PartialFlowPort::Heap {
+        root: Box::new(root.clone()),
+        selectors: heap_selectors(selectors),
+        tail,
+    };
+    match intern_tracked_port(ports, count, bytes, heap, budget, traversal) {
+        Ok(id) => {
+            charge.release(budget);
+            Ok(id)
+        }
+        Err(_) => {
+            charge.disarm_for_abort();
+            Err(budget.abort("intern_access_heap"))
+        }
+    }
+}
+
+fn intern_tracked_port(
+    ports: &mut PortTable,
+    interned_ports_count: &mut usize,
+    interned_port_bytes: &mut usize,
+    port: PartialFlowPort,
+    budget: &mut FixpointStateBudget,
+    traversal: &SemanticExecutionBudget,
+) -> Result<PortId, BudgetRefusal> {
+    let mut current = &port;
+    let mut added = 0usize;
+    let mut added_count = 0usize;
+    while !ports.contains(current) {
+        added = added
+            .checked_add(
+                partial_flow_port_logical_bytes(current)
+                    .ok_or_else(|| traversal.refuse_local_limit())?,
+            )
+            .ok_or_else(|| traversal.refuse_local_limit())?;
+        added_count += 1;
+        match current {
+            PartialFlowPort::Heap { root, .. } => current = root,
+            _ => break,
+        }
+    }
+    budget.add_setup_bytes(added, traversal)?;
+    let id = ports.intern(port);
+    *interned_ports_count += added_count;
+    *interned_port_bytes += added;
+    Ok(id)
+}
+
+fn push_before_seed(
+    before_seeds: &mut Vec<(ProgramPointId, u32, u32, bool)>,
+    entry: (ProgramPointId, u32, u32, bool),
+    budget: &mut FixpointStateBudget,
+    traversal: &SemanticExecutionBudget,
+) -> Result<(), BudgetRefusal> {
+    budget.add_setup_count(1, SEED_ENTRY_LOGICAL_BYTES, traversal)?;
+    before_seeds.push(entry);
+    Ok(())
+}
+
+fn push_continuation_seed(
+    seeds: &mut Vec<(u32, u32, bool)>,
+    entry: (u32, u32, bool),
+    budget: &mut FixpointStateBudget,
+    traversal: &SemanticExecutionBudget,
+) -> Result<(), BudgetRefusal> {
+    budget.add_setup_count(1, SEED_ENTRY_LOGICAL_BYTES, traversal)?;
+    seeds.push(entry);
+    Ok(())
+}
+
+fn charge_traversal_step<E>(
+    request: &SemanticRequest<'_>,
+    traversal: &SemanticExecutionBudget,
+    steps: usize,
+) -> Result<(), SolveAbort<E>> {
+    if request.cancellation.is_cancelled() || !request.charge_execution_traversal(steps) {
+        return Err(SolveAbort::QueryBudget);
+    }
+    if !traversal.charge_traversal(steps) {
+        return Err(SolveAbort::TraversalLimit);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1920,6 +3607,7 @@ fn compute_partial_flows_filtered_impl<
     extra_edge_kills: &[GuardEdgeKill],
     guard_mode: GuardProjectionMode,
     call_masks: CallProjectionMasks<'_>,
+    max_state_bytes: usize,
     filter: &mut F,
     request: &mut SemanticRequest<'_>,
 ) -> Result<SolvedPartialFlows, F::Error> {
@@ -1927,6 +3615,82 @@ fn compute_partial_flows_filtered_impl<
         snapshot.procedure() == procedure,
         "a value-flow snapshot is computed for the procedure it describes"
     );
+    #[cfg(any(test, feature = "test-support"))]
+    let fixed_limit = FIXPOINT_LIMIT_FOR_TEST.with(|limit| limit.get());
+    #[cfg(not(any(test, feature = "test-support")))]
+    let fixed_limit = MAX_PARTIAL_FLOW_FACT_VISITS;
+    let traversal = SemanticExecutionBudget::for_fixpoint(fixed_limit);
+    let state_budget = FixpointStateBudget::new(max_state_bytes);
+    let stop_traversal = traversal.clone();
+    let stop_cancellation = request.cancellation.clone();
+    let mut callee_budget_or_cancelled = false;
+    let result = compute_partial_flows_filtered_body::<F, RETAIN_ALL, RETIRE_LOCAL_CARRIERS>(
+        procedure,
+        snapshot,
+        extra_seeds,
+        observations,
+        record_witnesses,
+        implicit_reads,
+        extra_edge_kills,
+        guard_mode,
+        call_masks,
+        filter,
+        request,
+        traversal,
+        state_budget,
+        &mut callee_budget_or_cancelled,
+    );
+    match result {
+        Ok(solved) => Ok(solved),
+        Err(SolveAbort::Filter(error)) => Err(error),
+        Err(SolveAbort::QueryBudget) => Ok(SolvedPartialFlows::stopped_by_query_budget()),
+        Err(SolveAbort::TraversalLimit) => Ok(SolvedPartialFlows::stopped_after_traversal(
+            &stop_traversal,
+            callee_budget_or_cancelled,
+            &stop_cancellation,
+        )),
+        Err(SolveAbort::StateBudget {
+            snapshot,
+            site,
+            zero_fact_visits,
+        }) => {
+            record_state_budget_stop_metrics(&stop_traversal, snapshot, site, procedure);
+            #[cfg(any(test, feature = "test-support"))]
+            if zero_fact_visits {
+                record_fixpoint_test_metrics(|metrics| metrics.fact_visits = 0);
+            }
+            #[cfg(not(any(test, feature = "test-support")))]
+            let _ = zero_fact_visits;
+            Ok(SolvedPartialFlows::stopped_after_traversal(
+                &stop_traversal,
+                callee_budget_or_cancelled,
+                &stop_cancellation,
+            ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_partial_flows_filtered_body<
+    F: ObservationFilter,
+    const RETAIN_ALL: bool,
+    const RETIRE_LOCAL_CARRIERS: bool,
+>(
+    procedure: &ProcedureHandle,
+    snapshot: &ValueFlowSnapshot,
+    extra_seeds: &[ExtraSeed],
+    observations: &[ExtraObservation],
+    record_witnesses: bool,
+    implicit_reads: &[ImplicitHeapRead],
+    extra_edge_kills: &[GuardEdgeKill],
+    guard_mode: GuardProjectionMode,
+    call_masks: CallProjectionMasks<'_>,
+    filter: &mut F,
+    request: &mut SemanticRequest<'_>,
+    traversal: SemanticExecutionBudget,
+    mut state_budget: FixpointStateBudget,
+    callee_budget_or_cancelled: &mut bool,
+) -> Result<SolvedPartialFlows, SolveAbort<F::Error>> {
     let semantics = procedure.semantics();
     // A use-site field spelling is a canonical member only when its field
     // identity gap has been discharged. Otherwise even different anchors
@@ -1936,11 +3700,6 @@ fn compute_partial_flows_filtered_impl<
             && !snapshot.gap_is_discharged(gap.key())
     });
     let point_count = semantics.points().len();
-    #[cfg(any(test, feature = "test-support"))]
-    let fixed_limit = FIXPOINT_LIMIT_FOR_TEST.with(|limit| limit.get());
-    #[cfg(not(any(test, feature = "test-support")))]
-    let fixed_limit = MAX_PARTIAL_FLOW_FACT_VISITS;
-    let traversal = SemanticExecutionBudget::for_fixpoint(fixed_limit);
     // Refuse before the uninterruptible CFG ordering and relation indexing.
     let ownership_work = if semantics.points().iter().any(|point| {
         point
@@ -1966,18 +3725,33 @@ fn compute_partial_flows_filtered_impl<
         .saturating_add(semantics.control_edges().len())
         .saturating_add(ownership_work.values)
         .saturating_add(ownership_work.events);
-    if !ownership_admitted
-        || request.cancellation.is_cancelled()
-        || !request.charge_execution_traversal(preflight)
-    {
-        return Ok(SolvedPartialFlows::stopped_by_query_budget());
+    if !ownership_admitted {
+        return Err(SolveAbort::QueryBudget);
     }
-    if !traversal.charge_traversal(preflight) {
-        return Ok(SolvedPartialFlows::stopped_by_fixed_limit());
-    }
+    charge_traversal_step(request, &traversal, preflight)?;
+    let Some(preflight_reserve_bytes) = preflight_setup_bytes(
+        semantics,
+        snapshot,
+        extra_seeds,
+        observations,
+        implicit_reads,
+        extra_edge_kills,
+    ) else {
+        return Err(state_budget.abort_overflow(&traversal, "state_overflow"));
+    };
+    state_budget
+        .admit::<F::Error>(preflight_reserve_bytes, &traversal, "preflight_setup")
+        .map_err(|error| match error {
+            SolveAbort::StateBudget { snapshot, site, .. } => SolveAbort::StateBudget {
+                snapshot,
+                site,
+                zero_fact_visits: true,
+            },
+            _ => unreachable!("setup admission returns a state stop"),
+        })?;
     let feasibility = ProcedureFeasibility::new(semantics);
     if request.cancellation.is_cancelled() {
-        return Ok(SolvedPartialFlows::stopped_by_query_budget());
+        return Err(SolveAbort::QueryBudget);
     }
     // Discovery precedes the fixpoint, but shares its traversal allowance.
     // Index the member reads of a local object by the object's unique binding
@@ -1986,12 +3760,7 @@ fn compute_partial_flows_filtered_impl<
     let binding_origins = BindingOriginIndex::new(procedure);
     let mut origin_reads: HashMap<ValueId, Vec<(ProgramPointId, usize)>> = HashMap::new();
     for (relation_index, relation) in snapshot.relations().iter().enumerate() {
-        if request.cancellation.is_cancelled() || !request.charge_execution_traversal(1) {
-            return Ok(SolvedPartialFlows::stopped_by_query_budget());
-        }
-        if !traversal.charge_traversal(1) {
-            return Ok(SolvedPartialFlows::stopped_by_fixed_limit());
-        }
+        charge_traversal_step(request, &traversal, 1)?;
         let ValueFlowEndpoint::Location(_) = &relation.source else {
             continue;
         };
@@ -2038,6 +3807,8 @@ fn compute_partial_flows_filtered_impl<
     );
     let mut carriers = Carriers::default();
     let mut ports = PortTable::default();
+    let mut interned_ports_count = 0usize;
+    let mut interned_port_bytes = 0usize;
     // Publish return-backed member content even when no built-in seed reaches
     // it. The caller can then demand the boundary path; return roots are not
     // input seeds.
@@ -2051,7 +3822,15 @@ fn compute_partial_flows_filtered_impl<
             && !location.path().selectors().is_empty()
             && let Some(port) = port_of_endpoint(&relation.target)
         {
-            ports.intern(port);
+            intern_tracked_port(
+                &mut ports,
+                &mut interned_ports_count,
+                &mut interned_port_bytes,
+                port,
+                &mut state_budget,
+                &traversal,
+            )
+            .map_err(|_| state_budget.abort("return_member_port"))?;
         }
     }
 
@@ -2147,8 +3926,23 @@ fn compute_partial_flows_filtered_impl<
             .expect("a live semantic value has a handle");
         let endpoint = ValueFlowEndpoint::for_value(handle);
         let port = port_of_endpoint(&endpoint).expect("an input value is a procedure port");
-        let seed = builtin_seeds.push(ports.intern(port));
-        before_seeds.push((entry, seed, carriers.intern(&endpoint), false));
+        let port_id = intern_tracked_port(
+            &mut ports,
+            &mut interned_ports_count,
+            &mut interned_port_bytes,
+            port,
+            &mut state_budget,
+            &traversal,
+        )
+        .map_err(|_| state_budget.abort(concat!("intern_port:", line!())))?;
+        let seed = builtin_seeds.push(port_id);
+        push_before_seed(
+            &mut before_seeds,
+            (entry, seed, carriers.intern(&endpoint), false),
+            &mut state_budget,
+            &traversal,
+        )
+        .map_err(|_| state_budget.abort(concat!("state_admission:", line!())))?;
     }
     for location in semantics.memory_locations() {
         if !matches!(location.kind, MemoryLocationKind::Capture { .. }) {
@@ -2160,8 +3954,23 @@ fn compute_partial_flows_filtered_impl<
         )
         .expect("a capture memory location is a capture port");
         let endpoint = ValueFlowEndpoint::Port(port);
-        let seed = builtin_seeds.push(ports.intern(PartialFlowPort::Capture { slot: location.id }));
-        before_seeds.push((entry, seed, carriers.intern(&endpoint), false));
+        let port_id = intern_tracked_port(
+            &mut ports,
+            &mut interned_ports_count,
+            &mut interned_port_bytes,
+            PartialFlowPort::Capture { slot: location.id },
+            &mut state_budget,
+            &traversal,
+        )
+        .map_err(|_| state_budget.abort(concat!("intern_port:", line!())))?;
+        let seed = builtin_seeds.push(port_id);
+        push_before_seed(
+            &mut before_seeds,
+            (entry, seed, carriers.intern(&endpoint), false),
+            &mut state_budget,
+            &traversal,
+        )
+        .map_err(|_| state_budget.abort(concat!("state_admission:", line!())))?;
     }
 
     // A relation that reads or copies out of a heap location rooted at a
@@ -2187,8 +3996,23 @@ fn compute_partial_flows_filtered_impl<
         }
         let carrier = carriers.intern(&relation.source);
         if heap_carriers.insert(carrier) {
-            let seed = builtin_seeds.shared(ports.intern(port));
-            before_seeds.push((entry, seed, carrier, false));
+            let port_id = intern_tracked_port(
+                &mut ports,
+                &mut interned_ports_count,
+                &mut interned_port_bytes,
+                port,
+                &mut state_budget,
+                &traversal,
+            )
+            .map_err(|_| state_budget.abort(concat!("intern_port:", line!())))?;
+            let seed = builtin_seeds.shared(port_id);
+            push_before_seed(
+                &mut before_seeds,
+                (entry, seed, carrier, false),
+                &mut state_budget,
+                &traversal,
+            )
+            .map_err(|_| state_budget.abort(concat!("state_admission:", line!())))?;
         }
     }
 
@@ -2199,21 +4023,19 @@ fn compute_partial_flows_filtered_impl<
     // to that formal seeds them at the call's continuation.
     let mut formal_heap_reads: HashMap<PartialFlowPort, Vec<_>> = HashMap::new();
     for relation in snapshot.relations() {
-        if let Some(PartialFlowPort::Heap {
-            root,
-            selectors,
-            tail,
-        }) = port_of_endpoint(&relation.source)
-        {
-            formal_heap_reads
-                .entry(*root)
-                .or_default()
-                .push((&relation.source, selectors, tail));
+        let ValueFlowEndpoint::Location(location) = &relation.source else {
+            continue;
+        };
+        if let Some(root) = access_path_root_port(location.path().root()) {
+            formal_heap_reads.entry(root).or_default().push((
+                &relation.source,
+                location.path().selectors(),
+                location.path().tail(),
+            ));
         }
     }
     let mut post_call_storage_unknown = false;
     let mut reusable = true;
-    let mut callee_budget_or_cancelled = false;
     // An open snapshot has open gaps, which the head reports in `open`; only a
     // truncated snapshot is missing relations.
     // A call continuation the IR does not resolve leaves the procedure open.
@@ -2256,7 +4078,16 @@ fn compute_partial_flows_filtered_impl<
             let carrier = carriers.intern(&ValueFlowEndpoint::for_value(handle.clone()));
             match port {
                 PartialFlowPort::CallReceiver { .. } | PartialFlowPort::CallArgument { .. } => {
-                    plan.observed.push((ports.intern(port.clone()), carrier));
+                    let port_id = intern_tracked_port(
+                        &mut ports,
+                        &mut interned_ports_count,
+                        &mut interned_port_bytes,
+                        port.clone(),
+                        &mut state_budget,
+                        &traversal,
+                    )
+                    .map_err(|_| state_budget.abort(concat!("intern_port:", line!())))?;
+                    plan.observed.push((port_id, carrier));
                     if let ControlContinuation::Target(point) = call.normal_continuation {
                         let actual = CallArgumentEndpoint::Value(handle.clone());
                         let formal = binding_origins
@@ -2298,7 +4129,7 @@ fn compute_partial_flows_filtered_impl<
                                 Ok(SemanticOutcome::ExceededBudget { .. }
                                     | SemanticOutcome::Cancelled { .. })
                             );
-                            callee_budget_or_cancelled |= callee_stopped;
+                            *callee_budget_or_cancelled |= callee_stopped;
                             #[cfg(feature = "test-support")]
                             if callee_stopped {
                                 record_fixpoint_test_metrics(|metrics| {
@@ -2314,26 +4145,25 @@ fn compute_partial_flows_filtered_impl<
                         });
                         // A member the callee provably never writes keeps its
                         // pre-call value, so it gets no post-call seed.
-                        let unwritten = |selectors: &[HeapSelector], tail| {
+                        let unwritten = |selectors: &[AccessSelector], tail| {
                             callee_formal
                                 .as_ref()
                                 .zip(written_ports.as_ref())
                                 .is_some_and(|((_, callee_port), written)| {
-                                    let output = PartialFlowPort::Heap {
-                                        root: Box::new(callee_port.clone()),
-                                        selectors: Box::from(selectors),
-                                        tail,
-                                    };
                                     !caller_field_identity_open
-                                        && !written
-                                            .iter()
-                                            .any(|port| heap_ports_overlap(&output, port))
+                                        && !written.iter().any(|port| {
+                                            access_port_overlaps_heap_port(
+                                                callee_port,
+                                                selectors,
+                                                tail,
+                                                port,
+                                            )
+                                        })
                                 })
                         };
-                        let written_member = |selectors: &[HeapSelector], tail| {
+                        let written_member = |selectors: &[AccessSelector], tail| {
                             if tail == AccessPathTail::Exact
-                                && matches!(selectors, [HeapSelector::Field(field)]
-                                    if !caller_field_identity_open && direct_fields.as_ref().is_some_and(|fields| fields.iter().any(|written| canonical_field_member_matches(field, written))))
+                                && matches!(selectors, [AccessSelector::Field(field)] if !caller_field_identity_open && direct_fields.as_ref().is_some_and(|fields| fields.iter().any(|written| canonical_field_member_matches(field.locator(), written))))
                             {
                                 CallWrittenMember::DirectField
                             } else {
@@ -2369,18 +4199,31 @@ fn compute_partial_flows_filtered_impl<
                             if sharing == CallStorageSharing::Isolated {
                                 continue;
                             }
-                            let heap = PartialFlowPort::Heap {
-                                root: Box::new(port.clone()),
-                                selectors: selectors.clone(),
-                                tail: *tail,
-                            };
-                            let seed = builtin_seeds.shared(ports.intern(heap));
+                            let port_id = intern_access_heap(
+                                &mut ports,
+                                &mut interned_ports_count,
+                                &mut interned_port_bytes,
+                                &port,
+                                selectors,
+                                *tail,
+                                &mut state_budget,
+                                &traversal,
+                            )?;
+                            let seed = builtin_seeds.shared(port_id);
                             if normal_seed_feasible {
-                                continuation_seeds[point.index()].push((
-                                    seed,
-                                    carriers.intern(source),
-                                    sharing == CallStorageSharing::Unknown,
-                                ));
+                                push_continuation_seed(
+                                    &mut continuation_seeds[point.index()],
+                                    (
+                                        seed,
+                                        carriers.intern(source),
+                                        sharing == CallStorageSharing::Unknown,
+                                    ),
+                                    &mut state_budget,
+                                    &traversal,
+                                )
+                                .map_err(|_| {
+                                    state_budget.abort(concat!("state_admission:", line!()))
+                                })?;
                             }
                             post_call_storage_unknown |= sharing == CallStorageSharing::Unknown;
                         }
@@ -2411,54 +4254,10 @@ fn compute_partial_flows_filtered_impl<
                             let mut live = HashSet::new();
                             let mut pending = vec![point];
                             while let Some(next) = pending.pop() {
-                                if request.cancellation.is_cancelled()
-                                    || !request.charge_execution_traversal(1)
-                                {
-                                    return Ok(SolvedPartialFlows::stopped_by_query_budget());
-                                }
-                                if !traversal.charge_traversal(1) {
-                                    #[cfg(feature = "test-support")]
-                                    if callee_budget_or_cancelled {
-                                        record_fixpoint_test_metrics(|metrics| {
-                                            metrics.fixed_limit_after_callee_stop += 1
-                                        });
-                                    }
-                                    return Ok(
-                                        if callee_budget_or_cancelled
-                                            || request.cancellation.is_cancelled()
-                                        {
-                                            SolvedPartialFlows::stopped_by_query_budget()
-                                        } else {
-                                            SolvedPartialFlows::stopped_by_fixed_limit()
-                                        },
-                                    );
-                                }
+                                charge_traversal_step(request, &traversal, 1)?;
                                 if live.insert(next) {
                                     for (_, edge) in semantics.successor_edges(next) {
-                                        if request.cancellation.is_cancelled()
-                                            || !request.charge_execution_traversal(1)
-                                        {
-                                            return Ok(
-                                                SolvedPartialFlows::stopped_by_query_budget(),
-                                            );
-                                        }
-                                        if !traversal.charge_traversal(1) {
-                                            #[cfg(feature = "test-support")]
-                                            if callee_budget_or_cancelled {
-                                                record_fixpoint_test_metrics(|metrics| {
-                                                    metrics.fixed_limit_after_callee_stop += 1
-                                                });
-                                            }
-                                            return Ok(
-                                                if callee_budget_or_cancelled
-                                                    || request.cancellation.is_cancelled()
-                                                {
-                                                    SolvedPartialFlows::stopped_by_query_budget()
-                                                } else {
-                                                    SolvedPartialFlows::stopped_by_fixed_limit()
-                                                },
-                                            );
-                                        }
+                                        charge_traversal_step(request, &traversal, 1)?;
                                         pending.push(edge.target_point);
                                     }
                                 }
@@ -2470,28 +4269,7 @@ fn compute_partial_flows_filtered_impl<
                         // Points in id order, then relations in snapshot order.
                         reads.sort_unstable();
                         for (_, relation_index, read_origin) in reads {
-                            if request.cancellation.is_cancelled()
-                                || !request.charge_execution_traversal(1)
-                            {
-                                return Ok(SolvedPartialFlows::stopped_by_query_budget());
-                            }
-                            if !traversal.charge_traversal(1) {
-                                #[cfg(feature = "test-support")]
-                                if callee_budget_or_cancelled {
-                                    record_fixpoint_test_metrics(|metrics| {
-                                        metrics.fixed_limit_after_callee_stop += 1
-                                    });
-                                }
-                                return Ok(
-                                    if callee_budget_or_cancelled
-                                        || request.cancellation.is_cancelled()
-                                    {
-                                        SolvedPartialFlows::stopped_by_query_budget()
-                                    } else {
-                                        SolvedPartialFlows::stopped_by_fixed_limit()
-                                    },
-                                );
-                            }
+                            charge_traversal_step(request, &traversal, 1)?;
                             let relation = &snapshot.relations()[relation_index];
                             let ValueFlowEndpoint::Location(location) = &relation.source else {
                                 unreachable!("an origin read has a location source")
@@ -2499,30 +4277,43 @@ fn compute_partial_flows_filtered_impl<
                             let origin_uncertain = Some(read_origin) != actual_origin
                                 && (!addressed_origins.is_complete()
                                     || addressed_origins.bindings().len() != 1);
-                            let selectors = heap_selectors(location.path().selectors());
+                            let selectors = location.path().selectors();
                             if selectors.is_empty() {
                                 continue;
                             }
                             let tail = location.path().tail();
-                            if unwritten(&selectors, tail) {
+                            if unwritten(selectors, tail) {
                                 continue;
                             }
-                            let sharing = sharing_of(written_member(&selectors, tail));
+                            let sharing = sharing_of(written_member(selectors, tail));
                             if sharing == CallStorageSharing::Isolated {
                                 continue;
                             }
-                            let heap = PartialFlowPort::Heap {
-                                root: Box::new(port.clone()),
+                            let port_id = intern_access_heap(
+                                &mut ports,
+                                &mut interned_ports_count,
+                                &mut interned_port_bytes,
+                                &port,
                                 selectors,
                                 tail,
-                            };
-                            let seed = builtin_seeds.shared(ports.intern(heap));
+                                &mut state_budget,
+                                &traversal,
+                            )?;
+                            let seed = builtin_seeds.shared(port_id);
                             if normal_seed_feasible {
-                                continuation_seeds[point.index()].push((
-                                    seed,
-                                    carriers.intern(&relation.source),
-                                    sharing == CallStorageSharing::Unknown || origin_uncertain,
-                                ));
+                                push_continuation_seed(
+                                    &mut continuation_seeds[point.index()],
+                                    (
+                                        seed,
+                                        carriers.intern(&relation.source),
+                                        sharing == CallStorageSharing::Unknown || origin_uncertain,
+                                    ),
+                                    &mut state_budget,
+                                    &traversal,
+                                )
+                                .map_err(|_| {
+                                    state_budget.abort(concat!("state_admission:", line!()))
+                                })?;
                             }
                             post_call_storage_unknown |=
                                 sharing == CallStorageSharing::Unknown || origin_uncertain;
@@ -2547,13 +4338,26 @@ fn compute_partial_flows_filtered_impl<
                     };
                     match continuation {
                         ControlContinuation::Target(point) => {
-                            let seed = builtin_seeds.push(ports.intern(port));
+                            let port_id = intern_tracked_port(
+                                &mut ports,
+                                &mut interned_ports_count,
+                                &mut interned_port_bytes,
+                                port,
+                                &mut state_budget,
+                                &traversal,
+                            )
+                            .map_err(|_| state_budget.abort(concat!("intern_port:", line!())))?;
+                            let seed = builtin_seeds.push(port_id);
                             if normal_seed_feasible && !feasibility.is_dead(point) {
-                                continuation_seeds[point.index()].push((
-                                    seed,
-                                    delivered_carrier,
-                                    false,
-                                ));
+                                push_continuation_seed(
+                                    &mut continuation_seeds[point.index()],
+                                    (seed, delivered_carrier, false),
+                                    &mut state_budget,
+                                    &traversal,
+                                )
+                                .map_err(|_| {
+                                    state_budget.abort(concat!("state_admission:", line!()))
+                                })?;
                             }
                         }
                         ControlContinuation::Absent => {}
@@ -2564,9 +4368,26 @@ fn compute_partial_flows_filtered_impl<
                     plan.defined.push(carrier);
                     match call.exceptional_continuation {
                         ControlContinuation::Target(point) => {
-                            let seed = builtin_seeds.push(ports.intern(port));
+                            let port_id = intern_tracked_port(
+                                &mut ports,
+                                &mut interned_ports_count,
+                                &mut interned_port_bytes,
+                                port,
+                                &mut state_budget,
+                                &traversal,
+                            )
+                            .map_err(|_| state_budget.abort(concat!("intern_port:", line!())))?;
+                            let seed = builtin_seeds.push(port_id);
                             if exceptional_seed_feasible {
-                                continuation_seeds[point.index()].push((seed, carrier, false));
+                                push_continuation_seed(
+                                    &mut continuation_seeds[point.index()],
+                                    (seed, carrier, false),
+                                    &mut state_budget,
+                                    &traversal,
+                                )
+                                .map_err(|_| {
+                                    state_budget.abort(concat!("state_admission:", line!()))
+                                })?;
                             }
                         }
                         ControlContinuation::Absent => {}
@@ -2602,12 +4423,19 @@ fn compute_partial_flows_filtered_impl<
             let slots = before.union(&after).copied().collect::<Vec<_>>();
             let binding = snapshot.closed_call_slots(call.id);
             let policy_suppressed = matches!(
-                binding,
-                Some(crate::analyzer::semantic::oracle::value_flow::ClosedCallSlots::PolicySuppressed {
-                    binding_unavailable: false,
-                })
-            ) || (call_masks.is_ordinary(call.id)
-                && matches!(binding, Some(crate::analyzer::semantic::oracle::value_flow::ClosedCallSlots::Available(_))));
+            binding,
+            Some(crate::analyzer::semantic::oracle::value_flow::ClosedCallSlots::PolicySuppressed {
+                binding_unavailable: false,
+            })
+        ) || (call_masks.is_ordinary(call.id)
+                && matches!(
+                    binding,
+                    Some(
+                        crate::analyzer::semantic::oracle::value_flow::ClosedCallSlots::Available(
+                            _
+                        )
+                    )
+                ));
             let locations = match binding.filter(|_| !call_masks.is_ordinary(call.id)) {
                 Some(
                     crate::analyzer::semantic::oracle::value_flow::ClosedCallSlots::Available(
@@ -2635,22 +4463,46 @@ fn compute_partial_flows_filtered_impl<
                 for (slot, endpoint) in locations {
                     let carrier = carriers.intern(&endpoint);
                     if before.contains(&slot) {
-                        let port = ports.intern(PartialFlowPort::CallReceiverSlot {
-                            call: call.id,
-                            slot,
-                            phase: CallSlotPhase::Before,
-                        });
+                        let port = intern_tracked_port(
+                            &mut ports,
+                            &mut interned_ports_count,
+                            &mut interned_port_bytes,
+                            PartialFlowPort::CallReceiverSlot {
+                                call: call.id,
+                                slot,
+                                phase: CallSlotPhase::Before,
+                            },
+                            &mut state_budget,
+                            &traversal,
+                        )
+                        .map_err(|_| state_budget.abort(concat!("intern_port:", line!())))?;
                         plan.observed.push((port, carrier));
                     }
                     if after.contains(&slot) {
-                        let port = ports.intern(PartialFlowPort::CallReceiverSlot {
-                            call: call.id,
-                            slot,
-                            phase: CallSlotPhase::After,
-                        });
+                        let port = intern_tracked_port(
+                            &mut ports,
+                            &mut interned_ports_count,
+                            &mut interned_port_bytes,
+                            PartialFlowPort::CallReceiverSlot {
+                                call: call.id,
+                                slot,
+                                phase: CallSlotPhase::After,
+                            },
+                            &mut state_budget,
+                            &traversal,
+                        )
+                        .map_err(|_| state_budget.abort(concat!("intern_port:", line!())))?;
                         let seed = builtin_seeds.push(port);
                         if normal_seed_feasible {
-                            continuation_seeds[point.index()].push((seed, carrier, false));
+                            push_continuation_seed(
+                                &mut continuation_seeds[point.index()],
+                                (seed, carrier, false),
+                                &mut state_budget,
+                                &traversal,
+                            )
+                            .map_err(|_| {
+                                state_budget.abort(concat!("state_admission:", line!()))
+                            })?;
                         }
                     }
                     if transfer.overwritten_slots.contains(&slot) {
@@ -2666,6 +4518,8 @@ fn compute_partial_flows_filtered_impl<
         calls.insert(call.id, plan);
     }
 
+    drop(formal_heap_reads);
+
     // A member of a call result becomes live at that call's normal
     // continuation. It is never an entry seed or an exit output.
     let mut unbound_result_member = false;
@@ -2674,15 +4528,18 @@ fn compute_partial_flows_filtered_impl<
         let ValueFlowEndpoint::Location(_) = &relation.source else {
             continue;
         };
-        let port = call_result_member_port(
+        let port = call_result_member_port_tracked(
             procedure,
             snapshot,
             &call_results,
             relation.point.id(),
             relation.event_index,
             &relation.source,
-        );
-        let Some(port @ PartialFlowPort::Heap { .. }) = port else {
+            &mut state_budget,
+            &traversal,
+        )
+        .map_err(|_| state_budget.abort("call_result_member"))?;
+        let Some((port, port_charge)) = port else {
             unbound_result_member = unbound_result_member
                 || possible_call_result_member(
                     procedure,
@@ -2692,57 +4549,110 @@ fn compute_partial_flows_filtered_impl<
                 );
             continue;
         };
-        let PartialFlowPort::Heap { root, .. } = &port else {
-            unreachable!()
-        };
-        let PartialFlowPort::CallResult { call, ordinal } = root.as_ref() else {
-            continue;
-        };
-        let row = semantics
-            .call_site(*call)
-            .expect("a call-result member names a live call");
-        if feasibility.is_dead(row.point) {
-            continue;
-        }
-        let ControlContinuation::Target(continuation) = row.normal_continuation else {
-            continuation_open = true;
-            continue;
-        };
-        if feasibility.is_dead(continuation)
-            || !feasibility.allows_continuation(
-                semantics,
-                row.point,
-                continuation,
-                ControlEdgeKind::Normal,
-                &[],
+        let prepared = (|| -> Result<Option<_>, SolveAbort<F::Error>> {
+            let PartialFlowPort::Heap { root, .. } = &port else {
+                unbound_result_member = unbound_result_member
+                    || possible_call_result_member(
+                        procedure,
+                        &call_results,
+                        relation.point.id(),
+                        relation.event_index,
+                    );
+                return Ok(None);
+            };
+            let PartialFlowPort::CallResult { call, ordinal } = root.as_ref() else {
+                return Ok(None);
+            };
+            let row = semantics
+                .call_site(*call)
+                .expect("a call-result member names a live call");
+            if feasibility.is_dead(row.point) {
+                return Ok(None);
+            }
+            let ControlContinuation::Target(continuation) = row.normal_continuation else {
+                continuation_open = true;
+                return Ok(None);
+            };
+            if feasibility.is_dead(continuation)
+                || !feasibility.allows_continuation(
+                    semantics,
+                    row.point,
+                    continuation,
+                    ControlEdgeKind::Normal,
+                    &[],
+                )
+            {
+                #[cfg(test)]
+                note_call_port_branch(8);
+                return Ok(None);
+            }
+            let Some((_, ControlContinuation::Target(point))) =
+                direct_awaits.call_result_delivery(row, *ordinal)
+            else {
+                continuation_open = true;
+                return Ok(None);
+            };
+            if feasibility.is_dead(point) {
+                return Ok(None);
+            }
+            let carrier = carriers.intern(&relation.source);
+            if !heap_carriers.insert(carrier) {
+                #[cfg(test)]
+                note_call_port_branch(2);
+                return Ok(None);
+            }
+            let port_id = intern_tracked_port(
+                &mut ports,
+                &mut interned_ports_count,
+                &mut interned_port_bytes,
+                port,
+                &mut state_budget,
+                &traversal,
             )
-        {
-            continue;
-        }
-        // A directly awaited lazy call's members become live at its resume.
-        let Some((_, ControlContinuation::Target(point))) =
-            direct_awaits.call_result_delivery(row, *ordinal)
-        else {
-            continuation_open = true;
-            continue;
+            .map_err(|_| {
+                #[cfg(test)]
+                note_call_port_branch(4);
+                state_budget.abort("intern_call_result_port")
+            })?;
+            #[cfg(test)]
+            note_call_port_branch(1);
+            Ok(Some((point, builtin_seeds.shared(port_id), carrier)))
+        })();
+        let prepared = match prepared {
+            Ok(prepared) => {
+                port_charge.release(&mut state_budget);
+                prepared
+            }
+            Err(error) => {
+                port_charge.disarm_for_abort();
+                return Err(error);
+            }
         };
-        if feasibility.is_dead(point) {
-            continue;
-        }
-        let carrier = carriers.intern(&relation.source);
-        if heap_carriers.insert(carrier) {
-            // Several projected locations can name one caller member.
-            let seed = builtin_seeds.shared(ports.intern(port));
-            continuation_seeds[point.index()].push((seed, carrier, false));
+        if let Some((point, seed, carrier)) = prepared {
+            push_continuation_seed(
+                &mut continuation_seeds[point.index()],
+                (seed, carrier, false),
+                &mut state_budget,
+                &traversal,
+            )
+            .map_err(|_| state_budget.abort(concat!("state_admission:", line!())))?;
         }
     }
 
     let mut capture_outs = HashMap::new();
     for capture in semantics.captures() {
-        let port = ports.intern(PartialFlowPort::CaptureOut {
-            target: capture.target,
-            destination: capture.destination,
-        });
+        let port = intern_tracked_port(
+            &mut ports,
+            &mut interned_ports_count,
+            &mut interned_port_bytes,
+            PartialFlowPort::CaptureOut {
+                target: capture.target,
+                destination: capture.destination,
+            },
+            &mut state_budget,
+            &traversal,
+        )
+        .map_err(|_| state_budget.abort(concat!("intern_port:", line!())))?;
         capture_outs.insert(capture.id, port);
     }
 
@@ -2753,18 +4663,37 @@ fn compute_partial_flows_filtered_impl<
         let carrier = carriers.intern(&seed.carrier);
         // A value a call defines exists only after that call, so a seed before
         // the call on it is live from the call's effects on.
-        let defined_by_call_here = semantics.call_sites().iter().any(|call| {
-            call.point == seed.point
-                && calls
-                    .get(&call.id)
-                    .is_some_and(|plan: &CallPlan| plan.defined.contains(&carrier))
-        });
+        #[cfg(feature = "test-support")]
+        if seed.phase == ExtraPhase::AfterEffects {
+            record_fixpoint_test_metrics(|metrics| metrics.extra_seed_after_effects += 1);
+        }
+        let defined_by_call_here = seed.phase == ExtraPhase::BeforeEffects
+            && semantics.call_sites().iter().any(|call| {
+                #[cfg(feature = "test-support")]
+                record_fixpoint_test_metrics(|metrics| metrics.extra_seed_call_rows += 1);
+                call.point == seed.point
+                    && calls
+                        .get(&call.id)
+                        .is_some_and(|plan: &CallPlan| plan.defined.contains(&carrier))
+            });
         match seed.phase {
             ExtraPhase::BeforeEffects if !defined_by_call_here => {
-                before_seeds.push((seed.point, key, carrier, false));
+                push_before_seed(
+                    &mut before_seeds,
+                    (seed.point, key, carrier, false),
+                    &mut state_budget,
+                    &traversal,
+                )
+                .map_err(|_| state_budget.abort(concat!("state_admission:", line!())))?;
             }
             ExtraPhase::BeforeEffects | ExtraPhase::AfterEffects => {
-                continuation_seeds[seed.point.index()].push((key, carrier, false));
+                push_continuation_seed(
+                    &mut continuation_seeds[seed.point.index()],
+                    (key, carrier, false),
+                    &mut state_budget,
+                    &traversal,
+                )
+                .map_err(|_| state_budget.abort(concat!("state_admission:", line!())))?;
             }
         }
     }
@@ -2784,11 +4713,15 @@ fn compute_partial_flows_filtered_impl<
 
     let mut implicit_targets: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut observation_only = HashSet::new();
+    // Only original seeds may produce implicit-read seeds. Otherwise a later
+    // read can consume copies created by an earlier read.
+    let original_before_seed_count = before_seeds.len();
+    let original_continuation_seed_counts: Vec<_> =
+        continuation_seeds.iter().map(Vec::len).collect();
     for read in implicit_reads {
         assert!(read.location.path().is_exact());
-        let target = carriers.intern(&ValueFlowEndpoint::Location(Box::new(
-            read.location.clone(),
-        )));
+        let target =
+            carriers.intern_owned(ValueFlowEndpoint::Location(Box::new(read.location.clone())));
         if target as usize >= projected_carriers {
             observation_only.insert(target);
         }
@@ -2797,6 +4730,12 @@ fn compute_partial_flows_filtered_impl<
                 && let ValueFlowEndpoint::Location(location) = endpoint
                 && exact_location_covers_read(location, &read.location)
             {
+                state_budget.admit_count(
+                    1,
+                    IMPLICIT_TARGET_LOGICAL_BYTES,
+                    &traversal,
+                    "setup_count",
+                )?;
                 implicit_targets
                     .entry(index as u32)
                     .or_default()
@@ -2812,27 +4751,40 @@ fn compute_partial_flows_filtered_impl<
                 .map(|(_, uncertain)| *uncertain)
                 .or_else(|| {
                     matches!(&seed.carrier, ValueFlowEndpoint::Location(location)
-                    if exact_location_covers_read(location, &read.location))
+                if exact_location_covers_read(location, &read.location))
                     .then_some(false)
                 });
             if let Some(uncertain) = quality {
                 let key =
                     u32::try_from(builtin_count + extra_index).expect("a seed count fits u32");
                 let original = carriers.intern(&seed.carrier);
-                let entry_points = before_seeds
-                    .iter()
-                    .filter(|(_, seed, carrier, _)| *seed == key && *carrier == original)
-                    .map(|(point, _, _, _)| *point)
-                    .collect::<Vec<_>>();
-                for point in entry_points {
-                    before_seeds.push((point, key, target, uncertain));
+                for index in 0..original_before_seed_count {
+                    let (point, seed, carrier, _) = before_seeds[index];
+                    if seed == key && carrier == original {
+                        push_before_seed(
+                            &mut before_seeds,
+                            (point, key, target, uncertain),
+                            &mut state_budget,
+                            &traversal,
+                        )
+                        .map_err(|_| state_budget.abort(concat!("state_admission:", line!())))?;
+                    }
                 }
-                for seeds in &mut continuation_seeds {
-                    if seeds
+                for (seeds, &original_count) in continuation_seeds
+                    .iter_mut()
+                    .zip(&original_continuation_seed_counts)
+                {
+                    if seeds[..original_count]
                         .iter()
                         .any(|(seed, carrier, _)| *seed == key && *carrier == original)
                     {
-                        seeds.push((key, target, uncertain));
+                        push_continuation_seed(
+                            seeds,
+                            (key, target, uncertain),
+                            &mut state_budget,
+                            &traversal,
+                        )
+                        .map_err(|_| state_budget.abort(concat!("state_admission:", line!())))?;
                     }
                 }
             }
@@ -2841,6 +4793,7 @@ fn compute_partial_flows_filtered_impl<
     let mut edge_kills: HashMap<(ProgramPointId, ProgramPointId, ControlEdgeKind), Vec<u32>> =
         HashMap::new();
     for (point, target, carrier) in call_slot_kills {
+        state_budget.admit_count(1, IMPLICIT_TARGET_LOGICAL_BYTES, &traversal, "setup_count")?;
         edge_kills
             .entry((point, target, ControlEdgeKind::Normal))
             .or_default()
@@ -2852,18 +4805,39 @@ fn compute_partial_flows_filtered_impl<
     };
     for kill in automatic.iter().chain(extra_edge_kills) {
         let carrier = carriers.intern(&kill.carrier);
+        state_budget.admit_count(1, IMPLICIT_TARGET_LOGICAL_BYTES, &traversal, "setup_count")?;
         edge_kills
             .entry((kill.point, kill.target_point, kill.kind))
             .or_default()
             .push(carrier);
     }
 
+    // Preflight total descendant edge-kill entries in an order-independent pass
+    // before mutating the hash map, so HashMap iteration order cannot move a
+    // stop decision.
+    let extra_edge_kill_entries = edge_kills
+        .values()
+        .flat_map(|kills| kills.iter())
+        .try_fold(0usize, |acc, carrier| {
+            acc.checked_add(implicit_targets.get(carrier).map_or(0, Vec::len))
+        });
+    let Some(extra_edge_kill_entries) = extra_edge_kill_entries else {
+        return Err(state_budget.abort_overflow(&traversal, "state_overflow"));
+    };
+    state_budget.admit_count(
+        extra_edge_kill_entries,
+        IMPLICIT_TARGET_LOGICAL_BYTES,
+        &traversal,
+        "setup_count",
+    )?;
     for kills in edge_kills.values_mut() {
-        let descendants = kills
-            .iter()
-            .flat_map(|carrier| implicit_targets.get(carrier).into_iter().flatten().copied())
-            .collect::<Vec<_>>();
-        kills.extend(descendants);
+        let original_len = kills.len();
+        for index in 0..original_len {
+            let carrier = kills[index];
+            if let Some(descendants) = implicit_targets.get(&carrier) {
+                kills.extend(descendants.iter().copied());
+            }
+        }
     }
     let local_carrier_lifetime = if RETIRE_LOCAL_CARRIERS {
         let Some(lifetime) = LocalCarrierLifetime::from_producer_plan(
@@ -2875,7 +4849,7 @@ fn compute_partial_flows_filtered_impl<
             &feasibility,
             request.cancellation,
         ) else {
-            return Ok(SolvedPartialFlows::stopped_by_query_budget());
+            return Err(SolveAbort::QueryBudget);
         };
         Some(lifetime)
     } else {
@@ -2920,6 +4894,12 @@ fn compute_partial_flows_filtered_impl<
         }
     }
     drop(reverse_postorder);
+    drop(predecessors);
+    drop(origin_reads);
+    drop(call_results);
+    drop(binding_origins);
+    drop(member_reads);
+    drop(original_continuation_seed_counts);
     // Every cycle has a non-increasing rank edge, hence a retained join.
     // Taken chains strictly increase rank and rerun once per predecessor visit.
     // Taking uses the predecessor's latest out, which equals its historical
@@ -2939,9 +4919,12 @@ fn compute_partial_flows_filtered_impl<
         start: Crossed::start(semantics.call_sites().len().div_ceil(64)),
         carriers,
         ports,
+        interned_ports_count,
+        interned_port_bytes,
+        preflight_reserve_bytes,
         witnesses: record_witnesses,
         builtin_seeds: builtin_seeds.ports,
-        flows: BTreeMap::new(),
+        flows: FactMap::new(),
         steps,
         capture_outs,
         calls,
@@ -2958,15 +4941,56 @@ fn compute_partial_flows_filtered_impl<
         in_states: vec![Facts::new(); point_count],
         worklist: Worklist::new(point_ranks),
         taken_subtree_sizes,
+        state_budget,
+        #[cfg(debug_assertions)]
+        debug_witness_created: std::cell::Cell::new(0),
     };
+    // The flat vector remains allocated while its entries are redistributed.
+    // Reserve the destination entries until that vector has been consumed.
+    let redistributed_seed_count = before_seeds.len();
+    fixpoint
+        .state_budget
+        .add_setup_count(
+            redistributed_seed_count,
+            SEED_ENTRY_LOGICAL_BYTES,
+            &fixpoint.traversal,
+        )
+        .map_err(|_| {
+            fixpoint
+                .state_budget
+                .abort(concat!("state_admission:", line!()))
+        })?;
     for (point, seed, carrier, uncertain) in before_seeds {
         if fixpoint.feasibility.is_dead(point) {
+            fixpoint.state_budget.sub_setup(SEED_ENTRY_LOGICAL_BYTES);
             continue;
         }
         fixpoint.before_seeds[point.index()].push((seed, carrier, uncertain));
-        fixpoint.worklist.mark_dirty(point.index(), [seed]);
-        fixpoint.worklist.schedule(point.index());
+        fixpoint
+            .worklist
+            .mark_dirty(
+                point.index(),
+                [seed],
+                &mut fixpoint.state_budget,
+                &fixpoint.traversal,
+            )
+            .map_err(|_| fixpoint.state_budget.abort("worklist_dirty"))?;
+        fixpoint
+            .worklist
+            .schedule(
+                point.index(),
+                &mut fixpoint.state_budget,
+                &fixpoint.traversal,
+            )
+            .map_err(|_| {
+                fixpoint
+                    .state_budget
+                    .abort(concat!("state_admission:", line!()))
+            })?;
     }
+    fixpoint
+        .state_budget
+        .sub_setup(redistributed_seed_count * SEED_ENTRY_LOGICAL_BYTES);
     // Continuation seeds join when their point is processed, and a point is
     // processed only when its entry state changes. A point that no fact
     // reaches would drop its seeds, so every feasible point with one is queued.
@@ -2981,15 +5005,30 @@ fn compute_partial_flows_filtered_impl<
         let seeds = fixpoint.continuation_seeds[index]
             .iter()
             .map(|(seed, ..)| *seed);
-        fixpoint.worklist.mark_dirty(index, seeds);
-        fixpoint.worklist.schedule(index);
+        fixpoint
+            .worklist
+            .mark_dirty(
+                index,
+                seeds,
+                &mut fixpoint.state_budget,
+                &fixpoint.traversal,
+            )
+            .map_err(|_| fixpoint.state_budget.abort("worklist_dirty"))?;
+        fixpoint
+            .worklist
+            .schedule(index, &mut fixpoint.state_budget, &fixpoint.traversal)
+            .map_err(|_| {
+                fixpoint
+                    .state_budget
+                    .abort(concat!("state_admission:", line!()))
+            })?;
     }
     // Retained joins keep their RPO waves; taken trees drain eagerly with
     // the smallest child first. A pending frontier holds at most
     // (fan-out - 1) * floor(log2(taken subtree size)) + 1 taken maps.
     // Propagation finishes every edge of a point, including parallel Normal
     // and Exceptional edges, before a successor consumes its input.
-    while let Some((index, _from_stack)) = fixpoint.worklist.next() {
+    while let Some((index, _from_stack)) = fixpoint.worklist.next(&mut fixpoint.state_budget) {
         // Facts of different seeds never meet, so only the seeds whose
         // entry facts changed since the last transfer can change the
         // output; the other seeds' facts were already propagated. A
@@ -2999,7 +5038,7 @@ fn compute_partial_flows_filtered_impl<
         // fact could only add classes that reduction had dropped as
         // dominated to a widened union, so widened crossed sets may be
         // smaller than with full replay; schedule and other facts agree.
-        let seeds = fixpoint.worklist.take(index);
+        let (seeds, active_seeds_len) = fixpoint.worklist.take(index, &mut fixpoint.state_budget);
         let point = ProgramPointId::try_from_index(index).expect("a point index fits u32");
         #[cfg(feature = "test-support")]
         record_fixpoint_test_metrics(|metrics| {
@@ -3011,52 +5050,76 @@ fn compute_partial_flows_filtered_impl<
             }
         });
         let live = if fixpoint.retain_entry[index] {
-            fixpoint.in_states[index]
+            // Compute and admit the retained-entry clone's logical-byte size
+            // before allocating the cloned map so a dirty wave near the limit
+            // refuses without materializing another full budget of facts.
+            let mut live_bytes = 0usize;
+            for (_, fact) in fixpoint.in_states[index]
+                .map
+                .iter()
+                .filter(|((_, seed), _)| seeds.binary_search(seed).is_ok())
+            {
+                let Some(next_bytes) =
+                    fact_entry_logical_bytes(fact).and_then(|bytes| live_bytes.checked_add(bytes))
+                else {
+                    return Err(fixpoint
+                        .state_budget
+                        .abort_overflow(&fixpoint.traversal, "state_overflow"));
+                };
+                live_bytes = next_bytes;
+            }
+            fixpoint
+                .state_budget
+                .add_active_live(live_bytes, &fixpoint.traversal)
+                .map_err(|_| {
+                    fixpoint
+                        .state_budget
+                        .abort(concat!("state_admission:", line!()))
+                })?;
+            let live_map: BTreeMap<(u32, u32), Fact> = fixpoint.in_states[index]
+                .map
                 .iter()
                 .filter(|((_, seed), _)| seeds.binary_search(seed).is_ok())
                 .map(|(&key, fact)| (key, fact.clone()))
-                .collect()
+                .collect();
+            FactMap {
+                map: live_map,
+                bytes: live_bytes,
+            }
         } else {
-            std::mem::take(&mut fixpoint.in_states[index])
+            let taken = std::mem::take(&mut fixpoint.in_states[index]);
+            fixpoint
+                .state_budget
+                .transfer_in_states_to_active_live(taken.bytes());
+            taken
         };
         debug_assert!(
-            live.keys()
+            live.map
+                .keys()
                 .all(|(_, seed)| seeds.binary_search(seed).is_ok())
         );
-        let out = fixpoint.transfer(point, live, &seeds)?;
-        if let Err(_refusal) = fixpoint.propagate::<RETIRE_LOCAL_CARRIERS>(point, out) {
-            #[cfg(feature = "test-support")]
-            record_fixpoint_test_metrics(|metrics| {
-                metrics.fact_visits = fixpoint.traversal.work().traversal_steps;
-                if callee_budget_or_cancelled && fixpoint.traversal.work().exhausted {
-                    metrics.fixed_limit_after_callee_stop += 1;
-                }
-            });
-            brokk_bifrost_core::profiling::note_with(|| {
-                format!(
-                    "partial_flows.fixpoint outcome=ExceededBudget facts_visited={} flows=0 procedure={:?}",
-                    fixpoint.traversal.work().traversal_steps,
-                    procedure.semantics().locator(),
-                )
-            });
-            return Ok(
-                if fixpoint.traversal.work().exhausted
-                    && !callee_budget_or_cancelled
-                    && !fixpoint.request.cancellation.is_cancelled()
-                {
-                    SolvedPartialFlows::stopped_by_fixed_limit()
-                } else {
-                    SolvedPartialFlows::stopped_by_query_budget()
-                },
-            );
-        }
+        let out = fixpoint
+            .transfer(point, live, &seeds)
+            .map_err(SolveAbort::Filter)?
+            .map_err(|_| fixpoint.state_budget.abort("transfer"))?;
+        fixpoint
+            .state_budget
+            .sub_worklist(active_seeds_len * DIRTY_SEED_LOGICAL_BYTES);
+        drop(seeds);
+        fixpoint
+            .propagate::<RETIRE_LOCAL_CARRIERS>(point, out)
+            .map_err(|_| fixpoint.state_budget.abort("propagate"))?;
     }
+
+    #[cfg(debug_assertions)]
+    fixpoint.assert_zero_drift();
 
     #[cfg(feature = "test-support")]
     REFERENCE_WIDENED.with(|snapshot| {
         if let Some(snapshot) = snapshot.borrow_mut().as_mut() {
             *snapshot = fixpoint
                 .flows
+                .map
                 .iter()
                 .filter(|(_, fact)| fact.crossed.widened)
                 .map(|(&(seed, target), _)| {
@@ -3073,17 +5136,66 @@ fn compute_partial_flows_filtered_impl<
                 .collect();
         }
     });
+    // Drop solver maps, worklists, and non-port setup collections before
+    // refunding their bytes and pre-pricing dense Crossed::calls() expansion.
+    let FinalizationParts {
+        traversal,
+        ports,
+        interned_ports_count,
+        interned_port_bytes,
+        builtin_seeds,
+        solved_flows,
+        mut state_budget,
+    } = fixpoint.into_finalization_parts();
     let builtin_count = u32::try_from(builtin_count).expect("a seed count fits u32");
+    let mut output_bytes = 0usize;
+    let mut output_overflowed = false;
+    for (&(seed, target), fact) in &solved_flows.map {
+        let record_bytes = if seed < builtin_count {
+            if matches!(target, ExtraTarget::Port(_)) {
+                crossed_materialized_bytes(&fact.crossed)
+                    .and_then(|crossed| OUTPUT_FLOW_RECORD_LOGICAL_BYTES.checked_add(crossed))
+            } else {
+                Some(0)
+            }
+        } else {
+            crossed_materialized_bytes(&fact.crossed)
+                .and_then(|crossed| OUTPUT_FLOW_RECORD_LOGICAL_BYTES.checked_add(crossed))
+                .and_then(|bytes| bytes.checked_add(witness_logical_bytes(&fact.witness)?))
+        };
+        let Some(next_bytes) = record_bytes.and_then(|bytes| output_bytes.checked_add(bytes))
+        else {
+            output_overflowed = true;
+            break;
+        };
+        output_bytes = next_bytes;
+    }
+    #[cfg(test)]
+    let finalization_flow_bytes = output_bytes;
+    if let Some(total) = interned_ports_count
+        .checked_mul(FINALIZATION_PORT_INDEX_LOGICAL_BYTES)
+        .and_then(|bytes| output_bytes.checked_add(bytes))
+    {
+        output_bytes = total;
+    } else {
+        output_overflowed = true;
+    }
+    if output_overflowed {
+        return Err(state_budget.abort_overflow(&traversal, "state_overflow"));
+    }
+    state_budget
+        .check_finalization_output(output_bytes, &traversal)
+        .map_err(|_| state_budget.abort(concat!("state_admission:", line!())))?;
     let mut flows = Vec::new();
     let mut extra_flows = Vec::new();
-    for ((seed, target), fact) in fixpoint.flows {
+    for ((seed, target), fact) in solved_flows.map {
         if seed < builtin_count {
             if let ExtraTarget::Port(to) = target {
                 // A widened union is a valid legacy approximation, but the
                 // producer retains only uncut published path classes.
                 reusable &= !fact.crossed.widened;
                 flows.push(PartialFlow {
-                    from: fixpoint.builtin_seeds[seed as usize],
+                    from: builtin_seeds[seed as usize],
                     to,
                     uncertain: fact.uncertain,
                     crossed: fact.crossed.calls(),
@@ -3101,7 +5213,7 @@ fn compute_partial_flows_filtered_impl<
             });
         }
     }
-    flows.sort_by_key(|flow| (flow.from, flow.to));
+    flows.sort_unstable_by_key(|flow| (flow.from, flow.to));
     debug_assert!(
         flows
             .windows(2)
@@ -3117,6 +5229,12 @@ fn compute_partial_flows_filtered_impl<
         }
         let stored_key = crate::analyzer::semantic::GapKey::Gap(gap.id);
         if snapshot.gap_is_discharged(stored_key) {
+            output_bytes = output_bytes
+                .checked_add(OUTPUT_DISCHARGED_GAP_LOGICAL_BYTES)
+                .ok_or_else(|| state_budget.abort_overflow(&traversal, "state_overflow"))?;
+            state_budget
+                .check_finalization_output(output_bytes, &traversal)
+                .map_err(|_| state_budget.abort("finalization_discharged_gaps"))?;
             discharged_gaps.push(stored_key);
             continue;
         }
@@ -3124,6 +5242,12 @@ fn compute_partial_flows_filtered_impl<
             if snapshot.gap_is_discharged(logical.key()) {
                 // Preserve query-time owner keys; the encoder rejects them.
                 // Never silently convert an owner proof to a stored base ID.
+                output_bytes = output_bytes
+                    .checked_add(OUTPUT_DISCHARGED_GAP_LOGICAL_BYTES)
+                    .ok_or_else(|| state_budget.abort_overflow(&traversal, "state_overflow"))?;
+                state_budget
+                    .check_finalization_output(output_bytes, &traversal)
+                    .map_err(|_| state_budget.abort("finalization_discharged_gaps"))?;
                 discharged_gaps.push(logical.key());
             } else {
                 open = true;
@@ -3203,7 +5327,15 @@ fn compute_partial_flows_filtered_impl<
             })
         })
     });
-    let published_ports = fixpoint.ports.into_ports();
+    let published_ports = ports.into_ports();
+    debug_assert_eq!(published_ports.len(), interned_ports_count);
+    debug_assert_eq!(
+        published_ports
+            .iter()
+            .map(|p| partial_flow_port_logical_bytes(p).expect("admitted port"))
+            .sum::<usize>(),
+        interned_port_bytes
+    );
     // A positive member relation can come from one return arm and must not
     // certify a different arm. Count the return events themselves: an arm
     // returning a fresh or constant value need not have a value-flow row.
@@ -3233,274 +5365,272 @@ fn compute_partial_flows_filtered_impl<
             })
             .count();
     let has_returned_member_relation = snapshot.relations().iter().any(|relation| {
-        matches!(&relation.target,
-            ValueFlowEndpoint::Location(location)
-            if !location.path().selectors().is_empty()
-                && matches!(location.path().root(), AccessPathRoot::ProcedurePort(root)
-                    if matches!(root.kind(), ProcedurePortKind::NormalReturn | ProcedurePortKind::IndexedNormalReturn { .. })))
-    });
-    // A return-backed relation is a positive publication, not a census.
-    // Walk each return's own value producers so a member that has no projected
-    // relation still prevents the head from certifying a closed boundary.
-    let mut value_sources: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
-    let mut return_values = Vec::new();
-    for point in semantics.points() {
-        for event in &point.events {
-            match event.effect {
-                SemanticEffect::Assignment { target, value } => {
-                    value_sources.entry(target).or_default().push(value);
-                }
-                SemanticEffect::ValueFlow {
-                    kind,
-                    source,
-                    target,
-                } => match kind {
-                    ValueFlowKind::Return | ValueFlowKind::IndexedReturn { .. } => {
-                        return_values.push((source, kind));
-                    }
-                    ValueFlowKind::Transfer(transfer) if !transfer.preserves_member_contents() => {}
-                    // The field value flows, but its storage and member contents
-                    // are not known to survive this binding.
-                    ValueFlowKind::OwnershipUnknown => {}
-                    ValueFlowKind::IntegerOffset { .. } => {}
-                    ValueFlowKind::Local
-                    | ValueFlowKind::AddressOf
-                    | ValueFlowKind::Transfer(_)
-                    | ValueFlowKind::BackingStore { .. }
-                    | ValueFlowKind::BackingStoreAlternative { .. }
-                    | ValueFlowKind::Parameter
-                    | ValueFlowKind::Receiver
-                    | ValueFlowKind::ReferenceBoxing
-                    | ValueFlowKind::ReferenceUnboxing
-                    | ValueFlowKind::MemoryLoad { .. }
-                    | ValueFlowKind::LanguageDefined
-                    | ValueFlowKind::ByValueCapture => {
-                        value_sources.entry(target).or_default().push(source)
-                    }
-                },
-                _ => {}
-            }
-        }
-    }
+    matches!(&relation.target,
+        ValueFlowEndpoint::Location(location)
+        if !location.path().selectors().is_empty()
+            && matches!(location.path().root(), AccessPathRoot::ProcedurePort(root)
+                if matches!(root.kind(), ProcedurePortKind::NormalReturn | ProcedurePortKind::IndexedNormalReturn { .. })))
+});
     let mut boundary_census_complete = !unbound_result_member;
-    // The heap ports of the head, by root and first selector: a member of
-    // that root is published.
-    let published_members = published_ports
-        .iter()
-        .filter_map(|port| match port {
-            PartialFlowPort::Heap {
-                root, selectors, ..
-            } => selectors.first().map(|selector| (root.as_ref(), selector)),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
-    // An address value passed to a call can expose its originating object to
-    // callee writes. A later read of that object's member needs a caller
-    // continuation port; until one is published, the boundary stays open.
-    let mut address_origins: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
-    // The values each value's identity flows into: the inverse of the
-    // identity sources a member read's base follows back to its origins.
-    let mut identity_targets: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
-    for point in semantics.points() {
-        for event in &point.events {
-            match event.effect {
-                SemanticEffect::Assignment { target, value } => {
-                    identity_targets.entry(value).or_default().push(target);
-                    if semantics
-                        .value(target)
-                        .is_some_and(|row| matches!(row.kind, SemanticValueKind::Address))
-                    {
-                        address_origins.entry(target).or_default().push(value);
-                    }
-                }
-                SemanticEffect::ValueFlow {
-                    kind:
-                        ValueFlowKind::Local
-                        | ValueFlowKind::AddressOf
-                        | ValueFlowKind::MemoryLoad { .. }
-                        | ValueFlowKind::LanguageDefined
-                        | ValueFlowKind::ByValueCapture,
-                    source,
-                    target,
-                } => {
-                    identity_targets.entry(source).or_default().push(target);
-                    if semantics
-                        .value(target)
-                        .is_some_and(|row| matches!(row.kind, SemanticValueKind::Address))
-                    {
-                        address_origins.entry(target).or_default().push(source);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let member_loads = if address_origins.is_empty() {
-        Vec::new()
-    } else {
-        semantics
-            .points()
+    if boundary_census_complete {
+        // The heap ports of the head, by root and first selector: a member of
+        // that root is published.
+        let published_members = published_ports
             .iter()
-            .flat_map(|point| point.events.iter().map(move |event| (point.id, event)))
-            .filter_map(|(point, event)| {
-                let SemanticEffect::MemoryLoad { location, .. } = event.effect else {
-                    return None;
-                };
-                let (base, selector) = match &semantics.memory_location(location)?.kind {
-                    MemoryLocationKind::Field { base, member } => {
-                        (*base, HeapSelector::Field(member.clone()))
-                    }
-                    MemoryLocationKind::Property { base, key } => {
-                        (*base, HeapSelector::Property(key.as_str().into()))
-                    }
-                    MemoryLocationKind::Index {
-                        base,
-                        constant_index,
-                        ..
-                    } => (
-                        *base,
-                        match constant_index {
-                            Some(index) => {
-                                HeapSelector::ConstantIndex(index.to_string().into_boxed_str())
-                            }
-                            None => HeapSelector::AnyIndex,
-                        },
-                    ),
-                    _ => return None,
-                };
-                Some((point, base, selector))
-            })
-            .collect::<Vec<_>>()
-    };
-    'calls: for call in semantics.call_sites() {
-        if !boundary_census_complete {
-            break;
-        }
-        let ControlContinuation::Target(continuation) = call.normal_continuation else {
-            continue;
-        };
-        let mut live_points: Option<HashSet<ProgramPointId>> = None;
-        for (ordinal, argument) in call.arguments.iter().enumerate() {
-            let Some(origins) = address_origins.get(&argument.value) else {
-                continue;
-            };
-            let live_points = live_points.get_or_insert_with(|| {
-                let mut live = HashSet::new();
-                let mut pending = vec![continuation];
-                while let Some(point) = pending.pop() {
-                    if live.insert(point) {
-                        pending.extend(
-                            semantics
-                                .successor_edges(point)
-                                .map(|(_, edge)| edge.target_point),
-                        );
-                    }
-                }
-                live
-            });
-            // The values whose identity derives from an origin: a member
-            // read's base reaches that origin through identity sources
-            // exactly when it is one of them.
-            let mut derived = HashSet::new();
-            let mut values = origins.clone();
-            while let Some(value) = values.pop() {
-                if derived.insert(value)
-                    && let Some(targets) = identity_targets.get(&value)
-                {
-                    values.extend(targets.iter().copied());
-                }
-            }
-            let continuation_port = PartialFlowPort::CallArgument {
-                call: call.id,
-                ordinal: u32::try_from(ordinal).expect("call argument count fits u32"),
-            };
-            if member_loads.iter().any(|(point, base, selector)| {
-                live_points.contains(point)
-                    && derived.contains(base)
-                    && !published_members.contains(&(&continuation_port, selector))
-            }) {
-                boundary_census_complete = false;
-                break 'calls;
-            }
-        }
-    }
-    for (returned, kind) in return_values {
-        if !boundary_census_complete {
-            break;
-        }
-        let root = match kind {
-            ValueFlowKind::Return => PartialFlowPort::NormalReturn,
-            ValueFlowKind::IndexedReturn { ordinal } => {
-                PartialFlowPort::IndexedNormalReturn { ordinal }
-            }
-            _ => unreachable!("return census records only normal returns"),
-        };
-        let mut reached = HashSet::new();
-        let mut pending = vec![returned];
-        while let Some(value) = pending.pop() {
-            if reached.insert(value)
-                && let Some(sources) = value_sources.get(&value)
-            {
-                pending.extend(sources.iter().copied());
-            }
-        }
-        for location in semantics.memory_locations() {
-            let selector = match &location.kind {
-                MemoryLocationKind::Field { base, member } if reached.contains(base) => {
-                    Some(HeapSelector::Field(member.clone()))
-                }
-                MemoryLocationKind::Property { base, key } if reached.contains(base) => {
-                    Some(HeapSelector::Property(key.as_str().into()))
-                }
-                MemoryLocationKind::Index {
-                    base,
-                    constant_index,
-                    ..
-                } if reached.contains(base) => Some(match constant_index {
-                    Some(index) => HeapSelector::ConstantIndex(index.to_string().into_boxed_str()),
-                    None => HeapSelector::AnyIndex,
-                }),
-                // An address with no proven returned object identity cannot
-                // certify the pointee's members from the return value alone.
-                MemoryLocationKind::Dereference { address } if reached.contains(address) => {
-                    boundary_census_complete = false;
-                    None
-                }
+            .filter_map(|port| match port {
+                PartialFlowPort::Heap {
+                    root, selectors, ..
+                } => selectors
+                    .first()
+                    .map(|selector| (root.as_ref(), SelectorKey::from_heap_selector(selector))),
                 _ => None,
+            })
+            .collect::<HashSet<_>>();
+        {
+            // An address value passed to a call can expose its originating object to
+            // callee writes. A later read of that object's member needs a caller
+            // continuation port; until one is published, the boundary stays open.
+            let mut address_origins: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+            // The values each value's identity flows into: the inverse of the
+            // identity sources a member read's base follows back to its origins.
+            let mut identity_targets: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+            for point in semantics.points() {
+                for event in &point.events {
+                    match event.effect {
+                        SemanticEffect::Assignment { target, value } => {
+                            identity_targets.entry(value).or_default().push(target);
+                            if semantics
+                                .value(target)
+                                .is_some_and(|row| matches!(row.kind, SemanticValueKind::Address))
+                            {
+                                address_origins.entry(target).or_default().push(value);
+                            }
+                        }
+                        SemanticEffect::ValueFlow {
+                            kind:
+                                ValueFlowKind::Local
+                                | ValueFlowKind::AddressOf
+                                | ValueFlowKind::MemoryLoad { .. }
+                                | ValueFlowKind::LanguageDefined
+                                | ValueFlowKind::ByValueCapture,
+                            source,
+                            target,
+                        } => {
+                            identity_targets.entry(source).or_default().push(target);
+                            if semantics
+                                .value(target)
+                                .is_some_and(|row| matches!(row.kind, SemanticValueKind::Address))
+                            {
+                                address_origins.entry(target).or_default().push(source);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let member_loads = if address_origins.is_empty() {
+                Vec::new()
+            } else {
+                semantics
+                    .points()
+                    .iter()
+                    .flat_map(|point| point.events.iter().map(move |event| (point.id, event)))
+                    .filter_map(|(point, event)| {
+                        let SemanticEffect::MemoryLoad { location, .. } = event.effect else {
+                            return None;
+                        };
+                        let base = match &semantics.memory_location(location)?.kind {
+                            MemoryLocationKind::Field { base, .. }
+                            | MemoryLocationKind::Property { base, .. }
+                            | MemoryLocationKind::Index { base, .. } => *base,
+                            _ => return None,
+                        };
+                        Some((point, base, location))
+                    })
+                    .collect::<Vec<_>>()
             };
-            if let Some(selector) = selector
-                && !published_members.contains(&(&root, &selector))
-            {
-                boundary_census_complete = false;
+            #[cfg(test)]
+            TEST_CENSUS_LOADS.with(|count| count.set(member_loads.len()));
+            'calls: for call in semantics.call_sites() {
+                if !boundary_census_complete {
+                    break;
+                }
+                let ControlContinuation::Target(continuation) = call.normal_continuation else {
+                    continue;
+                };
+                let mut live_points: Option<HashSet<ProgramPointId>> = None;
+                for (ordinal, argument) in call.arguments.iter().enumerate() {
+                    let Some(origins) = address_origins.get(&argument.value) else {
+                        continue;
+                    };
+                    let live_points = live_points.get_or_insert_with(|| {
+                        let mut live = HashSet::new();
+                        let mut pending = vec![continuation];
+                        while let Some(point) = pending.pop() {
+                            if live.insert(point) {
+                                pending.extend(
+                                    semantics
+                                        .successor_edges(point)
+                                        .map(|(_, edge)| edge.target_point),
+                                );
+                            }
+                        }
+                        live
+                    });
+                    // The values whose identity derives from an origin: a member
+                    // read's base reaches that origin through identity sources
+                    // exactly when it is one of them.
+                    let mut derived = HashSet::new();
+                    let mut values = origins.clone();
+                    while let Some(value) = values.pop() {
+                        if derived.insert(value)
+                            && let Some(targets) = identity_targets.get(&value)
+                        {
+                            values.extend(targets.iter().copied());
+                        }
+                    }
+                    let continuation_port = PartialFlowPort::CallArgument {
+                        call: call.id,
+                        ordinal: u32::try_from(ordinal).expect("call argument count fits u32"),
+                    };
+                    if member_loads.iter().any(|(point, base, location)| {
+                        live_points.contains(point)
+                            && derived.contains(base)
+                            && contains_location_member(
+                                &published_members,
+                                &continuation_port,
+                                &semantics
+                                    .memory_location(*location)
+                                    .expect("member load location exists")
+                                    .kind,
+                            ) == Some(false)
+                    }) {
+                        boundary_census_complete = false;
+                        break 'calls;
+                    }
+                }
             }
         }
+        if boundary_census_complete {
+            // A return-backed relation is a positive publication, not a census.
+            // Walk each return's own value producers so a member that has no projected
+            // relation still prevents the head from certifying a closed boundary.
+            let mut value_sources: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+            let mut return_values = Vec::new();
+            for point in semantics.points() {
+                for event in &point.events {
+                    match event.effect {
+                        SemanticEffect::Assignment { target, value } => {
+                            value_sources.entry(target).or_default().push(value);
+                        }
+                        SemanticEffect::ValueFlow {
+                            kind,
+                            source,
+                            target,
+                        } => match kind {
+                            ValueFlowKind::Return | ValueFlowKind::IndexedReturn { .. } => {
+                                return_values.push((source, kind));
+                            }
+                            ValueFlowKind::Transfer(transfer)
+                                if !transfer.preserves_member_contents() => {}
+                            // The field value flows, but its storage and member contents
+                            // are not known to survive this binding.
+                            ValueFlowKind::OwnershipUnknown => {}
+                            ValueFlowKind::IntegerOffset { .. } => {}
+                            ValueFlowKind::Local
+                            | ValueFlowKind::AddressOf
+                            | ValueFlowKind::Transfer(_)
+                            | ValueFlowKind::BackingStore { .. }
+                            | ValueFlowKind::BackingStoreAlternative { .. }
+                            | ValueFlowKind::Parameter
+                            | ValueFlowKind::Receiver
+                            | ValueFlowKind::ReferenceBoxing
+                            | ValueFlowKind::ReferenceUnboxing
+                            | ValueFlowKind::MemoryLoad { .. }
+                            | ValueFlowKind::LanguageDefined
+                            | ValueFlowKind::ByValueCapture => {
+                                value_sources.entry(target).or_default().push(source)
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            for (returned, kind) in return_values {
+                if !boundary_census_complete {
+                    break;
+                }
+                let root = match kind {
+                    ValueFlowKind::Return => PartialFlowPort::NormalReturn,
+                    ValueFlowKind::IndexedReturn { ordinal } => {
+                        PartialFlowPort::IndexedNormalReturn { ordinal }
+                    }
+                    _ => unreachable!("return census records only normal returns"),
+                };
+                let mut reached = HashSet::new();
+                let mut pending = vec![returned];
+                while let Some(value) = pending.pop() {
+                    if reached.insert(value)
+                        && let Some(sources) = value_sources.get(&value)
+                    {
+                        pending.extend(sources.iter().copied());
+                    }
+                }
+                for location in semantics.memory_locations() {
+                    match &location.kind {
+                        MemoryLocationKind::Dereference { address }
+                            if reached.contains(address) =>
+                        {
+                            boundary_census_complete = false
+                        }
+                        MemoryLocationKind::Field { base, .. }
+                        | MemoryLocationKind::Property { base, .. }
+                        | MemoryLocationKind::Index { base, .. }
+                            if reached.contains(base)
+                                && contains_location_member(
+                                    &published_members,
+                                    &root,
+                                    &location.kind,
+                                ) == Some(false) =>
+                        {
+                            boundary_census_complete = false;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        drop(published_members);
     }
-    let published = published_ports.iter().collect::<HashSet<_>>();
-    let boundary_ports_complete = boundary_census_complete
-        && (!(return_alternatives >= 2 && has_returned_member_relation)
+    let boundary_ports_complete = boundary_census_complete && {
+        let published = published_ports.iter().collect::<HashSet<_>>();
+        (!(return_alternatives >= 2 && has_returned_member_relation)
             || selected_return_boundaries_are_certified(
                 semantics.points(),
                 snapshot.payload_projection(),
                 &published,
             ))
-        && snapshot.relations().iter().all(|relation| {
-            let ValueFlowEndpoint::Location(location) = &relation.target else {
-                return true;
-            };
-            let AccessPathRoot::ProcedurePort(root) = location.path().root() else {
-                return true;
-            };
-            if location.path().selectors().is_empty() {
-                return true;
-            }
-            match root.kind() {
-                ProcedurePortKind::NormalReturn | ProcedurePortKind::IndexedNormalReturn { .. } => {
-                    port_of_endpoint(&relation.target).is_some_and(|port| published.contains(&port))
+            && snapshot.relations().iter().all(|relation| {
+                let ValueFlowEndpoint::Location(location) = &relation.target else {
+                    return true;
+                };
+                let AccessPathRoot::ProcedurePort(root) = location.path().root() else {
+                    return true;
+                };
+                if location.path().selectors().is_empty() {
+                    return true;
                 }
-                ProcedurePortKind::ExceptionalReturn => false,
-                _ => true,
-            }
-        });
+                match root.kind() {
+                    ProcedurePortKind::NormalReturn
+                    | ProcedurePortKind::IndexedNormalReturn { .. } => {
+                        port_of_endpoint(&relation.target)
+                            .is_some_and(|port| published.contains(&port))
+                    }
+                    ProcedurePortKind::ExceptionalReturn => false,
+                    _ => true,
+                }
+            })
+    };
     let partial = ProcedurePartialFlows::new(
         if snapshot.coverage() == CandidateCoverage::Truncated {
             PartialFlowOutcome::Truncated
@@ -3521,15 +5651,29 @@ fn compute_partial_flows_filtered_impl<
             && boundary_ports_complete,
         discharged_gaps,
     );
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     record_fixpoint_test_metrics(|metrics| {
-        metrics.fact_visits = fixpoint.traversal.work().traversal_steps;
+        metrics.fact_visits = traversal.work().traversal_steps;
+        metrics.peak_state_bytes = state_budget.peak_bytes;
+        metrics.peak_setup_bytes = state_budget.peak_breakdown.setup;
+        metrics.peak_in_states_bytes = state_budget.peak_breakdown.in_states;
+        metrics.peak_active_live_bytes = state_budget.peak_breakdown.active_live;
+        metrics.peak_flows_bytes = state_budget.peak_breakdown.flows;
+        metrics.peak_worklist_bytes = state_budget.peak_breakdown.worklist;
+        metrics.finalization_output_bytes = state_budget.finalization_output_bytes;
+        #[cfg(test)]
+        {
+            metrics.finalization_port_count = interned_ports_count;
+            metrics.finalization_flow_bytes = finalization_flow_bytes;
+        }
+        metrics.witness_created_bytes = state_budget.peak_breakdown.witness_created;
     });
     brokk_bifrost_core::profiling::note_with(|| {
         format!(
-            "partial_flows.fixpoint outcome={:?} facts_visited={} flows={} procedure={:?}",
+            "partial_flows.fixpoint outcome={:?} facts_visited={} peak_state_bytes={} flows={} procedure={:?}",
             partial.outcome,
-            fixpoint.traversal.work().traversal_steps,
+            traversal.work().traversal_steps,
+            state_budget.peak_bytes,
             partial.flows.len(),
             procedure.semantics().locator(),
         )
@@ -3617,6 +5761,15 @@ fn selected_return_boundaries_are_certified(
     })
 }
 
+#[cfg(test)]
+#[cfg(test)]
+thread_local! { static TEST_CENSUS_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! { static TEST_CALL_PORT_BRANCHES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+fn note_call_port_branch(flag: u8) {
+    TEST_CALL_PORT_BRANCHES.with(|bits| bits.set(bits.get() | flag));
+}
+
 /// The extra seed at which a run takes one input port of `procedure`: an
 /// input port is live at its procedure's entry (receiver, parameter, capture
 /// slot, or a heap location rooted at one of them) or at the continuation of
@@ -3631,115 +5784,285 @@ fn call_result_member_port(
     event_index: u32,
     source: &ValueFlowEndpoint,
 ) -> Option<PartialFlowPort> {
-    let ValueFlowEndpoint::Location(_) = source else {
-        return None;
-    };
-    let direct = port_of_endpoint(source).filter(|port| {
-        matches!(port,
-        PartialFlowPort::Heap { root, .. }
-        if matches!(root.as_ref(), PartialFlowPort::CallResult { .. }))
-    });
-    let semantics = procedure.semantics();
-    let event = semantics
-        .point(point)?
-        .events
-        .get(usize::try_from(event_index).ok()?)?;
-    let SemanticEffect::MemoryLoad { location, .. } = event.effect else {
-        // Selected payload reads are attested by the same owner that excluded
-        // this event's whole-value relation. Preserve reaching-definition
-        // checks; a projected residual write is not a whole-object alias.
-        let selected = snapshot
-            .payload_projection()
-            .replacement_at(point, event_index)?;
-        if !selected.relations.iter().any(|row| &row.source == source) {
-            return None;
-        }
-        let ValueFlowEndpoint::Location(location) = source else {
-            unreachable!();
-        };
-        let AccessPathRoot::Value(value) = location.path().root() else {
-            return direct;
-        };
-        let (root, mut prefix) = reaching_call_result(
-            procedure,
-            snapshot,
-            call_results,
-            point,
-            event_index,
-            value.id(),
-        )?;
-        prefix.extend(heap_selectors(location.path().selectors()));
-        return Some(PartialFlowPort::Heap {
-            root: Box::new(root),
-            selectors: prefix.into_boxed_slice(),
-            tail: location.path().tail(),
-        });
-    };
-    // Prefix-store alternatives can resolve to a different root than the IR load.
-    if let ValueFlowEndpoint::Location(location) = source
-        && let AccessPathRoot::Value(value) = location.path().root()
-        && let Some((root, mut prefix)) = reaching_call_result(
-            procedure,
-            snapshot,
-            call_results,
-            point,
-            event_index,
-            value.id(),
-        )
-    {
-        prefix.extend(heap_selectors(location.path().selectors()));
-        return Some(PartialFlowPort::Heap {
-            root: Box::new(root),
-            selectors: prefix.into_boxed_slice(),
-            tail: location.path().tail(),
-        });
+    let traversal = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
+    let mut budget = FixpointStateBudget::new(usize::MAX);
+    let result = call_result_member_port_tracked(
+        procedure,
+        snapshot,
+        call_results,
+        point,
+        event_index,
+        source,
+        &mut budget,
+        &traversal,
+    )
+    .expect("unlimited call-result scratch");
+    result.map(|(port, charge)| {
+        charge.release(&mut budget);
+        debug_assert_eq!(budget.current_total(), 0);
+        port
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_result_member_port_tracked(
+    procedure: &ProcedureHandle,
+    snapshot: &ValueFlowSnapshot,
+    call_results: &CallResultIndex,
+    point: ProgramPointId,
+    event_index: u32,
+    source: &ValueFlowEndpoint,
+    budget: &mut FixpointStateBudget,
+    traversal: &SemanticExecutionBudget,
+) -> Result<Option<(PartialFlowPort, SetupCharge)>, BudgetRefusal> {
+    let mut live = SetupCharge::zero();
+    let mut refusal = None;
+    macro_rules! reserve {
+        ($amount:expr) => {{
+            let Some(amount) = $amount else {
+                refusal = Some(traversal.refuse_local_limit());
+                return None;
+            };
+            if let Err(error) = live.admit(amount, budget, traversal) {
+                refusal = Some(error);
+                return None;
+            }
+        }};
     }
-    let row = semantics.memory_location(location)?;
-    let (base, selector) = match &row.kind {
-        MemoryLocationKind::Field { base, member } => (*base, HeapSelector::Field(member.clone())),
-        MemoryLocationKind::Property { base, key } => {
-            (*base, HeapSelector::Property(key.as_str().into()))
+    macro_rules! reach {
+        ($base:expr) => {{
+            match reaching_call_result(
+                procedure,
+                snapshot,
+                call_results,
+                point,
+                event_index,
+                $base,
+                budget,
+                traversal,
+            ) {
+                Ok(Some((root, prefix, charge))) => {
+                    live.absorb(charge);
+                    Some((root, prefix))
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    refusal = Some(error);
+                    return None;
+                }
+            }
+        }};
+    }
+    macro_rules! extend {
+        ($root:expr, $prefix:expr, $selectors:expr, $tail:expr) => {{
+            let mut prefix = $prefix;
+            let prefix_bytes = live.bytes();
+            let extension = access_selectors_logical_bytes($selectors);
+            reserve!(extension.and_then(|bytes| bytes.checked_add(prefix_bytes)));
+            prefix.reserve_exact($selectors.len());
+            prefix.extend($selectors.iter().map(|selector| match selector {
+                AccessSelector::Field(field) => HeapSelector::Field(field.locator().clone()),
+                AccessSelector::Property(name) => HeapSelector::Property(name.as_str().into()),
+                AccessSelector::Index(IndexSelector::Exact(value)) => {
+                    HeapSelector::ExactIndex(value.id())
+                }
+                AccessSelector::Index(IndexSelector::Constant(index)) => {
+                    HeapSelector::ConstantIndex(index.to_string().into_boxed_str())
+                }
+                AccessSelector::Index(IndexSelector::Any) => HeapSelector::AnyIndex,
+            }));
+            let selectors = prefix.into_boxed_slice();
+            live.refund_partial(prefix_bytes, budget);
+            debug_assert_eq!(
+                live.bytes(),
+                heap_selectors_logical_bytes(&selectors).unwrap()
+            );
+            Some(PartialFlowPort::Heap {
+                root: Box::new($root),
+                selectors,
+                tail: $tail,
+            })
+        }};
+    }
+    let result = (|| -> Option<PartialFlowPort> {
+        let ValueFlowEndpoint::Location(location) = source else {
+            return None;
+        };
+        let direct_root = (|| match location.path().root() {
+            AccessPathRoot::CallResult(result) => {
+                let call = result
+                    .call()
+                    .procedure()
+                    .semantics()
+                    .call_site(result.call().id())?;
+                let ordinal = if call.result == Some(result.result().id()) {
+                    None
+                } else {
+                    Some(
+                        u32::try_from(
+                            call.normal_results
+                                .iter()
+                                .position(|value| *value == result.result().id())?,
+                        )
+                        .expect("result count fits"),
+                    )
+                };
+                Some(PartialFlowPort::CallResult {
+                    call: call.id,
+                    ordinal,
+                })
+            }
+            AccessPathRoot::Value(value) => {
+                let semantics = value.procedure().semantics();
+                if matches!(
+                    semantics.value(value.id())?.kind,
+                    SemanticValueKind::Parameter { .. } | SemanticValueKind::Receiver { .. }
+                ) {
+                    None
+                } else {
+                    semantics.call_sites().iter().find_map(|call| {
+                        if call.result == Some(value.id()) {
+                            Some(PartialFlowPort::CallResult {
+                                call: call.id,
+                                ordinal: None,
+                            })
+                        } else {
+                            call.normal_results
+                                .iter()
+                                .position(|id| *id == value.id())
+                                .map(|ordinal| PartialFlowPort::CallResult {
+                                    call: call.id,
+                                    ordinal: Some(
+                                        u32::try_from(ordinal).expect("result count fits"),
+                                    ),
+                                })
+                        }
+                    })
+                }
+            }
+            _ => None,
+        })();
+        let semantics = procedure.semantics();
+        let event = semantics
+            .point(point)?
+            .events
+            .get(usize::try_from(event_index).ok()?)?;
+        let SemanticEffect::MemoryLoad {
+            location: memory, ..
+        } = event.effect
+        else {
+            let selected = snapshot
+                .payload_projection()
+                .replacement_at(point, event_index)?;
+            if !selected.relations.iter().any(|row| &row.source == source) {
+                return None;
+            }
+            let AccessPathRoot::Value(value) = location.path().root() else {
+                direct_root?;
+                reserve!(access_selectors_logical_bytes(location.path().selectors()));
+                return port_of_endpoint(source);
+            };
+            let (root, prefix) = reach!(value.id())?;
+            return extend!(
+                root,
+                prefix,
+                location.path().selectors(),
+                location.path().tail()
+            );
+        };
+        if let AccessPathRoot::Value(value) = location.path().root()
+            && let Some((root, prefix)) = reach!(value.id())
+        {
+            return extend!(
+                root,
+                prefix,
+                location.path().selectors(),
+                location.path().tail()
+            );
         }
-        MemoryLocationKind::Index {
-            base,
-            index,
-            constant_index,
-            ..
-        } => (
-            *base,
-            match constant_index {
+        let row = semantics.memory_location(memory)?;
+        let base = match &row.kind {
+            MemoryLocationKind::Field { base, .. }
+            | MemoryLocationKind::Property { base, .. }
+            | MemoryLocationKind::Index { base, .. } => *base,
+            _ => return None,
+        };
+        let (root, mut prefix) = reach!(base)?;
+        if let Some(direct_root) = direct_root {
+            if !prefix.is_empty() || direct_root != root {
+                return None;
+            }
+            reserve!(access_selectors_logical_bytes(location.path().selectors()));
+            return port_of_endpoint(source);
+        }
+        let prefix_bytes = live.bytes();
+        let text = match &row.kind {
+            MemoryLocationKind::Property { key, .. } => key.as_str().len(),
+            MemoryLocationKind::Index {
+                constant_index: Some(index),
+                ..
+            } => {
+                if *index == 0 {
+                    1
+                } else {
+                    index.ilog10() as usize + 1
+                }
+            }
+            _ => 0,
+        };
+        reserve!(
+            SETUP_SELECTOR_LOGICAL_BYTES
+                .checked_add(text)
+                .and_then(|bytes| bytes.checked_add(prefix_bytes))
+        );
+        let selector = match &row.kind {
+            MemoryLocationKind::Field { member, .. } => HeapSelector::Field(member.clone()),
+            MemoryLocationKind::Property { key, .. } => HeapSelector::Property(key.as_str().into()),
+            MemoryLocationKind::Index {
+                index,
+                constant_index,
+                ..
+            } => match constant_index {
                 Some(index) => HeapSelector::ConstantIndex(index.to_string().into_boxed_str()),
                 None => match index {
                     Some(index) => HeapSelector::ExactIndex(*index),
                     None => HeapSelector::AnyIndex,
                 },
             },
-        ),
-        _ => return None,
-    };
-    let (root, mut prefix) =
-        reaching_call_result(procedure, snapshot, call_results, point, event_index, base)?;
-    if let Some(port) = direct {
-        let PartialFlowPort::Heap {
-            root: direct_root, ..
-        } = &port
-        else {
-            unreachable!("a direct call-result member is a heap port")
+            _ => unreachable!(),
         };
-        return (prefix.is_empty() && **direct_root == root).then_some(port);
+        prefix.reserve_exact(1);
+        prefix.push(selector);
+        let selectors = prefix.into_boxed_slice();
+        live.refund_partial(prefix_bytes, budget);
+        debug_assert_eq!(
+            live.bytes(),
+            heap_selectors_logical_bytes(&selectors).unwrap()
+        );
+        Some(PartialFlowPort::Heap {
+            root: Box::new(root),
+            selectors,
+            tail: AccessPathTail::Exact,
+        })
+    })();
+    match (refusal, result) {
+        (Some(error), _) => {
+            live.release(budget);
+            Err(error)
+        }
+        (None, None) => {
+            live.release(budget);
+            Ok(None)
+        }
+        (None, Some(port)) => Ok(Some((port, live))),
     }
-    prefix.push(selector);
-    Some(PartialFlowPort::Heap {
-        root: Box::new(root),
-        selectors: prefix.into_boxed_slice(),
-        tail: AccessPathTail::Exact,
-    })
 }
 
 /// The unique call result whose contents reach one member read. Follow
 /// definitions in execution order, so a later binding write replaces the
 /// earlier call result. Every predecessor path must reach the same normal
 /// continuation; a merge, unknown producer or unsupported transfer declines.
+#[allow(clippy::too_many_arguments)]
 fn reaching_call_result(
     procedure: &ProcedureHandle,
     snapshot: &ValueFlowSnapshot,
@@ -3747,117 +6070,237 @@ fn reaching_call_result(
     point: ProgramPointId,
     event_index: u32,
     base: ValueId,
-) -> Option<(PartialFlowPort, Vec<HeapSelector>)> {
-    let semantics = procedure.semantics();
-    let mut pending = vec![(point, event_index as usize, base, Vec::new())];
-    let mut seen = HashSet::new();
-    let mut result = None;
-    while let Some((point, before, value, mut prefix)) = pending.pop() {
-        if !seen.insert((point, before, value)) {
-            // A cyclic path without a new definition has no unique origin.
-            return None;
-        }
-        let events = &semantics.point(point)?.events;
-        let mut source = None;
-        for (index, event) in events[..before].iter().enumerate().rev() {
-            if call_results.projected.contains(&(point, index))
-                && matches!(event.effect, SemanticEffect::Assignment { target, .. }
-                    | SemanticEffect::ValueFlow { target, .. } if target == value)
-            {
-                // A selected load extracts an aggregate without losing its
-                // member prefix. Residual writes and ambiguous replacements
-                // are not aliases of a whole call result.
-                let selected = snapshot
-                    .payload_projection()
-                    .replacement_at(point, index as u32)?;
-                let [row] = selected.relations.as_ref() else {
-                    return None;
-                };
-                let (ValueFlowEndpoint::Location(location), ValueFlowEndpoint::Value(target)) =
-                    (&row.source, &row.target)
-                else {
-                    return None;
-                };
-                if row.kind != ValueFlowRelationKind::MemoryLoad
-                    || target.id() != value
-                    || !location.path().is_exact()
-                {
-                    return None;
-                }
-                let AccessPathRoot::Value(root) = location.path().root() else {
-                    return None;
-                };
-                let mut selected_prefix = heap_selectors(location.path().selectors()).into_vec();
-                selected_prefix.append(&mut prefix);
-                prefix = selected_prefix;
-                source = Some((index, root.id()));
-                break;
+    budget: &mut FixpointStateBudget,
+    traversal: &SemanticExecutionBudget,
+) -> Result<Option<(PartialFlowPort, Vec<HeapSelector>, SetupCharge)>, BudgetRefusal> {
+    let mut retained_bytes = SetupCharge::zero();
+    let mut pending_bytes = SetupCharge::zero();
+    let mut refusal = None;
+    macro_rules! reserve_retained {
+        ($amount:expr) => {{
+            let amount: Option<usize> = $amount;
+            let Some(amount) = amount else {
+                refusal = Some(traversal.refuse_local_limit());
+                return None;
+            };
+            if let Err(error) = retained_bytes.admit(amount, budget, traversal) {
+                refusal = Some(error);
+                return None;
             }
-            match event.effect {
-                SemanticEffect::Assignment {
-                    target,
-                    value: input,
-                } if target == value => {
-                    source = Some((index, input));
-                    break;
-                }
-                SemanticEffect::ValueFlow {
-                    kind,
-                    source: input,
-                    target,
-                } if target == value => {
-                    if !matches!(
-                        kind,
-                        ValueFlowKind::Local
-                            | ValueFlowKind::AddressOf
-                            | ValueFlowKind::Parameter
-                            | ValueFlowKind::Receiver
-                    ) && !matches!(kind, ValueFlowKind::Transfer(transfer) if transfer.preserves_member_contents())
+        }};
+    }
+    macro_rules! reserve_pending {
+        ($amount:expr) => {{
+            let amount: Option<usize> = $amount;
+            let Some(amount) = amount else {
+                refusal = Some(traversal.refuse_local_limit());
+                return None;
+            };
+            if let Err(error) = pending_bytes.admit(amount, budget, traversal) {
+                refusal = Some(error);
+                return None;
+            }
+        }};
+    }
+    macro_rules! refund_pending {
+        ($amount:expr) => {{
+            let amount = $amount;
+            pending_bytes.refund_partial(amount, budget);
+        }};
+    }
+    let result = (|| -> Option<(PartialFlowPort, Vec<HeapSelector>)> {
+        reserve_retained!(Some(128));
+        reserve_pending!(Some(64));
+        let semantics = procedure.semantics();
+        let mut pending = vec![(point, event_index as usize, base, Vec::new(), 0usize)];
+        let mut seen = HashSet::new();
+        let mut result = None;
+        #[allow(
+            clippy::while_let_loop,
+            reason = "the census must inspect the pending queue before its pop"
+        )]
+        loop {
+            #[cfg(debug_assertions)]
+            {
+                debug_assert_eq!(
+                    pending_bytes.bytes(),
+                    pending
+                        .iter()
+                        .map(|(_, _, _, _, bytes)| 64 + *bytes)
+                        .sum::<usize>()
+                );
+                debug_assert_eq!(
+                    retained_bytes.bytes(),
+                    128 + seen.len() * 64
+                        + result.as_ref().map_or(
+                            0,
+                            |(_, prefix): &(PartialFlowPort, Vec<HeapSelector>)| {
+                                heap_selectors_logical_bytes(prefix).unwrap()
+                            }
+                        )
+                );
+            }
+            let Some((point, before, value, mut prefix, mut prefix_bytes)) = pending.pop() else {
+                break;
+            };
+            refund_pending!(64);
+            if seen.contains(&(point, before, value)) {
+                return None;
+            }
+            reserve_retained!(Some(64));
+            seen.insert((point, before, value));
+            let events = &semantics.point(point)?.events;
+            let mut source = None;
+            for (index, event) in events[..before].iter().enumerate().rev() {
+                if call_results.projected.contains(&(point, index))
+                    && matches!(event.effect, SemanticEffect::Assignment { target, .. }
+                    | SemanticEffect::ValueFlow { target, .. } if target == value)
+                {
+                    // A selected load extracts an aggregate without losing its
+                    // member prefix. Residual writes and ambiguous replacements
+                    // are not aliases of a whole call result.
+                    let selected = snapshot
+                        .payload_projection()
+                        .replacement_at(point, index as u32)?;
+                    let [row] = selected.relations.as_ref() else {
+                        return None;
+                    };
+                    let (ValueFlowEndpoint::Location(location), ValueFlowEndpoint::Value(target)) =
+                        (&row.source, &row.target)
+                    else {
+                        return None;
+                    };
+                    if row.kind != ValueFlowRelationKind::MemoryLoad
+                        || target.id() != value
+                        || !location.path().is_exact()
                     {
                         return None;
                     }
-                    source = Some((index, input));
+                    let AccessPathRoot::Value(root) = location.path().root() else {
+                        return None;
+                    };
+                    let added_bytes = access_selectors_logical_bytes(location.path().selectors());
+                    reserve_pending!(added_bytes.and_then(|added| added.checked_add(prefix_bytes)));
+                    let added_bytes = added_bytes.expect("admitted selector bytes fit");
+                    let mut selected_prefix =
+                        heap_selectors(location.path().selectors()).into_vec();
+                    selected_prefix.append(&mut prefix);
+                    prefix = selected_prefix;
+                    refund_pending!(prefix_bytes);
+                    prefix_bytes += added_bytes;
+                    debug_assert_eq!(prefix_bytes, heap_selectors_logical_bytes(&prefix).unwrap());
+                    source = Some((index, root.id()));
                     break;
                 }
-                _ => {}
+                match event.effect {
+                    SemanticEffect::Assignment {
+                        target,
+                        value: input,
+                    } if target == value => {
+                        source = Some((index, input));
+                        break;
+                    }
+                    SemanticEffect::ValueFlow {
+                        kind,
+                        source: input,
+                        target,
+                    } if target == value => {
+                        if !matches!(
+                            kind,
+                            ValueFlowKind::Local
+                                | ValueFlowKind::AddressOf
+                                | ValueFlowKind::Parameter
+                                | ValueFlowKind::Receiver
+                        ) && !matches!(kind, ValueFlowKind::Transfer(transfer) if transfer.preserves_member_contents())
+                        {
+                            return None;
+                        }
+                        source = Some((index, input));
+                        break;
+                    }
+                    _ => {}
+                }
             }
-        }
-        if let Some((index, input)) = source {
-            pending.push((point, index, input, prefix));
-            continue;
-        }
-        if let Some((_, port)) = call_results
-            .live_at
-            .get(&point)
-            .into_iter()
-            .flatten()
-            .find(|(result, _)| *result == value)
-        {
-            let origin = (port.clone(), prefix);
-            if result.as_ref().is_some_and(|old| old != &origin) {
+            if let Some((index, input)) = source {
+                reserve_pending!(Some(64));
+                pending.push((point, index, input, prefix, prefix_bytes));
+                continue;
+            }
+            if let Some((_, port)) = call_results
+                .live_at
+                .get(&point)
+                .into_iter()
+                .flatten()
+                .find(|(result, _)| *result == value)
+            {
+                if let Some((old_port, old_prefix)) = &result {
+                    if old_port != port || old_prefix != &prefix {
+                        return None;
+                    }
+                    drop(prefix);
+                    refund_pending!(prefix_bytes);
+                    continue;
+                }
+                retained_bytes.absorb(pending_bytes.split(prefix_bytes));
+                result = Some((port.clone(), prefix));
+                continue;
+            }
+            let mut preds = semantics.predecessor_edges(point).peekable();
+            if preds.peek().is_none() {
+                drop(prefix);
+                refund_pending!(prefix_bytes);
                 return None;
             }
-            result = Some(origin);
-            continue;
-        }
-        let before_count = pending.len();
-        pending.extend(semantics.predecessor_edges(point).map(|(_, edge)| {
-            (
-                edge.source_point,
-                semantics
+            while let Some((_, edge)) = preds.next() {
+                let pred_events_len = semantics
                     .point(edge.source_point)
                     .expect("a control predecessor exists")
                     .events
-                    .len(),
-                value,
-                prefix.clone(),
-            )
-        }));
-        if pending.len() == before_count {
-            return None;
+                    .len();
+                if preds.peek().is_some() {
+                    reserve_pending!(prefix_bytes.checked_add(64));
+                    pending.push((
+                        edge.source_point,
+                        pred_events_len,
+                        value,
+                        prefix.clone(),
+                        prefix_bytes,
+                    ));
+                } else {
+                    reserve_pending!(Some(64));
+                    pending.push((
+                        edge.source_point,
+                        pred_events_len,
+                        value,
+                        prefix,
+                        prefix_bytes,
+                    ));
+                    break;
+                }
+            }
+        }
+        result
+    })();
+    match (refusal, result) {
+        (Some(error), _) => {
+            retained_bytes.release(budget);
+            pending_bytes.release(budget);
+            Err(error)
+        }
+        (None, None) => {
+            retained_bytes.release(budget);
+            pending_bytes.release(budget);
+            Ok(None)
+        }
+        (None, Some((root, prefix))) => {
+            let bytes = heap_selectors_logical_bytes(&prefix).expect("admitted prefix fits");
+            let returned = retained_bytes.split(bytes);
+            retained_bytes.release(budget);
+            pending_bytes.release(budget);
+            debug_assert_eq!(returned.bytes(), bytes);
+            Ok(Some((root, prefix, returned)))
         }
     }
-    result
 }
 
 /// A may-origin only. It cannot bind a port, but a failed exact proof for a
@@ -4338,8 +6781,50 @@ pub fn parse_time_partial_flows_with_limits(
     cancellation: &CancellationToken,
     limits: OracleLimits,
 ) -> Option<Vec<ProcedurePartialFlows>> {
-    parse_time_partial_flows_impl::<false>(artifact, syntax, cancellation, limits, None)
-        .map(|result| result.flows)
+    parse_time_partial_flows_impl::<false>(
+        artifact,
+        syntax,
+        cancellation,
+        limits,
+        MAX_QUERY_PARTIAL_FLOW_STATE_BYTES,
+        None,
+    )
+    .map(|result| result.flows)
+}
+
+/// [`parse_time_partial_flows`] under explicit oracle limits, carrier
+/// retirement mode, and deterministic state-byte limit for calibration and
+/// multi-worker boundary tests.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn parse_time_partial_flows_with_limits_and_state_budget(
+    artifact: &Arc<SemanticArtifact>,
+    syntax: &PreparedSyntaxTree,
+    cancellation: &CancellationToken,
+    limits: OracleLimits,
+    retire_local_carriers: bool,
+    max_state_bytes: usize,
+) -> Option<Vec<ProcedurePartialFlows>> {
+    if retire_local_carriers {
+        parse_time_partial_flows_impl::<true>(
+            artifact,
+            syntax,
+            cancellation,
+            limits,
+            max_state_bytes,
+            None,
+        )
+    } else {
+        parse_time_partial_flows_impl::<false>(
+            artifact,
+            syntax,
+            cancellation,
+            limits,
+            max_state_bytes,
+            None,
+        )
+    }
+    .map(|result| result.flows)
 }
 
 /// Parse-time rows and indices whose own fixed traversal limit was exhausted.
@@ -4361,6 +6846,7 @@ pub fn produce_parse_time_partial_flows(
         syntax,
         cancellation,
         OracleLimits::default(),
+        producer_state_limit(),
         None,
     )
 }
@@ -4386,6 +6872,7 @@ pub fn parse_time_partial_flows_cached(
         syntax,
         cancellation,
         OracleLimits::default(),
+        producer_state_limit(),
         Some((
             cache,
             ParseTimeFlowInputs::new(artifact, syntax, producer_epoch, ir_digests, file_anchor),
@@ -4398,6 +6885,7 @@ fn parse_time_partial_flows_impl<const RETIRE_LOCAL_CARRIERS: bool>(
     syntax: &PreparedSyntaxTree,
     cancellation: &CancellationToken,
     limits: OracleLimits,
+    max_state_bytes: usize,
     cache: Option<(&ParseTimePartialFlowCache, ParseTimeFlowInputs)>,
 ) -> Option<ParseTimePartialFlows> {
     let handles = artifact.procedures().iter().map(|procedure| {
@@ -4410,6 +6898,7 @@ fn parse_time_partial_flows_impl<const RETIRE_LOCAL_CARRIERS: bool>(
         syntax,
         cancellation,
         limits,
+        max_state_bytes,
         cache,
     )?;
     brokk_bifrost_core::profiling::note_with(|| {
@@ -4498,6 +6987,7 @@ pub fn candidate_macro_partial_flows_with_limits(
         syntax,
         cancellation,
         limits,
+        MAX_QUERY_PARTIAL_FLOW_STATE_BYTES,
         None,
     )?;
     Some(
@@ -4525,6 +7015,7 @@ pub fn candidate_alternate_partial_flows(
         syntax,
         cancellation,
         OracleLimits::default(),
+        MAX_QUERY_PARTIAL_FLOW_STATE_BYTES,
         None,
     )?;
     assert_eq!(flows.len(), 1);
@@ -4750,6 +7241,7 @@ fn solve_parse_time_handles<const RETIRE_LOCAL_CARRIERS: bool>(
     syntax: &PreparedSyntaxTree,
     cancellation: &CancellationToken,
     limits: OracleLimits,
+    max_state_bytes: usize,
     cached: Option<(&ParseTimePartialFlowCache, ParseTimeFlowInputs)>,
 ) -> Option<(Vec<ProcedurePartialFlows>, Box<[u32]>)> {
     let profile = profiling::enabled();
@@ -4809,6 +7301,7 @@ fn solve_parse_time_handles<const RETIRE_LOCAL_CARRIERS: bool>(
                 projected,
                 GuardProjectionMode::LegacyAutomatic,
                 CallProjectionMasks::default(),
+                max_state_bytes,
                 request,
             )
         };
@@ -4927,8 +7420,15 @@ pub fn partial_flows_from_projection_in_mode_with_call_masks(
     call_masks: CallProjectionMasks<'_>,
     request: &mut SemanticRequest<'_>,
 ) -> Option<ProcedurePartialFlows> {
-    project_partial_flows::<false>(handle, projected, guard_mode, call_masks, request)
-        .map(|(flows, _, _)| flows)
+    project_partial_flows::<false>(
+        handle,
+        projected,
+        guard_mode,
+        call_masks,
+        MAX_QUERY_PARTIAL_FLOW_STATE_BYTES,
+        request,
+    )
+    .map(|(flows, _, _)| flows)
 }
 
 fn project_partial_flows<const RETIRE_LOCAL_CARRIERS: bool>(
@@ -4936,6 +7436,7 @@ fn project_partial_flows<const RETIRE_LOCAL_CARRIERS: bool>(
     projected: Result<SemanticOutcome<ValueFlowSnapshot>, SemanticProviderError>,
     guard_mode: GuardProjectionMode,
     call_masks: CallProjectionMasks<'_>,
+    max_state_bytes: usize,
     request: &mut SemanticRequest<'_>,
 ) -> Option<(ProcedurePartialFlows, bool, bool)> {
     let mut reusable = flow_projection_reusable(&projected);
@@ -4951,6 +7452,7 @@ fn project_partial_flows<const RETIRE_LOCAL_CARRIERS: bool>(
             &[],
             guard_mode,
             call_masks,
+            max_state_bytes,
             &mut PassThrough,
             request,
         ) {
@@ -5013,6 +7515,7 @@ pub fn project_partial_flows_with_stop_cause_for_test(
         projected,
         GuardProjectionMode::LegacyAutomatic,
         CallProjectionMasks::default(),
+        producer_state_limit(),
         request,
     )
     .map(|(flows, _, fixed)| (flows, fixed))
@@ -5160,6 +7663,7 @@ mod return_boundary_tests {
             }),
             GuardProjectionMode::LegacyAutomatic,
             CallProjectionMasks::default(),
+            MAX_PRODUCER_PARTIAL_FLOW_STATE_BYTES,
             &mut request,
         )
         .unwrap();
@@ -5169,7 +7673,7 @@ mod return_boundary_tests {
         let mut budget = SemanticBudget::producer();
         let mut request =
             SemanticRequest::with_execution_budget(&mut budget, &cancellation, &execution);
-        let solve = |request: &mut SemanticRequest<'_>| {
+        let solve = |request: &mut SemanticRequest<'_>, max_state_bytes| {
             compute_partial_flows_filtered_impl::<PassThrough, false, false>(
                 &handle,
                 &snapshot,
@@ -5180,6 +7684,7 @@ mod return_boundary_tests {
                 &[],
                 GuardProjectionMode::LegacyAutomatic,
                 CallProjectionMasks::default(),
+                max_state_bytes,
                 &mut PassThrough,
                 request,
             )
@@ -5187,14 +7692,14 @@ mod return_boundary_tests {
         };
         let mut small_budget = SemanticBudget::new(SemanticWork::uniform(1)).unwrap();
         let mut small_request = SemanticRequest::new(&mut small_budget, &cancellation);
-        let ownership_stop = solve(&mut small_request);
+        let ownership_stop = solve(&mut small_request, MAX_PRODUCER_PARTIAL_FLOW_STATE_BYTES);
         assert_eq!(
             ownership_stop.result.partial.outcome,
             PartialFlowOutcome::ExceededBudget
         );
         assert!(!ownership_stop.fixed_limit_stop);
         assert!(small_budget.refusal_count() > 0);
-        let query_stop = solve(&mut request);
+        let query_stop = solve(&mut request, MAX_PRODUCER_PARTIAL_FLOW_STATE_BYTES);
         assert_eq!(
             query_stop.result.partial.outcome,
             PartialFlowOutcome::ExceededBudget
@@ -5203,13 +7708,21 @@ mod return_boundary_tests {
         FIXPOINT_LIMIT_FOR_TEST.with(|limit| limit.set(1));
         let mut budget = SemanticBudget::producer();
         let mut request = SemanticRequest::new(&mut budget, &cancellation);
-        let fixed_stop = solve(&mut request);
+        let fixed_stop = solve(&mut request, MAX_PRODUCER_PARTIAL_FLOW_STATE_BYTES);
         FIXPOINT_LIMIT_FOR_TEST.with(|limit| limit.set(MAX_PARTIAL_FLOW_FACT_VISITS));
         assert_eq!(
             fixed_stop.result.partial.outcome,
             PartialFlowOutcome::ExceededBudget
         );
         assert!(fixed_stop.fixed_limit_stop);
+        let mut budget = SemanticBudget::producer();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let state_stop = solve(&mut request, 1);
+        assert_eq!(
+            state_stop.result.partial.outcome,
+            PartialFlowOutcome::ExceededBudget
+        );
+        assert!(state_stop.fixed_limit_stop);
     }
 
     #[test]
@@ -5298,5 +7811,1955 @@ mod return_boundary_tests {
             ),
             "an indexed return needs its own producing-event proof too"
         );
+    }
+}
+
+#[cfg(test)]
+mod state_budget_tests {
+    use super::*;
+    use crate::analyzer::semantic::{
+        AdapterSemanticsVersion, BasicBlock, BlockId, ConfigurationFingerprint, ContentIdentity,
+        ControlEdge, ControlEdgeKind, DeclarationLocator, DeclarationSegment,
+        DeclarationSegmentKind, DependencyFingerprint, Evidence, EvidenceCompleteness, EvidenceId,
+        FormalMultiplicity, FormalParameterPassingMode, ProcedureId, ProcedureKind,
+        ProcedureSemanticsParts, ProgramPoint, ProofStatus, SemanticArtifact, SemanticArtifactKey,
+        SemanticCapabilities, SemanticCapability, SemanticEvent, SemanticIrVersion,
+        SemanticLanguage, SemanticLocator, SemanticRole, SemanticValue, SemanticValueKind,
+        SourceAnchor, SourceMapping, SourceMappingId, SourceMappingKind, SourcePosition,
+        SourceRevision, SourceSpan, WorkspaceMountId, WorkspaceRelativePath,
+    };
+    use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
+    use brokk_bifrost_core::analyzer::model::Language;
+
+    fn anchor(byte: u32) -> SourceAnchor {
+        let pos = SourcePosition::new(byte, 0, byte);
+        SourceAnchor::new(SourceSpan::new(pos, pos).unwrap(), 0)
+    }
+
+    fn build_two_procedure_artifact() -> Arc<SemanticArtifact> {
+        build_predecessor_artifact(12, false, false, false, false)
+    }
+
+    fn build_predecessor_artifact(
+        hops: usize,
+        diamond: bool,
+        with_call: bool,
+        cleanup: bool,
+        loads: bool,
+    ) -> Arc<SemanticArtifact> {
+        let mount = WorkspaceMountId::hash_bytes(b"state-budget-unit-mount");
+        let path = WorkspaceRelativePath::new("src/lib.rs").unwrap();
+        let language = SemanticLanguage::Standard(Language::Rust);
+        let key = SemanticArtifactKey::new(
+            mount,
+            path.clone(),
+            language,
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"state-budget-unit"),
+            },
+            AdapterSemanticsVersion::new("test", StableDigest::sha256(b"test")).unwrap(),
+            SemanticIrVersion::hash_bytes(b"v1"),
+            ConfigurationFingerprint::hash_bytes(b"cfg"),
+            DependencyFingerprint::hash_bytes(b"dep"),
+        );
+        let source = SourceMappingId::new(0);
+        let evidence = EvidenceId::new(0);
+        let block = BlockId::new(0);
+        let make_proc = |id: u32, name: &str, hops: usize| {
+            let locator = SemanticLocator::new(
+                mount,
+                path.clone(),
+                language,
+                DeclarationLocator::new(vec![
+                    DeclarationSegment::named(
+                        DeclarationSegmentKind::Function,
+                        name,
+                        anchor(id),
+                        0,
+                    )
+                    .unwrap(),
+                ])
+                .unwrap(),
+                SemanticRole::Procedure,
+                anchor(id),
+            );
+            let mut parts = ProcedureSemanticsParts::new(
+                ProcedureId::new(id),
+                locator.clone(),
+                ProcedureKind::Function,
+                source,
+                evidence,
+                ProcedureSemanticsParts::may_replace_properties(),
+            );
+            parts.source_mappings.push(SourceMapping {
+                id: source,
+                locator,
+                kind: SourceMappingKind::Exact,
+                ast_identity: None,
+            });
+            parts.evidence_rows.push(Evidence {
+                id: evidence,
+                proof: ProofStatus::Proven,
+                completeness: EvidenceCompleteness::Complete,
+                sources: Box::new([source]),
+            });
+            parts.values.push(SemanticValue {
+                actual_borrow: Default::default(),
+                static_type_origin: None,
+                static_type_class: Default::default(),
+                id: ValueId::new(0),
+                kind: SemanticValueKind::Parameter {
+                    ordinal: 0,
+                    multiplicity: FormalMultiplicity::One,
+                    name: Some("input".into()),
+                    passing_mode: FormalParameterPassingMode::PositionalOrNamed,
+                },
+                source,
+                evidence,
+            });
+            for step in 1..=hops {
+                parts.values.push(SemanticValue {
+                    actual_borrow: Default::default(),
+                    static_type_origin: None,
+                    static_type_class: Default::default(),
+                    id: ValueId::new(step as u32),
+                    kind: SemanticValueKind::Local,
+                    source,
+                    evidence,
+                });
+            }
+            let entry = ProgramPointId::new(0);
+            let mut point_ids = vec![entry];
+            parts.points.push(ProgramPoint {
+                id: entry,
+                block,
+                events: Box::new([SemanticEvent::new(SemanticEffect::Entry, source, evidence)]),
+                source,
+                evidence,
+            });
+            let mut prev = entry;
+            for step in 1..=hops {
+                let point = ProgramPointId::new(step as u32);
+                point_ids.push(point);
+                parts.points.push(ProgramPoint {
+                    id: point,
+                    block,
+                    events: Box::new([SemanticEvent::new(
+                        SemanticEffect::ValueFlow {
+                            kind: ValueFlowKind::Local,
+                            source: ValueId::new((step - 1) as u32),
+                            target: ValueId::new(step as u32),
+                        },
+                        source,
+                        evidence,
+                    )]),
+                    source,
+                    evidence,
+                });
+                parts.control_edges.push(ControlEdge {
+                    source_point: prev,
+                    target_point: point,
+                    kind: ControlEdgeKind::Normal,
+                    source,
+                    evidence,
+                });
+                prev = point;
+            }
+            let ret_val = ValueId::new((hops + 1) as u32);
+            parts.values.push(SemanticValue {
+                actual_borrow: Default::default(),
+                static_type_origin: None,
+                static_type_class: Default::default(),
+                id: ret_val,
+                kind: SemanticValueKind::Return,
+                source,
+                evidence,
+            });
+            let ret_point = ProgramPointId::new((hops + 1) as u32);
+            let normal_exit = ProgramPointId::new((hops + 2) as u32);
+            let exc_exit = ProgramPointId::new((hops + 3) as u32);
+            point_ids.extend([ret_point, normal_exit, exc_exit]);
+            parts.points.push(ProgramPoint {
+                id: ret_point,
+                block,
+                events: Box::new([
+                    SemanticEvent::new(
+                        SemanticEffect::ValueFlow {
+                            kind: ValueFlowKind::Return,
+                            source: ValueId::new(hops as u32),
+                            target: ret_val,
+                        },
+                        source,
+                        evidence,
+                    ),
+                    SemanticEvent::new(
+                        SemanticEffect::ProcedureReturn {
+                            value: Some(ret_val),
+                        },
+                        source,
+                        evidence,
+                    ),
+                ]),
+                source,
+                evidence,
+            });
+            parts.points.push(ProgramPoint {
+                id: normal_exit,
+                block,
+                events: Box::new([SemanticEvent::new(
+                    SemanticEffect::NormalExit,
+                    source,
+                    evidence,
+                )]),
+                source,
+                evidence,
+            });
+            parts.points.push(ProgramPoint {
+                id: exc_exit,
+                block,
+                events: Box::new([SemanticEvent::new(
+                    SemanticEffect::ExceptionalExit,
+                    source,
+                    evidence,
+                )]),
+                source,
+                evidence,
+            });
+            parts.control_edges.push(ControlEdge {
+                source_point: prev,
+                target_point: ret_point,
+                kind: ControlEdgeKind::Normal,
+                source,
+                evidence,
+            });
+            parts.control_edges.push(ControlEdge {
+                source_point: ret_point,
+                target_point: normal_exit,
+                kind: ControlEdgeKind::Normal,
+                source,
+                evidence,
+            });
+            if diamond && !with_call && id == 0 {
+                parts.control_edges.push(ControlEdge {
+                    source_point: ProgramPointId::new((hops - 2) as u32),
+                    target_point: ProgramPointId::new(hops as u32),
+                    kind: ControlEdgeKind::Normal,
+                    source,
+                    evidence,
+                });
+            }
+            if with_call && id == 0 {
+                use crate::analyzer::semantic::{
+                    CallContinuationKind, CallInvocationMode, CallableTarget,
+                    CallableTargetResolution, ExecutionTiming, SemanticCallSite,
+                };
+                parts.values[0].kind = SemanticValueKind::Temporary;
+                let callable = ValueId::new((hops + 2) as u32);
+                parts.values.push(SemanticValue {
+                    actual_borrow: Default::default(),
+                    static_type_origin: None,
+                    static_type_class: Default::default(),
+                    id: callable,
+                    kind: SemanticValueKind::Callable,
+                    source,
+                    evidence,
+                });
+                parts.call_sites.push(SemanticCallSite {
+                    id: CallSiteId::new(0),
+                    point: entry,
+                    invocation_mode: CallInvocationMode::Ordinary,
+                    execution_timing: ExecutionTiming::SameEvaluation,
+                    callee: callable,
+                    receiver: None,
+                    member_selection: None,
+                    arguments: Box::default(),
+                    normal_results: Box::default(),
+                    result: Some(ValueId::new(0)),
+                    thrown: None,
+                    declared_targets: CallableTargetResolution::Proven(CallableTarget::Local(
+                        ProcedureId::new(1),
+                    )),
+                    target_evidence: evidence,
+                    normal_continuation: ControlContinuation::Target(ProgramPointId::new(1)),
+                    exceptional_continuation: ControlContinuation::Absent,
+                    source,
+                    evidence,
+                });
+                parts.points[0].events = vec![
+                    SemanticEvent::new(SemanticEffect::Entry, source, evidence),
+                    SemanticEvent::new(
+                        SemanticEffect::Invoke {
+                            call_site: CallSiteId::new(0),
+                        },
+                        source,
+                        evidence,
+                    ),
+                ]
+                .into_boxed_slice();
+                let mut continuation = vec![SemanticEvent::new(
+                    SemanticEffect::CallContinuation {
+                        call_site: CallSiteId::new(0),
+                        kind: CallContinuationKind::Normal,
+                    },
+                    source,
+                    evidence,
+                )];
+                continuation.extend(parts.points[1].events.iter().cloned());
+                parts.points[1].events = continuation.into_boxed_slice();
+            }
+            if diamond && with_call && id == 0 {
+                use crate::analyzer::semantic::{
+                    GuardArm, GuardFactParts, GuardId, GuardPredicate,
+                };
+                parts.guard_facts.push(GuardFactParts {
+                    id: GuardId::new(0),
+                    point: entry,
+                    subject: None,
+                    predicate: GuardPredicate::ConstantBoolean { value: false },
+                    true_arm: Some(GuardArm {
+                        target_point: ProgramPointId::new(1),
+                        kind: ControlEdgeKind::Normal,
+                    }),
+                    false_arm: None,
+                    source,
+                    evidence,
+                });
+            }
+            if loads && with_call && id == 0 {
+                use crate::analyzer::semantic::{
+                    ArgumentDomain, CallArgumentExpansion, MemoryAccessKind, MemoryLocation,
+                    MemoryLocationId, MemoryValueCopy, SemanticCallArgument,
+                };
+                let address = ValueId::new((hops + 3) as u32);
+                let result = ValueId::new((hops + 4) as u32);
+                for (value, kind) in [
+                    (address, SemanticValueKind::Address),
+                    (result, SemanticValueKind::Local),
+                ] {
+                    parts.values.push(SemanticValue {
+                        actual_borrow: Default::default(),
+                        static_type_origin: None,
+                        static_type_class: Default::default(),
+                        id: value,
+                        kind,
+                        source,
+                        evidence,
+                    });
+                }
+                parts.call_sites[0].arguments = Box::new([SemanticCallArgument {
+                    value: address,
+                    expansion: CallArgumentExpansion::Direct(ArgumentDomain::Positional),
+                    keyword: None,
+                }]);
+                let mut events = parts.points[0].events.to_vec();
+                events.insert(
+                    1,
+                    SemanticEvent::new(
+                        SemanticEffect::Assignment {
+                            target: address,
+                            value: ValueId::new(0),
+                        },
+                        source,
+                        evidence,
+                    ),
+                );
+                parts.points[0].events = events.into_boxed_slice();
+                let mut events = parts.points[1].events.to_vec();
+                for index in 0..16 {
+                    let location = MemoryLocationId::new(index);
+                    parts.memory_locations.push(MemoryLocation {
+                        id: location,
+                        kind: MemoryLocationKind::Property {
+                            base: ValueId::new(0),
+                            key: "p".repeat(100_000),
+                        },
+                        value_copy: MemoryValueCopy::Unknown,
+                        source,
+                        evidence,
+                    });
+                    events.push(SemanticEvent::new(
+                        SemanticEffect::MemoryLoad {
+                            kind: MemoryAccessKind::Property,
+                            location,
+                            result,
+                        },
+                        source,
+                        evidence,
+                    ));
+                }
+                parts.points[1].events = events.into_boxed_slice();
+            }
+            if loads && !with_call && id == 0 {
+                use crate::analyzer::semantic::{
+                    MemoryAccessKind, MemoryLocation, MemoryLocationId, MemoryValueCopy,
+                };
+                let location = MemoryLocationId::new(0);
+                parts.memory_locations.push(MemoryLocation {
+                    id: location,
+                    kind: MemoryLocationKind::Dereference {
+                        address: ValueId::new(hops as u32),
+                    },
+                    value_copy: MemoryValueCopy::Unknown,
+                    source,
+                    evidence,
+                });
+                let mut events = parts.points[1].events.to_vec();
+                events.push(SemanticEvent::new(
+                    SemanticEffect::MemoryLoad {
+                        kind: MemoryAccessKind::Dereference,
+                        location,
+                        result: ValueId::new(1),
+                    },
+                    source,
+                    evidence,
+                ));
+                parts.points[1].events = events.into_boxed_slice();
+            }
+            if cleanup && id == 0 {
+                use crate::analyzer::semantic::{
+                    CallTargetDispatch, CleanupChainBuilder, CleanupChainNode, CleanupOwnerEntry,
+                    CleanupOwnerLifecycle, CleanupSegment, SemanticGap, SemanticGapDischarge,
+                    SemanticGapId, SemanticGapImpacts, SemanticGapKind, SemanticGapSubject,
+                    SemanticPlace,
+                };
+                let place = SemanticPlace::LocalBinding(SemanticLocator::new(
+                    mount,
+                    path.clone(),
+                    language,
+                    parts.locator.declaration().clone(),
+                    SemanticRole::Value,
+                    anchor(id),
+                ));
+                let mut chains = CleanupChainBuilder::default();
+                let node = chains
+                    .intern(CleanupChainNode {
+                        parent: None,
+                        region: None,
+                        actions: Box::default(),
+                        owners: (1..=hops)
+                            .map(|index| CleanupOwnerEntry {
+                                value: ValueId::new(index as u32),
+                                place: place.clone(),
+                                lifecycle: CleanupOwnerLifecycle::None,
+                                invalidation: None,
+                                source,
+                                evidence,
+                            })
+                            .collect(),
+                    })
+                    .unwrap();
+                parts.cleanup_chains = chains.finish(&CancellationToken::new()).unwrap();
+                let subject = SemanticGapSubject::CleanupOwners(CleanupSegment {
+                    head: Some(node),
+                    stop: None,
+                });
+                parts.gaps.push(SemanticGap {
+                    id: SemanticGapId::new(0),
+                    point: entry,
+                    subject,
+                    capability: SemanticCapability::Calls,
+                    impacts: SemanticGapImpacts::for_gap(SemanticCapability::Calls, subject),
+                    kind: SemanticGapKind::Unknown,
+                    budget: None,
+                    discharge: SemanticGapDischarge::InertDropGlue,
+                    dispatch: CallTargetDispatch::Unspecified,
+                    detail: "cleanup owners".into(),
+                    source,
+                    evidence,
+                });
+                let mut events = parts.points[0].events.to_vec();
+                events.push(SemanticEvent::new(
+                    SemanticEffect::Gap {
+                        gap: SemanticGapId::new(0),
+                    },
+                    source,
+                    evidence,
+                ));
+                parts.points[0].events = events.into_boxed_slice();
+            }
+            parts.blocks.push(BasicBlock {
+                id: block,
+                points: point_ids.into_boxed_slice(),
+                source,
+                evidence,
+            });
+            parts
+        };
+        let capability_builder = SemanticCapabilities::builder()
+            .complete(SemanticCapability::Procedures)
+            .complete(SemanticCapability::EntryBoundary)
+            .complete(SemanticCapability::NormalExitBoundary)
+            .complete(SemanticCapability::ExceptionalExitBoundary)
+            .complete(SemanticCapability::BasicBlocks)
+            .complete(SemanticCapability::ProgramPoints)
+            .complete(SemanticCapability::NormalControlFlow)
+            .complete(SemanticCapability::Assignments)
+            .complete(SemanticCapability::Values)
+            .complete(SemanticCapability::ReturnFlow)
+            .complete(SemanticCapability::LocalFlow)
+            .partial(SemanticCapability::GuardFacts)
+            .partial(SemanticCapability::FieldMemory)
+            .complete(SemanticCapability::NormalCallContinuation)
+            .complete(SemanticCapability::ExceptionalCallContinuation);
+        let capabilities = if cleanup {
+            capability_builder.partial(SemanticCapability::Calls)
+        } else {
+            capability_builder.complete(SemanticCapability::Calls)
+        }
+        .build();
+        Arc::new(
+            SemanticArtifact::try_new(
+                key,
+                capabilities,
+                vec![make_proc(0, "chain", hops), make_proc(1, "sibling", 1)],
+            )
+            .expect("valid synthetic artifact"),
+        )
+    }
+
+    #[test]
+    fn carrier_hash_collisions_preserve_order_and_identity() {
+        let artifact = build_predecessor_artifact(3, false, false, false, false);
+        let procedure = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+        let first = ValueFlowEndpoint::Value(procedure.value_handle(ValueId::new(1)).unwrap());
+        let second = ValueFlowEndpoint::Value(procedure.value_handle(ValueId::new(2)).unwrap());
+        let mut carriers = Carriers::default();
+        assert_eq!(carriers.intern_with_hash(first.clone(), 17), 0);
+        assert!(matches!(
+            carriers.buckets.get(&17),
+            Some(CarrierBucket::One(0))
+        ));
+        assert_eq!(carriers.intern_with_hash(second.clone(), 17), 1);
+        assert!(
+            matches!(carriers.buckets.get(&17), Some(CarrierBucket::Many(ids)) if ids == &[0, 1])
+        );
+        assert_eq!(carriers.intern_with_hash(second, 17), 1);
+        assert_eq!(carriers.intern_with_hash(first, 17), 0);
+        assert_eq!(carriers.endpoints.len(), 2);
+    }
+
+    #[test]
+    fn selector_keys_and_borrowed_overlap_preserve_heap_semantics() {
+        use crate::analyzer::semantic::IndexedLocationIdentity;
+        for value in [0, 1, 9, 10, 999_999, u128::MAX] {
+            let mut buffer = [0; 40];
+            assert_eq!(format_u128_stack(value, &mut buffer), value.to_string());
+        }
+        let artifact = build_predecessor_artifact(3, false, false, false, false);
+        let procedure = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+        let value = procedure.value_handle(ValueId::new(1)).unwrap();
+        let field = ScopedSemanticLocator::new(
+            procedure.artifact().clone(),
+            procedure.semantics().locator().clone(),
+        )
+        .unwrap();
+        let selectors = vec![
+            AccessSelector::Field(field),
+            AccessSelector::Property("name".into()),
+            AccessSelector::Index(IndexSelector::Any),
+            AccessSelector::Index(IndexSelector::Exact(value)),
+            AccessSelector::Index(IndexSelector::Constant(u128::MAX)),
+        ];
+        let root = PartialFlowPort::Parameter { ordinal: 0 };
+        for read in &selectors {
+            for written in &selectors {
+                for tail in [AccessPathTail::Exact, AccessPathTail::Summary] {
+                    let read_port = PartialFlowPort::Heap {
+                        root: Box::new(root.clone()),
+                        selectors: heap_selectors(std::slice::from_ref(read)),
+                        tail,
+                    };
+                    let written_port = PartialFlowPort::Heap {
+                        root: Box::new(root.clone()),
+                        selectors: heap_selectors(std::slice::from_ref(written)),
+                        tail,
+                    };
+                    assert_eq!(
+                        access_port_overlaps_heap_port(
+                            &root,
+                            std::slice::from_ref(read),
+                            tail,
+                            &written_port
+                        ),
+                        heap_ports_overlap(&read_port, &written_port)
+                    );
+                }
+            }
+        }
+        let mut set = HashSet::new();
+        set.insert((&root, SelectorKey::AnyIndex));
+        for index in [None, Some(ValueId::new(1))] {
+            let location = MemoryLocationKind::Index {
+                base: ValueId::new(0),
+                index,
+                constant_index: None,
+                identity: IndexedLocationIdentity::Element,
+            };
+            assert_eq!(contains_location_member(&set, &root, &location), Some(true));
+            let exact = HashSet::from([(&root, SelectorKey::ExactIndex(ValueId::new(1)))]);
+            assert_eq!(
+                contains_location_member(&exact, &root, &location),
+                Some(false)
+            );
+        }
+        let dereference = MemoryLocationKind::Dereference {
+            address: ValueId::new(0),
+        };
+        assert_eq!(contains_location_member(&set, &root, &dereference), None);
+        for number in [0, u128::MAX] {
+            let text = number.to_string();
+            let set = HashSet::from([(&root, SelectorKey::ConstantIndex(text.as_str()))]);
+            let location = MemoryLocationKind::Index {
+                base: ValueId::new(0),
+                index: None,
+                constant_index: Some(number),
+                identity: IndexedLocationIdentity::Element,
+            };
+            assert_eq!(contains_location_member(&set, &root, &location), Some(true));
+        }
+    }
+
+    #[test]
+    fn long_local_observation_is_charged_once_with_constant_index() {
+        use crate::analyzer::semantic::{
+            AbstractLocation, AbstractObject, AccessPath, ObjectCardinality,
+        };
+        let artifact = build_predecessor_artifact(3, false, false, false, false);
+        let procedure = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+        let snapshot = ValueFlowSnapshot::new(
+            procedure.clone(),
+            OracleCallContext::empty(),
+            vec![],
+            CandidateCoverage::Exhaustive,
+            OracleLimits::default(),
+        )
+        .unwrap();
+        let root = AccessPathRoot::Value(procedure.value_handle(ValueId::new(1)).unwrap());
+        let key = "p".repeat(500_000);
+        let selectors = vec![
+            AccessSelector::Property(key.clone()),
+            AccessSelector::Index(IndexSelector::Constant(u128::MAX)),
+        ];
+        let path =
+            AccessPath::exact(root.clone(), selectors.clone(), OracleLimits::default()).unwrap();
+        let location = AbstractLocation::new(
+            AbstractObject::new(root, ObjectCardinality::Unknown).unwrap(),
+            path,
+        )
+        .unwrap();
+        let endpoint = ValueFlowEndpoint::Location(Box::new(location));
+        assert_eq!(
+            endpoint_setup_bytes(&endpoint),
+            access_selectors_logical_bytes(&selectors)
+        );
+        assert_eq!(
+            endpoint_setup_bytes(&endpoint).unwrap(),
+            key.len() + 2 * SETUP_SELECTOR_LOGICAL_BYTES + u128::MAX.to_string().len()
+        );
+        let observation = ExtraObservation {
+            point: ProgramPointId::new(1),
+            phase: ExtraPhase::AfterEffects,
+            carrier: endpoint,
+        };
+        let cancellation = CancellationToken::new();
+        let solve = |limit| {
+            let mut budget = SemanticBudget::producer();
+            with_fixpoint_test_metrics(|| {
+                compute_partial_flows_filtered_impl::<PassThrough, false, true>(
+                    &procedure,
+                    &snapshot,
+                    &[],
+                    std::slice::from_ref(&observation),
+                    false,
+                    &[],
+                    &[],
+                    GuardProjectionMode::LegacyAutomatic,
+                    CallProjectionMasks::default(),
+                    limit,
+                    &mut PassThrough,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap()
+            })
+        };
+        let (completed, metrics) = solve(key.len() * 3 / 2);
+        assert_eq!(
+            completed.result.partial.outcome,
+            PartialFlowOutcome::Complete
+        );
+        assert!(metrics.fact_visits > 0);
+        let (refused, _) = solve(key.len() * 9 / 10);
+        assert_eq!(
+            refused.result.partial.outcome,
+            PartialFlowOutcome::ExceededBudget
+        );
+        assert!(refused.fixed_limit_stop);
+    }
+
+    #[test]
+    fn discharged_cleanup_owner_gaps_are_admitted_at_finalization() {
+        use crate::analyzer::semantic::{GapKey, GapMemberRef, SemanticGapId};
+        let hops = 24usize;
+        let artifact = build_predecessor_artifact(hops, false, false, true, false);
+        let procedure = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+        let discharged = (1..=hops)
+            .map(|index| {
+                GapKey::Member(GapMemberRef {
+                    base_gap_id: SemanticGapId::new(0),
+                    owner: ValueId::new(index as u32),
+                })
+            })
+            .collect();
+        let snapshot = ValueFlowSnapshot::with_discharged_gaps(
+            procedure.clone(),
+            OracleCallContext::empty(),
+            vec![],
+            CandidateCoverage::Exhaustive,
+            OracleLimits::default(),
+            discharged,
+        )
+        .unwrap();
+        let point = ProgramPointId::new(1);
+        let carrier = ValueFlowEndpoint::Value(procedure.value_handle(ValueId::new(1)).unwrap());
+        let seeds = vec![
+            ExtraSeed {
+                point,
+                phase: ExtraPhase::AfterEffects,
+                carrier: carrier.clone()
+            };
+            32
+        ];
+        let observations = vec![
+            ExtraObservation {
+                point,
+                phase: ExtraPhase::AfterEffects,
+                carrier
+            };
+            32
+        ];
+        let cancellation = CancellationToken::new();
+        let solve = |limit| {
+            let mut budget = SemanticBudget::producer();
+            with_fixpoint_test_metrics(|| {
+                compute_partial_flows_filtered_impl::<PassThrough, false, true>(
+                    &procedure,
+                    &snapshot,
+                    &seeds,
+                    &observations,
+                    false,
+                    &[],
+                    &[],
+                    GuardProjectionMode::LegacyAutomatic,
+                    CallProjectionMasks::default(),
+                    limit,
+                    &mut PassThrough,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap()
+            })
+        };
+        let (full, metrics) = solve(10_000_000);
+        assert_eq!(full.result.partial.outcome, PartialFlowOutcome::Complete);
+        assert_eq!(full.result.partial.discharged_gaps.len(), hops);
+        let (at_peak, _) = solve(metrics.peak_state_bytes);
+        assert_eq!(at_peak.result.partial.outcome, PartialFlowOutcome::Complete);
+        let (below, stopped) = solve(metrics.peak_state_bytes - 1);
+        assert_eq!(
+            below.result.partial.outcome,
+            PartialFlowOutcome::ExceededBudget
+        );
+        assert!(below.fixed_limit_stop);
+        assert_eq!(stopped.stop_site, "finalization_discharged_gaps");
+    }
+
+    #[test]
+    fn repeated_unprojected_member_load_census_does_not_copy_keys() {
+        let artifact = build_predecessor_artifact(3, false, true, false, true);
+        let procedure = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+        let snapshot = ValueFlowSnapshot::new(
+            procedure.clone(),
+            OracleCallContext::empty(),
+            vec![],
+            CandidateCoverage::Exhaustive,
+            OracleLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(procedure.semantics().memory_locations().len(), 16);
+        let cancellation = CancellationToken::new();
+        let mut budget = SemanticBudget::producer();
+        TEST_CENSUS_LOADS.with(|count| count.set(0));
+        let (solved, metrics) = with_fixpoint_test_metrics(|| {
+            compute_partial_flows_filtered_impl::<PassThrough, false, true>(
+                &procedure,
+                &snapshot,
+                &[],
+                &[],
+                false,
+                &[],
+                &[],
+                GuardProjectionMode::LegacyAutomatic,
+                CallProjectionMasks::default(),
+                500_000,
+                &mut PassThrough,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap()
+        });
+        assert_eq!(solved.result.partial.outcome, PartialFlowOutcome::Complete);
+        assert!(metrics.fact_visits > 0);
+        assert!(metrics.peak_state_bytes < 16 * 100_000);
+        TEST_CENSUS_LOADS.with(|count| assert_eq!(count.get(), 16));
+        assert!(!solved.result.partial.relations_proven());
+    }
+
+    #[test]
+    fn returned_dereference_cannot_close_boundary() {
+        let solve = |with_dereference| {
+            let artifact = build_predecessor_artifact(3, false, false, false, with_dereference);
+            let procedure = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+            let snapshot = ValueFlowSnapshot::new(
+                procedure.clone(),
+                OracleCallContext::empty(),
+                vec![],
+                CandidateCoverage::Exhaustive,
+                OracleLimits::default(),
+            )
+            .unwrap();
+            let cancellation = CancellationToken::new();
+            let mut budget = SemanticBudget::producer();
+            let (solved, metrics) = with_fixpoint_test_metrics(|| {
+                compute_partial_flows_filtered_impl::<PassThrough, false, true>(
+                    &procedure,
+                    &snapshot,
+                    &[],
+                    &[],
+                    false,
+                    &[],
+                    &[],
+                    GuardProjectionMode::LegacyAutomatic,
+                    CallProjectionMasks::default(),
+                    1_000_000,
+                    &mut PassThrough,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap()
+            });
+            assert_eq!(solved.result.partial.outcome, PartialFlowOutcome::Complete);
+            assert!(metrics.fact_visits > 0);
+            solved.result.partial.relations_proven()
+        };
+        assert!(solve(false));
+        assert!(!solve(true));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21453: predecessor traversal overcharged member prefixes"
+    )]
+    fn reaching_call_result_refunds_linear_and_diamond_prefixes() {
+        use crate::analyzer::semantic::{
+            AbstractLocation, AbstractObject, AccessPath, ObjectCardinality, SelectedPayloadEvent,
+            SelectedPayloadProjection, SelectedPayloadRelation,
+        };
+        let hops = 12usize;
+        let selectors = vec![
+            AccessSelector::Property("nested".repeat(4000)),
+            AccessSelector::Index(IndexSelector::Constant(u128::MAX)),
+        ];
+        let prefix_bytes = access_selectors_logical_bytes(&selectors).unwrap();
+        assert_eq!(
+            prefix_bytes,
+            heap_selectors_logical_bytes(&heap_selectors(&selectors)).unwrap()
+        );
+        let run = |diamond: bool, limit: usize| {
+            let artifact = build_predecessor_artifact(hops, diamond, false, false, false);
+            let procedure = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+            let root = AccessPathRoot::Value(
+                procedure
+                    .value_handle(ValueId::new((hops - 1) as u32))
+                    .unwrap(),
+            );
+            let path = AccessPath::exact(root.clone(), selectors.clone(), OracleLimits::default())
+                .unwrap();
+            let object = AbstractObject::new(root, ObjectCardinality::Unknown).unwrap();
+            let location = AbstractLocation::new(object, path).unwrap();
+            let selected = SelectedPayloadProjection {
+                identity: Some(StableDigest::sha256(b"nested-prefix-test")),
+                replacements: vec![SelectedPayloadEvent {
+                    point: ProgramPointId::new(hops as u32),
+                    event: 0,
+                    relations: vec![SelectedPayloadRelation {
+                        kind: ValueFlowRelationKind::MemoryLoad,
+                        source: ValueFlowEndpoint::Location(Box::new(location)),
+                        target: ValueFlowEndpoint::Value(
+                            procedure.value_handle(ValueId::new(hops as u32)).unwrap(),
+                        ),
+                    }]
+                    .into_boxed_slice(),
+                    exclusive_variant_output: None,
+                    absent_variant_outputs: Box::default(),
+                    constructor_path: None,
+                }]
+                .into_boxed_slice(),
+                limitations: Box::default(),
+            };
+            let snapshot = ValueFlowSnapshot::with_selected_payload_projection(
+                procedure.clone(),
+                OracleCallContext::empty(),
+                vec![],
+                CandidateCoverage::Exhaustive,
+                OracleLimits::default(),
+                vec![],
+                vec![],
+                vec![],
+                false,
+                selected,
+            )
+            .unwrap();
+            let origin = PartialFlowPort::NormalReturn;
+            let mut live_at = HashMap::new();
+            if diamond {
+                live_at.insert(
+                    ProgramPointId::new((hops - 1) as u32),
+                    vec![(ValueId::new((hops - 2) as u32), origin.clone())],
+                );
+                live_at.insert(
+                    ProgramPointId::new((hops - 2) as u32),
+                    vec![(ValueId::new((hops - 1) as u32), origin)],
+                );
+            } else {
+                live_at.insert(ProgramPointId::new(0), vec![(ValueId::new(0), origin)]);
+            }
+            let index = CallResultIndex {
+                live_at,
+                results: HashSet::new(),
+                sources: HashMap::new(),
+                projected: HashSet::from([(ProgramPointId::new(hops as u32), 0)]),
+            };
+            let mut budget = FixpointStateBudget::new(limit);
+            let traversal = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
+            let result = reaching_call_result(
+                &procedure,
+                &snapshot,
+                &index,
+                ProgramPointId::new(hops as u32),
+                1,
+                ValueId::new(hops as u32),
+                &mut budget,
+                &traversal,
+            );
+            let result = result.map(|result| {
+                result.map(|(root, prefix, charge)| {
+                    assert_eq!(budget.current_total(), charge.bytes());
+                    charge.release(&mut budget);
+                    (root, prefix)
+                })
+            });
+            assert_eq!(budget.current_total(), 0);
+            (result, budget.peak_bytes, procedure, snapshot)
+        };
+        // No reaching origin must refund both retained and pending charges.
+        {
+            let artifact = build_predecessor_artifact(hops, false, false, false, false);
+            let procedure = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+            let snapshot = ValueFlowSnapshot::new(
+                procedure.clone(),
+                OracleCallContext::empty(),
+                vec![],
+                CandidateCoverage::Exhaustive,
+                OracleLimits::default(),
+            )
+            .unwrap();
+            let index = CallResultIndex {
+                live_at: HashMap::new(),
+                results: HashSet::new(),
+                sources: HashMap::new(),
+                projected: HashSet::new(),
+            };
+            let mut budget = FixpointStateBudget::new(usize::MAX);
+            let traversal = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
+            assert!(
+                reaching_call_result(
+                    &procedure,
+                    &snapshot,
+                    &index,
+                    ProgramPointId::new(hops as u32),
+                    1,
+                    ValueId::new(hops as u32),
+                    &mut budget,
+                    &traversal
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert_eq!(budget.current_total(), 0);
+        }
+        let limit = prefix_bytes * 3 + 64 * (hops + 4) + 128;
+        assert!(hops * prefix_bytes > limit);
+        let (linear, _, procedure, snapshot) = run(false, limit);
+        assert_eq!(linear.unwrap().unwrap().1.len(), selectors.len());
+        let cancellation = CancellationToken::new();
+        let mut budget = SemanticBudget::producer();
+        let solved = compute_partial_flows_filtered_impl::<PassThrough, false, true>(
+            &procedure,
+            &snapshot,
+            &[],
+            &[],
+            false,
+            &[],
+            &[],
+            GuardProjectionMode::LegacyAutomatic,
+            CallProjectionMasks::default(),
+            limit,
+            &mut PassThrough,
+            &mut SemanticRequest::new(&mut budget, &cancellation),
+        )
+        .unwrap();
+        assert_eq!(solved.result.partial.outcome, PartialFlowOutcome::Complete);
+        assert!(!solved.result.partial.ports.is_empty());
+        let (diamond, peak, _, _) = run(true, usize::MAX);
+        assert_eq!(diamond.unwrap().unwrap().1.len(), selectors.len());
+        let tight = prefix_bytes + prefix_bytes / 2 + 1024;
+        assert!(tight < 2 * prefix_bytes);
+        assert!(peak > tight);
+        let (refused, _, _, _) = run(true, tight);
+        assert!(refused.is_err());
+
+        // Build a real call-result relation for the complete solver. The
+        // selected replacement in the chain adds the large member prefix;
+        // a later selected read must recover it through all predecessors.
+        use crate::analyzer::semantic::{
+            OracleRelationArena, OracleRelationId, OracleRelationKind, OracleRelationOwner,
+            OracleRelationRecord, ValueFlowRelation, ValueFlowRelationPayload,
+        };
+        let full_hops = 32usize;
+        let make_full_fixture = |disconnected| {
+            let artifact = build_predecessor_artifact(full_hops, disconnected, true, false, false);
+            let procedure = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+            let make_location = |value: usize, selectors: Vec<AccessSelector>| {
+                let root = AccessPathRoot::Value(
+                    procedure.value_handle(ValueId::new(value as u32)).unwrap(),
+                );
+                let path =
+                    AccessPath::exact(root.clone(), selectors, OracleLimits::default()).unwrap();
+                AbstractLocation::new(
+                    AbstractObject::new(root, ObjectCardinality::Unknown).unwrap(),
+                    path,
+                )
+                .unwrap()
+            };
+            let prefix_source = ValueFlowEndpoint::Location(Box::new(make_location(
+                full_hops - 1,
+                selectors.clone(),
+            )));
+            let read_source = ValueFlowEndpoint::Location(Box::new(make_location(
+                full_hops,
+                vec![AccessSelector::Property("leaf".into())],
+            )));
+            let prefix_target = ValueFlowEndpoint::Value(
+                procedure
+                    .value_handle(ValueId::new(full_hops as u32))
+                    .unwrap(),
+            );
+            let return_target = ValueFlowEndpoint::Value(
+                procedure
+                    .value_handle(ValueId::new((full_hops + 1) as u32))
+                    .unwrap(),
+            );
+            let replacement = |point, source, target| SelectedPayloadEvent {
+                point: ProgramPointId::new(point),
+                event: 0,
+                relations: vec![SelectedPayloadRelation {
+                    kind: ValueFlowRelationKind::MemoryLoad,
+                    source,
+                    target,
+                }]
+                .into_boxed_slice(),
+                exclusive_variant_output: None,
+                absent_variant_outputs: Box::default(),
+                constructor_path: None,
+            };
+            let selected = SelectedPayloadProjection {
+                identity: Some(StableDigest::sha256(b"nested-prefix-full-solver")),
+                replacements: vec![
+                    replacement(full_hops as u32, prefix_source, prefix_target),
+                    replacement(
+                        (full_hops + 1) as u32,
+                        read_source.clone(),
+                        return_target.clone(),
+                    ),
+                ]
+                .into_boxed_slice(),
+                limitations: Box::default(),
+            };
+            let arena = OracleRelationArena::new(
+                OracleRelationOwner::ProcedureValueFlow {
+                    procedure: procedure.clone(),
+                    context: OracleCallContext::empty(),
+                },
+                vec![
+                    OracleRelationRecord::new(
+                        OracleRelationKind::ValueFlow,
+                        [procedure.evidence_handle(EvidenceId::new(0)).unwrap()],
+                        OracleLimits::default(),
+                    )
+                    .unwrap(),
+                    OracleRelationRecord::new(
+                        OracleRelationKind::ValueFlow,
+                        [procedure.evidence_handle(EvidenceId::new(0)).unwrap()],
+                        OracleLimits::default(),
+                    )
+                    .unwrap(),
+                ],
+                OracleLimits::default(),
+            )
+            .unwrap();
+            let relation = ValueFlowRelation::unsealed(
+                arena.handle(OracleRelationId::new(0)).unwrap(),
+                ValueFlowRelationPayload {
+                    point: procedure
+                        .point_handle(ProgramPointId::new((full_hops + 1) as u32))
+                        .unwrap(),
+                    event_index: 0,
+                    kind: ValueFlowRelationKind::MemoryLoad,
+                    transfer: None,
+                    source: read_source,
+                    target: return_target,
+                    collapse_read: None,
+                    proof: ProofStatus::Proven,
+                    completeness: EvidenceCompleteness::Complete,
+                    strong_update: false,
+                    direct_cell_overwrite: false,
+                },
+            );
+            let mut duplicate = relation.clone();
+            duplicate.id = arena.handle(OracleRelationId::new(1)).unwrap();
+            let snapshot = ValueFlowSnapshot::with_selected_payload_projection(
+                procedure.clone(),
+                OracleCallContext::empty(),
+                vec![relation, duplicate],
+                CandidateCoverage::Exhaustive,
+                OracleLimits::default(),
+                vec![],
+                vec![],
+                vec![],
+                false,
+                selected,
+            )
+            .unwrap();
+            (procedure, snapshot)
+        };
+        let (procedure, snapshot) = make_full_fixture(false);
+        // The recovered prefix remains charged through selector growth and
+        // then through the handoff to the caller.
+        let call_results = CallResultIndex::new(&procedure, &snapshot);
+        let point = ProgramPointId::new((full_hops + 1) as u32);
+        let mut tracked = FixpointStateBudget::new(usize::MAX);
+        let traversal = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
+        let (_, _, charge) = reaching_call_result(
+            &procedure,
+            &snapshot,
+            &call_results,
+            point,
+            0,
+            ValueId::new(full_hops as u32),
+            &mut tracked,
+            &traversal,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tracked.current_total(), charge.bytes());
+        charge.release(&mut tracked);
+        let reaching_peak = tracked.peak_bytes;
+        assert_eq!(tracked.current_total(), 0);
+        let source = &snapshot.relations()[0].source;
+        let mut tight_budget = FixpointStateBudget::new(reaching_peak);
+        let tight_traversal = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
+        assert!(
+            call_result_member_port_tracked(
+                &procedure,
+                &snapshot,
+                &call_results,
+                point,
+                0,
+                source,
+                &mut tight_budget,
+                &tight_traversal,
+            )
+            .is_err()
+        );
+        assert_eq!(tight_budget.current_total(), 0);
+        let mut sufficient = FixpointStateBudget::new(usize::MAX);
+        let traversal = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
+        let (port, charge) = call_result_member_port_tracked(
+            &procedure,
+            &snapshot,
+            &call_results,
+            point,
+            0,
+            source,
+            &mut sufficient,
+            &traversal,
+        )
+        .unwrap()
+        .unwrap();
+        let PartialFlowPort::Heap { selectors, .. } = port else {
+            panic!("expected heap port");
+        };
+        assert_eq!(
+            charge.bytes(),
+            heap_selectors_logical_bytes(&selectors).unwrap()
+        );
+        assert_eq!(sufficient.current_total(), charge.bytes());
+        charge.release(&mut sufficient);
+        assert_eq!(sufficient.current_total(), 0);
+        let full_limit = prefix_bytes * 10 + 32768;
+        assert!(full_hops * prefix_bytes > full_limit);
+        let solve = |limit| {
+            let mut budget = SemanticBudget::producer();
+            with_fixpoint_test_metrics(|| {
+                compute_partial_flows_filtered_impl::<PassThrough, false, true>(
+                    &procedure,
+                    &snapshot,
+                    &[],
+                    &[],
+                    false,
+                    &[],
+                    &[],
+                    GuardProjectionMode::LegacyAutomatic,
+                    CallProjectionMasks::default(),
+                    limit,
+                    &mut PassThrough,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap()
+            })
+        };
+        TEST_CALL_PORT_BRANCHES.with(|bits| bits.set(0));
+        let (solved, metrics) = solve(full_limit);
+        TEST_CALL_PORT_BRANCHES
+            .with(|bits| assert_eq!(bits.get() & 3, 3, "intern and duplicate must run"));
+        assert!(
+            metrics.finalization_output_bytes
+                >= solved.result.partial.ports.len() * FINALIZATION_PORT_INDEX_LOGICAL_BYTES
+        );
+        // Find the first cap at which interning is attempted: the returned
+        // prefix remains charged while the port-table copy is admitted.
+        let (mut low, mut high) = (0usize, full_limit);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            TEST_CALL_PORT_BRANCHES.with(|bits| bits.set(0));
+            let _ = solve(mid);
+            if TEST_CALL_PORT_BRANCHES.with(|bits| bits.get()) & 5 != 0 {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        TEST_CALL_PORT_BRANCHES.with(|bits| bits.set(0));
+        let (intern_refusal, _) = solve(low);
+        TEST_CALL_PORT_BRANCHES
+            .with(|bits| assert_ne!(bits.get() & 4, 0, "must refuse while interning"));
+        assert_eq!(
+            intern_refusal.result.partial.outcome,
+            PartialFlowOutcome::ExceededBudget
+        );
+        assert!(intern_refusal.fixed_limit_stop);
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let mut budget = SemanticBudget::producer();
+        let stopped = compute_partial_flows_filtered_impl::<PassThrough, false, true>(
+            &procedure,
+            &snapshot,
+            &[],
+            &[],
+            false,
+            &[],
+            &[],
+            GuardProjectionMode::LegacyAutomatic,
+            CallProjectionMasks::default(),
+            full_limit,
+            &mut PassThrough,
+            &mut SemanticRequest::new(&mut budget, &cancelled),
+        )
+        .unwrap();
+        assert_eq!(
+            stopped.result.partial.outcome,
+            PartialFlowOutcome::ExceededBudget
+        );
+        assert!(!stopped.fixed_limit_stop);
+        // Many independently observed flows force final output expansion to
+        // be the peak rather than the earlier nested-prefix scratch.
+        let carrier = snapshot.relations()[0].target.clone();
+        let extra_seed = ExtraSeed {
+            point,
+            phase: ExtraPhase::AfterEffects,
+            carrier: carrier.clone(),
+        };
+        let extra_observation = ExtraObservation {
+            point,
+            phase: ExtraPhase::AfterEffects,
+            carrier,
+        };
+        let extra_seeds = vec![extra_seed; 32];
+        let extra_observations = vec![extra_observation; 32];
+        let solve_finalization = |limit| {
+            let mut budget = SemanticBudget::producer();
+            with_fixpoint_test_metrics(|| {
+                compute_partial_flows_filtered_impl::<PassThrough, false, true>(
+                    &procedure,
+                    &snapshot,
+                    &extra_seeds,
+                    &extra_observations,
+                    false,
+                    &[],
+                    &[],
+                    GuardProjectionMode::LegacyAutomatic,
+                    CallProjectionMasks::default(),
+                    limit,
+                    &mut PassThrough,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap()
+            })
+        };
+        let (full, final_metrics) = solve_finalization(10_000_000);
+        assert_eq!(full.result.partial.outcome, PartialFlowOutcome::Complete);
+        assert!(!full.result.flows.is_empty());
+        assert!(final_metrics.finalization_port_count > 1);
+        assert!(full.result.partial.ports.len() > 1);
+        assert_eq!(
+            final_metrics.finalization_output_bytes,
+            final_metrics.finalization_flow_bytes
+                + final_metrics.finalization_port_count * FINALIZATION_PORT_INDEX_LOGICAL_BYTES
+        );
+        assert!(
+            final_metrics.finalization_output_bytes
+                >= full.result.partial.ports.len() * FINALIZATION_PORT_INDEX_LOGICAL_BYTES
+        );
+        let (at_final_peak, _) = solve_finalization(final_metrics.peak_state_bytes);
+        assert_eq!(
+            at_final_peak.result.partial.outcome,
+            PartialFlowOutcome::Complete
+        );
+        let (at_final_below, below_metrics) =
+            solve_finalization(final_metrics.peak_state_bytes - 1);
+        assert!(
+            below_metrics.finalization_output_bytes > 0,
+            "must refuse during finalization"
+        );
+        assert!(
+            below_metrics.stop_current_bytes + final_metrics.finalization_flow_bytes
+                < final_metrics.peak_state_bytes
+        );
+        assert_eq!(
+            at_final_below.result.partial.outcome,
+            PartialFlowOutcome::ExceededBudget
+        );
+        assert!(at_final_below.fixed_limit_stop);
+        let (dead_procedure, dead_snapshot) = make_full_fixture(true);
+        TEST_CALL_PORT_BRANCHES.with(|bits| bits.set(0));
+        let mut dead_budget = SemanticBudget::producer();
+        let _dead = compute_partial_flows_filtered_impl::<PassThrough, false, true>(
+            &dead_procedure,
+            &dead_snapshot,
+            &[],
+            &[],
+            false,
+            &[],
+            &[],
+            GuardProjectionMode::LegacyAutomatic,
+            CallProjectionMasks::default(),
+            10_000_000,
+            &mut PassThrough,
+            &mut SemanticRequest::new(&mut dead_budget, &cancellation),
+        )
+        .unwrap();
+        TEST_CALL_PORT_BRANCHES
+            .with(|bits| assert_ne!(bits.get() & 8, 0, "must skip dead continuation"));
+        let (at_peak, _) = solve(metrics.peak_state_bytes);
+        assert_eq!(at_peak.result.partial.outcome, PartialFlowOutcome::Complete);
+        let (below_peak, _) = solve(metrics.peak_state_bytes - 1);
+        assert_eq!(
+            below_peak.result.partial.outcome,
+            PartialFlowOutcome::ExceededBudget
+        );
+        assert!(below_peak.fixed_limit_stop);
+        assert_eq!(solved.result.partial.outcome, PartialFlowOutcome::Complete);
+        assert!(
+            solved.result.partial.ports.iter().any(|port| matches!(port,
+                PartialFlowPort::Heap { root, selectors, .. }
+                    if matches!(root.as_ref(), PartialFlowPort::CallResult { .. })
+                        && selectors.len() == 3
+            )),
+            "the full solver must publish the recovered call-result member"
+        );
+    }
+
+    #[test]
+    fn state_budget_accounting_refusal_and_witness_creation_site_invariants() {
+        let eval = Arc::new(EvaluationExecution::default());
+        let _guard = eval.install();
+        assert!(eval.verdict().is_content());
+
+        // Finalization reserves one port-census hash index in addition to the
+        // output records, and rejects a cap that covers only the latter.
+        let port_bytes = 3 * FINALIZATION_PORT_INDEX_LOGICAL_BYTES;
+        let output_records = 128;
+        let traversal = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
+        let mut tight = FixpointStateBudget::new(output_records + port_bytes - 1);
+        assert!(
+            tight
+                .check_finalization_output(output_records + port_bytes, &traversal)
+                .is_err()
+        );
+        assert_eq!(tight.finalization_output_bytes, output_records + port_bytes);
+        let traversal = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
+        let mut exact = FixpointStateBudget::new(output_records + port_bytes);
+        assert!(
+            exact
+                .check_finalization_output(output_records + port_bytes, &traversal)
+                .is_ok()
+        );
+
+        // Checked arithmetic overflow refuses via traversal.refuse_local_limit()
+        // and reports execution dependence to the ambient evaluation channel.
+        let traversal = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
+        let mut budget = FixpointStateBudget::new(1024);
+        assert!(
+            budget
+                .add_setup_count(usize::MAX, SETUP_PORT_LOGICAL_BYTES, &traversal)
+                .is_err()
+        );
+        assert!(traversal.work().exhausted);
+        assert!(!eval.verdict().is_content());
+
+        // FactMap + creation-site witness charging: sharing an existing witness
+        // (`created_bytes == 0`) must not grow witness_created, while creating
+        // a new witness charges once and stays exact across joins and removals.
+        let fresh_traversal = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
+        let start = Crossed::start(1);
+        let witness_bytes = WITNESS_HEADER_LOGICAL_BYTES + WITNESS_STEP_LOGICAL_BYTES;
+        let single_fact_bytes =
+            FACT_KEY_AND_NODE_LOGICAL_BYTES + crossed_logical_bytes(&start).unwrap();
+        let exact_limit = 2 * single_fact_bytes + witness_bytes;
+        let mut state_budget = FixpointStateBudget::new(exact_limit);
+        let mut map = FactMap::<(u32, u32)>::new();
+        let shared: Witness = Some(Arc::from(vec![WitnessStep {
+            point: ProgramPointId::new(0),
+            event: SEED_EVENT,
+            source: None,
+            target: None,
+            phase: ObservationPhase::BeforeEffects,
+        }]));
+        assert!(
+            join_tracked(
+                &mut map,
+                (0, 0),
+                false,
+                &start,
+                || Some((witness_bytes, || shared.clone())),
+                &fresh_traversal,
+                &mut state_budget,
+                FixpointStateBudget::apply_in_states_delta,
+            )
+            .unwrap()
+        );
+        assert_eq!(state_budget.current.in_states, single_fact_bytes);
+        assert_eq!(state_budget.current.witness_created, witness_bytes);
+        // Sharing the exact same Arc into a second fact charges 0 witness bytes.
+        assert!(
+            join_tracked(
+                &mut map,
+                (1, 0),
+                false,
+                &start,
+                || Some((0, || shared.clone())),
+                &fresh_traversal,
+                &mut state_budget,
+                FixpointStateBudget::apply_in_states_delta,
+            )
+            .unwrap()
+        );
+        assert_eq!(state_budget.current.in_states, 2 * single_fact_bytes);
+        assert_eq!(state_budget.current.witness_created, witness_bytes);
+        assert_eq!(state_budget.current_total(), exact_limit);
+        #[cfg(debug_assertions)]
+        assert_eq!(map.bytes(), map.recompute_bytes());
+
+        // One byte over the limit refuses without mutating `current` or `map`.
+        assert!(
+            join_tracked(
+                &mut map,
+                (2, 0),
+                false,
+                &start,
+                || Some((0, || shared.clone())),
+                &fresh_traversal,
+                &mut state_budget,
+                FixpointStateBudget::apply_in_states_delta,
+            )
+            .is_err()
+        );
+        assert_eq!(map.map.len(), 2);
+        assert_eq!(state_budget.current_total(), exact_limit);
+
+        // Removing a carrier refunds exact map bytes while witness_created stays monotonic.
+        let removed = remove_carrier(&mut map, 1);
+        assert_eq!(removed, single_fact_bytes);
+        state_budget
+            .apply_in_states_delta(0, removed, 0, &fresh_traversal)
+            .unwrap();
+        assert_eq!(state_budget.current.in_states, single_fact_bytes);
+        assert_eq!(state_budget.current.witness_created, witness_bytes);
+        #[cfg(debug_assertions)]
+        assert_eq!(map.bytes(), map.recompute_bytes());
+
+        // Finalization output check honors exact `current + output <= limit`.
+        let remaining = exact_limit - state_budget.current_total();
+        assert!(
+            state_budget
+                .check_finalization_output(remaining, &fresh_traversal)
+                .is_ok()
+        );
+        assert!(
+            state_budget
+                .check_finalization_output(remaining + 1, &fresh_traversal)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn state_budget_exact_boundaries_witness_finalization_and_sibling_isolation() {
+        let artifact = build_two_procedure_artifact();
+        let chain = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+        let sibling = artifact.procedure_handle(ProcedureId::new(1)).unwrap();
+        let cancellation = CancellationToken::new();
+        let mut budget = SemanticBudget::default();
+        let mut req = SemanticRequest::new(&mut budget, &cancellation);
+        let chain_snapshot =
+            file_local_procedure_relations(&chain, &OracleCallContext::empty(), &mut req)
+                .unwrap()
+                .available_value()
+                .cloned()
+                .unwrap();
+        let sibling_snapshot =
+            file_local_procedure_relations(&sibling, &OracleCallContext::empty(), &mut req)
+                .unwrap()
+                .available_value()
+                .cloned()
+                .unwrap();
+
+        let find_exact_limit = |retire: bool, witnesses: bool| -> usize {
+            let run = |limit: usize| {
+                let mut b = SemanticBudget::default();
+                let mut r = SemanticRequest::new(&mut b, &cancellation);
+                if retire {
+                    compute_partial_flows_filtered_impl::<PassThrough, false, true>(
+                        &chain,
+                        &chain_snapshot,
+                        &[],
+                        &[],
+                        witnesses,
+                        &[],
+                        &[],
+                        GuardProjectionMode::LegacyAutomatic,
+                        CallProjectionMasks::default(),
+                        limit,
+                        &mut PassThrough,
+                        &mut r,
+                    )
+                    .unwrap()
+                } else {
+                    compute_partial_flows_filtered_impl::<PassThrough, false, false>(
+                        &chain,
+                        &chain_snapshot,
+                        &[],
+                        &[],
+                        witnesses,
+                        &[],
+                        &[],
+                        GuardProjectionMode::LegacyAutomatic,
+                        CallProjectionMasks::default(),
+                        limit,
+                        &mut PassThrough,
+                        &mut r,
+                    )
+                    .unwrap()
+                }
+            };
+            assert_eq!(
+                run(1).result.partial.outcome,
+                PartialFlowOutcome::ExceededBudget
+            );
+            let mut lo = 1usize;
+            let mut hi = 65_536usize;
+            assert_eq!(run(hi).result.partial.outcome, PartialFlowOutcome::Complete);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if run(mid).result.partial.outcome == PartialFlowOutcome::Complete {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            let at_limit = run(lo);
+            assert_eq!(
+                at_limit.result.partial.outcome,
+                PartialFlowOutcome::Complete
+            );
+            assert!(at_limit.reusable);
+            assert!(!at_limit.result.partial.flows.is_empty());
+            let below_limit = run(lo - 1);
+            assert_eq!(
+                below_limit.result.partial.outcome,
+                PartialFlowOutcome::ExceededBudget
+            );
+            assert!(!below_limit.reusable);
+            assert!(below_limit.result.partial.flows.is_empty());
+            assert!(!below_limit.result.partial.relations_proven());
+            lo
+        };
+
+        let retire_limit = find_exact_limit(true, false);
+        let query_limit = find_exact_limit(false, false);
+        let witness_limit = find_exact_limit(false, true);
+        assert!(
+            query_limit > retire_limit,
+            "query mode retains dead local carriers ({query_limit} <= {retire_limit})"
+        );
+        assert!(
+            witness_limit > query_limit,
+            "creation-site witness accounting increases peak ({witness_limit} <= {query_limit})"
+        );
+
+        // Stopping `chain` on its local state-byte cap must NOT exhaust the
+        // outer request's SemanticExecutionBudget, so `sibling` still completes.
+        let outer_exec = SemanticExecutionBudget::new(100_000);
+        let mut outer_budget = SemanticBudget::default();
+        let mut outer_req =
+            SemanticRequest::with_execution_budget(&mut outer_budget, &cancellation, &outer_exec);
+        let stopped = compute_partial_flows_filtered_impl::<PassThrough, false, false>(
+            &chain,
+            &chain_snapshot,
+            &[],
+            &[],
+            false,
+            &[],
+            &[],
+            GuardProjectionMode::LegacyAutomatic,
+            CallProjectionMasks::default(),
+            query_limit - 1,
+            &mut PassThrough,
+            &mut outer_req,
+        )
+        .unwrap();
+        assert_eq!(
+            stopped.result.partial.outcome,
+            PartialFlowOutcome::ExceededBudget
+        );
+        assert!(
+            !outer_exec.work().exhausted,
+            "local state-byte stop must not exhaust outer execution budget"
+        );
+        let sibling_res = compute_partial_flows_filtered_impl::<PassThrough, false, false>(
+            &sibling,
+            &sibling_snapshot,
+            &[],
+            &[],
+            false,
+            &[],
+            &[],
+            GuardProjectionMode::LegacyAutomatic,
+            CallProjectionMasks::default(),
+            MAX_QUERY_PARTIAL_FLOW_STATE_BYTES,
+            &mut PassThrough,
+            &mut outer_req,
+        )
+        .unwrap();
+        assert_eq!(
+            sibling_res.result.partial.outcome,
+            PartialFlowOutcome::Complete
+        );
+        assert!(!sibling_res.result.partial.flows.is_empty());
+
+        // Fallible ObservationFilter errors propagate rather than turning into ExceededBudget.
+        struct FailingFilter;
+        impl ObservationFilter for FailingFilter {
+            type Error = &'static str;
+            fn permits(
+                &mut self,
+                _point: ProgramPointId,
+                _phase: ObservationPhase,
+                _carrier: &ValueFlowEndpoint,
+                _request: &mut SemanticRequest<'_>,
+            ) -> Result<bool, Self::Error> {
+                Err("filter-boom")
+            }
+        }
+        let mut filter_budget = SemanticBudget::default();
+        let mut filter_req = SemanticRequest::new(&mut filter_budget, &cancellation);
+        let err = compute_partial_flows_filtered_impl::<FailingFilter, false, false>(
+            &chain,
+            &chain_snapshot,
+            &[],
+            &[],
+            false,
+            &[],
+            &[],
+            GuardProjectionMode::LegacyAutomatic,
+            CallProjectionMasks::default(),
+            MAX_QUERY_PARTIAL_FLOW_STATE_BYTES,
+            &mut FailingFilter,
+            &mut filter_req,
+        )
+        .err()
+        .expect("filter error must propagate");
+        assert_eq!(err, "filter-boom");
+    }
+
+    #[test]
+    fn preflight_only_refusal_is_deterministic_before_propagation() {
+        let artifact = build_two_procedure_artifact();
+        let procedure = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+        let cancellation = CancellationToken::new();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let snapshot =
+            file_local_procedure_relations(&procedure, &OracleCallContext::empty(), &mut request)
+                .unwrap()
+                .available_value()
+                .cloned()
+                .unwrap();
+        let reserve =
+            preflight_setup_bytes(procedure.semantics(), &snapshot, &[], &[], &[], &[]).unwrap();
+        let run = || {
+            let mut budget = SemanticBudget::default();
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+            with_fixpoint_test_metrics(|| {
+                compute_partial_flows_filtered_impl::<PassThrough, false, false>(
+                    &procedure,
+                    &snapshot,
+                    &[],
+                    &[],
+                    false,
+                    &[],
+                    &[],
+                    GuardProjectionMode::LegacyAutomatic,
+                    CallProjectionMasks::default(),
+                    reserve - 1,
+                    &mut PassThrough,
+                    &mut request,
+                )
+                .unwrap()
+            })
+        };
+        for _ in 0..2 {
+            let (solved, metrics) = run();
+            assert_eq!(metrics.fact_visits, 0);
+            assert_eq!(
+                solved.result.partial.outcome,
+                PartialFlowOutcome::ExceededBudget
+            );
+            assert!(!solved.reusable);
+            assert!(solved.result.partial.flows.is_empty());
+        }
+    }
+
+    #[test]
+    fn repeated_observations_and_long_ports_are_priced_before_interning() {
+        let artifact = build_two_procedure_artifact();
+        let procedure = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+        let cancellation = CancellationToken::new();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let snapshot =
+            file_local_procedure_relations(&procedure, &OracleCallContext::empty(), &mut request)
+                .unwrap()
+                .available_value()
+                .cloned()
+                .unwrap();
+        let endpoint = snapshot.relations()[0].source.clone();
+        let observation = ExtraObservation {
+            point: procedure.semantics().entry_point(),
+            phase: ExtraPhase::BeforeEffects,
+            carrier: endpoint,
+        };
+        let single = preflight_setup_bytes(
+            procedure.semantics(),
+            &snapshot,
+            &[],
+            std::slice::from_ref(&observation),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let repeated = preflight_setup_bytes(
+            procedure.semantics(),
+            &snapshot,
+            &[],
+            &vec![observation; 32],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(repeated > single);
+        let port = |call, text: &str| PartialFlowPort::Heap {
+            root: Box::new(PartialFlowPort::CallArgument {
+                call: CallSiteId::new(call),
+                ordinal: 0,
+            }),
+            selectors: vec![HeapSelector::Property(text.into())].into_boxed_slice(),
+            tail: AccessPathTail::Exact,
+        };
+        let long = "x".repeat(8192);
+        assert!(
+            partial_flow_port_logical_bytes(&port(0, &long)).unwrap()
+                > partial_flow_port_logical_bytes(&port(0, "x")).unwrap()
+        );
+        let first = port(0, &long);
+        let second = port(1, &long);
+        let price = |p: &PartialFlowPort| {
+            let PartialFlowPort::Heap { root, .. } = p else {
+                unreachable!()
+            };
+            partial_flow_port_logical_bytes(p).unwrap()
+                + partial_flow_port_logical_bytes(root).unwrap()
+        };
+        let total = price(&first) + price(&second);
+        for limit in [total - 1, total] {
+            let traversal = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
+            let mut budget = FixpointStateBudget::new(limit);
+            let mut ports = PortTable::default();
+            let (mut count, mut bytes) = (0, 0);
+            intern_tracked_port(
+                &mut ports,
+                &mut count,
+                &mut bytes,
+                first.clone(),
+                &mut budget,
+                &traversal,
+            )
+            .unwrap();
+            let result = intern_tracked_port(
+                &mut ports,
+                &mut count,
+                &mut bytes,
+                second.clone(),
+                &mut budget,
+                &traversal,
+            );
+            assert_eq!(result.is_ok(), limit == total);
+            assert_eq!(budget.current.setup, bytes);
+            if result.is_ok() {
+                assert_eq!(bytes, total);
+                assert_eq!(
+                    ports
+                        .into_ports()
+                        .iter()
+                        .map(|p| partial_flow_port_logical_bytes(p).unwrap())
+                        .sum::<usize>(),
+                    bytes
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn existing_port_is_free_at_cap_and_new_port_refuses_before_interning() {
+        let existing = PartialFlowPort::Heap {
+            root: Box::new(PartialFlowPort::CallArgument {
+                call: CallSiteId::new(0),
+                ordinal: 0,
+            }),
+            selectors: vec![HeapSelector::Property("long-property".into())].into_boxed_slice(),
+            tail: AccessPathTail::Exact,
+        };
+        let PartialFlowPort::Heap { root, .. } = &existing else {
+            unreachable!()
+        };
+        let limit = partial_flow_port_logical_bytes(&existing).unwrap()
+            + partial_flow_port_logical_bytes(root).unwrap();
+        let traversal = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
+        let mut budget = FixpointStateBudget::new(limit);
+        let mut ports = PortTable::default();
+        let (mut count, mut bytes) = (0, 0);
+        let id = intern_tracked_port(
+            &mut ports,
+            &mut count,
+            &mut bytes,
+            existing.clone(),
+            &mut budget,
+            &traversal,
+        )
+        .unwrap();
+        assert_eq!(budget.current_total(), limit);
+        let repeated = intern_tracked_port(
+            &mut ports,
+            &mut count,
+            &mut bytes,
+            existing,
+            &mut budget,
+            &traversal,
+        )
+        .unwrap();
+        assert_eq!(id, repeated);
+        assert_eq!(budget.current_total(), limit);
+        assert_eq!(bytes, limit);
+        assert_eq!(count, 2);
+        let new_port = PartialFlowPort::Parameter { ordinal: 7 };
+        assert!(
+            intern_tracked_port(
+                &mut ports,
+                &mut count,
+                &mut bytes,
+                new_port.clone(),
+                &mut budget,
+                &traversal
+            )
+            .is_err()
+        );
+        assert!(traversal.work().exhausted);
+        assert!(!ports.contains(&new_port));
+        assert_eq!(count, 2);
+        assert_eq!(bytes, limit);
+        assert_eq!(budget.current_total(), limit);
+    }
+
+    #[test]
+    fn crossed_bitmap_reserve_covers_join_and_widen_at_boundary() {
+        let calls = 64;
+        let reserve = bitmap_scratch_bytes(calls).unwrap();
+        let traversal = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
+        let mut budget = FixpointStateBudget::new(reserve - 1);
+        assert!(budget.add_setup_bytes(reserve, &traversal).is_err());
+        let traversal = SemanticExecutionBudget::for_fixpoint(MAX_PARTIAL_FLOW_FACT_VISITS);
+        let mut budget = FixpointStateBudget::new(reserve);
+        budget.add_setup_bytes(reserve, &traversal).unwrap();
+        let left = Crossed {
+            sets: Arc::from(
+                (0..MAX_CROSSED_CLASSES)
+                    .map(|i| {
+                        vec![(1u64 << i) | if i % 2 == 0 { 1u64 << 63 } else { 0 }]
+                            .into_boxed_slice()
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            widened: false,
+        };
+        let right = Crossed {
+            sets: Arc::from(
+                (MAX_CROSSED_CLASSES..2 * MAX_CROSSED_CLASSES)
+                    .map(|i| vec![1u64 << i].into_boxed_slice())
+                    .collect::<Vec<_>>(),
+            ),
+            widened: false,
+        };
+        let cross = left.cross(63);
+        let joined = cross.join(&right).unwrap();
+        assert!(joined.widened);
+        assert_eq!(budget.current_total(), reserve);
+        budget.sub_setup(reserve);
+        assert_eq!(budget.current_total(), 0);
     }
 }

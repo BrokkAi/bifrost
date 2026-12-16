@@ -27,3 +27,6 @@
 # #15754: Scala infix tuple argument interpretation.
 15754-scala-infix-tuple-args
 20269-scala-program-point-ast-identity
+# #21138: JVM exhaustion requires effective pack Complete; raw class-jar identity/seal.
+21138-jvm-partial-pack-reader-trust-exhaustive
+21789-scala-package-boundary-recovery

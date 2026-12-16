@@ -6967,15 +6967,27 @@ fn has_directory_symlink_omission_covering(
 }
 
 impl FileSetProject {
+    fn has_listed_descendant(&self, relative: &Path) -> bool {
+        let bound = ProjectFile::new(self.root.clone(), relative);
+        let mut candidates = self.files.range(bound..);
+        let Some(first) = candidates.next() else {
+            return false;
+        };
+        if first.rel_path() == relative {
+            candidates
+                .next()
+                .is_some_and(|file| strict_descendant(file.rel_path(), relative))
+        } else {
+            strict_descendant(first.rel_path(), relative)
+        }
+    }
+
     fn omits_unselected_directory_symlink(&self, relative: &Path) -> bool {
         has_directory_symlink_omission_covering(&self.omissions, relative)
             && !self
                 .files
                 .contains(&ProjectFile::new(self.root.clone(), relative))
-            && !self
-                .files
-                .iter()
-                .any(|file| strict_descendant(file.rel_path(), relative))
+            && !self.has_listed_descendant(relative)
     }
 
     /// Warm live membership already certifies admitted paths. Explicit paths
@@ -7473,11 +7485,7 @@ impl Project for FileSetProject {
                 }
                 _ => WorkspacePathKind::File,
             }
-        } else if self
-            .files
-            .iter()
-            .any(|file| strict_descendant(file.rel_path(), rel_path))
-        {
+        } else if self.has_listed_descendant(rel_path) {
             WorkspacePathKind::Directory
         } else if has_directory_symlink_omission_covering(&self.omissions, rel_path) {
             WorkspacePathKind::Refused
@@ -20248,6 +20256,83 @@ mod tests {
     #[test]
     fn new_unlisted_regular_file_updates_without_walk() {
         check_new_unlisted_entry("regular");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21950: scoped directory lookup must avoid a full listing scan without losing descendants"
+    )]
+    fn file_set_directory_seek_matches_component_descendants() {
+        let temp = TempDir::new().unwrap();
+        for paths in [
+            vec![
+                "a", "a-b/x.js", "a.b/x.js", "a/x.js", "a_b/x.js", "a/b/c.js",
+            ],
+            vec!["a-b/x.js", "a.b/x.js", "a/x.js", "a_b/x.js", "a/b/c.js"],
+            vec!["a-b/x.js", "a.b/x.js", "a_b/x.js"],
+            vec![],
+        ] {
+            let project =
+                FileSetProject::from_listing(temp.path(), paths.iter().map(PathBuf::from), vec![]);
+            for relative in [
+                "", "a", "a/", "a/b", "a/b/", "a/b/c.js", "a-b", "a.b", "a_b", "absent", "a/x.js",
+            ] {
+                let relative = Path::new(relative);
+                let expected = project
+                    .files
+                    .iter()
+                    .any(|file| strict_descendant(file.rel_path(), relative));
+                assert_eq!(
+                    project.has_listed_descendant(relative),
+                    expected,
+                    "paths={paths:?}, relative={relative:?}"
+                );
+                let expected_kind = if project
+                    .files
+                    .contains(&ProjectFile::new(project.root.clone(), relative))
+                {
+                    WorkspacePathKind::File
+                } else if expected {
+                    WorkspacePathKind::Directory
+                } else {
+                    WorkspacePathKind::Absent
+                };
+                assert_eq!(
+                    project.observe_rel_path(relative).kind,
+                    expected_kind,
+                    "relative={relative:?}"
+                );
+            }
+            assert_eq!(
+                project.observe_rel_path(Path::new("a/../b")).kind,
+                WorkspacePathKind::Refused
+            );
+        }
+        let files = (0..256)
+            .map(|i| PathBuf::from(format!("scope/{i:03}/child.js")))
+            .collect::<Vec<_>>();
+        let omission = WorkspaceFileOmission {
+            path: PathBuf::from("scope"),
+            reason: WorkspaceFileOmissionReason::SymlinkToDirectory,
+            link_target: None,
+            bounded: None,
+            directory_entries: None,
+        };
+        let project = FileSetProject::from_listing(temp.path(), files, vec![omission]);
+        for i in 0..256 {
+            let path = PathBuf::from(format!("scope/{i:03}"));
+            assert_eq!(
+                project.observe_rel_path(&path).kind,
+                WorkspacePathKind::Directory
+            );
+            assert!(!project.omits_unselected_directory_symlink(&path));
+        }
+        let absent = Path::new("scope/absent");
+        assert_eq!(
+            project.observe_rel_path(absent).kind,
+            WorkspacePathKind::Refused
+        );
+        assert!(project.omits_unselected_directory_symlink(absent));
     }
 
     #[test]

@@ -2,3 +2,5 @@
 17677-inside-iteration
 19158-paren-unwrap-skip-comment-extras
 21251-php-fixed-string-values
+21756-canonical-operator-names
+21756-php-keyword-operator-case

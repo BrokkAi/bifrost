@@ -4691,6 +4691,77 @@ mod executable_rule_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#13303: a procedure-local IR failure must retain its cause across query receipt replay"
+    )]
+    fn unavailable_source_call_cause_survives_receipt_replay() {
+        use crate::analyzer::semantic::*;
+        let digest = StableDigest::sha256(b"contained-source-receipt");
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"contained-source-receipt"),
+            WorkspaceRelativePath::new("main.rb").unwrap(),
+            SemanticLanguage::Standard(crate::analyzer::Language::Ruby),
+            SourceRevision::Disk {
+                content: ContentIdentity::from_digest(digest),
+            },
+            AdapterSemanticsVersion::new("ruby", digest).unwrap(),
+            SemanticIrVersion::from_digest(digest),
+            ConfigurationFingerprint::from_digest(digest),
+            DependencyFingerprint::from_digest(digest),
+        );
+        let locator = crate::test_support::named_file_function_locator(
+            &key,
+            "main.rb",
+            "outer",
+            crate::test_support::source_anchor(0, 10, 0),
+            SemanticRole::Procedure,
+        );
+        let parts = crate::test_support::minimal_semantic_procedure(
+            ProcedureId::new(1),
+            locator.clone(),
+            ProcedureKind::Function,
+        );
+        let header = ProcedureHeader {
+            id: parts.id,
+            locator: locator.clone(),
+            lexical_parent: None,
+            kind: parts.kind,
+            properties: parts.properties,
+            call_coverage_bound: None,
+            call_coverage_holes: Box::new([]),
+        };
+        let cause = ProcedureUnavailable {
+            failure: Arc::new(
+                SemanticIrError::procedure(
+                    ProcedureId::new(1),
+                    SemanticIrErrorKind::GapContract,
+                    "duplicate scoped gap",
+                )
+                .at_source(&locator),
+            ),
+            via: Some(ProcedureId::new(0)),
+        };
+        let reason = QueryReadIncomplete::SemanticEvidenceGap(
+            cause.source_call_evidence_gap(&header).into(),
+        );
+        let analyzer = MultiAnalyzer::default();
+        let (_, receipt) = QueryReadReceipt::capture(&analyzer, || {
+            analyzer.record_query_incomplete(reason.clone())
+        });
+        assert_eq!(receipt.incomplete_reasons(), std::slice::from_ref(&reason));
+        let (_, replayed) = QueryReadReceipt::capture(&analyzer, || receipt.replay(&analyzer));
+        assert_eq!(replayed.incomplete_reasons(), std::slice::from_ref(&reason));
+        assert_eq!(replayed.digest(), receipt.digest());
+        let stable = reason.stable_replay_reason().unwrap();
+        assert!(
+            stable.contains("main.rb")
+                && stable.contains("gap_contract")
+                && stable.contains("via")
+                && stable.contains("duplicate scoped gap")
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#14377: pending model view samples share diagnostics and compare the full status"
     )]
     fn pending_model_view_sample_shares_and_compares_activation_status() {

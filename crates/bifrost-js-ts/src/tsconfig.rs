@@ -429,11 +429,21 @@ impl ConfigInputAvailability {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModuleResolutionMode {
+    TwoPassNode10,
+    PerBaseModern,
+    UnsetOrIndirect,
+    Unsupported,
+}
+
 #[derive(Clone)]
 struct ConfigAnswer<T> {
     value: T,
     availability: ConfigInputAvailability,
     semantic_valid: bool,
+    import_routing_valid: bool,
+    explicit_module_resolution: Option<ModuleResolutionMode>,
     evidence: Vec<JsTsFileEvidence>,
 }
 
@@ -443,6 +453,13 @@ pub enum NpmModuleOwnership {
     External,
     Unknown,
     Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportConfigState {
+    Complete,
+    Malformed,
+    Unavailable,
 }
 
 /// A flattened alias map ready for matching. `base_dir` is the absolute directory that
@@ -725,6 +742,143 @@ impl AliasResolver {
             .0
     }
 
+    pub fn import_config_state(&self, source_file: &ProjectFile) -> ImportConfigState {
+        let nearest = self.nearest_config(source_file);
+        if !nearest.availability.is_available() {
+            return ImportConfigState::Unavailable;
+        }
+        let Some(path) = nearest.value else {
+            return ImportConfigState::Complete;
+        };
+        let map = self.alias_map(&path);
+        let ConfigAnswer {
+            value: _,
+            availability,
+            semantic_valid: _,
+            import_routing_valid,
+            explicit_module_resolution: _,
+            evidence: _,
+        } = &**map;
+        if !availability.is_available() {
+            ImportConfigState::Unavailable
+        } else if !*import_routing_valid {
+            ImportConfigState::Malformed
+        } else {
+            ImportConfigState::Complete
+        }
+    }
+
+    pub fn import_manifest_state(&self, source_file: &ProjectFile) -> ImportConfigState {
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        let (packages, _) = self.workspace_packages();
+        if packages.declares_package("").is_none() {
+            if packages
+                .manifest_states
+                .values()
+                .any(|state| *state == ImportConfigState::Unavailable)
+            {
+                return ImportConfigState::Unavailable;
+            }
+            return if packages
+                .manifest_states
+                .values()
+                .any(|state| *state == ImportConfigState::Malformed)
+            {
+                ImportConfigState::Malformed
+            } else {
+                ImportConfigState::Unavailable
+            };
+        }
+        let Some(parent) = source_file.rel_path().parent() else {
+            return ImportConfigState::Unavailable;
+        };
+        for directory in parent.ancestors() {
+            let file = ProjectFile::new(&self.root, directory.join("package.json"));
+            let kind = self.project.lookup_literal(file.rel_path()).1;
+            self.record_exact_module_path_kind(source_file.language(), file.clone(), kind);
+            match kind {
+                WorkspacePathKind::Absent => continue,
+                WorkspacePathKind::File => {
+                    if let Some(state) = packages.manifest_states.get(file.rel_path()) {
+                        return *state;
+                    }
+                    let (snapshot, evidence) =
+                        capture_config_snapshot(self.project.as_ref(), &file);
+                    self.replay_config_evidence(&[evidence]);
+                    let Ok(Some(snapshot)) = snapshot else {
+                        return ImportConfigState::Unavailable;
+                    };
+                    // This nearer scope was not in the indexed package inventory.
+                    // Even a valid manifest can redirect the selected route.
+                    let _manifest = crate::workspace_packages::decode_package_manifest(
+                        snapshot.source().as_bytes(),
+                        MAX_CONFIG_BYTES,
+                    );
+                    return ImportConfigState::Malformed;
+                }
+                _ => return ImportConfigState::Unavailable,
+            }
+        }
+        ImportConfigState::Complete
+    }
+
+    /// Whether the effective config specifies moduleResolution, including extends.
+    pub fn has_explicit_module_resolution(&self, source_file: &ProjectFile) -> Option<bool> {
+        let nearest = self.nearest_config(source_file);
+        if !nearest.availability.is_available() {
+            return None;
+        }
+        let Some(path) = nearest.value else {
+            return Some(false);
+        };
+        let map = self.alias_map(&path);
+        let ConfigAnswer {
+            value: _,
+            availability,
+            semantic_valid,
+            import_routing_valid: _,
+            explicit_module_resolution,
+            evidence: _,
+        } = &**map;
+        if !availability.is_available() || !*semantic_valid {
+            None
+        } else {
+            explicit_module_resolution.map(|mode| mode != ModuleResolutionMode::UnsetOrIndirect)
+        }
+    }
+
+    pub(crate) fn module_resolution_mode(
+        &self,
+        file: &ProjectFile,
+    ) -> Result<ModuleResolutionMode, ()> {
+        let nearest = self.nearest_config(file);
+        if !nearest.availability.is_available() {
+            return Err(());
+        }
+        let Some(path) = nearest.value else {
+            return Ok(ModuleResolutionMode::UnsetOrIndirect);
+        };
+        let map = self.alias_map(&path);
+        let ConfigAnswer {
+            value: _,
+            availability,
+            semantic_valid,
+            import_routing_valid: _,
+            explicit_module_resolution,
+            evidence: _,
+        } = &**map;
+        if !availability.is_available() {
+            return Err(());
+        }
+        if *explicit_module_resolution == Some(ModuleResolutionMode::Unsupported) {
+            return Ok(ModuleResolutionMode::Unsupported);
+        }
+        if !*semantic_valid {
+            return Ok(ModuleResolutionMode::UnsetOrIndirect);
+        }
+        Ok(explicit_module_resolution.unwrap_or(ModuleResolutionMode::UnsetOrIndirect))
+    }
+
     /// Return an error when the configuration inputs for this lookup are unavailable.
     #[expect(
         clippy::result_unit_err,
@@ -786,6 +940,8 @@ impl AliasResolver {
                 value: Vec::new(),
                 availability: nearest.availability,
                 semantic_valid: true,
+                import_routing_valid: true,
+                explicit_module_resolution: None,
                 evidence: Vec::new(),
             };
         };
@@ -813,6 +969,8 @@ impl AliasResolver {
             value,
             availability,
             semantic_valid: true,
+            import_routing_valid: true,
+            explicit_module_resolution: None,
             evidence: Vec::new(),
         }
     }
@@ -827,13 +985,16 @@ impl AliasResolver {
         language: brokk_bifrost_core::analyzer::Language,
         cancellation: Option<&CancellationToken>,
     ) -> NpmModuleOwnership {
-        let files = crate::imports::resolve_js_ts_module_specifier(
+        let files = match crate::imports::try_resolve_js_ts_module_specifier(
             self.project.as_ref(),
             source_file,
             specifier,
             language,
             Some(self),
-        );
+        ) {
+            Ok(files) => files,
+            Err(()) => return NpmModuleOwnership::Unknown,
+        };
         // The absence of a config is itself an input to the external proof.
         self.record_authority_read(JsTsReadAuthority::ModulePaths);
         if !files.is_empty() {
@@ -871,13 +1032,20 @@ impl AliasResolver {
         }
         if let Some(config) = nearest.value {
             let map = self.alias_map(&config);
+            let ConfigAnswer {
+                value,
+                availability,
+                semantic_valid,
+                import_routing_valid: _,
+                explicit_module_resolution: _,
+                evidence: _,
+            } = &**map;
             // This question also depends on malformed config and baseUrl, not
             // only on the projected alias candidate list.
             self.record_authority_read(JsTsReadAuthority::ModulePaths);
-            if !map.availability.is_available()
-                || !map.semantic_valid
-                || map
-                    .value
+            if !availability.is_available()
+                || !*semantic_valid
+                || value
                     .as_ref()
                     .is_some_and(|map| best_match(&map.entries, specifier).is_some())
             {
@@ -1076,12 +1244,32 @@ impl AliasResolver {
                                         &mut config_reads,
                                     ) {
                                         Ok(config) if config.defects.is_empty() => {
-                                            inventory.config_redirecting |=
-                                                config.proof_redirecting;
-                                            inventory.config_patterns.extend(config.proof_patterns);
-                                            inventory
-                                                .config_base_urls
-                                                .extend(config.proof_base_urls);
+                                            let EffectiveConfig {
+                                                base_url: _,
+                                                paths: _,
+                                                module_resolution,
+                                                module_implies_classic,
+                                                import_paths_valid,
+                                                import_base_url_valid,
+                                                lib: _,
+                                                target: _,
+                                                proof_patterns,
+                                                proof_base_urls,
+                                                proof_redirecting,
+                                                defects: _,
+                                            } = config;
+                                            let classic_resolution = match module_resolution
+                                                .as_deref()
+                                            {
+                                                Some(mode) => !supported_module_resolution(mode),
+                                                None => module_implies_classic.unwrap_or(false),
+                                            };
+                                            inventory.config_redirecting |= proof_redirecting
+                                                || classic_resolution
+                                                || import_paths_valid == Some(false)
+                                                || import_base_url_valid == Some(false);
+                                            inventory.config_patterns.extend(proof_patterns);
+                                            inventory.config_base_urls.extend(proof_base_urls);
                                         }
                                         _ => inventory.complete = false,
                                     }
@@ -1220,8 +1408,25 @@ impl AliasResolver {
         self.workspace_packages().0.bases(source_file, specifier)
     }
 
-    pub(crate) fn workspace_package_is_explicit_map(&self, specifier: &str) -> bool {
-        self.workspace_packages().0.is_explicit_map(specifier)
+    pub(crate) fn workspace_package_bases_with_kinds(
+        &self,
+        source: &ProjectFile,
+        specifier: &str,
+    ) -> Vec<(PathBuf, crate::workspace_packages::PackageTargetKind)> {
+        self.workspace_packages()
+            .0
+            .bases_with_kinds(source, specifier)
+    }
+
+    pub(crate) fn workspace_package_is_earlier_fallback(
+        &self,
+        specifier: &str,
+        earlier: &Path,
+        later: &Path,
+    ) -> bool {
+        self.workspace_packages()
+            .0
+            .is_earlier_fallback(specifier, earlier, later)
     }
 
     /// Return the effective built-in TypeScript libraries for `source_file`.
@@ -1269,6 +1474,8 @@ impl AliasResolver {
                 ),
                 availability: nearest.availability,
                 semantic_valid: true,
+                import_routing_valid: true,
+                explicit_module_resolution: None,
                 evidence: Vec::new(),
             };
         };
@@ -1291,6 +1498,8 @@ impl AliasResolver {
             value,
             availability,
             semantic_valid: true,
+            import_routing_valid: true,
+            explicit_module_resolution: None,
             evidence: Vec::new(),
         }
     }
@@ -1416,6 +1625,8 @@ impl AliasResolver {
             value,
             availability,
             semantic_valid: true,
+            import_routing_valid: true,
+            explicit_module_resolution: None,
             evidence,
         };
         self.replay_config_evidence(&resolved.evidence);
@@ -1464,7 +1675,13 @@ impl AliasResolver {
             return Arc::clone(cached.arc());
         }
         let mut reads = HashSet::default();
-        let (((value, semantic_valid), availability), evidence) = capture_config_evidence(|| {
+        let (
+            (
+                (value, semantic_valid, import_routing_valid, explicit_module_resolution),
+                availability,
+            ),
+            evidence,
+        ) = capture_config_evidence(|| {
             let result = build_alias_map(
                 config_path,
                 &ConfigInputReader::new(self.project.as_ref()),
@@ -1504,6 +1721,8 @@ impl AliasResolver {
                 value,
                 availability,
                 semantic_valid,
+                import_routing_valid,
+                explicit_module_resolution,
                 evidence,
             },
             bytes,
@@ -1688,6 +1907,114 @@ pub fn workspace_config_extends_targets(
     project: &dyn Project,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<WorkspaceConfigExtendsTargets, WorkspaceConfigScanCancelled> {
+    let (targets, malformed) = workspace_config_input_targets(project, is_cancelled)?;
+    Ok(if malformed {
+        WorkspaceConfigExtendsTargets::All
+    } else {
+        targets
+    })
+}
+
+/// Enumerate the inputs even for a readable malformed JSON config. The bytes of
+/// that config certify the deterministic defect, unlike a transient read error.
+pub fn workspace_config_admission_targets(
+    project: &dyn Project,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<WorkspaceConfigExtendsTargets, WorkspaceConfigScanCancelled> {
+    workspace_config_input_targets(project, is_cancelled).map(|(targets, _)| targets)
+}
+
+/// Literal paths named by workspace configurations and their extends inputs.
+/// Returns None if the selected workspace cannot certify the inputs.
+pub fn workspace_literal_config_targets(
+    project: &dyn Project,
+    configs: &std::collections::BTreeSet<String>,
+    max_bytes: u64,
+) -> Option<(
+    std::collections::BTreeSet<PathBuf>,
+    std::collections::BTreeSet<PathBuf>,
+)> {
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+    let reader = ConfigInputReader::new(project);
+    let root = project.root();
+    let mut targets = std::collections::BTreeSet::new();
+    let mut prefixes = std::collections::BTreeSet::new();
+    let mut retained_bytes = 0_u64;
+    for config in configs {
+        let relative = Path::new(config);
+        if reader.is_host_external(relative) {
+            return None;
+        }
+        match project.lookup_literal(relative).1 {
+            WorkspacePathKind::Absent | WorkspacePathKind::Directory => continue,
+            WorkspacePathKind::File => {}
+            _ => return None,
+        }
+        let absolute = root.join(relative).normalize();
+        let mut budget = MAX_CONFIG_READS;
+        let mut reads = HashSet::default();
+        let effective = match resolve_effective(&absolute, &[], &mut budget, &reader, &mut reads) {
+            Ok(value) => value,
+            Err(ConfigRefusal::Malformed) => continue,
+            Err(_) => return None,
+        };
+        let base_url = effective
+            .base_url
+            .map(|(dir, value)| dir.join(value).normalize());
+        if let Some(base) = &base_url
+            && let Ok(relative) = base.strip_prefix(root)
+        {
+            retained_bytes = retained_bytes
+                .saturating_add(relative.as_os_str().len() as u64)
+                .saturating_add(256);
+            if retained_bytes > max_bytes {
+                return None;
+            }
+            prefixes.insert(relative.to_path_buf());
+        }
+        if let Some((paths_dir, entries)) = effective.paths {
+            let base = base_url.unwrap_or(paths_dir);
+            for entry in entries {
+                for replacement in entry.replacements {
+                    if let Some((prefix, _)) = replacement.split_once('*') {
+                        let absolute = base.join(prefix).normalize();
+                        if let Ok(relative) = absolute.strip_prefix(root) {
+                            retained_bytes = retained_bytes
+                                .saturating_add(relative.as_os_str().len() as u64)
+                                .saturating_add(256);
+                            if retained_bytes > max_bytes {
+                                return None;
+                            }
+                            prefixes.insert(relative.to_path_buf());
+                        }
+                        continue;
+                    }
+                    let absolute = base.join(replacement).normalize();
+                    let Ok(relative) = absolute.strip_prefix(root) else {
+                        continue;
+                    };
+                    if let Some(path) =
+                        brokk_bifrost_core::analyzer_owned_paths::normalize_relative(relative)
+                    {
+                        retained_bytes = retained_bytes
+                            .saturating_add(path.as_os_str().len() as u64)
+                            .saturating_add(256);
+                        if retained_bytes > max_bytes {
+                            return None;
+                        }
+                        targets.insert(path);
+                    }
+                }
+            }
+        }
+    }
+    Some((targets, prefixes))
+}
+
+fn workspace_config_input_targets(
+    project: &dyn Project,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<(WorkspaceConfigExtendsTargets, bool), WorkspaceConfigScanCancelled> {
     use brokk_bifrost_core::analyzer::project_reads::{WorkspacePathKind, without_project_reads};
     if is_cancelled() {
         return Err(WorkspaceConfigScanCancelled);
@@ -1697,7 +2024,7 @@ pub fn workspace_config_extends_targets(
         #[cfg(any(test, feature = "test-support"))]
         observe_workspace_config_scan();
         let Ok(files) = without_project_reads(|| project.all_files_shared()) else {
-            return Ok(WorkspaceConfigExtendsTargets::All);
+            return Ok((WorkspaceConfigExtendsTargets::All, false));
         };
         let root = project.root().to_path_buf().normalize();
         let mut seeds = std::collections::BTreeSet::new();
@@ -1738,13 +2065,14 @@ pub fn workspace_config_extends_targets(
                     WorkspacePathKind::Other
                     | WorkspacePathKind::Refused
                     | WorkspacePathKind::Indeterminate => {
-                        return Ok(WorkspaceConfigExtendsTargets::All);
+                        return Ok((WorkspaceConfigExtendsTargets::All, false));
                     }
                 }
             }
         }
         let reader = ConfigInputReader::new(project);
         let mut reads = HashSet::default();
+        let mut malformed = false;
         for seed in seeds {
             if is_cancelled() {
                 return Err(WorkspaceConfigScanCancelled);
@@ -1763,11 +2091,30 @@ pub fn workspace_config_extends_targets(
                         matches!(
                             d,
                             ConfigDefect::UnresolvedExtends
+                                | ConfigDefect::UnresolvedExternalExtends
                                 | ConfigDefect::MalformedCompilerOptions
                         )
                     }) => {}
+                Ok(config)
+                    if config.defects.iter().all(|d| {
+                        matches!(
+                            d,
+                            ConfigDefect::UnresolvedExtends
+                                | ConfigDefect::UnresolvedExternalExtends
+                                | ConfigDefect::MalformedCompilerOptions
+                                | ConfigDefect::NotAnObject
+                                | ConfigDefect::MalformedExtends
+                                | ConfigDefect::Parent(ConfigRefusal::Malformed)
+                        )
+                    }) =>
+                {
+                    malformed = true;
+                }
+                Err(ConfigRefusal::Malformed) => {
+                    malformed = true;
+                }
                 Err(ConfigRefusal::Cancelled) => return Err(WorkspaceConfigScanCancelled),
-                _ => return Ok(WorkspaceConfigExtendsTargets::All),
+                _ => return Ok((WorkspaceConfigExtendsTargets::All, false)),
             }
         }
         let paths = reads
@@ -1783,7 +2130,7 @@ pub fn workspace_config_extends_targets(
         if is_cancelled() {
             return Err(WorkspaceConfigScanCancelled);
         }
-        Ok(WorkspaceConfigExtendsTargets::Paths(paths))
+        Ok((WorkspaceConfigExtendsTargets::Paths(paths), malformed))
     })
 }
 
@@ -1854,20 +2201,56 @@ fn build_alias_map(
     config_path: &Path,
     reader: &ConfigInputReader<'_>,
     reads: &mut HashSet<PathBuf>,
-) -> (Option<AliasMap>, bool) {
+) -> (Option<AliasMap>, bool, bool, Option<ModuleResolutionMode>) {
     let mut budget = MAX_CONFIG_READS;
     let Ok(effective) = resolve_effective(config_path, &[], &mut budget, reader, reads) else {
-        return (None, false);
+        return (None, false, false, None);
     };
-    let valid = effective.defects.is_empty();
-    let base_url = effective
-        .base_url
-        .map(|(dir, value)| dir.join(value).normalize());
-    let (paths_dir, entries) = effective
-        .paths
-        .unwrap_or_else(|| (PathBuf::new(), Vec::new()));
+    let EffectiveConfig {
+        base_url,
+        paths,
+        module_resolution,
+        module_implies_classic: _,
+        import_paths_valid,
+        import_base_url_valid,
+        lib: _,
+        target: _,
+        proof_patterns: _,
+        proof_base_urls: _,
+        proof_redirecting: _,
+        defects,
+    } = effective;
+    let routing_options_valid = import_paths_valid != Some(false)
+        && import_base_url_valid != Some(false)
+        && module_resolution
+            .as_deref()
+            .is_none_or(supported_module_resolution);
+    let import_routing_valid = routing_options_valid
+        && defects
+            .iter()
+            .all(|defect| matches!(defect, ConfigDefect::UnresolvedExternalExtends));
+    let semantic_valid = defects.is_empty() && routing_options_valid;
+    let explicit_module_resolution = Some(
+        match module_resolution
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("node" | "node10") => ModuleResolutionMode::TwoPassNode10,
+            Some("node16" | "nodenext" | "bundler") => ModuleResolutionMode::PerBaseModern,
+            Some(_) => ModuleResolutionMode::Unsupported,
+            None => ModuleResolutionMode::UnsetOrIndirect,
+        },
+    );
+    let base_url = base_url.map(|(dir, value)| dir.join(value).normalize());
+    let (paths_dir, entries) = paths.unwrap_or_else(|| (PathBuf::new(), Vec::new()));
     if entries.is_empty() && base_url.is_none() {
-        return (None, valid);
+        return (
+            None,
+            semantic_valid,
+            import_routing_valid,
+            explicit_module_resolution,
+        );
     }
     let base_dir = base_url.clone().unwrap_or(paths_dir);
     (
@@ -1876,7 +2259,9 @@ fn build_alias_map(
             base_url,
             entries,
         }),
-        valid,
+        semantic_valid,
+        import_routing_valid,
+        explicit_module_resolution,
     )
 }
 
@@ -1916,6 +2301,7 @@ enum ConfigDefect {
     NotAnObject,
     MalformedExtends,
     UnresolvedExtends,
+    UnresolvedExternalExtends,
     MalformedCompilerOptions,
 }
 
@@ -1929,6 +2315,9 @@ impl ConfigDefect {
             }
             Self::UnresolvedExtends => {
                 "tsconfig extends target is missing or outside the workspace"
+            }
+            Self::UnresolvedExternalExtends => {
+                "tsconfig extends package is not installed in the workspace"
             }
             Self::MalformedCompilerOptions => {
                 "tsconfig contains malformed or unsupported compilerOptions"
@@ -1944,6 +2333,10 @@ impl ConfigDefect {
 struct EffectiveConfig {
     base_url: Option<(PathBuf, String)>,
     paths: Option<(PathBuf, Vec<AliasEntry>)>,
+    module_resolution: Option<String>,
+    module_implies_classic: Option<bool>,
+    import_paths_valid: Option<bool>,
+    import_base_url_valid: Option<bool>,
     lib: Option<LibrarySetting>,
     target: Option<TargetSetting>,
     proof_patterns: Vec<Pattern>,
@@ -1970,26 +2363,72 @@ impl EffectiveConfig {
     /// Used to merge `extends` parents left-to-right (rightmost wins) and to apply the
     /// child config over its inherited base. Fields are independent: a `baseUrl` from one
     /// config and `paths` from another both survive, matching `tsc`.
-    fn overlay(mut self, later: EffectiveConfig) -> EffectiveConfig {
-        self.defects.extend(later.defects);
-        self.proof_patterns.extend(later.proof_patterns);
-        self.proof_base_urls.extend(later.proof_base_urls);
+    fn overlay(self, later: EffectiveConfig) -> EffectiveConfig {
+        let EffectiveConfig {
+            base_url,
+            paths,
+            module_resolution,
+            module_implies_classic,
+            import_paths_valid,
+            import_base_url_valid,
+            lib,
+            target,
+            mut proof_patterns,
+            mut proof_base_urls,
+            proof_redirecting,
+            mut defects,
+        } = self;
+        let EffectiveConfig {
+            base_url: later_base_url,
+            paths: later_paths,
+            module_resolution: later_module_resolution,
+            module_implies_classic: later_module_implies_classic,
+            import_paths_valid: later_paths_valid,
+            import_base_url_valid: later_base_url_valid,
+            lib: later_lib,
+            target: later_target,
+            proof_patterns: later_patterns,
+            proof_base_urls: later_base_urls,
+            proof_redirecting: later_redirecting,
+            defects: later_defects,
+        } = later;
+        defects.extend(later_defects);
+        proof_patterns.extend(later_patterns);
+        proof_base_urls.extend(later_base_urls);
         EffectiveConfig {
-            base_url: later.base_url.or(self.base_url),
-            paths: later.paths.or(self.paths),
-            lib: later.lib.or(self.lib),
-            target: later.target.or(self.target),
-            proof_patterns: self.proof_patterns,
-            proof_base_urls: self.proof_base_urls,
-            proof_redirecting: self.proof_redirecting || later.proof_redirecting,
-            defects: self.defects,
+            base_url: later_base_url.or(base_url),
+            paths: later_paths.or(paths),
+            module_resolution: later_module_resolution.or(module_resolution),
+            module_implies_classic: later_module_implies_classic.or(module_implies_classic),
+            import_paths_valid: later_paths_valid.or(import_paths_valid),
+            import_base_url_valid: later_base_url_valid.or(import_base_url_valid),
+            lib: later_lib.or(lib),
+            target: later_target.or(target),
+            proof_patterns,
+            proof_base_urls,
+            proof_redirecting: proof_redirecting || later_redirecting,
+            defects,
         }
     }
 
     fn library_selection(self) -> TypeScriptLibrarySelection {
-        if !self.defects.is_empty() {
+        let EffectiveConfig {
+            base_url: _,
+            paths: _,
+            module_resolution: _,
+            module_implies_classic: _,
+            import_paths_valid: _,
+            import_base_url_valid: _,
+            lib,
+            target,
+            proof_patterns: _,
+            proof_base_urls: _,
+            proof_redirecting: _,
+            defects,
+        } = self;
+        if !defects.is_empty() {
             let mut diagnostics = Vec::new();
-            for defect in self.defects {
+            for defect in defects {
                 let diagnostic = defect.diagnostic().to_owned();
                 if !diagnostics.contains(&diagnostic) {
                     diagnostics.push(diagnostic);
@@ -2001,7 +2440,7 @@ impl EffectiveConfig {
                 diagnostics,
             };
         }
-        if let Some(lib) = self.lib {
+        if let Some(lib) = lib {
             return match lib {
                 LibrarySetting::Explicit(libraries) => {
                     TypeScriptLibrarySelection::complete(libraries, true)
@@ -2011,7 +2450,7 @@ impl EffectiveConfig {
                 }
             };
         }
-        let target = match self.target {
+        let target = match target {
             Some(TargetSetting::Target(target)) => target,
             Some(TargetSetting::Invalid(diagnostic)) => {
                 return TypeScriptLibrarySelection::incomplete(diagnostic);
@@ -2098,7 +2537,11 @@ fn resolve_effective_cancellable(
             if is_cancelled() {
                 return Err(ConfigRefusal::Cancelled);
             }
-            inherited.defects.push(ConfigDefect::UnresolvedExtends);
+            inherited.defects.push(if extends_target_is_local(&target) {
+                ConfigDefect::UnresolvedExtends
+            } else {
+                ConfigDefect::UnresolvedExternalExtends
+            });
             continue;
         };
         match resolve_effective_cancellable(&path, &chain, budget, reader, reads, is_cancelled) {
@@ -2142,8 +2585,7 @@ fn resolve_effective_cancellable(
                 })
             })
         });
-    let proof_redirecting =
-        paths_malformed || config_can_redirect_bare_import(&value, compiler_options);
+    let proof_redirecting = config_can_redirect_bare_import(&value, compiler_options);
 
     let own_lib = compiler_options
         .and_then(|opts| opts.get("lib"))
@@ -2185,6 +2627,31 @@ fn resolve_effective_cancellable(
     let own = EffectiveConfig {
         base_url: own_base_url,
         paths: own_paths,
+        module_resolution: compiler_options
+            .and_then(|options| options.get("moduleResolution"))
+            .map(|value| value.as_str().unwrap_or("").to_owned()),
+        module_implies_classic: compiler_options
+            .and_then(|options| options.get("module"))
+            .map(|value| {
+                value.as_str().is_none_or(|module| {
+                    !matches!(
+                        module.to_ascii_lowercase().as_str(),
+                        "commonjs"
+                            | "node16"
+                            | "node18"
+                            | "node20"
+                            | "nodenext"
+                            | "preserve"
+                            | "none"
+                    )
+                })
+            }),
+        import_paths_valid: compiler_options
+            .and_then(|opts| opts.get("paths"))
+            .map(|_| !paths_malformed),
+        import_base_url_valid: compiler_options
+            .and_then(|opts| opts.get("baseUrl"))
+            .map(serde_json::Value::is_string),
         lib: own_lib,
         target: own_target,
         proof_patterns,
@@ -2202,6 +2669,13 @@ fn resolve_effective_cancellable(
 /// Only options capable of redirecting the bare package away from its npm or
 /// DefinitelyTyped location stop this proof. Package-internal export choices,
 /// project output settings and the global `types` list do not do so.
+fn supported_module_resolution(mode: &str) -> bool {
+    matches!(
+        mode.to_ascii_lowercase().as_str(),
+        "node" | "node10" | "node16" | "nodenext" | "bundler"
+    )
+}
+
 fn config_can_redirect_bare_import(
     _value: &serde_json::Value,
     options: Option<&serde_json::Value>,
@@ -2209,9 +2683,6 @@ fn config_can_redirect_bare_import(
     let Some(options) = options else {
         return false;
     };
-    let invalid_base = options
-        .get("baseUrl")
-        .is_some_and(|value| !value.is_string());
     let roots = options.get("typeRoots").is_some_and(|value| {
         value.as_array().is_none_or(|items| {
             items.len() != 1
@@ -2230,23 +2701,7 @@ fn config_can_redirect_bare_import(
             .get(name)
             .is_some_and(|value| value.as_bool() != Some(false))
     });
-    let classic = match options.get("moduleResolution") {
-        Some(value) => value.as_str().is_none_or(|mode| {
-            !matches!(
-                mode.to_ascii_lowercase().as_str(),
-                "node" | "node10" | "node16" | "nodenext" | "bundler"
-            )
-        }),
-        None => options.get("module").is_some_and(|value| {
-            value.as_str().is_none_or(|module| {
-                !matches!(
-                    module.to_ascii_lowercase().as_str(),
-                    "commonjs" | "node16" | "node18" | "node20" | "nodenext" | "preserve" | "none"
-                )
-            })
-        }),
-    };
-    invalid_base || roots || suffixes || flags || classic
+    roots || suffixes || flags
 }
 
 /// `extends` may be a single string or (TS 5.0+) an array of strings applied left to right
@@ -2283,7 +2738,7 @@ fn resolve_extends_path(
     if Path::new(specifier).is_absolute() {
         return None;
     }
-    if specifier.starts_with('.') {
+    if extends_target_is_local(specifier) {
         return existing_config_path(&from_dir.join(specifier), reader, reads);
     }
     // Bare/package specifier: search `node_modules` from this dir upward.
@@ -2299,6 +2754,10 @@ fn resolve_extends_path(
         current = dir.parent();
     }
     None
+}
+
+fn extends_target_is_local(specifier: &str) -> bool {
+    Path::new(specifier).is_absolute() || specifier.starts_with('.')
 }
 
 /// Given a path that may omit the extension or point at a directory, return the concrete
@@ -2896,12 +3355,17 @@ fn module_path_candidates_answer(bases: &[PathBuf]) -> [u8; 32] {
 /// Effective library selection, including incomplete/negative answers.
 fn library_selection_answer(selection: &TypeScriptLibrarySelection) -> [u8; 32] {
     use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
+    let TypeScriptLibrarySelection {
+        libraries,
+        explicit,
+        diagnostics,
+    } = selection;
     let mut hash = CanonicalHasher::new(b"js-ts-library-selection-v1");
-    hash.value(&[u8::from(selection.is_explicit())]);
-    hash.sequence("libraries", selection.libraries(), |hash, value| {
+    hash.value(&[u8::from(*explicit)]);
+    hash.sequence("libraries", libraries, |hash, value| {
         hash.value(value.as_bytes())
     });
-    hash.sequence("diagnostics", selection.diagnostics(), |hash, value| {
+    hash.sequence("diagnostics", diagnostics, |hash, value| {
         hash.value(value.as_bytes())
     });
     hash.finish()
@@ -3209,8 +3673,8 @@ mod tests {
             (r#"{"typeRoots":["./node_modules/@types"]}"#, false),
             (r#"{"moduleSuffixes":[".native",""]}"#, true),
             (r#"{"moduleSuffixes":[""]}"#, false),
-            (r#"{"moduleResolution":"classic"}"#, true),
-            (r#"{"module":"es2015"}"#, true),
+            (r#"{"moduleResolution":"classic"}"#, false),
+            (r#"{"module":"es2015"}"#, false),
             (r#"{"noResolve":true}"#, true),
             (r#"{"preserveSymlinks":true}"#, true),
             (
@@ -3542,6 +4006,1207 @@ mod tests {
     }
 
     #[test]
+    fn legacy_root_modes_and_substituted_fallbacks() {
+        use crate::imports::{
+            JsTsModuleResolution, resolve_js_ts_binder_module, resolve_js_ts_module_specifier,
+        };
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        for mode in ["bundler", "node10", ""] {
+            for indexed in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                std::fs::create_dir_all(root.path().join("runtime")).unwrap();
+                std::fs::write(
+                    root.path().join("package.json"),
+                    r#"{"name":"pkg","main":"./runtime","module":"./source"}"#,
+                )
+                .unwrap();
+                std::fs::write(
+                    root.path().join("tsconfig.json"),
+                    if mode.is_empty() {
+                        "{}".to_owned()
+                    } else {
+                        format!(r#"{{"compilerOptions":{{"moduleResolution":"{mode}"}}}}"#)
+                    },
+                )
+                .unwrap();
+                for file in ["runtime.js", "source.ts", "app.ts"] {
+                    std::fs::write(root.path().join(file), "export {};").unwrap();
+                }
+                if indexed {
+                    std::fs::write(root.path().join("runtime/index.ts"), "export {};").unwrap();
+                }
+                let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+                let aliases = AliasResolver::new(project.clone());
+                let source = ProjectFile::new(root.path(), "app.ts");
+                let answer = resolve_js_ts_binder_module(
+                    project.as_ref(),
+                    &source,
+                    "pkg",
+                    Language::TypeScript,
+                    Some(&aliases),
+                );
+                if mode.is_empty() {
+                    assert!(
+                        matches!(answer, JsTsModuleResolution::Unanalyzed(ref t) if t.competing_source.is_some()),
+                        "{indexed}: {answer:?}"
+                    );
+                } else {
+                    let expected = if mode == "bundler" {
+                        "runtime.js"
+                    } else if indexed {
+                        "runtime/index.ts"
+                    } else {
+                        "source.ts"
+                    };
+                    assert_eq!(
+                        resolve_js_ts_module_specifier(
+                            project.as_ref(),
+                            &source,
+                            "pkg",
+                            Language::TypeScript,
+                            Some(&aliases)
+                        ),
+                        vec![ProjectFile::new(root.path(), expected)],
+                        "{mode} {indexed}: {answer:?}"
+                    );
+                }
+            }
+            for literal in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                std::fs::write(
+                    root.path().join("package.json"),
+                    r#"{"name":"pkg","exports":[{"default":"./first.js"},"./fallback.ts"]}"#,
+                )
+                .unwrap();
+                std::fs::write(
+                    root.path().join("tsconfig.json"),
+                    if mode.is_empty() {
+                        "{}".to_owned()
+                    } else {
+                        format!(r#"{{"compilerOptions":{{"moduleResolution":"{mode}"}}}}"#)
+                    },
+                )
+                .unwrap();
+                for file in ["first.ts", "fallback.ts", "app.ts"] {
+                    std::fs::write(root.path().join(file), "export {};").unwrap();
+                }
+                if literal {
+                    std::fs::write(root.path().join("first.js"), "export {};").unwrap();
+                }
+                let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+                let aliases = AliasResolver::new(project.clone());
+                let source = ProjectFile::new(root.path(), "app.ts");
+                let answer = resolve_js_ts_binder_module(
+                    project.as_ref(),
+                    &source,
+                    "pkg",
+                    Language::TypeScript,
+                    Some(&aliases),
+                );
+                assert!(
+                    matches!(answer, JsTsModuleResolution::Resolved(ref f) if f[0].rel_path() == Path::new("first.ts"))
+                        || matches!(answer, JsTsModuleResolution::Unanalyzed(ref t) if t.target.rel_path() == Path::new("first.ts") && t.competing_source.is_some()),
+                    "{mode} {literal}: {answer:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn node10_root_fallback_without_substituted_source() {
+        use crate::imports::{
+            JsTsModuleResolution, resolve_js_ts_binder_module, resolve_js_ts_module_specifier,
+            try_resolve_js_ts_module_specifier,
+        };
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let root = tempfile::tempdir().unwrap();
+        for (file, content) in [
+            (
+                "package.json",
+                r#"{"name":"pkg","exports":[{"default":"./first.js"},"./fallback.ts"]}"#,
+            ),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"moduleResolution":"node10"}}"#,
+            ),
+            ("first.js", "export {};"),
+            ("fallback.ts", "export {};"),
+            ("app.ts", "export {};"),
+        ] {
+            std::fs::write(root.path().join(file), content).unwrap();
+        }
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let aliases = AliasResolver::new(project.clone());
+        let source = ProjectFile::new(root.path(), "app.ts");
+        let expected = vec![ProjectFile::new(root.path(), "fallback.ts")];
+        assert_eq!(
+            resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                "pkg",
+                Language::TypeScript,
+                Some(&aliases)
+            ),
+            JsTsModuleResolution::Resolved(expected.clone())
+        );
+        assert_eq!(
+            resolve_js_ts_module_specifier(
+                project.as_ref(),
+                &source,
+                "pkg",
+                Language::TypeScript,
+                Some(&aliases)
+            ),
+            expected
+        );
+        assert!(
+            try_resolve_js_ts_module_specifier(
+                project.as_ref(),
+                &source,
+                "pkg",
+                Language::TypeScript,
+                Some(&aliases)
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn mapped_legacy_bases_and_conditional_declarations() {
+        use crate::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        for mode in ["bundler", "node10", ""] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(root.path().join("pkgA/runtime")).unwrap();
+            std::fs::create_dir_all(root.path().join("pkgB")).unwrap();
+            for (name, content) in [
+                ("package.json", r##"{"imports":{"#lib":["pkgA","pkgB"]}}"##),
+                ("pkgA/package.json", r#"{"name":"pkgA","main":"./runtime"}"#),
+                ("pkgB/package.json", r#"{"name":"pkgB","main":"./source"}"#),
+                ("pkgA/runtime.js", "export {};"),
+                ("pkgA/runtime/index.ts", "export {};"),
+                ("pkgB/source.ts", "export {};"),
+                ("app.ts", "export {};"),
+            ] {
+                std::fs::write(root.path().join(name), content).unwrap();
+            }
+            std::fs::write(
+                root.path().join("tsconfig.json"),
+                if mode.is_empty() {
+                    "{}".to_owned()
+                } else {
+                    format!(r#"{{"compilerOptions":{{"moduleResolution":"{mode}"}}}}"#)
+                },
+            )
+            .unwrap();
+            let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+            let aliases = AliasResolver::new(project.clone());
+            let source = ProjectFile::new(root.path(), "app.ts");
+            let answer = resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                "#lib",
+                Language::TypeScript,
+                Some(&aliases),
+            );
+            if mode.is_empty() {
+                assert!(
+                    matches!(answer, JsTsModuleResolution::Unanalyzed(ref t) if t.competing_source.is_some()),
+                    "{answer:?}"
+                );
+            } else {
+                let expected = if mode == "bundler" {
+                    "pkgA/runtime.js"
+                } else {
+                    "pkgA/runtime/index.ts"
+                };
+                assert_eq!(
+                    answer,
+                    JsTsModuleResolution::Resolved(vec![ProjectFile::new(root.path(), expected)]),
+                    "{mode}"
+                );
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"pkg","exports":{".":{"import":"./runtime.js","types":"./api.d.ts"}}}"#,
+        )
+        .unwrap();
+        for file in ["runtime.js", "api.d.ts", "app.ts"] {
+            std::fs::write(root.path().join(file), "export {};").unwrap();
+        }
+        std::fs::write(
+            root.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+        )
+        .unwrap();
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let aliases = AliasResolver::new(project.clone());
+        let answer = resolve_js_ts_binder_module(
+            project.as_ref(),
+            &ProjectFile::new(root.path(), "app.ts"),
+            "pkg",
+            Language::TypeScript,
+            Some(&aliases),
+        );
+        assert_eq!(
+            answer,
+            JsTsModuleResolution::Resolved(vec![ProjectFile::new(root.path(), "api.d.ts")])
+        );
+    }
+
+    #[test]
+    fn repeated_foreign_map_targets_resolve_once() {
+        use crate::imports::{
+            JsTsModuleResolution, resolve_js_ts_binder_module, resolve_js_ts_module_specifier,
+            try_resolve_js_ts_module_specifier,
+        };
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        for mode in ["bundler", "node10", ""] {
+            for target in [
+                r##"{"import":"./one.js","default":"./one.js"}"##,
+                r##"["./one.js","./one.js"]"##,
+                r##"["./one.js","./two.js"]"##,
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                std::fs::write(
+                    root.path().join("tsconfig.json"),
+                    if mode.is_empty() {
+                        "{}".to_owned()
+                    } else {
+                        format!(r#"{{"compilerOptions":{{"moduleResolution":"{mode}"}}}}"#)
+                    },
+                )
+                .unwrap();
+                std::fs::write(
+                    root.path().join("package.json"),
+                    format!(r##"{{"imports":{{"#lib":{target}}}}}"##),
+                )
+                .unwrap();
+                for file in ["one.js", "two.js", "app.ts"] {
+                    std::fs::write(root.path().join(file), "export {};").unwrap();
+                }
+                let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+                let aliases = AliasResolver::new(project.clone());
+                let source = ProjectFile::new(root.path(), "app.ts");
+                let expected = vec![ProjectFile::new(root.path(), "one.js")];
+                assert_eq!(
+                    resolve_js_ts_binder_module(
+                        project.as_ref(),
+                        &source,
+                        "#lib",
+                        Language::TypeScript,
+                        Some(&aliases)
+                    ),
+                    JsTsModuleResolution::Resolved(expected.clone()),
+                    "{mode}: {target}"
+                );
+                assert_eq!(
+                    resolve_js_ts_module_specifier(
+                        project.as_ref(),
+                        &source,
+                        "#lib",
+                        Language::TypeScript,
+                        Some(&aliases)
+                    ),
+                    expected,
+                    "{mode}: {target}"
+                );
+                assert!(
+                    try_resolve_js_ts_module_specifier(
+                        project.as_ref(),
+                        &source,
+                        "#lib",
+                        Language::TypeScript,
+                        Some(&aliases)
+                    )
+                    .is_ok(),
+                    "{mode}: {target}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn package_file_precedes_index_and_runtime_substitutions_follow_mode() {
+        use crate::imports::resolve_js_ts_module_specifier;
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        for mode in ["bundler", "node10"] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(root.path().join("pkg/widget")).unwrap();
+            std::fs::write(
+                root.path().join("tsconfig.json"),
+                format!(r#"{{"compilerOptions":{{"moduleResolution":"{mode}"}}}}"#),
+            )
+            .unwrap();
+            std::fs::write(
+                root.path().join("pkg/package.json"),
+                r#"{"name":"pkg","main":"./widget"}"#,
+            )
+            .unwrap();
+            for name in [
+                "pkg/widget.js",
+                "pkg/widget/index.ts",
+                "a.ts",
+                "b.js",
+                "c.jsx",
+            ] {
+                std::fs::write(root.path().join(name), "export {}; ").unwrap();
+            }
+            let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+            let aliases = AliasResolver::new(project.clone());
+            let source = ProjectFile::new(root.path(), "main.ts");
+            let resolve = |specifier, language| {
+                resolve_js_ts_module_specifier(
+                    project.as_ref(),
+                    &source,
+                    specifier,
+                    language,
+                    Some(&aliases),
+                )
+            };
+            if mode == "bundler" {
+                assert_eq!(
+                    resolve("pkg", Language::TypeScript),
+                    vec![ProjectFile::new(root.path(), "pkg/widget.js")]
+                );
+            }
+            for (specifier, expected) in [
+                ("./a.jsx", "a.ts"),
+                ("./b.jsx", "b.js"),
+                ("./c.js", "c.jsx"),
+            ] {
+                assert_eq!(
+                    resolve(specifier, Language::TypeScript),
+                    vec![ProjectFile::new(root.path(), expected)],
+                    "{mode} {specifier}"
+                );
+            }
+            assert!(resolve("./c.js", Language::JavaScript).is_empty());
+            std::fs::write(root.path().join("pkg/widget.ts"), "export {}; ").unwrap();
+            let updated = Arc::new(FilesystemProject::new(root.path()).unwrap());
+            let updated_aliases = AliasResolver::new(updated.clone());
+            assert_eq!(
+                resolve_js_ts_module_specifier(
+                    updated.as_ref(),
+                    &source,
+                    "pkg",
+                    Language::TypeScript,
+                    Some(&updated_aliases)
+                ),
+                vec![ProjectFile::new(root.path(), "pkg/widget.ts")]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node10_skips_refused_javascript_target_in_types_pass() {
+        use crate::imports::{
+            JsTsModuleResolution, resolve_js_ts_binder_module, resolve_js_ts_module_specifier,
+        };
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("first.js"), "export {}; ").unwrap();
+        symlink(
+            outside.path().join("first.js"),
+            root.path().join("first.js"),
+        )
+        .unwrap();
+        std::fs::write(root.path().join("second.ts"), "export {}; ").unwrap();
+        std::fs::write(root.path().join("tsconfig.json"), r#"{"compilerOptions":{"moduleResolution":"node10","paths":{"@m":["first.js","second.ts"]}}}"#).unwrap();
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let aliases = AliasResolver::new(project.clone());
+        let source = ProjectFile::new(root.path(), "main.ts");
+        let expected = vec![ProjectFile::new(root.path(), "second.ts")];
+        assert_eq!(
+            resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                "@m",
+                Language::TypeScript,
+                Some(&aliases)
+            ),
+            JsTsModuleResolution::Resolved(expected.clone())
+        );
+        assert_eq!(
+            resolve_js_ts_module_specifier(
+                project.as_ref(),
+                &source,
+                "@m",
+                Language::TypeScript,
+                Some(&aliases)
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    #[hardwon("#20012: moduleResolution changes cross-base module precedence")]
+    fn module_resolution_modes_select_or_refuse_competing_targets() {
+        use crate::imports::{
+            JsTsModuleResolution, resolve_js_ts_binder_module, resolve_js_ts_module_specifier,
+            try_resolve_js_ts_module_specifier,
+        };
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["first", "second", "both"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        for name in [
+            "first/widget.js",
+            "second/widget.ts",
+            "both.js",
+            "both/index.ts",
+        ] {
+            std::fs::write(root.path().join(name), "export {};\n").unwrap();
+        }
+        for (setting, expected) in [
+            (r#""moduleResolution":"node""#, Some("second/widget.ts")),
+            (r#""moduleResolution":"node10""#, Some("second/widget.ts")),
+            (r#""moduleResolution":"bundler""#, Some("first/widget.js")),
+            (r#""moduleResolution":"node16""#, Some("first/widget.js")),
+            (r#""moduleResolution":"nodenext""#, Some("first/widget.js")),
+            (r#""module":"commonjs""#, None),
+            ("", None),
+        ] {
+            let comma = if setting.is_empty() { "" } else { "," };
+            std::fs::write(root.path().join("tsconfig.json"), format!(r#"{{"compilerOptions":{{"paths":{{"@widget":["first/widget","second/widget"]}}{comma}{setting}}}}}"#)).unwrap();
+            let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+            let aliases = AliasResolver::new(project.clone());
+            let source = ProjectFile::new(root.path(), "main.ts");
+            let binder = resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                "@widget",
+                Language::TypeScript,
+                Some(&aliases),
+            );
+            let graph = resolve_js_ts_module_specifier(
+                project.as_ref(),
+                &source,
+                "@widget",
+                Language::TypeScript,
+                Some(&aliases),
+            );
+            if let Some(path) = expected {
+                let target = vec![ProjectFile::new(root.path(), path)];
+                assert_eq!(
+                    binder,
+                    JsTsModuleResolution::Resolved(target.clone()),
+                    "{setting}"
+                );
+                assert_eq!(graph, target, "{setting}");
+                let both = if setting.contains("node10") || setting.contains("\"node\"") {
+                    "both/index.ts"
+                } else {
+                    "both.js"
+                };
+                assert_eq!(
+                    resolve_js_ts_module_specifier(
+                        project.as_ref(),
+                        &source,
+                        "./both",
+                        Language::TypeScript,
+                        Some(&aliases)
+                    ),
+                    vec![ProjectFile::new(root.path(), both)],
+                    "{setting}"
+                );
+            } else {
+                assert!(
+                    matches!(binder, JsTsModuleResolution::Unanalyzed(ref target) if target.competing_source.is_some()),
+                    "{setting}: {binder:?}"
+                );
+                assert!(graph.is_empty());
+                assert!(
+                    try_resolve_js_ts_module_specifier(
+                        project.as_ref(),
+                        &source,
+                        "@widget",
+                        Language::TypeScript,
+                        Some(&aliases)
+                    )
+                    .is_err()
+                );
+                assert!(
+                    resolve_js_ts_module_specifier(
+                        project.as_ref(),
+                        &source,
+                        "./both",
+                        Language::TypeScript,
+                        Some(&aliases)
+                    )
+                    .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#20012: dotted basenames and file targets lost cross-language precedence")]
+    fn dotted_basename_and_files_precede_directory_indexes() {
+        use crate::imports::resolve_js_ts_module_specifier;
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["type_dir", "js_dir"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        for name in [
+            "app.component.js",
+            "app.component.ts",
+            "type_dir.js",
+            "type_dir/index.ts",
+            "js_dir.ts",
+            "js_dir/index.js",
+            "only.cjs",
+            "only.mjs",
+        ] {
+            std::fs::write(root.path().join(name), "export {};\n").unwrap();
+        }
+        std::fs::write(
+            root.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+        )
+        .unwrap();
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let aliases = AliasResolver::new(project.clone());
+        let source = ProjectFile::new(root.path(), "main.ts");
+        let resolve = |specifier, language| {
+            resolve_js_ts_module_specifier(
+                project.as_ref(),
+                &source,
+                specifier,
+                language,
+                Some(&aliases),
+            )
+        };
+        assert_eq!(
+            resolve("./app.component", Language::TypeScript),
+            vec![ProjectFile::new(root.path(), "app.component.ts")]
+        );
+        assert_eq!(
+            resolve("./app.component", Language::JavaScript),
+            vec![ProjectFile::new(root.path(), "app.component.js")]
+        );
+        assert_eq!(
+            resolve("./type_dir", Language::TypeScript),
+            vec![ProjectFile::new(root.path(), "type_dir.js")]
+        );
+        assert_eq!(
+            resolve("./js_dir", Language::JavaScript),
+            vec![ProjectFile::new(root.path(), "js_dir.ts")]
+        );
+        assert!(resolve("./only", Language::JavaScript).is_empty());
+        assert_eq!(
+            resolve("./only.cjs", Language::JavaScript),
+            vec![ProjectFile::new(root.path(), "only.cjs")]
+        );
+        assert_eq!(
+            resolve("./only.mjs", Language::JavaScript),
+            vec![ProjectFile::new(root.path(), "only.mjs")]
+        );
+    }
+
+    #[test]
+    #[hardwon("#20012: cross-language module probes must follow per-base precedence")]
+    fn cross_language_siblings_and_runtime_extensions() {
+        use crate::imports::resolve_js_ts_module_specifier;
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let root = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            ("item.js", "export const x = 1;"),
+            ("item.ts", "export const x = 1;"),
+            ("item.d.ts", "export declare const x: number;"),
+            ("only.cjs", "module.exports = {};"),
+            ("mapped.mts", "export {};"),
+            ("mapped.cts", "export {};"),
+        ] {
+            std::fs::write(root.path().join(name), text).unwrap();
+        }
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let source = ProjectFile::new(root.path(), "main.ts");
+        let resolve = |specifier, language| {
+            resolve_js_ts_module_specifier(&project, &source, specifier, language, None)
+        };
+        assert_eq!(
+            resolve("./item", Language::JavaScript),
+            vec![ProjectFile::new(root.path(), "item.js")]
+        );
+        assert_eq!(
+            resolve("./item", Language::TypeScript),
+            vec![ProjectFile::new(root.path(), "item.ts")]
+        );
+        assert!(resolve("./only", Language::JavaScript).is_empty());
+        assert_eq!(
+            resolve("./only.cjs", Language::JavaScript),
+            vec![ProjectFile::new(root.path(), "only.cjs")]
+        );
+        assert_eq!(
+            resolve("./mapped.mjs", Language::TypeScript),
+            vec![ProjectFile::new(root.path(), "mapped.mts")]
+        );
+        assert_eq!(
+            resolve("./mapped.cjs", Language::TypeScript),
+            vec![ProjectFile::new(root.path(), "mapped.cts")]
+        );
+        std::fs::remove_file(root.path().join("item.ts")).unwrap();
+        let refreshed = FilesystemProject::new(root.path()).unwrap();
+        assert_eq!(
+            resolve_js_ts_module_specifier(
+                &refreshed,
+                &source,
+                "./item",
+                Language::TypeScript,
+                None
+            ),
+            vec![ProjectFile::new(root.path(), "item.d.ts")]
+        );
+    }
+
+    #[test]
+    #[hardwon("#20012: ordered cross-language alias resolution skipped the earlier target")]
+    fn ordered_cross_language_alias_and_extension_precedence() {
+        use crate::imports::{
+            JsTsModuleResolution, resolve_js_ts_binder_module, resolve_js_ts_module_specifier,
+        };
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("first")).unwrap();
+        std::fs::create_dir_all(root.join("second")).unwrap();
+        std::fs::write(root.join("first/widget.js"), "export const x = 1;").unwrap();
+        std::fs::write(root.join("second/widget.ts"), "export const x = 2;").unwrap();
+        for option in ["", ",\"allowJs\":true", ",\"allowJs\":false"] {
+            std::fs::write(root.join("tsconfig.json"), format!(r#"{{"compilerOptions":{{"moduleResolution":"bundler","paths":{{"@widget":["first/widget","second/widget"]}}{option}}}}}"#)).unwrap();
+            let project = Arc::new(FilesystemProject::new(root).unwrap());
+            let aliases = AliasResolver::new(project.clone());
+            let source = ProjectFile::new(root, "main.ts");
+            let expected = vec![ProjectFile::new(root, "first/widget.js")];
+            assert_eq!(
+                resolve_js_ts_module_specifier(
+                    project.as_ref(),
+                    &source,
+                    "@widget",
+                    Language::TypeScript,
+                    Some(&aliases)
+                ),
+                expected
+            );
+            assert_eq!(
+                resolve_js_ts_binder_module(
+                    project.as_ref(),
+                    &source,
+                    "@widget",
+                    Language::TypeScript,
+                    Some(&aliases)
+                ),
+                JsTsModuleResolution::Resolved(expected)
+            );
+        }
+        std::fs::write(
+            root.join("first/widget.d.ts"),
+            "export declare const x: number;",
+        )
+        .unwrap();
+        let project = Arc::new(FilesystemProject::new(root).unwrap());
+        let aliases = AliasResolver::new(project.clone());
+        let source = ProjectFile::new(root, "main.ts");
+        assert_eq!(
+            resolve_js_ts_module_specifier(
+                project.as_ref(),
+                &source,
+                "@widget",
+                Language::TypeScript,
+                Some(&aliases)
+            ),
+            vec![ProjectFile::new(root, "first/widget.d.ts")]
+        );
+    }
+
+    #[test]
+    fn package_map_explicit_foreign_target_is_not_a_dotted_basename() {
+        use crate::imports::{
+            JsTsModuleResolution, resolve_js_ts_binder_module, resolve_js_ts_module_specifier,
+        };
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let root = tempfile::tempdir().unwrap();
+        for name in ["first.vue", "first.vue.ts", "fallback.ts"] {
+            std::fs::write(root.path().join(name), "export {};\n").unwrap();
+        }
+        for (manifest, specifier) in [
+            (
+                r##"{"imports":{"#lib":["./first.vue","./fallback.ts"]}}"##,
+                "#lib",
+            ),
+            (
+                r##"{"name":"pkg","exports":{"./part":["./first.vue","./fallback.ts"]}}"##,
+                "pkg/part",
+            ),
+            (
+                r##"{"name":"pkg","exports":{".":["./first.vue","./fallback.ts"]}}"##,
+                "pkg",
+            ),
+        ] {
+            std::fs::write(root.path().join("package.json"), manifest).unwrap();
+            let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+            let aliases = AliasResolver::new(project.clone());
+            let source = ProjectFile::new(root.path(), "app.ts");
+            let answer = resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                specifier,
+                Language::TypeScript,
+                Some(&aliases),
+            );
+            assert!(
+                matches!(&answer, JsTsModuleResolution::Unanalyzed(target) if target.target.rel_path() == Path::new("first.vue") && target.competing_source.as_ref().is_some_and(|file| file.rel_path() == Path::new("fallback.ts"))),
+                "{specifier}: {answer:?}"
+            );
+            assert!(
+                resolve_js_ts_module_specifier(
+                    project.as_ref(),
+                    &source,
+                    specifier,
+                    Language::TypeScript,
+                    Some(&aliases)
+                )
+                .is_empty()
+            );
+        }
+        std::fs::remove_file(root.path().join("first.vue")).unwrap();
+        for field in ["main", "module"] {
+            std::fs::write(
+                root.path().join("package.json"),
+                format!(r#"{{"name":"pkg","{field}":"./first.vue"}}"#),
+            )
+            .unwrap();
+            let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+            let aliases = AliasResolver::new(project.clone());
+            let source = ProjectFile::new(root.path(), "app.ts");
+            assert_eq!(
+                resolve_js_ts_module_specifier(
+                    project.as_ref(),
+                    &source,
+                    "pkg",
+                    Language::TypeScript,
+                    Some(&aliases)
+                ),
+                vec![ProjectFile::new(root.path(), "first.vue.ts")]
+            );
+        }
+    }
+
+    #[test]
+    fn audit_resolution_preserves_assets_competitors_and_boundaries() {
+        use crate::imports::{
+            JsTsModuleResolution, resolve_js_ts_binder_module, resolve_js_ts_module_specifier,
+            try_resolve_js_ts_module_specifier,
+        };
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let root = tempfile::tempdir().unwrap();
+        for (name, content) in [
+            ("first.vue", "asset"),
+            ("first.css", "asset"),
+            ("first.js", "export {};"),
+            ("second.js", "export {};"),
+            ("fallback.js", "export {};"),
+            ("app.component.ts", "export {};"),
+        ] {
+            std::fs::write(root.path().join(name), content).unwrap();
+        }
+        for mode in ["bundler", "node10", "unset"] {
+            let options = if mode == "unset" {
+                "{}".to_owned()
+            } else {
+                format!(r#"{{"moduleResolution":"{mode}"}}"#)
+            };
+            std::fs::write(
+                root.path().join("tsconfig.json"),
+                format!(r#"{{"compilerOptions":{options}}}"#),
+            )
+            .unwrap();
+            for (target, asset) in [("first.vue", false), ("first.css", true)] {
+                std::fs::write(root.path().join("package.json"), format!(r##"{{"name":"pkg","imports":{{"#lib":"./{target}"}},"exports":{{"./x":"./{target}"}}}}"##)).unwrap();
+                let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+                let aliases = AliasResolver::new(project.clone());
+                let source = ProjectFile::new(root.path(), "app.ts");
+                for specifier in ["#lib", "pkg/x"] {
+                    let answer = resolve_js_ts_binder_module(
+                        project.as_ref(),
+                        &source,
+                        specifier,
+                        Language::TypeScript,
+                        Some(&aliases),
+                    );
+                    if asset {
+                        assert!(
+                            matches!(&answer, JsTsModuleResolution::Resolved(files) if files[0].rel_path() == Path::new(target)),
+                            "{mode} {answer:?}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(&answer, JsTsModuleResolution::Unanalyzed(item) if item.target.rel_path() == Path::new(target) && item.competing_source.is_none()),
+                            "{mode} {answer:?}"
+                        );
+                    }
+                    assert!(
+                        resolve_js_ts_module_specifier(
+                            project.as_ref(),
+                            &source,
+                            specifier,
+                            Language::TypeScript,
+                            Some(&aliases)
+                        )
+                        .is_empty()
+                    );
+                }
+            }
+        }
+        std::fs::write(root.path().join("tsconfig.json"), r#"{"compilerOptions":{"moduleResolution":"node10","paths":{"@w":["first.vue","second"]}}}"#).unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r##"{"name":"pkg","imports":{"#lib":["./first.vue","./fallback.js"]}}"##,
+        )
+        .unwrap();
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let aliases = AliasResolver::new(project.clone());
+        let source = ProjectFile::new(root.path(), "app.ts");
+        for (specifier, expected) in [("@w", "second.js"), ("#lib", "fallback.js")] {
+            let answer = resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                specifier,
+                Language::TypeScript,
+                Some(&aliases),
+            );
+            assert!(
+                matches!(&answer, JsTsModuleResolution::Unanalyzed(item) if item.competing_source.as_ref().is_some_and(|file| file.rel_path() == Path::new(expected))),
+                "{specifier} {answer:?}"
+            );
+        }
+        assert!(
+            resolve_js_ts_module_specifier(
+                project.as_ref(),
+                &source,
+                "../../outside",
+                Language::TypeScript,
+                Some(&aliases)
+            )
+            .is_empty()
+        );
+        std::fs::write(
+            root.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"moduleResolution":"classic"}}"#,
+        )
+        .unwrap();
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let aliases = AliasResolver::new(project.clone());
+        assert!(matches!(
+            resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                "./first.js",
+                Language::TypeScript,
+                Some(&aliases)
+            ),
+            JsTsModuleResolution::InventoryUnavailable
+        ));
+        assert!(
+            try_resolve_js_ts_module_specifier(
+                project.as_ref(),
+                &source,
+                "./first.js",
+                Language::TypeScript,
+                Some(&aliases)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn audit_package_order_and_indirect_classic_resolution() {
+        use crate::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let root = tempfile::tempdir().unwrap();
+        for name in ["first.js", "second.vue", "first.vue", "app.component.ts"] {
+            std::fs::write(root.path().join(name), "export {};\n").unwrap();
+        }
+        std::fs::write(
+            root.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+        )
+        .unwrap();
+        for (manifest, expected_first) in [
+            (
+                r#"{"name":"pkg","exports":{".":["./first.js","./second.vue"]}}"#,
+                true,
+            ),
+            (
+                r#"{"name":"pkg","exports":{".":"./first.vue"},"main":"./app.component"}"#,
+                false,
+            ),
+        ] {
+            std::fs::write(root.path().join("package.json"), manifest).unwrap();
+            let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+            let aliases = AliasResolver::new(project.clone());
+            let source = ProjectFile::new(root.path(), "app.ts");
+            let answer = resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                "pkg",
+                Language::TypeScript,
+                Some(&aliases),
+            );
+            if expected_first {
+                assert!(
+                    matches!(&answer, JsTsModuleResolution::Resolved(files) if files[0].rel_path() == Path::new("first.js")),
+                    "{answer:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&answer, JsTsModuleResolution::Unanalyzed(item) if item.target.rel_path() == Path::new("first.vue") && item.competing_source.as_ref().is_some_and(|file| file.rel_path() == Path::new("app.component.ts"))),
+                    "{answer:?}"
+                );
+            }
+        }
+        std::fs::write(root.path().join("package.json"), r#"{"name":"pkg","exports":{".":{"default":"./first.vue","types":"./app.component.ts"}}}"#).unwrap();
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let aliases = AliasResolver::new(project.clone());
+        let source = ProjectFile::new(root.path(), "app.ts");
+        let answer = resolve_js_ts_binder_module(
+            project.as_ref(),
+            &source,
+            "pkg",
+            Language::TypeScript,
+            Some(&aliases),
+        );
+        assert!(
+            matches!(&answer, JsTsModuleResolution::Resolved(files) if files[0].rel_path() == Path::new("app.component.ts")),
+            "{answer:?}"
+        );
+        std::fs::write(root.path().join("tsconfig.json"), r#"{"compilerOptions":{"module":"amd","paths":{"@w":["first.js","app.component.ts"]}}}"#).unwrap();
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let aliases = AliasResolver::new(project.clone());
+        let source = ProjectFile::new(root.path(), "app.ts");
+        let answer = resolve_js_ts_binder_module(
+            project.as_ref(),
+            &source,
+            "@w",
+            Language::TypeScript,
+            Some(&aliases),
+        );
+        assert!(
+            !matches!(answer, JsTsModuleResolution::Resolved(_)),
+            "{answer:?}"
+        );
+        std::fs::write(root.path().join("tsconfig.json"), r#"{"compilerOptions":{"paths":{"@mixed":["first.js","second.vue","app.component.ts"]}}}"#).unwrap();
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let aliases = AliasResolver::new(project.clone());
+        let answer = resolve_js_ts_binder_module(
+            project.as_ref(),
+            &source,
+            "@mixed",
+            Language::TypeScript,
+            Some(&aliases),
+        );
+        assert!(
+            matches!(answer, JsTsModuleResolution::InventoryUnavailable),
+            "{answer:?}"
+        );
+        assert!(
+            crate::imports::resolve_js_ts_module_specifier(
+                project.as_ref(),
+                &source,
+                "@mixed",
+                Language::TypeScript,
+                Some(&aliases)
+            )
+            .is_empty()
+        );
+        assert!(
+            crate::imports::try_resolve_js_ts_module_specifier(
+                project.as_ref(),
+                &source,
+                "@mixed",
+                Language::TypeScript,
+                Some(&aliases)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn node10_filters_earlier_package_targets_by_probe_pass() {
+        use crate::imports::{
+            JsTsModuleResolution, resolve_js_ts_binder_module, resolve_js_ts_module_specifier,
+        };
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let root = tempfile::tempdir().unwrap();
+        for name in ["entry.js", "entry.ts", "entry.vue", "other.js"] {
+            std::fs::write(root.path().join(name), "export {};\n").unwrap();
+        }
+        for (mode, first, expected) in [
+            ("node10", "entry.js", "entry.ts"),
+            ("node10", "entry.vue", "entry.vue"),
+            ("bundler", "entry.js", "entry.ts"),
+            ("node10", "other.js", "entry.ts"),
+            ("bundler", "other.js", "other.js"),
+        ] {
+            std::fs::write(
+                root.path().join("package.json"),
+                format!(r##"{{"imports":{{"#lib":["./{first}","./entry.ts"]}}}}"##),
+            )
+            .unwrap();
+            std::fs::write(
+                root.path().join("tsconfig.json"),
+                format!(r#"{{"compilerOptions":{{"moduleResolution":"{mode}"}}}}"#),
+            )
+            .unwrap();
+            let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+            let aliases = AliasResolver::new(project.clone());
+            let source = ProjectFile::new(root.path(), "app.ts");
+            let answer = resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                "#lib",
+                Language::TypeScript,
+                Some(&aliases),
+            );
+            if first == "entry.vue" || (first == "other.js" && mode == "bundler") {
+                assert!(
+                    matches!(&answer, JsTsModuleResolution::Unanalyzed(target) if target.target.rel_path() == Path::new(expected) && target.competing_source.as_ref().is_some_and(|file| file.rel_path() == Path::new("entry.ts"))),
+                    "{answer:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&answer, JsTsModuleResolution::Resolved(files) if files.len() == 1 && files[0].rel_path() == Path::new(expected)),
+                    "{mode}: {answer:?}"
+                );
+                assert_eq!(
+                    resolve_js_ts_module_specifier(
+                        project.as_ref(),
+                        &source,
+                        "#lib",
+                        Language::TypeScript,
+                        Some(&aliases)
+                    ),
+                    vec![ProjectFile::new(root.path(), expected)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn same_package_base_occurrences_keep_their_target_kinds() {
+        use crate::imports::resolve_js_ts_module_specifier;
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("packages/pkg")).unwrap();
+        std::fs::write(
+            root.path().join("packages/pkg/package.json"),
+            r#"{"name":"pkg","main":"./widget.prod"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("packages/pkg/widget.prod.ts"),
+            "export {};\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+        )
+        .unwrap();
+        for (targets, expected) in [
+            (r##"["pkg","./packages/pkg/widget.prod"]"##, true),
+            (r##"["./packages/pkg/widget.prod","pkg"]"##, true),
+            (r##"["./packages/pkg/widget.prod"]"##, false),
+        ] {
+            std::fs::write(
+                root.path().join("package.json"),
+                format!(r##"{{"imports":{{"#lib":{targets}}}}}"##),
+            )
+            .unwrap();
+            let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+            let aliases = AliasResolver::new(project.clone());
+            let source = ProjectFile::new(root.path(), "app.ts");
+            let result = resolve_js_ts_module_specifier(
+                project.as_ref(),
+                &source,
+                "#lib",
+                Language::TypeScript,
+                Some(&aliases),
+            );
+            if expected {
+                assert_eq!(
+                    result,
+                    vec![ProjectFile::new(root.path(), "packages/pkg/widget.prod.ts")]
+                );
+            } else {
+                assert!(result.is_empty(), "{result:?}");
+            }
+        }
+        for manifest in [
+            r#"{"name":"pkg","exports":"./widget.prod","main":"./widget.prod"}"#,
+            r#"{"name":"pkg","exports":{".":{"types":"./widget.prod"}}}"#,
+        ] {
+            std::fs::write(root.path().join("packages/pkg/package.json"), manifest).unwrap();
+            let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+            let aliases = AliasResolver::new(project.clone());
+            let source = ProjectFile::new(root.path(), "app.ts");
+            assert!(
+                resolve_js_ts_module_specifier(
+                    project.as_ref(),
+                    &source,
+                    "pkg",
+                    Language::TypeScript,
+                    Some(&aliases)
+                )
+                .is_empty(),
+                "{manifest}"
+            );
+        }
+    }
+
+    #[test]
+    fn package_import_alias_preserves_nested_package_target_kind() {
+        use crate::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("pkg")).unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r##"{"imports":{"#lib":"pkg"}}"##,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("pkg/package.json"),
+            r#"{"name":"pkg","exports":"./first.vue"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join("pkg/first.vue"), "export {};\n").unwrap();
+        std::fs::write(root.path().join("pkg/first.vue.ts"), "export {};\n").unwrap();
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let aliases = AliasResolver::new(project.clone());
+        let source = ProjectFile::new(root.path(), "app.ts");
+        let answer = resolve_js_ts_binder_module(
+            project.as_ref(),
+            &source,
+            "#lib",
+            Language::TypeScript,
+            Some(&aliases),
+        );
+        assert!(
+            matches!(answer, JsTsModuleResolution::Unanalyzed(ref target) if target.target.rel_path() == Path::new("pkg/first.vue")),
+            "{answer:?}"
+        );
+    }
+
+    #[test]
     #[hardwon("#18928: an earlier foreign package-map target was hidden by a later source")]
     fn package_map_foreign_fallback_is_incomplete() {
         use crate::imports::{
@@ -3584,7 +5249,7 @@ mod tests {
                     Language::TypeScript,
                     Some(&resolver)
                 ),
-                [ProjectFile::new(root.clone(), "fallback.ts")]
+                Vec::<ProjectFile>::new()
             );
         }
         assert!(calls.lock().unwrap().iter().any(|a| matches!(a, JsTsReadAuthority::ModulePathObservation { file, kind: brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File, .. } if file.rel_path() == Path::new("first.mjs"))));
@@ -3606,6 +5271,35 @@ mod tests {
             JsTsModuleResolution::Resolved(vec![ProjectFile::new(root.clone(), "fallback.ts")])
         );
         assert!(calls.lock().unwrap().iter().any(|a| matches!(a, JsTsReadAuthority::ModulePathObservation { file, kind: brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Absent, .. } if file.rel_path() == Path::new("first.mjs"))));
+    }
+
+    #[test]
+    fn single_foreign_package_target_is_not_self_competing() {
+        use crate::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        std::fs::write(
+            root.join("package.json"),
+            r##"{"imports":{"#lib":"./first.mjs"}}"##,
+        )
+        .unwrap();
+        std::fs::write(root.join("first.mjs"), "export const x = 1;").unwrap();
+        let project = Arc::new(FilesystemProject::new(&root).unwrap());
+        let resolver = AliasResolver::new(project.clone());
+        let source = ProjectFile::new(root, "app.ts");
+        let answer = resolve_js_ts_binder_module(
+            project.as_ref(),
+            &source,
+            "#lib",
+            Language::TypeScript,
+            Some(&resolver),
+        );
+        assert!(
+            matches!(answer, JsTsModuleResolution::Unanalyzed(ref target) if target.competing_source.is_none())
+                || matches!(answer, JsTsModuleResolution::Resolved(ref targets) if targets.len() == 1 && targets[0].rel_path() == Path::new("first.mjs")),
+            "{answer:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -3752,6 +5446,311 @@ mod tests {
             resolve("#rank"),
             JsTsModuleResolution::Resolved(vec![ProjectFile::new(root.clone(), "src.ts")])
         );
+    }
+
+    #[test]
+    fn refused_local_probe_cannot_certify_external_npm_ownership() {
+        use brokk_bifrost_core::analyzer::{
+            Language,
+            project::{FilesystemProject, Project, ProjectSourceSnapshot},
+            project_reads::WorkspacePathKind,
+        };
+        use std::{collections::BTreeSet, io};
+        struct Refused(FilesystemProject);
+        impl Project for Refused {
+            fn root(&self) -> &Path {
+                self.0.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+                self.0.all_files()
+            }
+            fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+                self.0.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.0.file_by_rel_path(path)
+            }
+            fn lookup_literal(&self, path: &Path) -> (Option<ProjectFile>, WorkspacePathKind) {
+                if path == Path::new("express.ts") {
+                    (None, WorkspacePathKind::Refused)
+                } else {
+                    self.0.lookup_literal(path)
+                }
+            }
+            fn read_source_snapshot_limited(
+                &self,
+                file: &ProjectFile,
+                max: usize,
+            ) -> io::Result<Option<ProjectSourceSnapshot>> {
+                self.0.read_source_snapshot_limited(file, max)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":"."}}"#,
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("express.tsx"), "export const x = 1;").unwrap();
+        let project = Arc::new(Refused(FilesystemProject::new(temp.path()).unwrap()));
+        let source = ProjectFile::new(temp.path(), "app.ts");
+        let resolver = AliasResolver::new(project);
+        assert_eq!(
+            resolver.npm_module_ownership(&source, "express", Language::TypeScript, None),
+            NpmModuleOwnership::Unknown
+        );
+    }
+
+    #[test]
+    fn root_fallback_origins_change_answers_without_changing_bases() {
+        use crate::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        use crate::workspace_packages::WorkspacePackageIndex;
+        use brokk_bifrost_core::analyzer::{
+            Language,
+            project::{FilesystemProject, Project},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("first.mjs"), "export const x = 1;").unwrap();
+        std::fs::write(root.join("fallback.ts"), "export const x = 1;").unwrap();
+        let source = ProjectFile::new(&root, "app.ts");
+        let mut answers = Vec::new();
+        for (root_export, competing) in [
+            (
+                r#"{"browser":"./first.mjs","default":"./fallback.ts"}"#,
+                false,
+            ),
+            (r#"["./first.mjs","./fallback.ts"]"#, true),
+        ] {
+            std::fs::write(
+                root.join("package.json"),
+                format!(r#"{{"name":"p","exports":{{".":{root_export}}}}}"#),
+            )
+            .unwrap();
+            let project = Arc::new(FilesystemProject::new(&root).unwrap());
+            let files = project.all_files().unwrap();
+            let index = WorkspacePackageIndex::build_with_reads(
+                project.as_ref(),
+                &files,
+                &mut Default::default(),
+            );
+            let bases = index.bases(&source, "p");
+            let resolver = AliasResolver::new(project.clone());
+            let result = resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                "p",
+                Language::TypeScript,
+                Some(&resolver),
+            );
+            assert_eq!(
+                matches!(result, JsTsModuleResolution::Unanalyzed(_)),
+                competing,
+                "{result:?}"
+            );
+            answers.push((index.answer(), bases));
+        }
+        assert_eq!(answers[0].1, answers[1].1);
+        assert_ne!(answers[0].0, answers[1].0);
+        std::fs::write(root.join("index.js"), "export const x = 1;").unwrap();
+        std::fs::write(root.join("index.d.ts"), "export declare const x: number;").unwrap();
+        for exports in [
+            r#"{".":[{"default":"./index.js","types":"./index.d.ts"}]}"#,
+            r#"{".":[]}"#,
+        ] {
+            std::fs::write(root.join("package.json"), format!(r#"{{"name":"p","exports":{exports},"main":"./index.js","module":"./index.d.ts"}}"#)).unwrap();
+            let project = Arc::new(FilesystemProject::new(&root).unwrap());
+            let resolver = AliasResolver::new(project.clone());
+            let result = resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                "p",
+                Language::TypeScript,
+                Some(&resolver),
+            );
+            assert!(
+                matches!(result, JsTsModuleResolution::Resolved(_)),
+                "{exports}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn import_routing_defects_do_not_poison_library_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = ProjectFile::new(root, "app.ts");
+        for (options, expected) in [
+            (
+                r#"{"moduleResolution":"classic","lib":["es5"]}"#,
+                ImportConfigState::Malformed,
+            ),
+            (
+                r#"{"moduleResolution":"bogus","lib":["es5"]}"#,
+                ImportConfigState::Malformed,
+            ),
+            (
+                r#"{"moduleResolution":42,"lib":["es5"]}"#,
+                ImportConfigState::Malformed,
+            ),
+            (
+                r#"{"paths":{"@x":"./x"},"lib":["es5"]}"#,
+                ImportConfigState::Malformed,
+            ),
+            (
+                r#"{"baseUrl":42,"lib":["es5"]}"#,
+                ImportConfigState::Malformed,
+            ),
+            (
+                r#"{"moduleResolution":"bundler","lib":["es5"]}"#,
+                ImportConfigState::Complete,
+            ),
+        ] {
+            std::fs::write(
+                root.join("tsconfig.json"),
+                format!(r#"{{"compilerOptions":{options}}}"#),
+            )
+            .unwrap();
+            let resolver = resolver_for(root);
+            let selection = resolver.effective_library_selection(&source);
+            assert!(selection.is_complete(), "{options}: {selection:?}");
+            assert_eq!(selection.libraries(), &["es5"]);
+            assert_eq!(resolver.import_config_state(&source), expected, "{options}");
+            if expected == ImportConfigState::Malformed {
+                assert_eq!(
+                    resolver.npm_module_ownership(
+                        &source,
+                        "express",
+                        brokk_bifrost_core::analyzer::Language::TypeScript,
+                        None
+                    ),
+                    NpmModuleOwnership::Unknown,
+                    "{options}"
+                );
+            }
+        }
+        std::fs::write(
+            root.join("base.json"),
+            r#"{"compilerOptions":{"moduleResolution":"classic","lib":["es5"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("tsconfig.json"), r#"{"extends":"./base.json"}"#).unwrap();
+        let inherited = resolver_for(root);
+        assert_eq!(
+            inherited.import_config_state(&source),
+            ImportConfigState::Malformed
+        );
+        assert_eq!(
+            inherited.effective_library_selection(&source).libraries(),
+            &["es5"]
+        );
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"extends":"./base.json","compilerOptions":{"moduleResolution":"bundler"}}"#,
+        )
+        .unwrap();
+        let resolver = resolver_for(root);
+        assert_eq!(
+            resolver.import_config_state(&source),
+            ImportConfigState::Complete
+        );
+        assert_eq!(
+            resolver.effective_library_selection(&source).libraries(),
+            &["es5"]
+        );
+        assert_eq!(
+            resolver.npm_module_ownership(
+                &source,
+                "express",
+                brokk_bifrost_core::analyzer::Language::TypeScript,
+                None
+            ),
+            NpmModuleOwnership::External
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#21941: a missing external tsconfig package was treated as a malformed import-routing config"
+    )]
+    fn missing_external_extends_is_not_malformed_for_import_routing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = ProjectFile::new(root, "app.ts");
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"extends":"@sindresorhus/tsconfig"}"#,
+        )
+        .unwrap();
+        let resolver = resolver_for(root);
+        assert_eq!(
+            resolver.import_config_state(&source),
+            ImportConfigState::Complete
+        );
+        assert!(!resolver.effective_library_selection(&source).is_complete());
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"extends":"./missing.json"}"#,
+        )
+        .unwrap();
+        let resolver = resolver_for(root);
+        assert_eq!(
+            resolver.import_config_state(&source),
+            ImportConfigState::Malformed
+        );
+    }
+
+    #[test]
+    fn routing_proof_uses_effective_child_overrides() {
+        use brokk_bifrost_core::analyzer::Language;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("app.ts"), "export const x = 1;").unwrap();
+        let source = ProjectFile::new(root, "app.ts");
+        for (parent, child, redirecting) in [
+            (
+                "{}",
+                r#"{"module":"ESNext","moduleResolution":"bundler"}"#,
+                false,
+            ),
+            (
+                r#"{"module":"ESNext"}"#,
+                r#"{"moduleResolution":"bundler"}"#,
+                false,
+            ),
+            (r#"{"module":"ESNext"}"#, "{}", true),
+            (r#"{"paths":{"@x":"./x"}}"#, r#"{"paths":{}}"#, false),
+            (r#"{"paths":{"@x":"./x"}}"#, "{}", true),
+            (r#"{"baseUrl":42}"#, r#"{"baseUrl":"."}"#, false),
+            (r#"{"baseUrl":42}"#, "{}", true),
+        ] {
+            std::fs::write(
+                root.join("base.json"),
+                format!(r#"{{"compilerOptions":{parent}}}"#),
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("tsconfig.json"),
+                format!(r#"{{"extends":"./base.json","compilerOptions":{child}}}"#),
+            )
+            .unwrap();
+            let resolver = resolver_for(root);
+            let inventory = resolver.ambient_modules(None).unwrap();
+            assert!(inventory.complete);
+            assert_eq!(
+                inventory.config_redirecting, redirecting,
+                "parent={parent} child={child}"
+            );
+            if !redirecting && child.contains("ESNext") {
+                assert_eq!(
+                    resolver.npm_module_ownership(&source, "express", Language::TypeScript, None),
+                    NpmModuleOwnership::External
+                );
+            }
+        }
     }
 
     fn deliver_in(root: &Path) -> ProjectFile {

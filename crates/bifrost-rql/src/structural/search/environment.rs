@@ -1100,6 +1100,10 @@ impl EnvironmentTraversalCache {
                     value.completeness.is_complete()
                         && value.rows.iter().all(|row| {
                             super::pipeline::occurrence_target_execution_cause(row).is_none()
+                                && row
+                                    .selection_incompleteness
+                                    .as_ref()
+                                    .is_none_or(|selection| selection.execution_cause.is_none())
                         })
                 })
                 .ok()?;
@@ -2342,6 +2346,116 @@ mod tests {
                 .python_return_binding_proof_for(analyzer, procedure)
                 .is_some()
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21805: candidates-of returned a silent empty answer for an open member selection"
+    )]
+    fn query_local_traced_file_keeps_selection_classes() {
+        use super::super::tests::{ensure_test_semantic_ir, inline_project::InlineTestProject};
+        use crate::analyzer::AnalyzerConfig;
+        use crate::analyzer::read_ledger::DerivationExecutionCause;
+        let source = format!(
+            "for _ in range(1):\n    def f(): pass\n\ndef g():\n{}",
+            "    f()\n".repeat(100)
+        );
+        let project = InlineTestProject::new()
+            .file("main.py", source)
+            .file("App.kt", "class Callable { operator fun invoke(value: Int): Int = value }\nclass App { val named: Callable = Callable(); fun use() = named(1) }\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        ensure_test_semantic_ir(&workspace);
+        let analyzer = workspace.analyzer();
+        let shared = Arc::new(Mutex::new(EnvironmentTraversalStore::default()));
+        let mut cache = EnvironmentTraversalCache::with_shared_store(Arc::clone(&shared), true);
+        // Shared replay admits complete products only; incomplete traces stay in
+        // the query-local cache and must still preserve each original class.
+        for (path, expected) in [
+            ("main.py", Some(DerivationExecutionCause::Provider)),
+            ("App.kt", Some(DerivationExecutionCause::Provider)),
+        ] {
+            let file = project.file(path);
+            let first = cache.traced_occurrences_for(analyzer, &file, None).unwrap();
+            let rows: Vec<_> = first
+                .rows
+                .iter()
+                .filter(|row| {
+                    row.selection_incompleteness
+                        .is_some_and(|gap| gap.execution_cause == expected)
+                })
+                .collect();
+            if rows.is_empty() {
+                panic!(
+                    "{path}: {:#?}",
+                    first
+                        .rows
+                        .iter()
+                        .map(|r| (&r.raw_spelling, r.selection_incompleteness))
+                        .collect::<Vec<_>>()
+                );
+            }
+            if path == "main.py" {
+                assert!(
+                    first
+                        .rows
+                        .iter()
+                        .filter(|r| r.selection_incompleteness.is_some())
+                        .count()
+                        >= 100
+                );
+            }
+            let before = shared.lock().unwrap().stats();
+            // Select the first open reference, then a later one from the same
+            // query-local cached trace. Kotlin has one open reference.
+            for row in [rows[0], rows[rows.len() - 1]] {
+                let mut groups = super::super::pipeline::OccurrenceTargetGroups::new();
+                let bytes = super::super::pipeline::occurrence_target_group_bytes(&groups, &file);
+                let budget =
+                    brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::new(
+                        bytes, None,
+                    );
+                let mut diagnostics = Vec::new();
+                let mut seed_cache = super::super::SeedMemo::default();
+                let mut exhausted = false;
+                let mut reuse = super::super::ReuseVerdict::Content;
+                super::super::row_relations::candidate_expansions(
+                    analyzer,
+                    &mut cache,
+                    row,
+                    &brokk_bifrost_rql::CandidateFilter::default(),
+                    None,
+                    &mut diagnostics,
+                    &mut exhausted,
+                    None,
+                    &mut groups,
+                    &budget,
+                    &mut seed_cache,
+                    &mut reuse,
+                );
+                super::super::pipeline::flush_occurrence_target_sites(
+                    &mut groups,
+                    analyzer,
+                    &mut diagnostics,
+                    &mut reuse,
+                );
+                assert!(!exhausted, "{diagnostics:#?}");
+                let label = if path == "main.py" {
+                    "python_lexical_selection_open"
+                } else {
+                    "UnsupportedCallApplicability"
+                };
+                assert!(
+                    diagnostics.iter().any(|d| d.message.contains(&format!(
+                        "candidate selection is incomplete: {label} (operational:provider)"
+                    ))),
+                    "{diagnostics:#?}"
+                );
+                let second = cache.traced_occurrences_for(analyzer, &file, None).unwrap();
+                assert!(Arc::ptr_eq(&first, &second));
+                assert_eq!(shared.lock().unwrap().stats(), before);
+            }
+        }
     }
 
     #[test]

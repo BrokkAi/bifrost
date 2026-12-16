@@ -10134,6 +10134,7 @@ fn function_sources_body_count_schema_and_null_contract() {
     let workspace = InlineTestProject::new()
         .file("body.go", "package body\nfunc empty() {}\n")
         .file("test.py", "def f():\n    return 1\n")
+        .file("test.rb", "def ruby_function()\n  1\nend\n")
         .build();
     let mut child = spawn_server(workspace.root(), "searchtools", &[]);
     let mut stdin = child.stdin.take().unwrap();
@@ -10152,7 +10153,11 @@ fn function_sources_body_count_schema_and_null_contract() {
             .to_string()
             .contains("body_normalized_token_count")
     );
-    for (id, path, expected) in [(2, "body.go", json!(0)), (3, "test.py", Value::Null)] {
+    for (id, path, expected) in [
+        (2, "body.go", json!(0)),
+        (3, "test.py", json!(2)),
+        (4, "test.rb", Value::Null),
+    ] {
         let response = call_tool(
             &mut stdin,
             &mut reader,

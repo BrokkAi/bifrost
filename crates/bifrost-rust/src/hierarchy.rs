@@ -482,6 +482,7 @@ pub fn rust_direct_ancestors(
 }
 
 /// Keep proven hierarchy edges when an unrelated alias or counterpart is open.
+/// Callers must pass a Rust type subject; any other unit answers Open.
 pub fn rust_direct_ancestors_answer(
     rust: &dyn RustFactSource,
     token: QueryToken<'_>,
@@ -510,6 +511,20 @@ pub fn rust_direct_ancestors_answer(
     } else {
         RustProofCompletion::Complete
     };
+    // No workspace-wide absence certificate exists for macro-generated impls.
+    // Keep this before the alias return: aliases are type subjects too.
+    let boundary = RustProofCause::GeneratedSurface(
+        crate::graph_support::RustGeneratedSurfaceReason::UnexpandedImplBoundary,
+    );
+    match &mut completion {
+        RustProofCompletion::Complete => {
+            completion = RustProofCompletion::Open {
+                first: boundary,
+                rest: Vec::new(),
+            };
+        }
+        RustProofCompletion::Open { rest, .. } => rest.push(boundary),
+    }
     // The hierarchy is keyed by the type, not by a name for it. An alias is a
     // name, so it has no ancestors of its own: `impl Trait for WorkerAlias`
     // makes `Worker` implement the trait, and asking the alias must say

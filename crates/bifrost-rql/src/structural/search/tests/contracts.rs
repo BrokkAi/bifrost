@@ -934,6 +934,7 @@ fn outbound_uses_omission_codes_preserve_evidence_and_skip_certified_nonreferenc
         DefinitionLookupStatus::Incomplete,
         DefinitionLookupStatus::NoDefinition,
     ].map(|status| DefinitionLookupOutcome {
+        selection_reason: None,
         selected_sites: Vec::new(),
         inventory_evidence: Some(crate::analyzer::store::resolution_operation::ReferenceInventoryCompleteness::Unavailable),
         incomplete_evidence: Some(crate::analyzer::usages::get_definition::DefinitionLookupEvidence {
@@ -950,6 +951,7 @@ fn outbound_uses_omission_codes_preserve_evidence_and_skip_certified_nonreferenc
     });
     let mut outcomes = vec![
         DefinitionLookupOutcome {
+            selection_reason: None,
             selected_sites: Vec::new(),
             inventory_evidence: None,
             incomplete_evidence: None,
@@ -961,6 +963,7 @@ fn outbound_uses_omission_codes_preserve_evidence_and_skip_certified_nonreferenc
             diagnostics: Vec::new(),
         },
         DefinitionLookupOutcome {
+            selection_reason: None,
             selected_sites: Vec::new(),
             inventory_evidence: None,
             incomplete_evidence: None,
@@ -1106,6 +1109,7 @@ impl LexicalOwnershipFixture {
             end_line: 1,
         };
         DefinitionLookupOutcome {
+            selection_reason: None,
             selected_sites: Vec::new(),
             inventory_evidence: None,
             incomplete_evidence: None,

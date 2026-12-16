@@ -2065,11 +2065,14 @@ fn usable_taint_row(
                 && value.port_id.is_some()
                 && evidence.decorated_parameter.is_some()
         }
-        // C# can prove a precise field-write endpoint even when compilation
-        // membership is open (#13133). The row identifies that assignment and
-        // member independently of the rest of the query.
+        // C# can prove a field-write endpoint under open membership (#13133).
+        // JS/TS likewise proves the target, receiver identity, assignment and
+        // RHS for each published row; an unsupported site elsewhere cannot
+        // change that row's identity or assigned value.
         CodeQueryResultValue::FieldWriteValue { value } => {
-            value.language == Language::CSharp.config_label()
+            [Language::CSharp, Language::JavaScript, Language::TypeScript]
+                .iter()
+                .any(|language| value.language == language.config_label())
                 && value.proof == "precise"
                 && value.completeness == "complete"
                 && value.coverage == "exhaustive"
@@ -3680,6 +3683,12 @@ impl<'a> PolicySelectorSession<'a> {
             .is_some_and(|(_, query)| query_guarantees_workspace_exact_call_proof(&query.plan));
         if !matches!(completion, CodeQueryCompletion::Complete)
             && (receipt_only_gap
+                || detailed.result.results.iter().any(|item| {
+                    matches!(
+                        &item.value,
+                        CodeQueryResultValue::CallBinding { value } if value.possible_runtime_target
+                    )
+                })
                 || !admits_certified_incomplete_call_bindings(
                     &detailed.result,
                     declared_call,
@@ -3876,7 +3885,13 @@ impl<'a> PolicySelectorSession<'a> {
                     original_locator_refusal_code: None,
                     attributed_file,
                 });
-            detailed.retained_incomplete_taint_rows = true;
+            detailed.retained_incomplete_taint_rows = receipt_only_gap
+                || !admits_certified_incomplete_call_bindings(
+                    &detailed.result,
+                    declared_call,
+                    workspace_exact_call,
+                    detailed.dispatch_events_verified,
+                );
         }
         for evidence in &detailed.evidence {
             if detailed
@@ -4249,7 +4264,15 @@ impl<'a> PolicySelectorSession<'a> {
         let detailed =
             self.execute_selector_query_with_artifact_continuation_in_scope(&query, scope.clone())?;
         let retained_incomplete_result_contracts = detailed.retained_incomplete_result_contracts;
-        let retained_incomplete_content_gaps = detailed.retained_incomplete_content_gap_sites;
+        let retained_incomplete_content_gaps = detailed.retained_incomplete_content_gap_sites
+            || (self.retain_content_gaps
+                && !matches!(detailed.result.completion(), CodeQueryCompletion::Complete)
+                && detailed.result.results.iter().any(|item| {
+                    matches!(
+                        &item.value,
+                        CodeQueryResultValue::CallBinding { value } if value.possible_runtime_target
+                    )
+                }));
         let (mut selected, artifact_charge) =
             self.selected_sites(selector, detailed, &mut false)?;
         if retained_incomplete_result_contracts {
@@ -5818,6 +5841,11 @@ use brokk_bifrost_rql_api::structural::results::Incompleteness;
                     (ProofStatus::Proven, EvidenceCompleteness::Complete)
                 } else {
                     selected_site_quality(item)
+                };
+                let (proof, completeness) = if matches!(&item.value, CodeQueryResultValue::CallBinding { value } if value.possible_runtime_target) {
+                    (ProofStatus::Unproven("modeled target identity is only possible".into()), EvidenceCompleteness::Partial("modeled target identity is only possible".into()))
+                } else {
+                    (proof, completeness)
                 };
                 // Only the shared predicate's AST fallback is a possible
                 // endpoint. A row outside the named gap keeps its own proof;

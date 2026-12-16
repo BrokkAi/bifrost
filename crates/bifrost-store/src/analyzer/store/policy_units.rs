@@ -2567,6 +2567,19 @@ mod tests {
             },
             StableDigest::sha256(b"membership"),
         ));
+        // Retired #21879 facts remain decodable in pre-existing policy units.
+        reads.push(ReadKey::lookup(
+            LookupKind::WorkspaceFact,
+            LookupQuestion::WorkspaceFact {
+                family: WorkspaceFactFamily::RubySingletonMemberMutation,
+                language: Language::Ruby,
+                subject: FactSubject::NamedMember {
+                    owner: "Marshal".into(),
+                    member: "load".into(),
+                },
+            },
+            StableDigest::sha256(b"old ruby singleton answer"),
+        ));
         reads.sort();
         reads.dedup();
         store

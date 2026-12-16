@@ -2682,6 +2682,7 @@ fn resolve_csharp_reference(
                 if !extensions.candidates.is_empty() {
                     outcome = if extensions.open.is_some() {
                         DefinitionLookupOutcome {
+                            selection_reason: None,
                             selected_sites: Vec::new(),
                             inventory_evidence: None,
                             incomplete_evidence: None,

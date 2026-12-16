@@ -7,7 +7,7 @@ use crate::syntax::{
     csharp_conditional_member_access, csharp_is_irrefutable_pattern, csharp_member_name,
 };
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
-    CalleeSpineStep, attach_decorators_under, attach_role_with_derived_name,
+    CalleeSpineStep, attach_decorators_under, attach_operator_role, attach_role_with_derived_name,
     attach_terminal_callee, csharp_integer_literal_value, field_name_in_parent, first_named_child,
     terminal_callee_leaf,
 };
@@ -522,10 +522,14 @@ fn is_signed_numeric_prefix(node: Node<'_>) -> bool {
     )
 }
 
-// These nodes have no operator field. Pointer forms are owned separately.
+// These nodes have no operator field; include the aliased pointer forms.
 fn unary_operator(node: Node<'_>) -> Option<Node<'_>> {
     node.children(&mut node.walk()).find(|child| {
-        !child.is_named() && matches!(child.kind(), "++" | "--" | "+" | "-" | "!" | "~" | "^")
+        !child.is_named()
+            && matches!(
+                child.kind(),
+                "++" | "--" | "+" | "-" | "!" | "~" | "^" | "*" | "&"
+            )
     })
 }
 
@@ -1592,6 +1596,15 @@ impl StructuralSpec for CSharpStructuralSpec {
         CSHARP_KIND_TABLE
     }
 
+    fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+        &[
+            (NormalizedKind::Assignment, Role::Operator),
+            (NormalizedKind::BinaryExpression, Role::Operator),
+            (NormalizedKind::Comparison, Role::Operator),
+            (NormalizedKind::UnaryExpression, Role::Operator),
+        ]
+    }
+
     // Every C# member-initializer assignment, target-typed `new() { ... }`
     // included, carries an `initializer_of` edge to its creating call, so a
     // missing edge proves the assignment is not a member initializer.
@@ -2121,6 +2134,7 @@ impl StructuralSpec for CSharpStructuralSpec {
             }
             NormalizedKind::Assignment => match node.kind() {
                 "variable_declarator" => {
+                    attach_operator_role(sink, node, &["="], Some);
                     attach_declarator_decorators(sink, node);
                     if let Some(name) = node.child_by_field_name("name") {
                         sink.role_named(Role::Left, name, name);

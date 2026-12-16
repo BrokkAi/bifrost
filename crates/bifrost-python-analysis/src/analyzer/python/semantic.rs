@@ -101,6 +101,8 @@ use brokk_bifrost_python::syntax::{
     python_plain_string_literal, python_static_attribute_path,
 };
 
+mod dictionary_keys;
+
 /// The python adapter lever (#11570): `levers/python-adapter.tokens`. Add a line there
 /// when a change alters the semantics this lowerer publishes for unchanged
 /// source; see `.agents/docs/cache-identity-levers.md`.
@@ -247,6 +249,7 @@ impl ProgramSemanticsLowerer for PythonSemanticLowerer {
             mut module_slots_unproved,
             scope_nodes,
             class_constructors,
+            local_lambda_targets,
             initial_work,
         ) = match enumerate_procedures(file, prepared, budget, cancellation)? {
             ProcedureEnumeration::Complete {
@@ -260,6 +263,7 @@ impl ProgramSemanticsLowerer for PythonSemanticLowerer {
                 value.module_slots_unproved,
                 value.scope_nodes,
                 value.class_constructors,
+                value.local_lambda_targets,
                 initial_work,
             ),
             ProcedureEnumeration::ExceededBudget { exceeded, work } => {
@@ -408,6 +412,7 @@ impl ProgramSemanticsLowerer for PythonSemanticLowerer {
             budget,
             cancellation,
             |spec, staged_budget, cancellation| {
+                let local_lambda_targets = local_lambda_targets.get(&spec.id);
                 lower_procedure(
                     file,
                     prepared,
@@ -418,6 +423,7 @@ impl ProgramSemanticsLowerer for PythonSemanticLowerer {
                     &module_dynamic_hazards,
                     &class_names,
                     &class_constructors,
+                    local_lambda_targets,
                     builtin_proofs,
                     structural_node_index,
                     &mut binding_inventories,
@@ -468,6 +474,7 @@ struct PythonProcedureInventory<'tree> {
     module_slots_unproved: bool,
     scope_nodes: Vec<Node<'tree>>,
     class_constructors: HashMap<usize, ProcedureId>,
+    local_lambda_targets: HashMap<ProcedureId, HashMap<usize, ProcedureId>>,
 }
 
 enum PythonModuleBinding<'tree> {
@@ -538,6 +545,7 @@ fn enumerate_procedures<'tree>(
     let mut module_slots_unproved = false;
     let ascii_source = prepared.source().is_ascii();
     let mut scope_nodes = Vec::new();
+    let mut local_lambda_targets = HashMap::<ProcedureId, HashMap<usize, ProcedureId>>::default();
     let mut stack = vec![ProcedureEnumerationFrame {
         node: root,
         lexical_parent: None,
@@ -699,6 +707,35 @@ fn enumerate_procedures<'tree>(
                 Ok(identity) => identity,
                 Err(stop) => return Ok(stop.into_outcome()),
             };
+            if kind == ProcedureKind::Lambda
+                && let Some(owner) = frame.lexical_parent
+                && !properties.is_generator
+                && !frame.node.has_error()
+            {
+                // Defaults have definition-time effects this path does not lower.
+                let mut plain_formals = true;
+                if let Some(parameters) = frame.node.child_by_field_name("parameters") {
+                    let mut cursor = parameters.walk();
+                    for parameter in parameters.named_children(&mut cursor) {
+                        if cancellation.is_cancelled() {
+                            return Ok(inventory.cancelled());
+                        }
+                        if let Err(stop) = inventory.charge_traversal_entry() {
+                            return Ok(stop.into_outcome());
+                        }
+                        if !matches!(parameter.kind(), "identifier" | "comment") {
+                            plain_formals = false;
+                            break;
+                        }
+                    }
+                }
+                if plain_formals {
+                    local_lambda_targets
+                        .entry(owner)
+                        .or_default()
+                        .insert(frame.node.id(), identity.id);
+                }
+            }
             specs.push(ProcedureSpec {
                 id: identity.id,
                 callable: frame.node,
@@ -795,6 +832,7 @@ fn enumerate_procedures<'tree>(
         module_slots_unproved,
         scope_nodes,
         class_constructors,
+        local_lambda_targets,
     }))
 }
 
@@ -1629,6 +1667,584 @@ fn python_procedure_name<'a>(
     name.into()
 }
 
+const PYTHON_DICT_ITEMS_PROOF_NODE_LIMIT: usize = 8192;
+const PYTHON_DICT_ITEMS_ALTERNATIVE_LIMIT: usize = 8192;
+
+fn python_dict_cell(source: &str, expression: Node<'_>) -> Option<PythonDictCell> {
+    if let Some(key) = python_exact_dictionary_string_key(expression, source) {
+        return Some(PythonDictCell::Property(key.into()));
+    }
+    match python_dictionary_key_value(expression, source)? {
+        PythonDictionaryKeyValue::Integer {
+            negative: false,
+            magnitude,
+        } => magnitude.parse().ok().map(PythonDictCell::Index),
+        PythonDictionaryKeyValue::Boolean(value) => {
+            Some(PythonDictCell::Index(if value { 1 } else { 0 }))
+        }
+        PythonDictionaryKeyValue::String(_) | PythonDictionaryKeyValue::Integer { .. } => None,
+        PythonDictionaryKeyValue::None => None,
+    }
+}
+
+fn python_items_method_receiver<'tree>(call: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+    if call.kind() != "call" || !call_arguments(call).is_empty() {
+        return None;
+    }
+    let function = call.child_by_field_name("function")?;
+    if function.kind() != "attribute"
+        || function
+            .child_by_field_name("attribute")
+            .and_then(|name| node_text(source, name))
+            != Some("items")
+    {
+        return None;
+    }
+    function.child_by_field_name("object")
+}
+
+fn python_exact_dict_literal_keys<'tree>(
+    literal: Node<'tree>,
+    source: &str,
+) -> Option<(Vec<PythonDictKey<'tree>>, bool)> {
+    let mut keys: Vec<PythonDictKey<'tree>> = Vec::new();
+    let mut has_unknown_key = false;
+    for entry in named_children(literal) {
+        if entry.kind() != "pair" {
+            return None;
+        }
+        let key = entry.child_by_field_name("key")?;
+        entry.child_by_field_name("value")?;
+        if let Some(cell) = python_dict_cell(source, key) {
+            if !keys.iter().any(|existing| existing.cell == cell) {
+                keys.push(PythonDictKey {
+                    cell,
+                    expression: key,
+                });
+            }
+        } else {
+            has_unknown_key = true;
+        }
+    }
+    Some((keys, has_unknown_key))
+}
+
+fn python_dict_in_control_flow(node: Node<'_>, callable: Node<'_>) -> bool {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if parent == callable {
+            return false;
+        }
+        if matches!(
+            parent.kind(),
+            "if_statement"
+                | "elif_clause"
+                | "else_clause"
+                | "while_statement"
+                | "for_statement"
+                | "try_statement"
+                | "except_clause"
+                | "finally_clause"
+                | "with_statement"
+                | "match_statement"
+                | "case_clause"
+        ) {
+            return true;
+        }
+        current = parent.parent();
+    }
+    true
+}
+
+fn python_direct_local_name<'source, 'tree>(
+    node: Node<'tree>,
+    source: &'source str,
+    bindings: &PythonLexicalScopeInventory<'tree>,
+) -> Option<&'source str> {
+    let name = node_text(source, node)?;
+    (node.kind() == "identifier"
+        && bindings.name_resolution_at(name, node) == PythonLexicalNameResolution::Local)
+        .then_some(name)
+}
+
+fn python_add_dict_key<'tree>(
+    root: &mut PythonDictRootProof<'tree>,
+    expression: Node<'tree>,
+    source: &str,
+) {
+    if let Some(cell) = python_dict_cell(source, expression) {
+        if !root.keys.iter().any(|existing| existing.cell == cell) {
+            root.keys.push(PythonDictKey { cell, expression });
+        }
+    } else {
+        root.has_unknown_key = true;
+    }
+}
+
+fn python_is_simple_identifier_assignment<'tree>(
+    assignment: Node<'tree>,
+) -> Option<(Node<'tree>, Node<'tree>)> {
+    if assignment.kind() != "assignment" {
+        return None;
+    }
+    let left = assignment.child_by_field_name("left")?;
+    let right = assignment.child_by_field_name("right")?;
+    matches!(left.kind(), "identifier" | "keyword_identifier").then_some((left, right))
+}
+
+fn python_reference_is_supported_dict_use<'tree>(
+    node: Node<'_>,
+    callable: Node<'_>,
+    source: &str,
+    calls: &HashMap<usize, PythonDictItemsCallProof<'tree>>,
+    loops: &HashMap<usize, PythonDictItemsLoopProof<'tree>>,
+    writes: &HashSet<usize>,
+    aliases: &HashSet<usize>,
+) -> bool {
+    let mut ancestor = node.parent();
+    while let Some(parent) = ancestor {
+        if parent == callable {
+            break;
+        }
+        if is_nested_scope_kind(parent.kind()) {
+            return false;
+        }
+        ancestor = parent.parent();
+    }
+    if node
+        .parent()
+        .is_some_and(|parent| parent.kind() == "assignment" && field_matches(parent, "left", node))
+    {
+        return true;
+    }
+    if node.parent().is_some_and(|parent| {
+        parent.kind() == "assignment"
+            && field_matches(parent, "right", node)
+            && aliases.contains(&parent.id())
+            && parent
+                .child_by_field_name("left")
+                .is_some_and(|left| matches!(left.kind(), "identifier" | "keyword_identifier"))
+    }) {
+        return true;
+    }
+    if let Some(subscript) = node
+        .parent()
+        .filter(|parent| parent.kind() == "subscript" && field_matches(*parent, "value", node))
+    {
+        let mut target = subscript;
+        let mut parent = target.parent();
+        while let Some(wrapper) = parent.filter(|wrapper| {
+            matches!(
+                wrapper.kind(),
+                "pattern_list"
+                    | "tuple_pattern"
+                    | "list_pattern"
+                    | "tuple"
+                    | "list"
+                    | "expression_list"
+                    | "parenthesized_expression"
+                    | "as_pattern"
+                    | "as_pattern_target"
+            )
+        }) {
+            target = wrapper;
+            parent = wrapper.parent();
+        }
+        return match parent {
+            Some(parent)
+                if parent.kind() == "assignment" && field_matches(parent, "left", target) =>
+            {
+                writes.contains(&parent.id())
+            }
+            Some(parent)
+                if matches!(
+                    parent.kind(),
+                    "augmented_assignment" | "delete_statement" | "for_statement"
+                ) && field_matches(parent, "left", target) =>
+            {
+                false
+            }
+            Some(parent)
+                if matches!(parent.kind(), "with_item" | "with_clause" | "except_clause") =>
+            {
+                false
+            }
+            Some(parent) if parent.kind() == "delete_statement" => false,
+            _ => true,
+        };
+    }
+    if node.parent().is_some_and(|attribute| {
+        attribute.kind() == "attribute"
+            && field_matches(attribute, "object", node)
+            && attribute
+                .parent()
+                .is_some_and(|call| call.kind() == "call" && calls.contains_key(&call.id()))
+            && attribute
+                .child_by_field_name("attribute")
+                .and_then(|member| node_text(source, member))
+                == Some("items")
+    }) {
+        return true;
+    }
+    if node.parent().is_some_and(|parent| {
+        parent.kind() == "for_statement"
+            && field_matches(parent, "right", node)
+            && loops.contains_key(&parent.id())
+    }) {
+        return true;
+    }
+    false
+}
+
+fn collect_python_dict_items_proofs<'tree>(
+    callable: Node<'tree>,
+    source: &str,
+    bindings: &PythonLexicalScopeInventory<'tree>,
+    mutable_captures: &HashSet<Box<str>>,
+    frame_imports: &PythonFrameAccessImports,
+    builder: &mut ProcedureCfgBuilder,
+    cancellation: &CancellationToken,
+) -> Result<PythonDictItemsProofs<'tree>, PythonLoweringError> {
+    if callable.kind() != "function_definition" {
+        return Ok(PythonDictItemsProofs::default());
+    }
+    let proof_scope = callable
+        .parent()
+        .filter(|parent| parent.kind() == "decorated_definition")
+        .unwrap_or(callable);
+    if frame_imports.file_fails_closed
+        || !python_constant_local_syntax(proof_scope, source).names_safe
+    {
+        return Ok(PythonDictItemsProofs::default());
+    }
+    let Some(body) = callable.child_by_field_name("body") else {
+        return Ok(PythonDictItemsProofs::default());
+    };
+
+    let mut all_nodes = Vec::new();
+    let mut statements = Vec::new();
+    let mut stack = vec![(body, false)];
+    while let Some((node, nested)) = stack.pop() {
+        charge_python_binding_step(builder, cancellation)?;
+        if all_nodes.len() == PYTHON_DICT_ITEMS_PROOF_NODE_LIMIT {
+            return Ok(PythonDictItemsProofs::default());
+        }
+        all_nodes.push(node);
+        if !nested && matches!(node.kind(), "assignment" | "for_statement") {
+            statements.push(node);
+        }
+        if node != body && is_nested_scope_kind(node.kind()) {
+            stack.extend(
+                named_children(node)
+                    .into_iter()
+                    .rev()
+                    .map(|child| (child, true)),
+            );
+            continue;
+        }
+        stack.extend(
+            named_children(node)
+                .into_iter()
+                .rev()
+                .map(|child| (child, nested)),
+        );
+    }
+    if all_nodes
+        .iter()
+        .any(|node| calls_read_the_calling_frame(*node, source, frame_imports))
+        || all_nodes.iter().any(|node| {
+            node.kind() == "assignment"
+                && node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "assignment")
+        })
+    {
+        return Ok(PythonDictItemsProofs::default());
+    }
+    statements.sort_by_key(|node| (node.start_byte(), node.end_byte()));
+
+    let mut roots: HashMap<usize, PythonDictRootProof<'tree>> = HashMap::default();
+    let mut calls: HashMap<usize, PythonDictItemsCallProof<'tree>> = HashMap::default();
+    let mut loops: HashMap<usize, PythonDictItemsLoopProof<'tree>> = HashMap::default();
+    let mut write_roots: HashMap<usize, usize> = HashMap::default();
+    let mut dict_names: HashMap<Box<str>, usize> = HashMap::default();
+    let mut view_names_at: HashMap<Box<str>, usize> = HashMap::default();
+    let mut names_for_root: HashMap<Box<str>, HashSet<usize>> = HashMap::default();
+    let mut names_for_view: HashMap<Box<str>, HashSet<usize>> = HashMap::default();
+    let mut alias_assignments = HashSet::default();
+    let mut invalid_roots = HashSet::default();
+    let mut generated_alternatives = 0usize;
+
+    for statement in statements {
+        if statement.kind() == "for_statement" {
+            if python_dict_in_control_flow(statement, callable) {
+                continue;
+            }
+            if statement
+                .child_by_field_name("left")
+                .and_then(python_dict_items_target_binders)
+                .is_none()
+            {
+                continue;
+            }
+            let Some(iterable) = statement.child_by_field_name("right") else {
+                continue;
+            };
+            let (call_proof, new_call) =
+                if let Some(receiver) = python_items_method_receiver(iterable, source) {
+                    let Some(name) = python_direct_local_name(receiver, source, bindings) else {
+                        continue;
+                    };
+                    let Some(&root) = dict_names.get(name) else {
+                        continue;
+                    };
+                    if !roots.contains_key(&root) {
+                        continue;
+                    }
+                    if invalid_roots.contains(&root) {
+                        continue;
+                    }
+                    (PythonDictItemsCallProof { root, receiver }, true)
+                } else if iterable.kind() == "identifier" {
+                    let Some(name) = python_direct_local_name(iterable, source, bindings) else {
+                        continue;
+                    };
+                    let Some(&call_id) = view_names_at.get(name) else {
+                        continue;
+                    };
+                    let Some(&proof) = calls.get(&call_id) else {
+                        continue;
+                    };
+                    if invalid_roots.contains(&proof.root) {
+                        continue;
+                    }
+                    (proof, false)
+                } else {
+                    continue;
+                };
+            let Some(root_proof) = roots.get(&call_proof.root) else {
+                continue;
+            };
+            let alternatives = if root_proof.has_unknown_key {
+                1
+            } else {
+                root_proof.keys.len()
+            };
+            if generated_alternatives
+                .checked_add(alternatives)
+                .is_none_or(|total| total > PYTHON_DICT_ITEMS_ALTERNATIVE_LIMIT)
+            {
+                // Do not retain a partial identity proof for a root whose
+                // iteration alternatives exceed the bounded lowering budget.
+                // Final filtering removes its calls and stores as well.
+                invalid_roots.insert(call_proof.root);
+                continue;
+            }
+            for _ in 0..alternatives {
+                charge_python_binding_step(builder, cancellation)?;
+            }
+            generated_alternatives += alternatives;
+            if new_call {
+                calls.insert(iterable.id(), call_proof);
+            }
+            loops.insert(
+                statement.id(),
+                PythonDictItemsLoopProof {
+                    call: call_proof,
+                    key_count: root_proof.keys.len(),
+                    has_unknown_key: root_proof.has_unknown_key,
+                },
+            );
+            continue;
+        }
+
+        if python_dict_in_control_flow(statement, callable) {
+            if let Some((left, _)) = python_is_simple_identifier_assignment(statement)
+                && let Some(name) = node_text(source, left)
+            {
+                if let Some(root) = dict_names.get(name) {
+                    invalid_roots.insert(*root);
+                }
+                if let Some(call) = view_names_at.get(name).and_then(|call| calls.get(call)) {
+                    invalid_roots.insert(call.root);
+                }
+            }
+            if let Some(left) = statement.child_by_field_name("left")
+                && left.kind() == "subscript"
+                && let Some(base) = left.child_by_field_name("value")
+                && let Some(name) = python_direct_local_name(base, source, bindings)
+                && let Some(root) = dict_names.get(name)
+            {
+                invalid_roots.insert(*root);
+            }
+            continue;
+        }
+
+        if let Some(left) = statement.child_by_field_name("left")
+            && left.kind() == "subscript"
+            && let Some(base) = left.child_by_field_name("value")
+            && let Some(name) = python_direct_local_name(base, source, bindings)
+            && let Some(&root) = dict_names.get(name)
+        {
+            if let Some(key) = left.child_by_field_name("subscript")
+                && let Some(root_proof) = roots.get_mut(&root)
+                && python_scalar_subscript_key(key).is_some()
+                && python_dict_cell(source, key).is_some()
+                && !root_proof.has_unknown_key
+            {
+                python_add_dict_key(root_proof, key, source);
+                write_roots.insert(statement.id(), root);
+            } else {
+                // A dynamic key invokes user-defined hashing and equality
+                // against an already reachable dictionary. Its effects can
+                // mutate the mapping, so it is outside this local proof.
+                invalid_roots.insert(root);
+            }
+            continue;
+        }
+
+        let Some((left, right)) = python_is_simple_identifier_assignment(statement) else {
+            continue;
+        };
+        let Some(target) = python_direct_local_name(left, source, bindings) else {
+            continue;
+        };
+        let target = Box::<str>::from(target);
+        dict_names.remove(&target);
+        view_names_at.remove(&target);
+
+        if right.kind() == "dictionary" && !mutable_captures.contains(target.as_ref()) {
+            let Some((keys, has_unknown_key)) = python_exact_dict_literal_keys(right, source)
+            else {
+                continue;
+            };
+            let root = right.id();
+            roots.insert(
+                root,
+                PythonDictRootProof {
+                    keys,
+                    has_unknown_key,
+                },
+            );
+            dict_names.insert(target.clone(), root);
+            names_for_root.entry(target).or_default().insert(root);
+            continue;
+        }
+
+        if right.kind() == "identifier"
+            && let Some(name) = python_direct_local_name(right, source, bindings)
+        {
+            if let Some(&root) = dict_names.get(name) {
+                dict_names.insert(target.clone(), root);
+                names_for_root.entry(target).or_default().insert(root);
+                alias_assignments.insert(statement.id());
+                continue;
+            }
+            if let Some(&call) = view_names_at.get(name) {
+                view_names_at.insert(target.clone(), call);
+                if let Some(proof) = calls.get(&call) {
+                    names_for_view.entry(target).or_default().insert(proof.root);
+                }
+                alias_assignments.insert(statement.id());
+                continue;
+            }
+        }
+
+        if let Some(receiver) = python_items_method_receiver(right, source)
+            && let Some(name) = python_direct_local_name(receiver, source, bindings)
+            && let Some(&root) = dict_names.get(name)
+            && !invalid_roots.contains(&root)
+        {
+            let proof = PythonDictItemsCallProof { root, receiver };
+            calls.insert(right.id(), proof);
+            view_names_at.insert(target.clone(), right.id());
+            names_for_view.entry(target).or_default().insert(root);
+        }
+    }
+
+    // Exact allocation identity is only useful while every reference stays in
+    // the bounded local shape: alias assignment, keyed access, the proven
+    // items() call, or consuming a saved view in a for loop.
+    let supported_writes = write_roots.keys().copied().collect::<HashSet<_>>();
+    for binding in bindings.binding_nodes() {
+        let Some(name) = node_text(source, binding) else {
+            continue;
+        };
+        let affected = names_for_root
+            .get(name)
+            .into_iter()
+            .chain(names_for_view.get(name))
+            .flat_map(|roots| roots.iter().copied());
+        if binding.parent().is_some_and(|parent| {
+            parent.kind() == "assignment" && field_matches(parent, "left", binding)
+        }) {
+            continue;
+        }
+        invalid_roots.extend(affected);
+    }
+    for node in all_nodes {
+        if matches!(node.kind(), "class_definition" | "function_definition")
+            && let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|name| node_text(source, name))
+        {
+            if let Some(roots) = names_for_root.get(name) {
+                invalid_roots.extend(roots.iter().copied());
+            }
+            if let Some(roots) = names_for_view.get(name) {
+                invalid_roots.extend(roots.iter().copied());
+            }
+        }
+        if !matches!(node.kind(), "identifier" | "keyword_identifier")
+            || identifier_is_name_role(node)
+        {
+            continue;
+        }
+        let Some(name) = node_text(source, node) else {
+            continue;
+        };
+        if let Some(roots) = names_for_root.get(name)
+            && !python_reference_is_supported_dict_use(
+                node,
+                callable,
+                source,
+                &calls,
+                &loops,
+                &supported_writes,
+                &alias_assignments,
+            )
+        {
+            invalid_roots.extend(roots.iter().copied());
+        }
+        if let Some(roots) = names_for_view.get(name)
+            && !python_reference_is_supported_dict_use(
+                node,
+                callable,
+                source,
+                &calls,
+                &loops,
+                &supported_writes,
+                &alias_assignments,
+            )
+        {
+            invalid_roots.extend(roots.iter().copied());
+        }
+    }
+
+    roots.retain(|root, _| !invalid_roots.contains(root));
+    calls.retain(|_, proof| roots.contains_key(&proof.root));
+    loops.retain(|_, proof| roots.contains_key(&proof.call.root));
+    write_roots.retain(|_, root| roots.contains_key(root));
+    let iterated_roots = loops.values().map(|proof| proof.call.root).collect();
+    Ok(PythonDictItemsProofs {
+        roots,
+        calls,
+        loops,
+        iterated_roots,
+        writes: write_roots.into_keys().collect(),
+    })
+}
+
 struct LoweringContext<'tree, 'targets> {
     prepared: &'tree PreparedSyntaxTree,
     callable: Node<'tree>,
@@ -1638,6 +2254,8 @@ struct LoweringContext<'tree, 'targets> {
     constant_source_encoding_safe: OnceCell<bool>,
     /// Locals whose dict/list literal binding passes the syntactic guard.
     syntactically_fresh_literals: OnceCell<HashSet<Box<str>>>,
+    fresh_dictionary_keys: HashMap<usize, String>,
+    dictionary_key_additions: HashSet<usize>,
     constant_first_bindings: OnceCell<Option<HashMap<Box<str>, usize>>>,
     constant_guard_eligibility: HashMap<usize, bool>,
     constant_local_proof_work: Cell<usize>,
@@ -1648,6 +2266,7 @@ struct LoweringContext<'tree, 'targets> {
     local_list_allocations: HashMap<usize, AllocationId>,
     local_list_reads: HashSet<usize>,
     local_list_writes: HashMap<usize, LocalListWriteProof>,
+    dict_items: PythonDictItemsProofs<'tree>,
     field_locators: HashMap<Box<str>, SemanticLocator>,
     module_global_locations: HashMap<Box<str>, MemoryLocationId>,
     known_list_bindings: HashSet<Box<str>>,
@@ -1679,11 +2298,53 @@ struct LoweringContext<'tree, 'targets> {
     module_dynamic_hazards: &'targets HashSet<(usize, usize)>,
     class_names: &'targets HashSet<Box<str>>,
     class_constructors: &'targets HashMap<usize, ProcedureId>,
+    local_lambda_targets: Option<&'targets HashMap<usize, ProcedureId>>,
     builtin_proofs: PythonBuiltinProofs,
     structural_node_index: Option<&'targets StructuralNodeIndex>,
     bindings: &'targets PythonLexicalScopeInventory<'tree>,
     binding_inventories: &'targets HashMap<usize, PythonLexicalScopeInventory<'tree>>,
     cleanups: Vec<CleanupRegion<'tree>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PythonDictCell {
+    Property(Box<str>),
+    Index(u128),
+}
+
+#[derive(Clone)]
+struct PythonDictKey<'tree> {
+    cell: PythonDictCell,
+    expression: Node<'tree>,
+}
+
+#[derive(Clone)]
+struct PythonDictRootProof<'tree> {
+    keys: Vec<PythonDictKey<'tree>>,
+    has_unknown_key: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PythonDictItemsCallProof<'tree> {
+    root: usize,
+    receiver: Node<'tree>,
+}
+
+#[derive(Clone)]
+struct PythonDictItemsLoopProof<'tree> {
+    call: PythonDictItemsCallProof<'tree>,
+    key_count: usize,
+    has_unknown_key: bool,
+}
+
+#[derive(Default)]
+struct PythonDictItemsProofs<'tree> {
+    roots: HashMap<usize, PythonDictRootProof<'tree>>,
+    calls: HashMap<usize, PythonDictItemsCallProof<'tree>>,
+    loops: HashMap<usize, PythonDictItemsLoopProof<'tree>>,
+    /// Only an accepted items() loop may scope away a display's dynamic-key gap.
+    iterated_roots: HashSet<usize>,
+    writes: HashSet<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1696,6 +2357,21 @@ enum FreshContainerKind {
 struct FreshContainerCandidate<'tree> {
     binding: Node<'tree>,
     kind: FreshContainerKind,
+    builtin_dictionary: bool,
+}
+
+enum FreshSubscriptKey {
+    Literal,
+    String {
+        access: usize,
+        key: dictionary_keys::ExactString,
+    },
+}
+
+#[derive(Default)]
+struct PythonSyntacticFreshLocals {
+    names: HashSet<Box<str>>,
+    has_dict_items_candidate: bool,
 }
 
 fn is_nested_scope_kind(kind: &str) -> bool {
@@ -1722,6 +2398,7 @@ fn lower_procedure<'tree, 'targets>(
     module_dynamic_hazards: &'targets HashSet<(usize, usize)>,
     class_names: &'targets HashSet<Box<str>>,
     class_constructors: &'targets HashMap<usize, ProcedureId>,
+    local_lambda_targets: Option<&'targets HashMap<usize, ProcedureId>>,
     builtin_proofs: PythonBuiltinProofs,
     structural_node_index: Option<&'targets StructuralNodeIndex>,
     binding_inventories: &mut HashMap<usize, PythonLexicalScopeInventory<'tree>>,
@@ -1813,6 +2490,8 @@ fn lower_procedure<'tree, 'targets>(
         constant_local_syntax: OnceCell::new(),
         constant_source_encoding_safe: OnceCell::new(),
         syntactically_fresh_literals: OnceCell::new(),
+        fresh_dictionary_keys: HashMap::default(),
+        dictionary_key_additions: HashSet::default(),
         constant_first_bindings: OnceCell::new(),
         constant_guard_eligibility: HashMap::default(),
         constant_local_proof_work: Cell::new(8192),
@@ -1823,6 +2502,7 @@ fn lower_procedure<'tree, 'targets>(
         local_list_allocations: HashMap::default(),
         local_list_reads: HashSet::default(),
         local_list_writes: HashMap::default(),
+        dict_items: PythonDictItemsProofs::default(),
         field_locators: HashMap::default(),
         module_global_locations: HashMap::default(),
         known_list_bindings: HashSet::default(),
@@ -1858,6 +2538,7 @@ fn lower_procedure<'tree, 'targets>(
         module_dynamic_hazards,
         class_names,
         class_constructors,
+        local_lambda_targets,
         builtin_proofs,
         structural_node_index,
         bindings,
@@ -1904,6 +2585,9 @@ fn lower_procedure<'tree, 'targets>(
         .expect("the frame-access scan was just computed");
     let body_rebinds_dynamically =
         body_rebinds_locals_dynamically(prepared.source(), spec.callable, spec.body);
+    if body_rebinds_dynamically || frame_access_imports.file_fails_closed {
+        context.local_lambda_targets = None;
+    }
     if !body_rebinds_dynamically {
         (
             context.local_list_calls,
@@ -1926,13 +2610,25 @@ fn lower_procedure<'tree, 'targets>(
         cancellation,
         frame_access_imports,
     )?;
+    let has_dict_items_candidate = syntactically_fresh.has_dict_items_candidate;
     assert!(
         context
             .syntactically_fresh_literals
-            .set(syntactically_fresh)
+            .set(syntactically_fresh.names)
             .is_ok(),
         "the syntactic-fresh set is computed once per procedure"
     );
+    if !body_rebinds_dynamically && has_dict_items_candidate {
+        context.dict_items = collect_python_dict_items_proofs(
+            spec.callable,
+            prepared.source(),
+            bindings,
+            &spec.mutable_captures,
+            frame_access_imports,
+            &mut builder,
+            cancellation,
+        )?;
+    }
     report_python_procedure_work(
         file,
         spec,
@@ -2596,7 +3292,10 @@ fn has_local_list_candidate(
                             .and_then(|function| function.child_by_field_name("object")),
                         _ => None,
                     });
-                    if target_receiver.is_some_and(matches_receiver)
+                    let alias_source = operation
+                        .filter(|_| left.is_some_and(|target| target.kind() == "identifier"));
+                    if alias_source.is_some_and(matches_receiver)
+                        || target_receiver.is_some_and(matches_receiver)
                         || operation_receiver.is_some_and(matches_receiver)
                     {
                         return true;
@@ -2796,8 +3495,8 @@ fn direct_local_list_operations(
                 .iter()
                 .map(|node| local_list_element(*node, source))
                 .collect::<Vec<_>>();
-            let mut occurrences = HashSet::default();
-            occurrences.insert(left.id());
+            let mut occurrences = HashMap::default();
+            occurrences.insert(name, 1usize);
             let mut candidate_calls = HashMap::default();
             let mut candidate_reads = HashSet::default();
             let mut candidate_writes = HashMap::default();
@@ -2816,23 +3515,62 @@ fn direct_local_list_operations(
                 } else {
                     (None, expression)
                 };
+                let receiver_name = |receiver: Node<'_>| {
+                    (receiver.kind() == "identifier")
+                        .then(|| node_text(source, receiver))
+                        .flatten()
+                };
+                let indexed_read = |access| {
+                    let (receiver, index) = local_list_subscript(access)?;
+                    let index = is_structural_constant_index(source, index)?;
+                    (index < elements.len() as u64).then_some(receiver_name(receiver)?)
+                };
+                if let Some(target) = target
+                    && let Some(from) = receiver_name(operation)
+                    && occurrences.contains_key(from)
+                {
+                    let Some(alias) = receiver_name(target) else {
+                        break;
+                    };
+                    if occurrences.contains_key(alias)
+                        || !local_list_safe_target(target, &names, source, &is_local)
+                    {
+                        break;
+                    }
+                    *occurrences.get_mut(from).expect("tracked list binding") += 1;
+                    occurrences.insert(alias, 1);
+                    continue;
+                }
                 if operation.kind() == "call" {
                     let Some(function) = operation.child_by_field_name("function") else {
                         break;
                     };
+                    let arguments = call_arguments(operation);
+                    if target.is_none()
+                        && function.kind() == "identifier"
+                        && let [argument] = arguments.as_slice()
+                        && let Some(receiver) = indexed_read(*argument)
+                        && let Some(uses) = occurrences.get_mut(receiver)
+                    {
+                        // The element is read before the call can act. End the
+                        // proof here and let full occurrence coverage reject any
+                        // later access through this list or one of its aliases.
+                        *uses += 1;
+                        candidate_reads.insert(argument.id());
+                        break;
+                    }
                     let (Some(receiver), Some(member)) = (
                         function.child_by_field_name("object"),
                         function.child_by_field_name("attribute"),
                     ) else {
                         break;
                     };
-                    if function.kind() != "attribute"
-                        || receiver.kind() != "identifier"
-                        || node_text(source, receiver) != Some(name)
-                    {
+                    let Some(uses) = receiver_name(receiver)
+                        .and_then(|receiver| occurrences.get_mut(receiver))
+                        .filter(|_| function.kind() == "attribute")
+                    else {
                         break;
-                    }
-                    let arguments = call_arguments(operation);
+                    };
                     if arguments.iter().any(|argument| {
                         matches!(
                             argument.kind(),
@@ -2845,7 +3583,12 @@ fn direct_local_list_operations(
                         Some("append")
                             if target.is_none()
                                 && arguments.len() == 1
-                                && local_list_operand(arguments[0], source, &stable_operand)
+                                && (arguments[0].kind() == "call"
+                                    || local_list_operand(
+                                        arguments[0],
+                                        source,
+                                        &stable_operand,
+                                    ))
                                 && elements.len() < MAX_LIST =>
                         {
                             let index = elements.len() as u64;
@@ -2882,7 +3625,7 @@ fn direct_local_list_operations(
                         }
                         _ => break,
                     };
-                    occurrences.insert(receiver.id());
+                    *uses += 1;
                     candidate_calls.insert(
                         operation.id(),
                         LocalListProof {
@@ -2896,20 +3639,12 @@ fn direct_local_list_operations(
                     if operation.kind() == "subscript"
                         && local_list_safe_target(target, &names, source, &is_local)
                     {
-                        let (Some(receiver), Some(index)) = (
-                            operation.child_by_field_name("value"),
-                            scalar_subscript_index(operation),
-                        ) else {
+                        let Some(uses) = indexed_read(operation)
+                            .and_then(|receiver| occurrences.get_mut(receiver))
+                        else {
                             break;
                         };
-                        if receiver.kind() != "identifier"
-                            || node_text(source, receiver) != Some(name)
-                            || !is_structural_constant_index(source, index)
-                                .is_some_and(|i| i < elements.len() as u64)
-                        {
-                            break;
-                        }
-                        occurrences.insert(receiver.id());
+                        *uses += 1;
                         candidate_reads.insert(operation.id());
                         local_list_forget_target(&mut elements, target, source);
                         continue;
@@ -2917,10 +3652,7 @@ fn direct_local_list_operations(
                     if target.kind() == "subscript"
                         && local_list_operand(operation, source, &stable_operand)
                     {
-                        let (Some(receiver), Some(index)) = (
-                            target.child_by_field_name("value"),
-                            scalar_subscript_index(target),
-                        ) else {
+                        let Some((receiver, index)) = local_list_subscript(target) else {
                             break;
                         };
                         let Some(index) = is_structural_constant_index(source, index)
@@ -2928,16 +3660,18 @@ fn direct_local_list_operations(
                         else {
                             break;
                         };
-                        if receiver.kind() != "identifier"
-                            || node_text(source, receiver) != Some(name)
-                            || !elements
-                                .get(index)
-                                .is_some_and(LocalListElement::safe_to_release)
-                        {
+                        let Some(uses) = receiver_name(receiver)
+                            .and_then(|receiver| occurrences.get_mut(receiver))
+                            .filter(|_| {
+                                elements
+                                    .get(index)
+                                    .is_some_and(LocalListElement::safe_to_release)
+                            })
+                        else {
                             break;
-                        }
+                        };
                         elements[index] = local_list_element(operation, source);
-                        occurrences.insert(receiver.id());
+                        *uses += 1;
                         candidate_writes.insert(
                             expression.id(),
                             LocalListWriteProof {
@@ -2957,9 +3691,15 @@ fn direct_local_list_operations(
             if (!candidate_calls.is_empty()
                 || !candidate_reads.is_empty()
                 || !candidate_writes.is_empty())
-                // Every accepted occurrence above is a distinct identifier
-                // with this name, so equal counts prove the full set covered.
-                && names.get(name).is_some_and(|facts| facts.occurrences == occurrences.len())
+                // The indexed-store certificate still requires a single
+                // binding for the whole lifetime, including after the store.
+                && (occurrences.len() == 1 || candidate_writes.is_empty())
+                // Count each distinct binding or receiver occurrence once.
+                // Every alias must be single-assignment, with no use outside
+                // the established order through which the list could escape.
+                && occurrences.iter().all(|(binding, count)| {
+                    names.get(binding).is_some_and(|facts| facts.occurrences == *count)
+                })
             {
                 calls.extend(candidate_calls);
                 reads.extend(candidate_reads);
@@ -3028,6 +3768,13 @@ fn direct_list_statement(node: Node<'_>) -> Option<Node<'_>> {
     }
     let children = named_children(node);
     (children.len() == 1).then(|| children[0])
+}
+
+fn local_list_subscript(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    Some((
+        node.child_by_field_name("value")?,
+        scalar_subscript_index(node)?,
+    ))
 }
 
 /// A comma makes Python's subscription argument a tuple, including `x[0,]`.
@@ -4957,10 +5704,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 Some(value),
             ));
         };
-        // Only the string forms the base lowering already named as an exact
-        // Property may stay exact. Raw or unicode prefixes, concatenated and
-        // parenthesized strings, and physical line ends keep the base's
-        // dynamic index store, which a dynamic read observes.
+        if let Some(key) = subscript
+            .parent()
+            .and_then(|access| self.fresh_dictionary_keys.get(&access.id()))
+            .cloned()
+        {
+            self.expression_value(builder, subscript, self.expression_value_kind(subscript))?;
+            return Ok((MemoryLocationKind::Property { base, key }, None));
+        }
+        // Without a local dictionary proof, only the original plain literal
+        // form names an exact Property.
         let string_like = matches!(scalar_key.kind(), "string" | "concatenated_string")
             || python_dictionary_key_value(scalar_key, self.prepared.source())
                 .is_some_and(|key| matches!(key, PythonDictionaryKeyValue::String(_)));
@@ -6675,7 +7428,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     .session
                     .add_memory_location(builder, access, location_kind)?;
                 self.record_dynamic_subscript_key_use(builder, access, dynamic_key, "__getitem__")?;
-                if keyed_property {
+                if keyed_property && !self.fresh_dictionary_keys.contains_key(&node.id()) {
                     self.add_keyed_property_identity_gap(builder, access, location)?;
                 } else if dynamic_index {
                     self.add_dynamic_index_gap(builder, access, location)?;
@@ -6743,7 +7496,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             "binary_operator" | "unary_operator" | "not_operator" => {
                 let proven_builtin = self.proven_guard_arithmetic.contains(&node.id());
-                if !proven_builtin && may_invoke_user_code(node) {
+                if !proven_builtin
+                    && !self.dictionary_key_additions.contains(&node.id())
+                    && may_invoke_user_code(node)
+                {
                     self.session.record_gap(
                         builder,
                         entry,
@@ -7228,7 +7984,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                                 access,
                                 required_field(target, "value")?,
                                 required_field(target, "subscript")?,
-                            ) =>
+                            ) && !self.dict_items.writes.contains(&access.id()) =>
                         {
                             self.implicit_abort_route(builder, target, target_point, scope, stack)?;
                         }
@@ -7396,11 +8152,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         ..
                     }
                 );
+                let proven_dict_store = self.dict_items.writes.contains(&access.id());
                 let location = self
                     .session
                     .add_memory_location(builder, point, location_kind)?;
                 self.record_dynamic_subscript_key_use(builder, point, dynamic_key, "__setitem__")?;
-                if !self.proven_list_index(access, value_node, subscript) {
+                if !self.proven_list_index(access, value_node, subscript)
+                    && !proven_dict_store
+                    && !self.fresh_dictionary_keys.contains_key(&target.id())
+                {
                     self.session.record_gap(
                         builder,
                         point,
@@ -7410,7 +8170,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         "subscription special-method invocation requires type refinement",
                     )?;
                 }
-                if !keyed_property && dynamic_index {
+                if !keyed_property && dynamic_index && !proven_dict_store {
                     self.add_dynamic_index_gap(builder, point, location)?;
                 }
                 self.append_effect(
@@ -8055,12 +8815,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     /// binding tokens, and one walk over the callable rejects a candidate at
     /// its first non-whitelisted occurrence.
     fn collect_syntactically_fresh_locals(
-        &self,
+        &mut self,
         builder: &mut ProcedureCfgBuilder,
         cancellation: &CancellationToken,
         frame_imports: &PythonFrameAccessImports,
-    ) -> Result<HashSet<Box<str>>, PythonLoweringError> {
-        let mut fresh = HashSet::default();
+    ) -> Result<PythonSyntacticFreshLocals, PythonLoweringError> {
+        let mut fresh = PythonSyntacticFreshLocals::default();
         if self.callable.kind() != "function_definition" {
             return Ok(fresh);
         }
@@ -8072,11 +8832,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // existing constant-local proof already rejects those callables, so
         // reuse it: a callable that fails gets no syntactically fresh locals
         // and every literal in it is marked.
-        if !self
+        let local_syntax = *self
             .constant_local_syntax
-            .get_or_init(|| python_constant_local_syntax(self.callable, self.prepared.source()))
-            .names_safe
-        {
+            .get_or_init(|| python_constant_local_syntax(self.callable, self.prepared.source()));
+        if !local_syntax.names_safe {
             return Ok(fresh);
         }
         let Some(body) = self.callable.child_by_field_name("body") else {
@@ -8084,12 +8843,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         };
         let source = self.prepared.source();
         let mut candidates: HashMap<Box<str>, FreshContainerCandidate<'tree>> = HashMap::default();
+        let mut has_dictionary_assignment = false;
+        let mut has_for_statement = false;
         let mut stack = vec![body];
         while let Some(node) = stack.pop() {
             charge_python_binding_step(builder, cancellation)?;
             if node != body && is_nested_scope_kind(node.kind()) {
                 continue;
             }
+            has_for_statement |= node.kind() == "for_statement";
             if node.kind() == "assignment"
                 && let (Some(left), Some(right)) = (
                     node.child_by_field_name("left"),
@@ -8099,6 +8861,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 && matches!(right.kind(), "dictionary" | "list")
                 && let Some(name) = node_text(source, left)
             {
+                has_dictionary_assignment |= right.kind() == "dictionary";
                 candidates
                     .entry(Box::<str>::from(name))
                     .or_insert(FreshContainerCandidate {
@@ -8108,10 +8871,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         } else {
                             FreshContainerKind::List
                         },
+                        builtin_dictionary: right.kind() == "dictionary"
+                            && dictionary_keys::has_only_builtin_literal_keys(right, source),
                     });
             }
             stack.extend(named_children(node));
         }
+        fresh.has_dict_items_candidate = has_dictionary_assignment && has_for_statement;
         if candidates.is_empty() {
             return Ok(fresh);
         }
@@ -8139,11 +8905,26 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // decorators and annotations are included, so a reference there fails
         // closed.
         let mut rejected: HashSet<Box<str>> = HashSet::default();
+        let mut dictionary_keys: HashMap<&str, Vec<(usize, dictionary_keys::ExactString)>> =
+            HashMap::default();
+        let prove_string_keys = candidates
+            .values()
+            .any(|candidate| candidate.builtin_dictionary)
+            && local_syntax.first_match.is_none()
+            && *self.constant_source_encoding_safe.get_or_init(|| {
+                python_default_source_encoding(self.prepared.tree().root_node(), source)
+            });
+        let stable_strings = if prove_string_keys {
+            self.local_dictionary_key_strings(body, builder, cancellation)?
+        } else {
+            dictionary_keys::StringBindings::default()
+        };
+        let mut remaining_key_proofs = 128usize;
         let mut stack = vec![(self.callable, false)];
         while let Some((node, nested)) = stack.pop() {
             charge_python_binding_step(builder, cancellation)?;
             if calls_read_the_calling_frame(node, source, frame_imports) {
-                return Ok(HashSet::default());
+                return Ok(fresh);
             }
             if node != self.callable
                 && matches!(node.kind(), "identifier" | "keyword_identifier")
@@ -8151,15 +8932,41 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 && let Some(name) = node_text(source, node)
                 && let Some(candidate) = candidates.get(name)
                 && node.id() != candidate.binding.id()
-                && (nested
-                    || !self.fresh_reference_is_whitelisted(
+            {
+                let key = if nested {
+                    None
+                } else {
+                    self.fresh_subscript_access(
                         node,
                         candidate.kind,
+                        |key| {
+                            if !prove_string_keys || !candidate.builtin_dictionary {
+                                return None;
+                            }
+                            remaining_key_proofs = remaining_key_proofs.checked_sub(1)?;
+                            dictionary_keys::exact_string(key, source, |reference| {
+                                let name = node_text(source, reference)?;
+                                if self.bindings.name_resolution_at(name, reference)
+                                    != PythonLexicalNameResolution::Local
+                                {
+                                    return None;
+                                }
+                                stable_strings.read(name, reference.start_byte())
+                            })
+                        },
                         builder,
                         cancellation,
-                    )?)
-            {
-                rejected.insert(Box::<str>::from(name));
+                    )?
+                };
+                match key {
+                    Some(FreshSubscriptKey::String { access, key }) => {
+                        dictionary_keys.entry(name).or_default().push((access, key));
+                    }
+                    Some(FreshSubscriptKey::Literal) => {}
+                    None => {
+                        rejected.insert(Box::<str>::from(name));
+                    }
+                }
             }
             let child_nested =
                 nested || (node != self.callable && is_nested_scope_kind(node.kind()));
@@ -8178,12 +8985,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         {
             redirected.insert(Box::<str>::from(name));
         }
+        let mut visited_key_bindings = HashSet::default();
         for (name, candidate) in candidates {
             let (count, identity) = binding_counts[&name];
             if count != 1
                 || !identity
                 || rejected.contains(name.as_ref())
                 || self.parameters.contains_key(name.as_ref())
+                || self.mutable_captures.contains(name.as_ref())
                 || self.redirected_names.contains(name.as_ref())
                 || redirected.contains(name.as_ref())
             {
@@ -8199,52 +9008,119 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }) {
                 continue;
             }
-            fresh.insert(name);
+            for (access, key) in dictionary_keys.remove(name.as_ref()).unwrap_or_default() {
+                stable_strings.record_additions(
+                    &key,
+                    &mut visited_key_bindings,
+                    &mut self.dictionary_key_additions,
+                );
+                self.fresh_dictionary_keys.insert(access, key.value);
+            }
+            fresh.names.insert(name);
         }
         Ok(fresh)
     }
 
-    fn fresh_reference_is_whitelisted(
+    fn fresh_subscript_access(
         &self,
         identifier: Node<'tree>,
         kind: FreshContainerKind,
+        exact_string: impl FnOnce(Node<'tree>) -> Option<dictionary_keys::ExactString>,
         builder: &mut ProcedureCfgBuilder,
         cancellation: &CancellationToken,
-    ) -> Result<bool, PythonLoweringError> {
+    ) -> Result<Option<FreshSubscriptKey>, PythonLoweringError> {
         let source = self.prepared.source();
         let Some(subscript) = identifier.parent() else {
-            return Ok(false);
+            return Ok(None);
         };
         if subscript.kind() != "subscript" || !field_matches(subscript, "value", identifier) {
-            return Ok(false);
+            return Ok(None);
         }
-        let Some(key) = subscript.child_by_field_name("subscript") else {
-            return Ok(false);
+        let Some(key_node) = subscript
+            .child_by_field_name("subscript")
+            .and_then(python_scalar_subscript_key)
+        else {
+            return Ok(None);
         };
-        let Some(key_node) = python_scalar_subscript_key(key) else {
-            return Ok(false);
-        };
-        let Some(key) = python_dictionary_key_value(key_node, source) else {
-            return Ok(false);
-        };
-        let exact = match (kind, &key) {
-            (FreshContainerKind::Dictionary, PythonDictionaryKeyValue::String(_)) => {
-                python_exact_dictionary_string_key(key_node, source).is_some()
+        if !self.fresh_subscript_use_is_load_or_plain_store(subscript, builder, cancellation)? {
+            return Ok(None);
+        }
+        if kind == FreshContainerKind::Dictionary
+            && let Some(key) = exact_string(key_node)
+        {
+            return Ok(Some(FreshSubscriptKey::String {
+                access: subscript.id(),
+                key,
+            }));
+        }
+        let exact = match kind {
+            FreshContainerKind::Dictionary => {
+                dictionary_keys::is_exact_dictionary_literal(key_node, source)
             }
-            (
-                _,
-                PythonDictionaryKeyValue::Integer {
-                    negative: false,
-                    magnitude,
-                },
-            ) => magnitude.parse::<u128>().is_ok(),
-            (_, PythonDictionaryKeyValue::Boolean(_)) => true,
-            _ => false,
+            FreshContainerKind::List => dictionary_keys::is_exact_index_literal(key_node, source),
         };
-        if !exact {
-            return Ok(false);
+        Ok(exact.then_some(FreshSubscriptKey::Literal))
+    }
+
+    /// A uniquely bound, uncaptured outer-block local cannot change on the
+    /// way to a later use. The lexical inventory counts every authored write.
+    /// The caller has already screened frame access and match captures.
+    fn local_dictionary_key_strings(
+        &self,
+        body: Node<'tree>,
+        builder: &mut ProcedureCfgBuilder,
+        cancellation: &CancellationToken,
+    ) -> Result<dictionary_keys::StringBindings, PythonLoweringError> {
+        let source = self.prepared.source();
+        let mut assignments = Vec::new();
+        let mut counts = HashMap::default();
+        let mut cursor = body.walk();
+        for statement in body.named_children(&mut cursor).take(128) {
+            charge_python_binding_step(builder, cancellation)?;
+            let Some(assignment) =
+                direct_list_statement(statement).filter(|node| node.kind() == "assignment")
+            else {
+                continue;
+            };
+            let (Some(target), Some(value)) = (
+                assignment.child_by_field_name("left"),
+                assignment.child_by_field_name("right"),
+            ) else {
+                continue;
+            };
+            if target.kind() == "identifier"
+                && let Some(name) = node_text(source, target)
+                && !self.parameters.contains_key(name)
+                && !self.mutable_captures.contains(name)
+                && self.bindings.name_resolution_at(name, target)
+                    == PythonLexicalNameResolution::Local
+            {
+                assignments.push((name, assignment.end_byte(), value));
+                counts.insert(name, 0usize);
+            }
         }
-        self.fresh_subscript_use_is_load_or_plain_store(subscript, builder, cancellation)
+        if counts.is_empty() {
+            return Ok(dictionary_keys::StringBindings::default());
+        }
+        for binding in self.bindings.binding_nodes() {
+            charge_python_binding_step(builder, cancellation)?;
+            if let Some(name) = node_text(source, binding)
+                && let Some(count) = counts.get_mut(name)
+            {
+                *count += 1;
+            }
+        }
+        let mut values = dictionary_keys::StringBindings::default();
+        for (name, end, value) in assignments {
+            if counts[name] == 1
+                && let Some(exact) = dictionary_keys::exact_string(value, source, |reference| {
+                    values.read(node_text(source, reference)?, reference.start_byte())
+                })
+            {
+                values.insert(name, end, exact);
+            }
+        }
+        Ok(values)
     }
 
     /// The subscript itself may be a load or a plain assignment target. Any
@@ -8274,6 +9150,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     | "list"
                     | "expression_list"
                     | "parenthesized_expression"
+                    | "list_splat_pattern"
+                    | "as_pattern_target"
             ) {
                 charge_python_binding_step(builder, cancellation)?;
                 child = parent;
@@ -8286,7 +9164,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     field_matches(parent, "right", child)
                         || (parent.kind() == "assignment"
                             && field_matches(parent, "left", child)
-                            && child.id() == subscript.id())
+                            && child.id() == subscript.id()
+                            && parent.child_by_field_name("type").is_none()
+                            && parent
+                                .child_by_field_name("right")
+                                .is_some_and(|right| right.kind() != "assignment")
+                            && !parent.parent().is_some_and(|outer| {
+                                outer.kind() == "assignment"
+                                    && field_matches(outer, "right", parent)
+                            }))
                 }
                 "for_statement" | "for_in_clause" => field_matches(parent, "right", child),
                 "with_item" | "with_clause" | "except_clause" => {
@@ -8426,6 +9312,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         self.syntactically_fresh_literals
             .get()
             .is_some_and(|fresh| fresh.contains(name))
+            || self.dict_items.iterated_roots.contains(&node.id())
     }
 
     fn object_literal_expression(
@@ -8478,10 +9365,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         ..
                     }
                 );
+                let proven_items_dict = self.dict_items.iterated_roots.contains(&node.id());
                 let location = self
                     .session
                     .add_memory_location(builder, store, location_kind)?;
-                if !keyed_property && dynamic_index {
+                if !keyed_property && dynamic_index && !proven_items_dict {
                     self.add_dynamic_index_gap(builder, store, location)?;
                 }
                 // A display builds a builtin dict, so only the key's own
@@ -9194,6 +10082,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let binding_boundary = self.session.add_node_point(builder, binding, Vec::new())?;
         let body_entry = self.session.add_node_point(builder, body, Vec::new())?;
         let first_iteration = self.builtin_range_has_first_iteration(iterable);
+        let dict_items = self.dict_items.loops.get(&node.id()).cloned();
+        let empty_dict_items = dict_items
+            .as_ref()
+            .is_some_and(|proof| proof.key_count == 0 && !proof.has_unknown_key);
         let alternative_entry = alternative
             .map(|body| self.session.add_node_point(builder, body, Vec::new()))
             .transpose()?;
@@ -9207,7 +10099,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
         )?;
-        if !first_iteration {
+        if !first_iteration && dict_items.is_none() {
             self.session.record_gap(
                 builder,
                 test,
@@ -9221,7 +10113,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             // through the enclosing handlers and cleanups, not a missing edge.
             self.implicit_abort_route(builder, node, test, scope, stack)?;
         }
-        if binding_requires_runtime_protocol(binding) {
+        if binding_requires_runtime_protocol(binding) && dict_items.is_none() {
             self.session.record_gap(
                 builder,
                 binding_boundary,
@@ -9233,26 +10125,44 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             // Unpacking and attribute or item stores lower their own abort
             // routes below, as they do for an assignment statement.
         }
-        let iteration_source = single_literal_sequence_element(iterable, || {
-            charge_python_binding_step(builder, self.session.cancellation())
-        })?;
-        let unknown_kind = if is_unpacking_target(binding) {
-            PYTHON_UNKNOWN_UNPACK_ELEMENT
+        let binding_completion = if empty_dict_items {
+            None
+        } else if let Some(proof) = dict_items.as_ref() {
+            self.append_dict_items_target_assignments(
+                builder,
+                binding_entry,
+                binding_boundary,
+                node,
+                binding,
+                proof,
+            )?
         } else {
-            PYTHON_UNKNOWN_ITERATION_ELEMENT
+            let iteration_source = single_literal_sequence_element(iterable, || {
+                charge_python_binding_step(builder, self.session.cancellation())
+            })?;
+            let unknown_kind = if is_unpacking_target(binding) {
+                PYTHON_UNKNOWN_UNPACK_ELEMENT
+            } else {
+                PYTHON_UNKNOWN_ITERATION_ELEMENT
+            };
+            self.append_target_source_assignments(
+                builder,
+                binding_boundary,
+                node,
+                binding,
+                iteration_source,
+                unknown_kind,
+                loop_scope,
+                stack,
+            )?
         };
-        let binding_completion = self.append_target_source_assignments(
-            builder,
-            binding_boundary,
-            node,
-            binding,
-            iteration_source,
-            unknown_kind,
-            loop_scope,
-            stack,
-        )?;
-        self.session
-            .add_target_edge(builder, test, EdgeTarget::conditional_true(binding_entry))?;
+        if !empty_dict_items {
+            self.session.add_target_edge(
+                builder,
+                test,
+                EdgeTarget::conditional_true(binding_entry),
+            )?;
+        }
         self.session.add_target_edge(
             builder,
             test,
@@ -9273,17 +10183,23 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 scope,
             });
         }
+        // Keep lowering the body so its call sites remain visible to policy
+        // binding, even when the proven empty dictionary has no path into it.
+        // In that case neither the test nor a binding completion reaches this
+        // detached body entry, so its effects cannot become reachable.
         stack.push(Work::Statement {
             node: body,
             entry: body_entry,
             next: EdgeTarget::loop_back(test),
             scope: loop_scope,
         });
-        self.session.add_target_edge(
-            builder,
-            binding_entry,
-            EdgeTarget::normal(binding_boundary),
-        )?;
+        if !empty_dict_items && dict_items.is_none() {
+            self.session.add_target_edge(
+                builder,
+                binding_entry,
+                EdgeTarget::normal(binding_boundary),
+            )?;
+        }
         if first_iteration {
             let arguments = call_arguments(iterable);
             self.schedule_expressions(
@@ -9303,6 +10219,153 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             });
         }
         Ok(())
+    }
+
+    fn append_dict_items_target_assignments(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        dispatch: ProgramPointId,
+        join: ProgramPointId,
+        access: Node<'tree>,
+        target: Node<'tree>,
+        proof: &PythonDictItemsLoopProof<'tree>,
+    ) -> Result<Option<ProgramPointId>, PythonLoweringError> {
+        let (key_target, value_target) = python_dict_items_target_binders(target)
+            .expect("a dictionary-items proof has a two-name tuple target");
+
+        // Exact entries are separate possible values for this iteration. A
+        // branch-local load keeps each value paired with its exact key cell.
+        let key_expressions = if proof.has_unknown_key {
+            Vec::new()
+        } else {
+            let root = self
+                .dict_items
+                .roots
+                .get(&proof.call.root)
+                .expect("a dictionary-items loop proof retains its root");
+            assert!(proof.key_count <= root.keys.len());
+            root.keys[..proof.key_count]
+                .iter()
+                .map(|key| key.expression)
+                .collect::<Vec<_>>()
+        };
+
+        if !key_expressions.is_empty() {
+            let base = self.expression_value(
+                builder,
+                proof.call.receiver,
+                self.expression_value_kind(proof.call.receiver),
+            )?;
+            let multiple_keys = key_expressions.len() > 1;
+            for key_expression in key_expressions {
+                let point = if multiple_keys {
+                    self.session.add_node_point(builder, target, Vec::new())?
+                } else {
+                    join
+                };
+                self.session
+                    .add_target_edge(builder, dispatch, EdgeTarget::normal(point))?;
+
+                let key_value = self.expression_value(
+                    builder,
+                    key_expression,
+                    self.expression_value_kind(key_expression),
+                )?;
+                self.append_target_assignment(builder, point, access, key_target, key_value)?;
+
+                let (location_kind, dynamic_key) =
+                    self.subscript_location_kind(builder, base, key_expression)?;
+                assert!(dynamic_key.is_none());
+                assert!(matches!(
+                    &location_kind,
+                    MemoryLocationKind::Property { .. }
+                        | MemoryLocationKind::Index {
+                            constant_index: Some(_),
+                            ..
+                        }
+                ));
+                let kind = match &location_kind {
+                    MemoryLocationKind::Property { .. } => MemoryAccessKind::Property,
+                    MemoryLocationKind::Index { .. } => MemoryAccessKind::Index,
+                    _ => unreachable!("the exact dictionary-key assertion must hold"),
+                };
+                let location = self
+                    .session
+                    .add_memory_location(builder, point, location_kind)?;
+                let value = self.value(builder, point, SemanticValueKind::Temporary)?;
+                self.append_effect(
+                    builder,
+                    point,
+                    SemanticEffect::MemoryLoad {
+                        kind,
+                        location,
+                        result: value,
+                    },
+                )?;
+                self.append_target_assignment(builder, point, access, value_target, value)?;
+
+                if multiple_keys {
+                    self.session
+                        .add_target_edge(builder, point, EdgeTarget::normal(join))?;
+                }
+            }
+            return Ok(Some(join));
+        }
+
+        // Unknown keys remain value-slot scoped. An aggregate read preserves
+        // values stored through such a key; the key binder carries the typed
+        // Values gap so a key consumer cannot be called clean.
+        self.session
+            .add_target_edge(builder, dispatch, EdgeTarget::normal(join))?;
+        let key_value =
+            self.unknown_target_value(builder, key_target, "python.unknown_dict_items_key")?;
+        self.append_target_assignment(builder, join, access, key_target, key_value)?;
+        {
+            let target_value = if let Some(name) = node_text(self.prepared.source(), key_target) {
+                self.scoped_binding_value(builder, key_target, name)?
+                    .map(|(value, _)| value)
+                    .unwrap_or(key_value)
+            } else {
+                key_value
+            };
+            self.session.record_gap(
+                builder,
+                join,
+                SemanticGapSubject::Value(target_value),
+                SemanticCapability::Values,
+                SemanticGapKind::Unknown,
+                "the dictionary key selected by items() is not represented in this value slot",
+            )?;
+        }
+
+        let base = self.expression_value(
+            builder,
+            proof.call.receiver,
+            self.expression_value_kind(proof.call.receiver),
+        )?;
+        let location = self.session.add_memory_location(
+            builder,
+            join,
+            MemoryLocationKind::Index {
+                base,
+                index: None,
+                constant_index: None,
+                identity:
+                    brokk_bifrost_analysis::analyzer::semantic::IndexedLocationIdentity::Aggregate,
+            },
+        )?;
+        let value = self.value(builder, join, SemanticValueKind::Temporary)?;
+        self.append_effect(
+            builder,
+            join,
+            SemanticEffect::MemoryLoad {
+                kind: MemoryAccessKind::Index,
+                location,
+                result: value,
+            },
+        )?;
+        self.append_target_assignment(builder, join, access, value_target, value)?;
+        Ok(Some(join))
     }
 
     fn builtin_range_has_first_iteration(&self, iterable: Node<'tree>) -> bool {
@@ -10212,6 +11275,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), PythonLoweringError> {
+        if let Some(proof) = self.dict_items.calls.get(&node.id()).copied() {
+            let _result = self.expression_value(builder, node, SemanticValueKind::Temporary)?;
+            let evaluations = [proof.receiver];
+            return self.schedule_expressions(builder, entry, &evaluations, next, scope, stack);
+        }
         let function = required_field(node, "function")?;
         let mut local_list = self.local_list_calls.get(&node.id()).copied();
         if local_list.is_some_and(|proof| !self.local_list_allocations.contains_key(&proof.literal))
@@ -10509,7 +11577,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             // Exact builtin method lookup has no user-defined descriptor; the
             // receiver is still evaluated before every actual argument.
             evaluations.push(receiver_node.expect("certified list call has a receiver"));
-        } else if call_function_requires_evaluation(function) {
+        } else if function.kind() != "identifier"
+            || (ambiguous_target
+                && self.local_lambda_targets.is_some()
+                && node_text(self.prepared.source(), function).is_some_and(|name| {
+                    self.bindings.name_resolution_at(name, function)
+                        == PythonLexicalNameResolution::Local
+                }))
+        {
             evaluations.push(function);
         }
         evaluations.extend(arguments);
@@ -10591,27 +11666,40 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     fn callable_expression(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
-        _node: Node<'tree>,
+        node: Node<'tree>,
         entry: ProgramPointId,
         next: EdgeTarget,
     ) -> Result<(), PythonLoweringError> {
-        let result = self.value(builder, entry, SemanticValueKind::Callable)?;
+        let result = self.expression_value(builder, node, SemanticValueKind::Callable)?;
         let metadata = self.metadata(entry)?;
-        let callable =
-            CallableValue::unknown_target(CallableReferenceKind::Lambda, metadata.evidence);
+        let targets = self
+            .local_lambda_targets
+            .and_then(|targets| targets.get(&node.id()))
+            .map_or(CallableTargetResolution::Unknown, |&target| {
+                CallableTargetResolution::Proven(CallableTarget::Local(target))
+            });
+        let callable = CallableValue {
+            kind: CallableReferenceKind::Lambda,
+            targets: targets.clone(),
+            target_evidence: metadata.evidence,
+            bound_receiver: None,
+            environment: None,
+        };
         self.append_effect(
             builder,
             entry,
             SemanticEffect::CallableCreation { result, callable },
         )?;
-        self.session.record_gap(
-            builder,
-            entry,
-            SemanticGapSubject::Value(result),
-            SemanticCapability::CallableReferences,
-            SemanticGapKind::Unknown,
-            "nested callable target mapping is not yet published",
-        )?;
+        if targets == CallableTargetResolution::Unknown {
+            self.session.record_gap(
+                builder,
+                entry,
+                SemanticGapSubject::Value(result),
+                SemanticCapability::CallableReferences,
+                SemanticGapKind::Unknown,
+                "lambda creation is outside the supported local callable inventory",
+            )?;
+        }
         self.session.add_target_edge(builder, entry, next)
     }
 
@@ -10812,6 +11900,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     ) -> Result<ProgramPointId, PythonLoweringError> {
         let claims = self.session.add_node_point(builder, node, Vec::new())?;
         self.implicit_abort_route(builder, node, claims, scope, stack)?;
+        if self.fresh_dictionary_keys.contains_key(&node.id()) {
+            return Ok(claims);
+        }
         self.session.add_gap_with_impacts_and_discharge(
             builder,
             claims,
@@ -11971,6 +13062,22 @@ fn is_unpacking_target(target: Node<'_>) -> bool {
     )
 }
 
+fn python_dict_items_target_binders(target: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    if !is_unpacking_target(target) {
+        return None;
+    }
+    let targets = named_children(target)
+        .into_iter()
+        .filter(|child| !is_ignored_extra_kind(child.kind()))
+        .collect::<Vec<_>>();
+    let [key, value] = targets.as_slice() else {
+        return None;
+    };
+    matches!(key.kind(), "identifier" | "keyword_identifier")
+        .then_some(*key)
+        .zip(matches!(value.kind(), "identifier" | "keyword_identifier").then_some(*value))
+}
+
 fn is_assignment_target(target: Node<'_>) -> bool {
     matches!(
         target.kind(),
@@ -12667,10 +13774,6 @@ fn definition_has_runtime_evaluation(node: Node<'_>, defines_class: bool) -> boo
         stack.extend(named_children(current));
     }
     false
-}
-
-fn call_function_requires_evaluation(function: Node<'_>) -> bool {
-    function.kind() != "identifier"
 }
 
 fn may_invoke_user_code(node: Node<'_>) -> bool {
@@ -13510,6 +14613,85 @@ mod tests {
             1,
             "a dynamic display key still records its call"
         );
+    }
+
+    #[test]
+    fn dictionary_key_proof_uses_only_the_selected_bindings() {
+        let source = r#"def run():
+    prefix = 'pay' + 'lo'
+    key = prefix + 'ad'
+    unrelated = 'un' + 'related'
+    values = {'payload': 'clean'}
+    values[key] = 'tainted'
+    return values['payload']
+"#;
+        let parts = lower_fixture_named(source, Some("run"));
+        let operator_gaps: Vec<_> = parts
+            .gaps
+            .iter()
+            .filter(|gap| gap.detail.contains("operator, conversion"))
+            .map(|gap| {
+                let point = &parts.points[gap.point.index()];
+                brokk_bifrost_analysis::analyzer::test_support::source_mapping_text(
+                    &parts.source_mappings[point.source.index()],
+                    source,
+                )
+            })
+            .collect();
+        assert_eq!(operator_gaps, ["'un' + 'related'"]);
+        let payload_stores = parts
+            .points
+            .iter()
+            .flat_map(|point| &point.events)
+            .filter(|event| {
+                matches!(
+                    &event.effect,
+                    SemanticEffect::MemoryStore { location, .. }
+                        if matches!(&parts.memory_locations[location.index()].kind,
+                            MemoryLocationKind::Property { key, .. } if key == "payload")
+                )
+            })
+            .count();
+        assert_eq!(payload_stores, 2);
+    }
+
+    #[test]
+    fn dictionary_key_proof_preserves_user_subscription_gaps() {
+        for source in [
+            "def run(mapping):\n    mapping['private'] = 'tainted'\n    return mapping['payload']\n",
+            "def run(custom_key):\n    mapping = {custom_key: 'clean'}\n    mapping['private'] = 'tainted'\n    return mapping['payload']\n",
+            "def run(context):\n    mapping = {'payload': 'clean'}\n    with context as mapping['payload']:\n        pass\n    mapping['private'] = 'tainted'\n    return mapping['payload']\n",
+        ] {
+            let parts = lower_fixture_named(source, Some("run"));
+            assert!(
+                parts.gaps.iter().any(|gap| {
+                    gap.capability == SemanticCapability::Calls
+                        && gap.detail.as_ref()
+                            == "subscription special-method invocation requires type refinement"
+                        && matches!(
+                            gap.subject,
+                            SemanticGapSubject::MemoryLocation(location)
+                                if matches!(&parts.memory_locations[location.index()].kind,
+                                    MemoryLocationKind::Property { key, .. } if key == "private")
+                        )
+                }),
+                "{source}\nStore dispatch gaps: {:?}",
+                parts.gaps
+            );
+            assert!(
+                parts.gaps.iter().any(|gap| {
+                    gap.capability == SemanticCapability::FieldMemory
+                        && matches!(
+                            gap.subject,
+                            SemanticGapSubject::MemoryLocation(location)
+                                if matches!(&parts.memory_locations[location.index()].kind,
+                                    MemoryLocationKind::Property { key, .. } if key == "payload")
+                        )
+                }),
+                "{source}\nKeyed read gaps: {:?}",
+                parts.gaps
+            );
+        }
     }
 
     #[test]
@@ -14748,15 +15930,22 @@ def run():
             safe.replace("values.pop(0)", "values.pop(True)"),
             safe.replace("values.pop(0)", "values.pop(item)"),
             safe.replace("values.pop(0)", "values.pop(9)"),
+            safe.replace("values.pop(0)", "values.pop(-1)"),
             safe.replace("values.pop(0)", "values.pop(index=0)"),
             safe.replace("values.append(item)", "values.append(object=item)"),
             safe.replace("values.append(item)", "values.append(*item)"),
             safe.replace("values.append(item)", "values.append(item, item)"),
-            safe.replace("    values.append(item)", "    alias = values\n    values.append(item)"),
+            safe.replace("    values.append(item)", "    alias = values\n    alias = []\n    values.append(item)"),
+            safe.replace("    values.append(item)", "    alias = values\n    mutate(alias)\n    values.append(item)"),
             safe.replace("    values.append(item)", "    mutate(values)\n    values.append(item)"),
             safe.replace("    values.append(item)", "    for _ in item:\n        values.append(item)"),
             safe.replace("    values.append(item)", "    if item:\n        values.append(item)"),
-            safe.replace("    values.append(item)", "    values.append(change())"),
+            safe.replace("    values.append(item)", "    values.append(change(values))"),
+            safe.replace("    values.append(item)", "    alias = values\n    values.append(change(alias))"),
+            safe.replace("removed = values.pop(0)", "alias = values\n    alias = values.pop(0)"),
+            safe.replace("result = values[0]", "alias = values\n    alias = values[0]\n    result = alias"),
+            safe.replace("result = values[0]", "observe(values[0])\n    result = values[0]"),
+            safe.replace("    values.append(item)", "    values.pop(0)\n    values.append(item)"),
             safe.replace("    values.append(item)", "    del values\n    values.append(item)"),
             safe.replace("    values.append(item)", "    with item as values:\n        pass\n    values.append(item)"),
             safe.replace("    values.append(item)", "    for values in item:\n        pass\n    values.append(item)"),
@@ -14817,7 +16006,7 @@ def run():
 
     #[test]
     fn local_list_exact_calls_materialize_as_valid_artifact() {
-        let source = "def observe(value):\n    pass\n\ndef run(param):\n    values = []\n    values.append(param)\n    values[0] = 'fixed'\n    result = values.pop()\n    observe(result)\n";
+        let source = "def source():\n    return 'input'\n\ndef observe(value):\n    pass\n\ndef run():\n    values = []\n    alias = values\n    alias.append(source())\n    alias.append('safe')\n    removed = values.pop(0)\n    observe(alias[0])\n\ndef overwrite(value):\n    values = []\n    values.append(value)\n    values[0] = 'fixed'\n    result = values.pop()\n    return result\n";
         let lowerer = fixture_lowerer();
         let procedures = lower_fixture_all_with(&lowerer, source);
         let run = procedures
@@ -14832,15 +16021,15 @@ def run():
                     == Some("run")
             })
             .expect("run procedure");
-        assert_eq!(run.call_sites.len(), 3);
-        assert_eq!(run.certified_calls().len(), 2);
+        assert_eq!(run.call_sites.len(), 5);
+        assert_eq!(run.certified_calls().len(), 3);
         assert_eq!(
             run.call_sites
                 .iter()
                 .filter(|call| run.certified_call(call.id).is_none())
                 .count(),
-            1,
-            "ordinary observe call must remain absent from the sparse table"
+            2,
+            "ordinary source and observe calls must remain absent from the sparse table"
         );
         assert_eq!(
             procedures
@@ -14968,6 +16157,7 @@ def run():
             "def run(param, choice):\n    values = ['old']\n    if choice:\n        values[0] = param\n    result = values[0]\n",
             "def run(param, choice):\n    while choice:\n        values = ['old']\n        values[0] = param\n        result = values[0]\n",
             "def run(param):\n    values = ['old']\n    alias = values\n    values[0] = param\n    result = values[0]\n",
+            "def run(param):\n    values = ['old']\n    values[0] = param\n    alias = values\n    result = values[0]\n",
             "def run(param):\n    values = ['old']\n    unknown(values)\n    values[0] = param\n    result = values[0]\n",
             "def run(param):\n    values = ['old']\n    values[1] = param\n    result = values[0]\n",
             "def run(param, choice):\n    values = ['old']\n    values[choice] = param\n    result = values[0]\n",
@@ -15002,7 +16192,7 @@ def run():
             "def run(values, item):\n    values.append(item)\n",
             "def run(item):\n    global values\n    values = []\n    values.append(item)\n",
             "def run(item):\n    values = []\n    breakpoint()\n    values.append(item)\n",
-            "def run(item):\n    values = []\n    values.append(item)\n    alias = values\n",
+            "def run(item):\n    values = []\n    values.append(item)\n    alias = values\n    return alias\n",
             "def run(item):\n    values = []\n    values.append(item)\n    result = values.pop(True)\n",
         ] {
             let parts = lower_fixture_named(source, Some("run"));
@@ -15020,6 +16210,23 @@ def run():
                 .expect("append must remain a call");
             assert!(parts.certified_call(append.id).is_none(), "{source}");
         }
+    }
+
+    #[test]
+    fn local_list_append_remains_certified_after_unused_alias() {
+        let source =
+            "def run(item):\n    values = []\n    values.append(item)\n    alias = values\n";
+        let parts = lower_fixture_named(source, Some("run"));
+        let [append] = parts.call_sites.as_slice() else {
+            panic!("append must remain a call");
+        };
+        assert_eq!(
+            parts
+                .certified_call(append.id)
+                .expect("closed append")
+                .form(),
+            ClosedCallTransferForm::StoreArgument { slot: 0 }
+        );
     }
 
     #[test]

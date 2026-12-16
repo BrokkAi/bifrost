@@ -2,7 +2,9 @@
 
 pub use brokk_bifrost_store_api::jvm_external_inventory::JvmExternalInventoryWrite;
 
-use super::jvm_external_publication::{jvm_external_projection_identity, jvm_external_provider_id};
+use super::jvm_external_publication::{
+    NON_EXHAUSTIVE_RECEIPT, jvm_external_projection_identity, jvm_external_provider_id,
+};
 use super::{AnalyzerStore, Result, StoreError};
 #[cfg(any(test, feature = "test-support"))]
 use crate::analyzer::semantic_model::TypeRef;
@@ -28,9 +30,33 @@ impl AnalyzerStore {
         &self,
         active: &ResolvedActiveSemanticModels,
     ) -> Result<()> {
+        self.publish_jvm_external_owner_inventories_from_activation_with_cancellation(
+            active,
+            &brokk_bifrost_core::CancellationToken::new(),
+        )
+    }
+
+    /// Publish activation inventory while honoring the request's cancellation.
+    #[doc(hidden)]
+    pub fn publish_jvm_external_owner_inventories_from_activation_with_cancellation(
+        &self,
+        active: &ResolvedActiveSemanticModels,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<()> {
         let mut names_by_pack = HashMap::default();
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("JVM publication cancelled"));
+        }
         for shard in &active.shards {
-            self.publish_jvm_external_owner_inventory_with_memo(shard, active, &mut names_by_pack)?;
+            if cancellation.is_cancelled() {
+                return Err(StoreError::cancelled("JVM publication cancelled"));
+            }
+            self.publish_jvm_external_owner_inventory_with_memo(
+                shard,
+                active,
+                &mut names_by_pack,
+                cancellation,
+            )?;
         }
         Ok(())
     }
@@ -44,7 +70,12 @@ impl AnalyzerStore {
         shard: &ActiveSemanticModelShard,
         active: &ResolvedActiveSemanticModels,
     ) -> Result<()> {
-        self.publish_jvm_external_owner_inventory_with_memo(shard, active, &mut HashMap::default())
+        self.publish_jvm_external_owner_inventory_with_memo(
+            shard,
+            active,
+            &mut HashMap::default(),
+            &brokk_bifrost_core::CancellationToken::new(),
+        )
     }
 
     fn publish_jvm_external_owner_inventory_with_memo(
@@ -52,6 +83,7 @@ impl AnalyzerStore {
         shard: &ActiveSemanticModelShard,
         active: &ResolvedActiveSemanticModels,
         names_by_pack: &mut JvmPackNameMemo,
+        cancellation: &brokk_bifrost_core::CancellationToken,
     ) -> Result<()> {
         if shard.request_owned() || shard.descriptor.payload_kind != PayloadKind::DeclarationFacts {
             return Ok(());
@@ -63,8 +95,29 @@ impl AnalyzerStore {
         {
             return Ok(());
         }
+        let complete = effective_jvm_completeness(shard) == Completeness::Complete;
+        let mut declaration_shards = shard
+            .manifest
+            .shards
+            .iter()
+            .filter(|descriptor| descriptor.payload_kind == PayloadKind::DeclarationFacts);
+        let sole_descriptor = declaration_shards
+            .next()
+            .is_some_and(|descriptor| descriptor.shard_id == shard.descriptor.shard_id)
+            && declaration_shards.next().is_none();
+        let may_seal = complete
+            && shard.source_kind
+                == crate::analyzer::semantic_model::CatalogPackSourceKind::WorkspaceProduced
+            && sole_descriptor;
+        let provider = jvm_external_provider_id(&shard.manifest.semantic_sha256);
+        let source_identity = format!("workspace-produced:{}", shard.manifest.content_sha256);
+        if may_seal && self.jvm_external_seal_or_receipt(&provider, NON_EXHAUSTIVE_RECEIPT)? {
+            return Ok(());
+        }
         let row_types;
         let row_members;
+        let mut private_types = Vec::new();
+        let mut private_members = Vec::new();
         let (types, members) = if let Some(decoded) = &shard.decoded {
             let (types, members, _) = decoded
                 .payload()
@@ -89,15 +142,39 @@ impl AnalyzerStore {
                 .activation_reader()
                 .expect("activation reader checked");
             let names: Vec<String> = (reader as &dyn CatalogRowReader).scalar_question(
-                "SELECT json_extract(record_json, '$.name') FROM active_catalog_declaration_types WHERE source_db=:source_db AND shard_key=:shard_key AND json_extract(record_json, '$.guard') IS NULL",
+                "SELECT json_extract(record_json, '$.name') FROM active_catalog_declaration_types WHERE source_db=:source_db AND shard_key=:shard_key AND json_extract(record_json, '$.guard') IS NULL AND json_extract(record_json, '$.jvm_hierarchy_only') IS NULL",
                 brokk_bifrost_store_api::catalog_params! { ":source_db": source, ":shard_key": identity.shard_key },
                 |row| row.get(0),
             ).map_err(|error| StoreError::new(format!("JVM inventory owner names unavailable: {error}")))?;
-            if !self.jvm_inventory_owners_missing(
-                &jvm_external_provider_id(&shard.manifest.semantic_sha256),
-                names.iter().map(String::as_str),
-            )? {
+            if !may_seal
+                && !self
+                    .jvm_inventory_owners_missing(&provider, names.iter().map(String::as_str))?
+            {
                 return Ok(());
+            }
+            if may_seal {
+                #[derive(serde::Deserialize)]
+                struct HierarchyRow {
+                    __jvm_hierarchy_payload: HierarchyPayload,
+                }
+                #[derive(serde::Deserialize)]
+                struct HierarchyPayload {
+                    r#type: TypeFact,
+                    members: Vec<MemberFact>,
+                }
+                let payloads: Vec<String> = (reader as &dyn CatalogRowReader).scalar_question(
+                    "SELECT record_json FROM active_jvm_hierarchy_payloads WHERE source_db=:source_db AND shard_key=:shard_key ORDER BY record_id",
+                    brokk_bifrost_store_api::catalog_params! { ":source_db": source, ":shard_key": identity.shard_key },
+                    |row| row.get(0),
+                ).map_err(|error| StoreError::new(format!("JVM private hierarchy unavailable: {error}")))?;
+                for payload in payloads {
+                    let payload: HierarchyRow =
+                        serde_json::from_str(&payload).map_err(|error| {
+                            StoreError::new(format!("invalid JVM private hierarchy: {error}"))
+                        })?;
+                    private_types.push(payload.__jvm_hierarchy_payload.r#type);
+                    private_members.extend(payload.__jvm_hierarchy_payload.members);
+                }
             }
             row_types = activation_inventory_records::<TypeFact>(active, shard,
                 "SELECT * FROM active_catalog_declaration_types WHERE source_db=:source_db AND shard_key=:shard_key ORDER BY record_key")
@@ -122,7 +199,6 @@ impl AnalyzerStore {
         let enumerated_types = types
             .iter()
             .map(AsRef::as_ref)
-            .filter(|owner| shard.admits_jvm_owner_declaration(owner))
             .map(|owner| {
                 let Some(hidden) = privacy else {
                     return std::borrow::Cow::Borrowed(owner);
@@ -161,11 +237,15 @@ impl AnalyzerStore {
             .collect::<Vec<_>>();
         // Check durable membership before copying any member payload. A cache
         // hit must not rematerialize the decoded declaration pack per request.
-        let provider = jvm_external_provider_id(&shard.manifest.semantic_sha256);
-        if !self.jvm_inventory_owners_missing(
-            &provider,
-            enumerated_types.iter().map(|owner| owner.name.as_ref()),
-        )? {
+        if !may_seal
+            && !self.jvm_inventory_owners_missing(
+                &provider,
+                enumerated_types
+                    .iter()
+                    .filter(|owner| jvm_external_owner_is_projectable(owner))
+                    .map(|owner| owner.name.as_ref()),
+            )?
+        {
             return Ok(());
         }
         // Read every indexed declaration shard of this pack, including ones
@@ -181,6 +261,50 @@ impl AnalyzerStore {
         let Some(catalog_names) = names.as_ref() else {
             return Ok(());
         };
+        if may_seal {
+            let private_ids: std::collections::HashSet<_> = private_types
+                .iter()
+                .map(|owner| owner.id.as_str())
+                .collect();
+            let projection = jvm_external_projection(
+                digest.clone(),
+                source_identity,
+                enumerated_types.iter().map(AsRef::as_ref).chain(
+                    types
+                        .iter()
+                        .map(AsRef::as_ref)
+                        .filter(|owner| {
+                            owner.jvm_hierarchy_only.is_some()
+                                && !private_ids.contains(owner.id.as_str())
+                        })
+                        .chain(
+                            private_types
+                                .iter()
+                                .filter(|owner| owner.jvm_hierarchy_only.is_some()),
+                        ),
+                ),
+                members
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .filter(|member| privacy.is_none_or(|hidden| !hidden.contains(&member.owner))),
+                true,
+                catalog_names,
+            )?;
+            let cancellation = cancellation.clone();
+            return match self.publish_jvm_external_projection(
+                || Ok(Some(projection)),
+                move || cancellation.is_cancelled(),
+            )? {
+                super::jvm_external_publication::JvmExternalPublication::Available
+                | super::jvm_external_publication::JvmExternalPublication::Uncertified => Ok(()),
+                result @ (super::jvm_external_publication::JvmExternalPublication::Unavailable
+                | super::jvm_external_publication::JvmExternalPublication::Conflict) => {
+                    Err(StoreError::new(format!(
+                        "workspace JVM inventory publication {result:?} for {digest}"
+                    )))
+                }
+            };
+        }
         match self.publish_jvm_external_inventory_facts_with_catalog(
             shard.manifest.semantic_sha256.clone(),
             enumerated_types.iter().map(AsRef::as_ref),
@@ -188,7 +312,7 @@ impl AnalyzerStore {
                 .iter()
                 .map(AsRef::as_ref)
                 .filter(|member| privacy.is_none_or(|hidden| !hidden.contains(&member.owner))),
-            shard.completeness() == Completeness::Complete,
+            cancellation,
             catalog_names,
         )? {
             JvmExternalInventoryWrite::Written | JvmExternalInventoryWrite::AlreadyPresent => {
@@ -219,13 +343,13 @@ impl AnalyzerStore {
         provider_id: String,
         types: impl IntoIterator<Item = &'a crate::analyzer::semantic_model::TypeFact>,
         members: impl IntoIterator<Item = &'a MemberFact>,
-        complete: bool,
+        _complete: bool,
     ) -> Result<JvmExternalInventoryWrite> {
         self.publish_jvm_external_inventory_facts_with_catalog(
             provider_id,
             types,
             members,
-            complete,
+            &brokk_bifrost_core::CancellationToken::new(),
             &HashMap::default(),
         )
     }
@@ -237,7 +361,7 @@ impl AnalyzerStore {
         provider_id: String,
         types: impl IntoIterator<Item = &'a crate::analyzer::semantic_model::TypeFact>,
         members: impl IntoIterator<Item = &'a MemberFact>,
-        complete: bool,
+        cancellation: &brokk_bifrost_core::CancellationToken,
         catalog_names: &HashMap<String, String>,
     ) -> Result<JvmExternalInventoryWrite> {
         // This provider is synthesized by the JVM intrinsic inventory and
@@ -253,7 +377,7 @@ impl AnalyzerStore {
         let enumerated_types = types
             .iter()
             .copied()
-            .filter(|owner| owner.jvm_hierarchy_only.is_none())
+            .filter(|owner| jvm_external_owner_is_projectable(owner))
             .collect::<Vec<_>>();
         if enumerated_types.is_empty() {
             return Ok(JvmExternalInventoryWrite::AlreadyPresent);
@@ -266,17 +390,31 @@ impl AnalyzerStore {
         )? {
             return Ok(JvmExternalInventoryWrite::AlreadyPresent);
         }
-        let projection = jvm_external_projection(
-            semantic_sha256.clone(),
-            String::new(),
-            types,
-            members,
-            complete,
-            catalog_names,
-        )?;
+        let members = members.into_iter().collect::<Vec<_>>();
+        let projection = if catalog_names.is_empty() {
+            jvm_external_projection(
+                semantic_sha256.clone(),
+                String::new(),
+                types,
+                members,
+                false,
+                catalog_names,
+            )?
+        } else {
+            jvm_external_projection_for_pack(
+                semantic_sha256.clone(),
+                String::new(),
+                types,
+                members,
+                false,
+                catalog_names,
+            )?
+        };
         let own_clock = super::jvm_external_publication::own_jvm_inventory_publication_clock(self);
+        let cancellation = cancellation.clone();
         self.conn.execute(move |conn| {
             let transaction = super::jvm_external_publication::JvmExternalPublicationTransaction::begin(conn, own_clock)?;
+            if cancellation.is_cancelled() { return Err(StoreError::cancelled("JVM publication cancelled")); }
             transaction.prepare_cached("INSERT INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state) VALUES(?1,?2,'',?3,'uncertified') ON CONFLICT(provider_id) DO NOTHING")?.execute(params![provider_id, semantic_sha256, jvm_external_projection_identity()])?;
             // A sealed provider's inventory is immutable. Decide under the
             // writer lock, after the unlocked membership probe above: owners
@@ -297,6 +435,9 @@ impl AnalyzerStore {
                     JvmExternalInventoryWrite::AlreadyPresent
                 });
             }
+            // A marked projection is immutable to the legacy merging writer.
+            let marked: bool = transaction.prepare_cached("SELECT source_identity <> '' FROM jvm_external_provider_publications WHERE provider_id=?1")?.query_row([&provider_id], |row| row.get(0))?;
+            if marked { return Ok(JvmExternalInventoryWrite::Sealed); }
             // The provider publication is `uncertified` here (inserted above
             // or already present and not sealed), so these rows are children
             // of an unsealed parent.
@@ -315,6 +456,7 @@ impl AnalyzerStore {
             let mut member_insert = transaction.prepare_cached("INSERT INTO jvm_external_owner_members(provider_id,owner_fqn,ordinal,member_name,member_kind,visibility,is_static,signature_present,callable_family_complete,non_overridable,parameters_jsonb,return_type_jsonb,is_abstract,type_parameters_jsonb) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,jsonb(?11),jsonb(?12),?13,jsonb(?14))")?;
             let mut supertype_insert = transaction.prepare_cached("INSERT INTO jvm_external_owner_supertypes(provider_id,owner_fqn,supertype_fqn,ordinal,type_arguments_jsonb) VALUES(?1,?2,?3,?4,jsonb(?5))")?;
             for owner in &projection.owners {
+                if cancellation.is_cancelled() { return Err(StoreError::cancelled("JVM publication cancelled")); }
                 match owner_insert.execute(rusqlite::params_from_iter((owner).iter().map(crate::analyzer::store::model_catalog::catalog_sql_value))) {
                     Ok(0) => continue,
                     Ok(_) => {},
@@ -326,12 +468,15 @@ impl AnalyzerStore {
                 }
                 let Value::Text(name) = &owner[1] else { unreachable!("projected owner name is text") };
                 for member in members_by_name.get(name.as_str()).into_iter().flatten() {
+                    if cancellation.is_cancelled() { return Err(StoreError::cancelled("JVM publication cancelled")); }
                     member_insert.execute(rusqlite::params_from_iter((*member).iter().map(crate::analyzer::store::model_catalog::catalog_sql_value)))?;
                 }
                 for parent in supertypes_by_name.get(name.as_str()).into_iter().flatten() {
+                    if cancellation.is_cancelled() { return Err(StoreError::cancelled("JVM publication cancelled")); }
                     supertype_insert.execute(rusqlite::params_from_iter((*parent).iter().map(crate::analyzer::store::model_catalog::catalog_sql_value)))?;
                 }
             }
+            if cancellation.is_cancelled() { return Err(StoreError::cancelled("JVM publication cancelled")); }
             drop(owner_insert);
             drop(member_insert);
             drop(supertype_insert);
@@ -385,7 +530,7 @@ fn jvm_pack_declaration_names(
             rows.extend(
                 types
                     .iter()
-                    .filter(|fact| fact.jvm_hierarchy_only.is_none())
+                    .filter(|fact| jvm_external_owner_is_projectable(fact))
                     .map(|fact| {
                         (
                             other.descriptor.shard_id.clone(),
@@ -490,6 +635,55 @@ mod reserved_provider_tests {
 
     #[test]
     #[hardwon(
+        "#21486: legacy unsealed JVM inventory publication committed and returned Ok after cancellation"
+    )]
+    fn cancelled_legacy_final_shard_rolls_back() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let types: Vec<TypeFact> = serde_json::from_value(serde_json::json!([{
+            "id":"owner", "name":"example.Owner", "type_kind":"class", "visibility":"public",
+            "locator":{"kind":"artifact", "path":"Owner.class", "symbol":"owner"}
+        }]))
+        .unwrap();
+        let members: Vec<MemberFact> = serde_json::from_value(serde_json::json!([{
+            "id":"member", "owner":"owner", "name":"run", "member_kind":"method", "visibility":"public",
+            "locator":{"kind":"artifact", "path":"Owner.class", "symbol":"run"}
+        }])).unwrap();
+        let cancellation = brokk_bifrost_core::CancellationToken::cancel_after_checks_for_test(4);
+        let before = store.jvm_external_inventory_generation().unwrap();
+        let error = store
+            .publish_jvm_external_inventory_facts_with_catalog(
+                "legacy-final-shard".into(),
+                types.iter(),
+                members.iter(),
+                &cancellation,
+                &HashMap::default(),
+            )
+            .unwrap_err();
+        assert!(error.is_cancelled());
+        assert!(cancellation.cancel_after_checks_tripped_for_test());
+        assert_eq!(store.jvm_external_inventory_generation().unwrap(), before);
+        store
+            .conn
+            .execute(|conn| -> Result<()> {
+                for table in [
+                    "jvm_external_provider_publications",
+                    "jvm_external_owners",
+                    "jvm_external_owner_members",
+                    "jvm_external_owner_supertypes",
+                ] {
+                    let count: i64 =
+                        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                            row.get(0)
+                        })?;
+                    assert_eq!(count, 0, "partial {table}");
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    #[hardwon(
         "#17104: a hidden parent withdrew owner-local callable coverage instead of only hierarchy coverage"
     )]
     #[expect(
@@ -512,6 +706,19 @@ mod reserved_provider_tests {
             {"id":"ctor", "owner":"owner", "name":"<init>", "member_kind":"constructor", "visibility":"public",
              "locator":{"kind":"artifact","path":"Owner.class","symbol":"<init>"}}
         ])).unwrap();
+        // The projection itself still preserves the independently complete
+        // declared surface when only a parent is hidden.
+        let projected = jvm_external_projection(
+            "test-hidden".into(),
+            "source".into(),
+            types.iter(),
+            members.iter(),
+            true,
+            &HashMap::default(),
+        )
+        .unwrap();
+        assert_eq!(projected.owners[0][2], Value::Integer(1));
+        assert_eq!(projected.owners[0][5], Value::Integer(0));
         assert_eq!(
             store
                 .publish_jvm_external_inventory_facts("test-hidden".into(), &types, &members, true)
@@ -525,14 +732,45 @@ mod reserved_provider_tests {
         ).unwrap();
         assert_eq!(
             coverage,
-            (true, false),
-            "declared callable coverage stays complete while only hierarchy coverage opens"
+            (false, false),
+            "uncertified legacy rows cannot certify coverage"
         );
         let count: usize = connection.query_row(
             "SELECT count(*) FROM jvm_external_owner_members WHERE provider_id=?1 AND owner_fqn='example.Owner' AND member_kind='constructor'",
             [jvm_external_provider_id("test-hidden")], |row| row.get(0),
         ).unwrap();
         assert_eq!(count, 1);
+
+        // Legacy decoded facts are never a source certificate, in either
+        // activation order or after reopening the same database.
+        let root = tempfile::tempdir().unwrap();
+        for (index, order) in [[true, false], [false, true]].into_iter().enumerate() {
+            let path = root.path().join(format!("legacy-{index}.sqlite"));
+            for _ in 0..2 {
+                let store = AnalyzerStore::open_persistent(&path).unwrap();
+                for complete in order {
+                    let digest = if complete {
+                        "legacy-complete"
+                    } else {
+                        "legacy-partial"
+                    };
+                    store
+                        .publish_jvm_external_inventory_facts(
+                            digest.into(),
+                            &types,
+                            &members,
+                            complete,
+                        )
+                        .unwrap();
+                    let conn = store.read_conn().unwrap();
+                    let row: (i64, i64) = conn.query_row(
+                        "SELECT callables_complete, (SELECT count(*) FROM jvm_external_owner_members WHERE provider_id=?1) FROM jvm_external_owners WHERE provider_id=?1 AND owner_fqn='example.Owner'",
+                        [jvm_external_provider_id(digest)], |row| Ok((row.get(0)?, row.get(1)?)),
+                    ).unwrap();
+                    assert_eq!(row, (0, 1));
+                }
+            }
+        }
     }
 
     #[test]

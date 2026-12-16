@@ -27,3 +27,4 @@
 21606-php-closure-this-capture-gap
 21576-binding-gaps-for-skipped-producers
 21619-php-backtick-shell-command
+21792-php-byref-rebind-gap

@@ -5377,6 +5377,23 @@ pub(super) fn provider_supports_feature(
             !provider.structural_emitted_kinds().contains(&kind)
                 || role.kind_capability_supported(kind, provider.structural_supported_kind_roles())
         }
+        QueryFeature::KindOperatorValue(kind, value) => {
+            super::super::capabilities::operator_value_supported(
+                kind,
+                &value,
+                provider.structural_supported_kind_roles(),
+                provider.structural_supported_kind_operator_values(),
+            )
+        }
+        QueryFeature::KindOperatorValueIfEmitted(kind, value) => {
+            !provider.structural_emitted_kinds().contains(&kind)
+                || super::super::capabilities::operator_value_supported(
+                    kind,
+                    &value,
+                    provider.structural_supported_kind_roles(),
+                    provider.structural_supported_kind_operator_values(),
+                )
+        }
         QueryFeature::BooleanLiteralValue => provider.structural_supports_boolean_literal_value(),
         QueryFeature::AsyncCallableValue => provider.structural_supports_async_callable_value(),
         QueryFeature::UnsafeContext => provider.structural_supports_unsafe_context(),
@@ -5395,6 +5412,132 @@ pub(super) fn provider_supports_feature(
         QueryFeature::IdentityAxis(axis) => provider.structural_supports_identity_axis(axis),
         QueryFeature::RouteRelation(relation) => {
             provider.structural_supports_route_relation(relation)
+        }
+    }
+}
+
+#[cfg(test)]
+mod operator_capability_equivalence {
+    use super::*;
+    use crate::structural::capabilities::{QueryFeatures, spec_supports_feature};
+    use brokk_bifrost_core::analyzer::structural::{
+        edges::EdgeAxis,
+        materialization::MaterializationAxis,
+        occurrences::OccurrenceRole,
+        resolution::EnvironmentAxis,
+        routes::{IdentityAxis, RouteHopKind},
+        spec::StructuralSpec,
+    };
+
+    struct SpecProvider(&'static dyn StructuralSpec, Language);
+    impl super::super::StructuralFactProvider for SpecProvider {
+        fn structural_language(&self) -> Language {
+            self.1
+        }
+        fn structural_files(&self) -> Vec<ProjectFile> {
+            unimplemented!()
+        }
+        fn structural_source(&self, _: &ProjectFile) -> Option<String> {
+            unimplemented!()
+        }
+        fn structural_facts(&self, _: &ProjectFile) -> Option<Arc<FileFacts>> {
+            unimplemented!()
+        }
+        fn structural_extraction_count(&self) -> u64 {
+            unimplemented!()
+        }
+        fn structural_hydration_count(&self) -> u64 {
+            unimplemented!()
+        }
+        fn structural_supports_kind(&self, kind: NormalizedKind) -> bool {
+            self.0.supports_kind(kind)
+        }
+        fn structural_emitted_kinds(&self) -> Vec<NormalizedKind> {
+            self.0.emitted_kinds()
+        }
+        fn structural_supports_role(&self, role: Role) -> bool {
+            self.0.supports_role(role)
+                && (!role.support_requires_certified_kinds()
+                    || !self.0.certified_role_kinds(role).is_empty())
+        }
+        fn structural_supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+            self.0.supported_kind_roles()
+        }
+        fn structural_supported_kind_operator_values(
+            &self,
+        ) -> &'static [(NormalizedKind, &'static str)] {
+            self.0.supported_kind_operator_values()
+        }
+        fn structural_supports_occurrence_role(&self, _: OccurrenceRole) -> bool {
+            unimplemented!()
+        }
+        fn structural_supports_environment_axis(&self, _: EnvironmentAxis) -> bool {
+            unimplemented!()
+        }
+        fn structural_supports_materialization_axis(&self, _: MaterializationAxis) -> bool {
+            unimplemented!()
+        }
+        fn structural_supports_edge_axis(&self, _: EdgeAxis) -> bool {
+            unimplemented!()
+        }
+        fn structural_supports_identity_axis(&self, _: IdentityAxis) -> bool {
+            unimplemented!()
+        }
+        fn structural_supports_route_relation(&self, _: RouteHopKind) -> bool {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn static_and_runtime_agree_for_operator_pattern_shapes() {
+        for language in [Language::Python, Language::Scala] {
+            let spec = brokk_bifrost_analysis::analyzer::structural_spec_for(language).unwrap();
+            let provider = SpecProvider(spec, language);
+            for pattern in [
+                "(assignment :operator \"=\")",
+                "(assignment :operator \"+=\")",
+                "(assignment :operator (name/regex \"^=$\"))",
+                "(assignment :operator (not (name \"=\")))",
+                "(assignment :operator (capture \"op\"))",
+                "(assignment :operator (and (name \"=\") (capture \"op\")))",
+                "(assignment :operator (and (and (name \"=\") (capture \"op\")) (text/regex \"=\")))",
+                "(assignment :operator (and (name \"=\") (name \"+=\")))",
+                "(assignment :operator (and (text/regex \"=\") (capture \"op\")))",
+                "(assignment :operator (or (name \"=\") (name \"+=\")))",
+                "(assignment :operator (and (name \"=\") (not (name \"+=\"))))",
+                "(assignment :operator (not (and (name \"=\") (capture \"op\"))))",
+                "(assignment :operator (and (name \"=\") (text/regex \"^other$\")))",
+                "(assignment :operator (and (name \"+=\") (text/regex \"^other$\")))",
+                "(assignment :operator (or (and (name \"=\") (text/regex \"^other$\")) (and (name \"+=\") (text/regex \"^other$\"))))",
+            ] {
+                let query = crate::query::CodeQuery::from_source(pattern).unwrap();
+                let features = QueryFeatures::for_query(query.seed().unwrap());
+                let static_unsupported =
+                    features.unsupported_by(|f| spec_supports_feature(spec, f));
+                assert_eq!(
+                    static_unsupported,
+                    features.unsupported_by(|f| provider_supports_feature(&provider, f)),
+                    "{language:?} {pattern}"
+                );
+                let incomplete =
+                    super::super::super::matcher::CallableSignatureIncomplete::default();
+                incomplete.set_provider(&provider);
+                let operator = query
+                    .seed()
+                    .unwrap()
+                    .root
+                    .single_role_pattern(Role::Operator)
+                    .unwrap();
+                assert_eq!(
+                    static_unsupported.is_empty(),
+                    !incomplete.kind_role_pattern_unavailable(
+                        NormalizedKind::Assignment,
+                        Role::Operator,
+                        operator
+                    ),
+                    "matcher disagrees: {language:?} {pattern}"
+                );
+            }
         }
     }
 }

@@ -6,6 +6,8 @@ use std::sync::{LazyLock, Mutex};
 
 use super::{AnalyzerStore, Result, StoreError, WorkspaceId};
 
+type ImportEdgeRows = (Vec<(String, String)>, usize);
+
 pub(crate) const IMPORT_GRAPH_PATH_BATCH: usize = 256;
 pub(crate) const IMPORT_GRAPH_ORDINAL_BATCH: usize = 256;
 pub(crate) const IMPORT_GRAPH_ROW_BATCH: usize = 64;
@@ -543,7 +545,7 @@ impl AnalyzerStore {
         let mut languages = languages.to_vec();
         languages.sort_unstable();
         languages.dedup();
-        let mut hasher = CanonicalHasher::new(b"bifrost-workspace-import-resolver:v2");
+        let mut hasher = CanonicalHasher::new(b"bifrost-workspace-import-resolver:v3");
         hasher.field("config", config_debug.as_bytes());
         let mut statement = connection
             .prepare_cached("SELECT epoch, generation FROM analysis_epochs WHERE lang = ?1")?;
@@ -556,6 +558,17 @@ impl AnalyzerStore {
             let (epoch, generation) = epoch.unwrap_or_default();
             hasher.field(&language, epoch.as_bytes());
             hasher.field("generation", &generation.to_be_bytes());
+            if language == Language::JavaScript.config_label()
+                || language == Language::TypeScript.config_label()
+            {
+                hasher.field(
+                    "js-ts-import-resolver",
+                    &brokk_bifrost_core::lever_tokens::lever_identity(
+                        "import-resolver-js-ts",
+                        brokk_bifrost_core::lever_file!("import-resolver-js-ts.tokens"),
+                    ),
+                );
+            }
             if language == Language::Scala.config_label() {
                 hasher.field(
                     "scala-import-resolver",
@@ -1296,6 +1309,15 @@ impl AnalyzerStore {
             .iter()
             .map(String::as_str)
             .collect::<std::collections::HashSet<_>>();
+        let mut gap_updates = changed_sources
+            .iter()
+            .filter_map(|source| {
+                source
+                    .gaps
+                    .as_ref()
+                    .map(|gaps| (source.source_path.clone(), gaps.clone()))
+            })
+            .collect::<Vec<_>>();
         let changed_sources = changed_sources
             .iter()
             .filter(|source| {
@@ -1303,6 +1325,11 @@ impl AnalyzerStore {
             })
             .cloned()
             .collect::<Vec<_>>();
+        let upserted_paths = changed_sources
+            .iter()
+            .map(|source| source.source_path.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        gap_updates.retain(|(path, _)| !upserted_paths.contains(path.as_str()));
         let edges = edges
             .iter()
             .map(|edge| {
@@ -1529,15 +1556,23 @@ impl AnalyzerStore {
                     "INSERT INTO workspace_import_sources(
                         workspace_id, source_path, source_identity,
                         complete_resolution_dependencies, binding_surface_digest,
-                        import_rows_digest
-                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                        import_rows_digest, incompleteness_jsonb
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, jsonb(?7))
                      ON CONFLICT(workspace_id, source_path)
                      DO UPDATE SET source_identity = excluded.source_identity,
                                    complete_resolution_dependencies = excluded.complete_resolution_dependencies,
                                    binding_surface_digest = excluded.binding_surface_digest,
-                                   import_rows_digest = excluded.import_rows_digest",
+                                   import_rows_digest = excluded.import_rows_digest,
+                                   incompleteness_jsonb = CASE WHEN ?8 THEN excluded.incompleteness_jsonb ELSE workspace_import_sources.incompleteness_jsonb END",
                 )?;
                 for source in &changed_sources {
+                    let gap_json = if let Some(gaps) = &source.gaps {
+                        if !gaps.is_empty() && (!brokk_bifrost_core::analyzer::capabilities::is_valid_gap_path(&source.source_path)
+                            || !brokk_bifrost_core::analyzer::capabilities::validate_import_source_gaps(gaps)) {
+                            return Err(StoreError::corrupt("invalid import source gaps"));
+                        }
+                        if gaps.is_empty() { None } else { Some(serde_json::to_string(gaps).map_err(|error| StoreError::new(error.to_string()))?) }
+                    } else { None };
                     insert.execute(params![
                         &workspace_id,
                         &source.source_path,
@@ -1549,9 +1584,26 @@ impl AnalyzerStore {
                         source.input_digests
                             .as_ref()
                             .map(|digests| digests.import_rows.as_slice()),
+                        gap_json,
+                        source.gaps.is_some(),
                     ])?;
                 }
             }
+            let mut update_gaps = transaction.prepare_cached(
+                "UPDATE workspace_import_sources SET incompleteness_jsonb=jsonb(?3) WHERE workspace_id=?1 AND source_path=?2",
+            )?;
+            for (path, gaps) in &gap_updates {
+                if !gaps.is_empty() && (!brokk_bifrost_core::analyzer::capabilities::is_valid_gap_path(path)
+                    || !brokk_bifrost_core::analyzer::capabilities::validate_import_source_gaps(gaps))
+                {
+                    return Err(StoreError::corrupt("invalid import source gaps"));
+                }
+                let json = if gaps.is_empty() { None } else {
+                    Some(serde_json::to_string(gaps).map_err(|error| StoreError::new(error.to_string()))?)
+                };
+                update_gaps.execute(params![&workspace_id, path, json])?;
+            }
+            drop(update_gaps);
             {
                 let mut delete = transaction.prepare_cached(
                     "DELETE FROM workspace_import_sources
@@ -1866,7 +1918,7 @@ impl AnalyzerStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn read_workspace_import_graph_in_tx(
+    fn read_workspace_import_edges_in_tx(
         &self,
         transaction: &rusqlite::Connection,
         workspace_id: &WorkspaceId,
@@ -1875,7 +1927,7 @@ impl AnalyzerStore {
         direction: WorkspaceImportDirection,
         unique_paths: &[String],
         edge_limit: usize,
-    ) -> Result<Option<WorkspaceImportGraphRead>> {
+    ) -> Result<Option<ImportEdgeRows>> {
         let stored_resolver_identity = transaction
             .query_row(
                 "SELECT resolver_identity FROM workspace_import_graphs
@@ -1967,18 +2019,167 @@ impl AnalyzerStore {
                 }
             }
         }
-        let refused = brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
-            edges.len(),
+        let observed = edges.len();
+        edges.truncate(edge_limit);
+        Ok(Some((edges, observed)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_workspace_import_graph_in_tx(
+        &self,
+        transaction: &rusqlite::Connection,
+        workspace_id: &WorkspaceId,
+        content_identity: &[u8; 32],
+        resolver_identity: &[u8; 32],
+        direction: WorkspaceImportDirection,
+        unique_paths: &[String],
+        edge_limit: usize,
+    ) -> Result<Option<WorkspaceImportGraphRead>> {
+        let Some((edges, mut observed)) = self.read_workspace_import_edges_in_tx(
+            transaction,
+            workspace_id,
+            content_identity,
+            resolver_identity,
+            direction,
+            unique_paths,
             edge_limit,
+        )?
+        else {
+            return Ok(None);
+        };
+        let seeds = unique_paths
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::HashSet<_>>();
+        let mut gaps = Vec::new();
+        let mut gap_charges = Vec::new();
+        let mut retention_refused = false;
+        let batches: Vec<&[String]> = if observed > edge_limit {
+            Vec::new()
+        } else if direction == WorkspaceImportDirection::Forward {
+            unique_paths.chunks(IMPORT_GRAPH_PATH_BATCH).collect()
+        } else {
+            vec![&[]]
+        };
+        'gap_batches: for batch in batches {
+            let suffix = if direction == WorkspaceImportDirection::Forward {
+                format!(
+                    " AND source_path IN ({})",
+                    std::iter::repeat_n("?", batch.len())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            } else {
+                String::new()
+            };
+            let sql = format!("SELECT source_path, length(incompleteness_jsonb)
+             FROM workspace_import_sources INDEXED BY idx_workspace_import_sources_incomplete
+             WHERE workspace_id=?1 AND incompleteness_jsonb IS NOT NULL{suffix} ORDER BY source_path");
+            let mut statement = transaction.prepare_cached(&sql)?;
+            let mut parameters = vec![Value::Text(workspace_id.as_str().to_owned())];
+            parameters.extend(batch.iter().cloned().map(Value::Text));
+            let mut rows = statement.query(params_from_iter(parameters.iter()))?;
+            while let Some(row) = rows.next()? {
+                let source: String = row.get(0)?;
+                if !brokk_bifrost_core::analyzer::capabilities::is_valid_gap_path(&source) {
+                    return Err(StoreError::corrupt("invalid import gap source path"));
+                }
+                if direction == WorkspaceImportDirection::Forward
+                    && !seeds.contains(source.as_str())
+                {
+                    continue;
+                }
+                observed = observed.saturating_add(1);
+                if observed > edge_limit {
+                    break 'gap_batches;
+                }
+                let length: usize = row.get(1)?;
+                let scratch = brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
+                    self.retention_budget(),
+                    length
+                        .saturating_mul(32)
+                        .saturating_add(source.capacity())
+                        .saturating_add(256),
+                );
+                if scratch.resident_refused() {
+                    retention_refused = true;
+                    break 'gap_batches;
+                }
+                let json: String = transaction.prepare_cached(
+                "SELECT CASE WHEN json_valid(incompleteness_jsonb,8) THEN json(incompleteness_jsonb) END FROM workspace_import_sources WHERE workspace_id=?1 AND source_path=?2",
+            )?.query_row(params![workspace_id.as_str(), &source], |row| row.get::<_, Option<String>>(0),
+            )?
+                .ok_or_else(|| StoreError::corrupt("invalid import source gap JSONB"))?;
+                let decoded: Vec<brokk_bifrost_core::analyzer::capabilities::ImportSourceGap> =
+                    serde_json::from_str(&json)
+                        .map_err(|error| StoreError::corrupt(error.to_string()))?;
+                if !brokk_bifrost_core::analyzer::capabilities::validate_import_source_gaps(
+                    &decoded,
+                ) {
+                    return Err(StoreError::corrupt("invalid import source gaps"));
+                }
+                let relevant = match direction {
+                    WorkspaceImportDirection::Forward => seeds.contains(source.as_str()),
+                    WorkspaceImportDirection::Reverse => decoded.iter().any(|gap| {
+                        gap.candidates.as_ref().is_none_or(|paths| {
+                            paths.iter().any(|path| seeds.contains(path.as_str()))
+                        })
+                    }),
+                };
+                if relevant {
+                    let mut bytes = source
+                        .capacity()
+                        .saturating_add(
+                            decoded.capacity().saturating_mul(std::mem::size_of::<
+                                brokk_bifrost_core::analyzer::capabilities::ImportSourceGap,
+                            >()),
+                        )
+                        .saturating_add(256);
+                    for paths in decoded.iter().filter_map(|gap| gap.candidates.as_ref()) {
+                        bytes = bytes.saturating_add(
+                            paths
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<String>()),
+                        );
+                        for path in paths {
+                            bytes = bytes.saturating_add(path.capacity());
+                        }
+                    }
+                    drop(json);
+                    drop(scratch);
+                    let retained = brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
+                        self.retention_budget(),
+                        bytes,
+                    );
+                    if retained.resident_refused() {
+                        retention_refused = true;
+                        break 'gap_batches;
+                    }
+                    gap_charges.push(retained);
+                    gaps.push((source, decoded));
+                }
+            }
+        }
+        let refused = brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
+            observed, edge_limit,
         )
         .try_allow(0)
         .err();
-        let exhausted = refused.is_some();
-        let reuse = refused.map_or(ReuseVerdict::Content, |refused| refused.reuse_verdict());
-        edges.truncate(edge_limit);
+        let exhausted = refused.is_some() || retention_refused;
+        let reuse = if retention_refused {
+            ReuseVerdict::ExecutionDependent(
+                brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
+            )
+        } else {
+            refused.map_or(ReuseVerdict::Content, |refused| refused.reuse_verdict())
+        };
         Ok(Some(WorkspaceImportGraphRead {
+            rows_read: observed.min(edge_limit),
             edges,
+            gaps,
+            gap_charges,
             exhausted,
+            retention_refused,
             reuse,
         }))
     }
@@ -2002,8 +2203,12 @@ impl AnalyzerStore {
         unique_paths.dedup();
         if unique_paths.is_empty() {
             return Ok(Some(WorkspaceImportGraphRead {
+                rows_read: 0,
                 edges: Vec::new(),
+                gaps: Vec::new(),
+                gap_charges: Vec::new(),
                 exhausted: false,
+                retention_refused: false,
                 reuse: ReuseVerdict::Content,
             }));
         }
@@ -2028,6 +2233,64 @@ impl AnalyzerStore {
         Ok(read)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub fn read_workspace_reverse_import_edges(
+        &self,
+        workspace_id: &WorkspaceId,
+        content_identity: &[u8; 32],
+        config_debug: &str,
+        languages: &[String],
+        paths: &[String],
+        edge_limit: usize,
+    ) -> Result<Option<WorkspaceImportGraphRead>> {
+        let mut unique_paths = paths.to_vec();
+        unique_paths.sort_unstable();
+        unique_paths.dedup();
+        if unique_paths.is_empty() {
+            return Ok(Some(WorkspaceImportGraphRead {
+                rows_read: 0,
+                edges: Vec::new(),
+                gaps: Vec::new(),
+                gap_charges: Vec::new(),
+                exhausted: false,
+                retention_refused: false,
+                reuse: ReuseVerdict::Content,
+            }));
+        }
+        let mut connection = self.read_conn()?;
+        let transaction = connection.transaction()?;
+        let resolver_identity =
+            self.workspace_import_resolver_identity_on_conn(&transaction, config_debug, languages)?;
+        let read = self.read_workspace_import_edges_in_tx(
+            &transaction,
+            workspace_id,
+            content_identity,
+            &resolver_identity,
+            WorkspaceImportDirection::Reverse,
+            &unique_paths,
+            edge_limit,
+        )?;
+        transaction.commit()?;
+        Ok(read.map(|(edges, observed)| {
+            let refused = brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
+                observed, edge_limit,
+            )
+            .try_allow(0)
+            .err();
+            WorkspaceImportGraphRead {
+                rows_read: observed.min(edge_limit),
+                edges,
+                gaps: Vec::new(),
+                gap_charges: Vec::new(),
+                exhausted: refused.is_some(),
+                retention_refused: false,
+                reuse: refused.map_or(ReuseVerdict::Content, |refused| refused.reuse_verdict()),
+            }
+        }))
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -2045,8 +2308,12 @@ impl AnalyzerStore {
         unique_paths.dedup();
         if unique_paths.is_empty() {
             return Ok(Some(WorkspaceImportGraphRead {
+                rows_read: 0,
                 edges: Vec::new(),
+                gaps: Vec::new(),
+                gap_charges: Vec::new(),
                 exhausted: false,
+                retention_refused: false,
                 reuse: ReuseVerdict::Content,
             }));
         }
@@ -2075,7 +2342,7 @@ mod tests {
     use rusqlite::{Connection, params};
 
     #[test]
-    fn non_rust_import_resolver_keeps_its_existing_identity() {
+    fn import_resolver_domain_retires_old_graphs() {
         let store = AnalyzerStore::open_ephemeral().expect("open import graph store");
         store
             .conn
@@ -2088,15 +2355,13 @@ mod tests {
             })
             .expect("seed Python analysis epoch");
 
-        // Domain rotated from :v1 to :v2 for #14869 (owning-checkout reads and
-        // verified selected configuration inputs); non-Rust field layout stays
-        // unchanged while the :v1 domain is deliberately invalidated.
+        // The new domain retires graphs that have no recorded import gaps.
         let mut legacy_v1 = CanonicalHasher::new(b"bifrost-workspace-import-resolver:v1");
         legacy_v1.field("config", b"config");
         legacy_v1.field("python", b"epoch");
         legacy_v1.field("generation", &1_i64.to_be_bytes());
 
-        let mut current = CanonicalHasher::new(b"bifrost-workspace-import-resolver:v2");
+        let mut current = CanonicalHasher::new(b"bifrost-workspace-import-resolver:v3");
         current.field("config", b"config");
         current.field("python", b"epoch");
         current.field("generation", &1_i64.to_be_bytes());
@@ -2143,6 +2408,7 @@ mod tests {
         module_path_key: &str,
     ) -> WorkspaceImportGraphSource {
         WorkspaceImportGraphSource {
+            gaps: None,
             source_path: path.to_owned(),
             source_identity: [identity; 32],
             module_path_keys: vec![module_path_key.to_owned()],
@@ -2154,6 +2420,7 @@ mod tests {
 
     fn incomplete_source(path: &str, identity: u8) -> WorkspaceImportGraphSource {
         WorkspaceImportGraphSource {
+            gaps: None,
             source_path: path.to_owned(),
             source_identity: [identity; 32],
             module_path_keys: Vec::new(),
@@ -2169,6 +2436,7 @@ mod tests {
         module_path_key: &str,
     ) -> WorkspaceImportGraphSource {
         WorkspaceImportGraphSource {
+            gaps: None,
             source_path: path.to_owned(),
             source_identity: [identity; 32],
             module_path_keys: vec![module_path_key.to_owned()],
@@ -2493,6 +2761,317 @@ mod tests {
             edges,
             &[],
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_gaps_accept_a_colon_in_source_path() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = WorkspaceId::for_session();
+        let content = [7; 32];
+        let languages = vec!["python".to_owned()];
+        let resolver = store
+            .workspace_import_resolver_identity("config".to_owned(), &languages)
+            .unwrap();
+        let mut item = source("a:b.py", 1);
+        item.gaps = Some(Vec::new());
+        publish_initial(&store, &workspace, &content, &resolver, &[item], &[]);
+        let read = store
+            .read_workspace_import_graph(
+                &workspace,
+                &content,
+                "config",
+                &languages,
+                WorkspaceImportDirection::Forward,
+                &["a:b.py".to_owned()],
+                1,
+            )
+            .unwrap();
+        assert!(read.is_some());
+    }
+
+    #[test]
+    fn reverse_edge_only_reads_do_not_spend_their_budget_on_gaps() {
+        use brokk_bifrost_core::analyzer::capabilities::{ImportSourceGap, ImportSourceGapKind};
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = WorkspaceId::for_session();
+        let content = [7; 32];
+        let languages = vec!["python".to_owned(), "typescript".to_owned()];
+        let resolver = store
+            .workspace_import_resolver_identity("config".to_owned(), &languages)
+            .unwrap();
+        let mut sources = vec![source("a.py", 1), source("b.py", 2)];
+        for index in 0..20 {
+            let mut item = source(&format!("s{index}.ts"), 3);
+            item.gaps = Some(vec![ImportSourceGap {
+                kind: ImportSourceGapKind::ConfigIndeterminate,
+                candidates: None,
+            }]);
+            sources.push(item);
+        }
+        publish_initial(
+            &store,
+            &workspace,
+            &content,
+            &resolver,
+            &sources,
+            &[edge("b.py", "a.py", &[])],
+        );
+        let paths = vec!["a.py".to_owned()];
+        let generic = store
+            .read_workspace_import_graph(
+                &workspace,
+                &content,
+                "config",
+                &languages,
+                WorkspaceImportDirection::Reverse,
+                &paths,
+                1,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(generic.exhausted);
+        let edge_only = store
+            .read_workspace_reverse_import_edges(
+                &workspace, &content, "config", &languages, &paths, 1,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!edge_only.exhausted);
+        assert_eq!(
+            edge_only.edges,
+            vec![("b.py".to_owned(), "a.py".to_owned())]
+        );
+        assert!(edge_only.gaps.is_empty());
+    }
+
+    #[test]
+    fn reverse_gap_budget_counts_unrelated_rows_before_decoding() {
+        use brokk_bifrost_core::analyzer::capabilities::{ImportSourceGap, ImportSourceGapKind};
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = WorkspaceId::for_session();
+        let content = [7; 32];
+        let languages = vec!["typescript".to_owned()];
+        let resolver = store
+            .workspace_import_resolver_identity("config".to_owned(), &languages)
+            .unwrap();
+        let mut sources = vec![source("a.ts", 1), source("b.ts", 2), source("target.ts", 3)];
+        for item in &mut sources[..2] {
+            item.gaps = Some(vec![ImportSourceGap {
+                kind: ImportSourceGapKind::CompetingTarget,
+                candidates: Some(vec!["other.ts".into(), "third.ts".into()]),
+            }]);
+        }
+        publish_initial(&store, &workspace, &content, &resolver, &sources, &[]);
+        store.conn.lock().unwrap().execute("UPDATE workspace_import_sources SET incompleteness_jsonb=jsonb(?2) WHERE workspace_id=?1 AND source_path='b.ts'", rusqlite::params![workspace.as_str(), r#"[{"kind":"UnknownKind","candidates":null}]"#]).unwrap();
+        for limit in [0, 1] {
+            let read = store
+                .read_workspace_import_graph(
+                    &workspace,
+                    &content,
+                    "config",
+                    &languages,
+                    WorkspaceImportDirection::Reverse,
+                    &["target.ts".into()],
+                    limit,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(read.exhausted);
+            assert!(read.gaps.is_empty());
+            assert!(!read.retention_refused);
+            assert!(!read.reuse.is_content());
+            assert_eq!(read.rows_read, limit);
+        }
+        assert!(
+            store
+                .read_workspace_import_graph(
+                    &workspace,
+                    &content,
+                    "config",
+                    &languages,
+                    WorkspaceImportDirection::Reverse,
+                    &["target.ts".into()],
+                    2
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn persisted_import_gaps_are_candidate_scoped() {
+        use brokk_bifrost_core::analyzer::capabilities::{ImportSourceGap, ImportSourceGapKind};
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = WorkspaceId::for_session();
+        let content = [7; 32];
+        let languages = vec!["typescript".to_string()];
+        let resolver = store
+            .workspace_import_resolver_identity("config".to_owned(), &languages)
+            .unwrap();
+        let mut app = source("app.ts", 1);
+        app.gaps = Some(vec![ImportSourceGap {
+            kind: ImportSourceGapKind::CompetingTarget,
+            candidates: Some(vec!["fallback.ts".into(), "first.mjs".into()]),
+        }]);
+        let sources = vec![app, source("fallback.ts", 2), source("unrelated.ts", 3)];
+        publish_initial(&store, &workspace, &content, &resolver, &sources, &[]);
+        let read = |direction, paths: &[&str]| {
+            store
+                .read_workspace_import_graph(
+                    &workspace,
+                    &content,
+                    "config",
+                    &languages,
+                    direction,
+                    &paths
+                        .iter()
+                        .map(|path| (*path).to_owned())
+                        .collect::<Vec<_>>(),
+                    10,
+                )
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            read(WorkspaceImportDirection::Forward, &["app.ts"])
+                .gaps
+                .len(),
+            1
+        );
+        assert_eq!(
+            read(WorkspaceImportDirection::Reverse, &["fallback.ts"])
+                .gaps
+                .len(),
+            1
+        );
+        assert!(
+            read(WorkspaceImportDirection::Reverse, &["unrelated.ts"])
+                .gaps
+                .is_empty()
+        );
+        assert!(read(WorkspaceImportDirection::Reverse, &[]).gaps.is_empty());
+        for invalid in [
+            r#"[{"kind":"UnknownKind","candidates":null}]"#,
+            r#"[{"kind":"CompetingTarget","candidates":["../outside.ts","fallback.ts"]}]"#,
+            r#"[{"kind":"CompetingTarget","candidates":["fallback.ts","fallback.ts"]}]"#,
+            r#"[{"kind":"CompetingTarget","candidates":["\u0000bad","fallback.ts"]}]"#,
+        ] {
+            {
+                let connection = store.conn.lock().unwrap();
+                connection.execute(
+                    "UPDATE workspace_import_sources SET incompleteness_jsonb=jsonb(?2) WHERE workspace_id=?1 AND source_path='app.ts'",
+                    rusqlite::params![workspace.as_str(), invalid],
+                ).unwrap();
+            }
+            assert!(
+                read(WorkspaceImportDirection::Forward, &["unrelated.ts"])
+                    .gaps
+                    .is_empty(),
+                "unrelated forward seed must not decode the corrupt row: {invalid}"
+            );
+            let error = store
+                .read_workspace_import_graph(
+                    &workspace,
+                    &content,
+                    "config",
+                    &languages,
+                    WorkspaceImportDirection::Reverse,
+                    &["fallback.ts".to_owned()],
+                    10,
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.kind,
+                brokk_bifrost_store_api::error::StoreErrorKind::Corrupt,
+                "{invalid}: {error}"
+            );
+        }
+        {
+            let connection = store.conn.lock().unwrap();
+            connection.execute(
+                "UPDATE workspace_import_sources SET source_path='../outside.ts', incompleteness_jsonb=jsonb(?2) WHERE workspace_id=?1 AND source_path='app.ts'",
+                rusqlite::params![workspace.as_str(), r#"[{"kind":"CompetingTarget","candidates":["fallback.ts","first.mjs"]}]"#],
+            ).unwrap();
+        }
+        let error = store
+            .read_workspace_import_graph(
+                &workspace,
+                &content,
+                "config",
+                &languages,
+                WorkspaceImportDirection::Reverse,
+                &["fallback.ts".to_owned()],
+                10,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.kind,
+            brokk_bifrost_store_api::error::StoreErrorKind::Corrupt
+        );
+    }
+
+    #[test]
+    fn re_evaluated_importer_clears_persisted_gap() {
+        use brokk_bifrost_core::analyzer::capabilities::{ImportSourceGap, ImportSourceGapKind};
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = WorkspaceId::for_session();
+        let languages = vec!["typescript".to_owned()];
+        let resolver = store
+            .workspace_import_resolver_identity("config".to_owned(), &languages)
+            .unwrap();
+        let mut app = incomplete_source("app.ts", 1);
+        app.gaps = Some(vec![ImportSourceGap {
+            kind: ImportSourceGapKind::CompetingTarget,
+            candidates: Some(vec!["a.ts".into(), "b.ts".into()]),
+        }]);
+        let sources = vec![
+            app.clone(),
+            source("a.ts", 2),
+            source("b.ts", 3),
+            source("other.rs", 4),
+        ];
+        let before = [7; 32];
+        publish_initial(&store, &workspace, &before, &resolver, &sources, &[]);
+        let after = [8; 32];
+        app.gaps = Some(Vec::new());
+        let after_sources = vec![
+            app,
+            source("a.ts", 2),
+            source("b.ts", 3),
+            source("other.rs", 5),
+        ];
+        let mut plan = store
+            .plan_workspace_import_graph_refresh(&workspace, &after, &resolver, &after_sources)
+            .unwrap();
+        assert!(!plan.full_rebuild);
+        plan.dirty_importer_paths.push("app.ts".to_owned());
+        assert!(
+            store
+                .publish_workspace_import_graph_refresh(
+                    &workspace,
+                    &after,
+                    &resolver,
+                    &plan,
+                    after_sources.len(),
+                    &after_sources,
+                    &[],
+                    &[]
+                )
+                .unwrap()
+        );
+        let read = store
+            .read_workspace_import_graph(
+                &workspace,
+                &after,
+                "config",
+                &languages,
+                WorkspaceImportDirection::Reverse,
+                &["a.ts".to_owned()],
+                10,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(read.gaps.is_empty(), "{:?}", read.gaps);
     }
 
     #[test]
@@ -3730,6 +4309,7 @@ pub mod rust_tests_test_support {
     #[doc(hidden)]
     pub fn source(path: &str, identity: u8) -> WorkspaceImportGraphSource {
         WorkspaceImportGraphSource {
+            gaps: None,
             source_path: path.to_owned(),
             source_identity: [identity; 32],
             module_path_keys: Vec::new(),

@@ -644,6 +644,7 @@ macro_rules! native_point_canonical_leaves {
 native_point_canonical_leaves!(
     String,
     str,
+    &'static str,
     bool,
     usize,
     u32,
@@ -2099,6 +2100,7 @@ pub fn unavailable_definition(
     message: String,
 ) -> DefinitionLookupOutcome {
     DefinitionLookupOutcome {
+        selection_reason: None,
         selected_sites: Vec::new(),
         inventory_evidence: None,
         incomplete_evidence: None,
@@ -2123,6 +2125,40 @@ pub fn is_precedence_ambiguity(completion: &ResolutionCompletion) -> bool {
     matches!(completion, ResolutionCompletion::Incomplete(reasons)
         if reasons.iter().all(|reason| matches!(reason,
             ResolutionIncompleteReason::InconsistentPrecedence(_))))
+}
+
+/// Static labels for typed binding gaps whose variant describes the open
+/// selection. Operational stops and opaque semantic identities have no label.
+#[doc(hidden)]
+pub fn selection_reason_from_completion(completion: &ResolutionCompletion) -> Option<&'static str> {
+    let ResolutionCompletion::Incomplete(reasons) = completion else {
+        return None;
+    };
+    reasons
+        .iter()
+        .filter_map(|reason| match reason {
+            ResolutionIncompleteReason::CyclicExpansion(_) => Some("CyclicExpansion"),
+            ResolutionIncompleteReason::CyclicPrefixDependency(_) => Some("CyclicPrefixDependency"),
+            ResolutionIncompleteReason::InconsistentPrecedence(_) => Some("InconsistentPrecedence"),
+            ResolutionIncompleteReason::OpenBoundary { .. } => Some("OpenBoundary"),
+            ResolutionIncompleteReason::UnmountedFile { .. } => Some("UnmountedFile"),
+            ResolutionIncompleteReason::ReceiverSubclassObligation(_) => {
+                Some("ReceiverSubclassObligation")
+            }
+            ResolutionIncompleteReason::OverlayFrontierUnknown(_) => Some("OverlayFrontierUnknown"),
+            ResolutionIncompleteReason::InactiveCfgTarget(_) => Some("InactiveCfgTarget"),
+            ResolutionIncompleteReason::StoredGap { origin, .. } => Some(origin.kind().label()),
+            ResolutionIncompleteReason::RustUnownedReverseCaller(_) => {
+                Some("RustUnownedReverseCaller")
+            }
+            ResolutionIncompleteReason::Cancelled
+            | ResolutionIncompleteReason::UnsupportedSemantic(_)
+            | ResolutionIncompleteReason::ReceiverBudgetExhausted(_)
+            | ResolutionIncompleteReason::TimeBudgetExceeded(_)
+            | ResolutionIncompleteReason::Unclassified(_)
+            | ResolutionIncompleteReason::ProviderPublicationChanged(_) => None,
+        })
+        .min()
 }
 
 #[doc(hidden)]
@@ -2204,6 +2240,7 @@ fn adapt_definition_answer_impl(
         });
     if answer.predeclared_symbol {
         return DefinitionLookupOutcome {
+            selection_reason: None,
             selected_sites: Vec::new(),
             inventory_evidence: None,
             incomplete_evidence: None,
@@ -2265,6 +2302,16 @@ fn adapt_definition_answer_impl(
             ),
         };
         let outcome = DefinitionLookupOutcome {
+            selection_reason: (status == DefinitionLookupStatus::Incomplete
+                && matches!(
+                    language,
+                    Language::Python
+                        | Language::Kotlin
+                        | Language::Rust
+                        | Language::JavaScript
+                        | Language::TypeScript
+                ))
+            .then_some("named_argument_resolution_incomplete"),
             selected_sites: Vec::new(),
             inventory_evidence: None,
             incomplete_evidence: None,
@@ -2375,6 +2422,86 @@ fn adapt_definition_answer_impl(
         .collect::<Vec<_>>();
     incomplete_hierarchy_names.sort_unstable();
     incomplete_hierarchy_names.dedup();
+    // Binding-completion labels have explicit precedence: lexical selection,
+    // selected import routes, receiver/member selection, input availability,
+    // environment scope, then generic service obligations. Never use
+    // diagnostic order: an earlier diagnostic may describe a different fact.
+    let selection_reason = match language {
+        Language::Python => [
+            "python_lexical_selection_open",
+            "python_root_unknown_binder",
+            "python_builtin_fallback_before_writer",
+            "python_relative_context_open",
+            "python_provider_open",
+            "python_named_argument_open",
+            "python_receiver_subclass_member_missing",
+            "python_source_implicit_protocol_open",
+            "python_receiver_owner_ambiguous",
+            "python_classmethod_identity_unavailable",
+            "python_receiver_decorator_open",
+            "python_class_decorator_unproven",
+            "python_model_member_inventory_open",
+            "python_model_descriptor_role_unknown",
+            "python_model_allocator_result_unknown",
+            "python_binding_format_stale",
+            "python_binding_rows_missing",
+            "python_environment_open",
+            "python_unknown_placement",
+            "python_dynamic_receiver_mutation_open",
+            "python_import_activation_open",
+            "python_service_obligation",
+        ]
+        .into_iter()
+        .find(|reason| answer.named_reasons.iter().any(|(kind, _)| kind == reason))
+        .or_else(|| {
+            ["UnsupportedHierarchyTraversal", "OwnerInventoryOpen"]
+                .into_iter()
+                .find(|reason| answer.named_reasons.iter().any(|(kind, _)| kind == reason))
+        }),
+        // These names are emitted by JVM binding-completion producers, not
+        // inferred from diagnostic order. Applicability takes precedence;
+        // the rest use the order below, independent of evidence order.
+        Language::Kotlin => [
+            "UnsupportedCallApplicability",
+            "UnsupportedHierarchyTraversal",
+            "OwnerInventoryOpen",
+            "jvm-default-import-package-open",
+            "jvm-import-alias-route-open",
+            "jvm-import-member-route-open",
+            "jvm-import-receiver-route-open",
+            "jvm-import-member-access-gap",
+            "jvm-import-owner-open",
+            "jvm-import-selector-open",
+            "jvm-package-alias-route-open",
+            "jvm-inherited-member-type-competing",
+            "jvm-inherited-member-type-open",
+            "jvm-inherited-member-type-unsupported-form",
+            "jvm-expression-prefix-unproven",
+            "jvm-external-member-source-unavailable",
+            "jvm-source-member-access-unavailable",
+            "JvmPackPackageMemberOpen",
+            "jvm-source-domain-open",
+            "jvm-unit-package-unknown",
+            "jvm-package-provider-partial",
+            "jvm-package-provider-unacquired",
+            "jvm-context-incomplete",
+        ]
+        .into_iter()
+        .find(|reason| answer.named_reasons.iter().any(|(kind, _)| kind == reason)),
+        _ => None,
+    }
+    .or_else(|| {
+        matches!(
+            language,
+            Language::Python
+                | Language::Kotlin
+                | Language::Rust
+                | Language::JavaScript
+                | Language::TypeScript
+        )
+        .then(|| selection_reason_from_completion(completion))
+        .flatten()
+    });
     let mut diagnostics = answer
         .named_reasons
         .into_iter()
@@ -2681,6 +2808,9 @@ fn adapt_definition_answer_impl(
             status
         };
     let mut outcome = DefinitionLookupOutcome {
+        selection_reason: (status == DefinitionLookupStatus::Incomplete)
+            .then_some(selection_reason)
+            .flatten(),
         selected_sites: Vec::new(),
         inventory_evidence: None,
         incomplete_evidence: None,
@@ -4444,6 +4574,83 @@ mod assignment_value_tests {
                 );
                 assert_eq!(reads.publishable_keys().is_none(), expected, "{reads:?}");
             }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21805: open named-argument selection lost its declared label"
+    )]
+    fn incomplete_named_argument_declares_reason() {
+        use brokk_bifrost_core::analyzer::resolution_facts::{
+            ResolutionSiteId, ResolutionSiteKind,
+        };
+        use brokk_bifrost_resolution_api::resolution::{
+            FactReferenceSiteMetadata, QueryObligations,
+        };
+        let analyzer = crate::analyzer::multi_analyzer::MultiAnalyzer::default();
+        let site = crate::analyzer::usages::reference_site::ResolvedReferenceSite {
+            path: "x.py".into(),
+            text: "missing".into(),
+            range: crate::analyzer::Range {
+                start_byte: 0,
+                end_byte: 7,
+                start_line: 1,
+                end_line: 1,
+            },
+            focus_start_byte: 0,
+            focus_end_byte: 7,
+        };
+        for language in [Language::Python, Language::Kotlin, Language::Go] {
+            let metadata = FactReferenceSiteMetadata::new(
+                ResolutionSiteId::new(1),
+                ResolutionNamespace::Value,
+                ResolutionSiteKind::ValueReference,
+                0,
+                1,
+                true,
+                None,
+                None,
+            );
+            let answer = FactResolutionAnswer::from_selected_summary_binding(
+                metadata,
+                Vec::new(),
+                ResolutionCompletion::Complete,
+            );
+            let selected = SelectedNativeReferenceUnits {
+                java_qualified_super_proven: false,
+                java_inherited_external_member: None,
+                query_obligations: QueryObligations::empty(),
+                answer,
+                argument_binding: None,
+                argument_reason_digests: Vec::new(),
+                call_binding_reason_digests: Vec::new(),
+                constructor_hierarchy_reason_digests: Vec::new(),
+                static_type_qualifier_reason_digests: Vec::new(),
+                obscuring_name_reason_digests: Vec::new(),
+                definitions: SelectedNativeDefinitions::Ready(Vec::new()),
+                external_members: Vec::new(),
+                model_member_selection: None,
+                direct_target: None,
+                named_argument: Some(SelectedNativeNamedArgument::Incomplete(
+                    "unknown parameter".into(),
+                )),
+                predeclared_symbol: false,
+                callable_applicability_candidates: Vec::new(),
+                member_contexts: Vec::new(),
+                trace_provenance: Default::default(),
+                declared_visibilities: Vec::new(),
+                absent_member_owners: Vec::new(),
+                named_reasons: Vec::new(),
+                diagnostic_identities: Vec::new(),
+                explicit_import_boundary: None,
+            };
+            let outcome = adapt_definition_answer(&analyzer, &site, language, selected);
+            assert_eq!(outcome.status, DefinitionLookupStatus::Incomplete);
+            assert_eq!(
+                outcome.selection_reason,
+                (language != Language::Go).then_some("named_argument_resolution_incomplete")
+            );
         }
     }
 

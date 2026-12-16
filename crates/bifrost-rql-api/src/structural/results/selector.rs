@@ -23,6 +23,7 @@ pub struct SelectorCallArgumentFacts {
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct SelectorCallBindingFacts {
+    pub possible_runtime_target: bool,
     pub has_source_target: bool,
     pub workspace_declaration_proven: bool,
     pub id: String,

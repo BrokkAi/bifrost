@@ -226,3 +226,135 @@ export async function fetchOther(): Promise<OtherResult> {
         "the survivors of a failed summary must not settle the site: {outcome:?}"
     );
 }
+
+#[test]
+fn refused_later_package_probe_does_not_certify_import_edges() {
+    use brokk_bifrost_core::analyzer::Language;
+    use brokk_bifrost_core::analyzer::capabilities::{
+        ImportAnalysisProvider, ImportFileCompleteness,
+    };
+    use brokk_bifrost_core::analyzer::project::{
+        FilesystemProject, Project, ProjectSourceSnapshot,
+    };
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+    use std::{path::Path, sync::Arc};
+    struct Refused(FilesystemProject);
+    impl Project for Refused {
+        fn root(&self) -> &Path {
+            self.0.root()
+        }
+        fn analyzer_languages(&self) -> BTreeSet<Language> {
+            self.0.analyzer_languages()
+        }
+        fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+            self.0.all_files()
+        }
+        fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
+            self.0.analyzable_files(language)
+        }
+        fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+            self.0.file_by_rel_path(path)
+        }
+        fn lookup_literal(&self, path: &Path) -> (Option<ProjectFile>, WorkspacePathKind) {
+            if path == Path::new("fallback.ts") {
+                (None, WorkspacePathKind::Refused)
+            } else {
+                self.0.lookup_literal(path)
+            }
+        }
+        fn read_source_snapshot_limited(
+            &self,
+            file: &ProjectFile,
+            max: usize,
+        ) -> std::io::Result<Option<ProjectSourceSnapshot>> {
+            self.0.read_source_snapshot_limited(file, max)
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("package.json"),
+        r##"{"name":"p","exports":{".":["./asset.vue","./fallback.ts"]}}"##,
+    )
+    .unwrap();
+    std::fs::write(temp.path().join("asset.vue"), "asset").unwrap();
+    std::fs::write(temp.path().join("app.ts"), "import 'p';\n").unwrap();
+    let project = Arc::new(Refused(FilesystemProject::new(temp.path()).unwrap()));
+    let source = ProjectFile::new(temp.path(), "app.ts");
+    let analyzer = crate::TypescriptAnalyzer::new(project as Arc<dyn Project>);
+    let mut visited = false;
+    let outcome = analyzer.for_each_import_edge_facts_from_infos_with_gaps(
+        &[source],
+        None,
+        &Default::default(),
+        None,
+        &mut |_, _, _, completeness| {
+            visited = true;
+            assert_eq!(completeness, ImportFileCompleteness::Partial);
+            true
+        },
+    );
+    assert!(visited, "visitor did not run: {outcome:?}");
+}
+
+#[test]
+fn root_fallback_origin_changes_invalidate_receipts_in_both_directions() {
+    use brokk_bifrost_analysis::analyzer::{
+        AnalyzerConfig, ChangedFacts, LookupMemo, LookupReplayLimits, NoSummaryAnswers,
+        ReadVerdict, capture_query_reads,
+    };
+    use brokk_bifrost_analysis::inline_project::InlineTestProject;
+    use brokk_bifrost_core::analyzer::Language;
+    use brokk_bifrost_js_ts::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+    let conditional =
+        r#"{"name":"p","exports":{".":{"browser":"./first.mjs","default":"./fallback.ts"}}}"#;
+    let array = r#"{"name":"p","exports":{".":["./first.mjs","./fallback.ts"]}}"#;
+    let fixture = InlineTestProject::new()
+        .file("package.json", conditional)
+        .file("first.mjs", "export const x = 1;")
+        .file("fallback.ts", "export const x = 1;")
+        .file("app.ts", "import 'p';")
+        .build();
+    let base = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+    let capture = |workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer| {
+        let host =
+            super::providers::resolve_js_ts_source(workspace.analyzer(), Language::TypeScript)
+                .unwrap();
+        let file = ProjectFile::new(host.project().root(), "app.ts");
+        capture_query_reads(workspace.analyzer(), || {
+            resolve_js_ts_binder_module(
+                host.project(),
+                &file,
+                "p",
+                Language::TypeScript,
+                Some(host.alias_resolver()),
+            )
+        })
+    };
+    let (first, first_reads) = capture(&base);
+    assert!(
+        matches!(first, JsTsModuleResolution::Resolved(_)),
+        "{first:?}"
+    );
+    fixture.file("package.json").write(array).unwrap();
+    let head = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+    let (second, second_reads) = capture(&head);
+    assert!(
+        matches!(second, JsTsModuleResolution::Unanalyzed(_)),
+        "{second:?}"
+    );
+    for (old, new, reads) in [
+        (&base, &head, first_reads.keys()),
+        (&head, &base, second_reads.keys()),
+    ] {
+        let result = brokk_bifrost_analysis::analyzer::read_verification::verify_read_set(
+            new,
+            &ChangedFacts::between(old, new),
+            &brokk_bifrost_analysis::test_support::read_ledger_test_inputs(),
+            &reads,
+            LookupReplayLimits::default(),
+            &NoSummaryAnswers,
+            &mut LookupMemo::new(),
+        );
+        assert_ne!(result, ReadVerdict::Unchanged);
+    }
+}

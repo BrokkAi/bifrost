@@ -394,6 +394,7 @@ fn kotlin_capabilities() -> SemanticCapabilities {
     builder.build()
 }
 
+mod constants;
 mod control;
 mod inventory;
 #[expect(dead_code)]
@@ -402,6 +403,8 @@ mod syntax;
 pub(crate) use syntax::declaration_container_kind;
 
 pub(crate) use crate::analyzer::kotlin::semantic::syntax::PROCEDURE_SYNTAX_ROLES;
+#[cfg(test)]
+mod infeasible_if_tests;
 #[cfg(test)]
 mod tests;
 mod values;

@@ -171,6 +171,7 @@ fn python_receiver_prefix_bound_outcome(site: &ResolvedReferenceSite) -> Definit
     use crate::analyzer::python::type_flow::MAX_PYTHON_EXACT_ORIGIN_STEPS;
     use brokk_bifrost_core::analyzer::query_read_incomplete::PYTHON_RECEIVER_PREFIX_BOUND_REASON;
     let mut outcome = DefinitionLookupOutcome {
+        selection_reason: Some(PYTHON_RECEIVER_PREFIX_BOUND_REASON),
         selected_sites: Vec::new(),
         inventory_evidence: None,
         incomplete_evidence: None,
@@ -1345,6 +1346,9 @@ impl<'a> PythonReceiverRequest<'a> {
                                         } else {
                                             DefinitionLookupStatus::Incomplete
                                         };
+                                        if refused.status == DefinitionLookupStatus::Incomplete {
+                                            refused.selection_reason = Some("python_runtime_provider_incomplete");
+                                        }
                                         return session.finish((refused, CallEvidence::default()));
                                     }
                                 }
@@ -1523,10 +1527,22 @@ impl<'a> PythonReceiverRequest<'a> {
                                         checked.push((selected, admitted))
                                     }
                                     PythonExternalAuthorityResult::Replaced(refusal) => {
+                                        let reason = refusal.kind.code();
+                                        outcome.selection_reason = Some(
+                                            outcome
+                                                .selection_reason
+                                                .map_or(reason, |current| current.min(reason)),
+                                        );
                                         replaced = true;
                                         outcome.diagnostics.push(brokk_bifrost_analysis::analyzer::native_points::project_named_definition_reason(refusal.kind.code(), refusal));
                                     }
                                     PythonExternalAuthorityResult::Open(refusal) => {
+                                        let reason = refusal.kind.code();
+                                        outcome.selection_reason = Some(
+                                            outcome
+                                                .selection_reason
+                                                .map_or(reason, |current| current.min(reason)),
+                                        );
                                         if outcome.status != DefinitionLookupStatus::Ambiguous {
                                             outcome.status = DefinitionLookupStatus::Incomplete;
                                             // Generic summaries can use the native imported call
@@ -1556,6 +1572,12 @@ impl<'a> PythonReceiverRequest<'a> {
                                         outcome.diagnostics.push(brokk_bifrost_analysis::analyzer::native_points::project_named_definition_reason(refusal.kind.code(), refusal));
                                     }
                                     PythonExternalAuthorityResult::Stale(refusal) => {
+                                        let reason = refusal.kind.code();
+                                        outcome.selection_reason = Some(
+                                            outcome
+                                                .selection_reason
+                                                .map_or(reason, |current| current.min(reason)),
+                                        );
                                         if outcome.status != DefinitionLookupStatus::Ambiguous {
                                             outcome.status = DefinitionLookupStatus::Incomplete;
                                         }
@@ -1637,6 +1659,8 @@ impl<'a> PythonReceiverRequest<'a> {
                                             }
                                             Err(refusal) => {
                                                 outcome.status = DefinitionLookupStatus::Incomplete;
+                                                outcome.selection_reason =
+                                                    Some(refusal.kind.code());
                                                 outcome.reference = Some(query.site.clone());
                                                 outcome.diagnostics.push(brokk_bifrost_analysis::analyzer::native_points::project_named_definition_reason(refusal.kind.code(), refusal));
                                             }
@@ -1655,6 +1679,12 @@ impl<'a> PythonReceiverRequest<'a> {
                                 PythonExternalRefusal::unacquired(query.file, &request.snapshot);
                             if outcome.status != DefinitionLookupStatus::Ambiguous {
                                 outcome.status = DefinitionLookupStatus::Incomplete;
+                                let reason = refusal.kind.code();
+                                outcome.selection_reason = Some(
+                                    outcome
+                                        .selection_reason
+                                        .map_or(reason, |current| current.min(reason)),
+                                );
                             }
                             outcome.diagnostics.push(brokk_bifrost_analysis::analyzer::native_points::project_named_definition_reason(refusal.kind.code(), refusal));
                         }

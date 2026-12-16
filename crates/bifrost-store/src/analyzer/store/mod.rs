@@ -25484,7 +25484,7 @@ impl<'de> serde::Deserialize<'de> for StructuralNodeJson {
 }
 
 /// One `source_structural_facts.roles` element, ordered by source node.
-#[derive(serde::Deserialize)]
+/// The optional eleventh slot is a canonical operator spelling.
 struct StructuralRoleJson(
     u32,
     u8,
@@ -25496,7 +25496,51 @@ struct StructuralRoleJson(
     Option<u32>,
     Option<u32>,
     Option<u32>,
+    Option<String>,
 );
+
+impl<'de> serde::Deserialize<'de> for StructuralRoleJson {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StructuralRoleJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a structural role with 10 or 11 fields")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                macro_rules! required {
+                    ($index:expr) => {
+                        seq.next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length($index, &self))?
+                    };
+                }
+                let row = StructuralRoleJson(
+                    required!(0),
+                    required!(1),
+                    required!(2),
+                    required!(3),
+                    required!(4),
+                    required!(5),
+                    required!(6),
+                    required!(7),
+                    required!(8),
+                    required!(9),
+                    seq.next_element::<String>()?,
+                );
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::invalid_length(12, &self));
+                }
+                Ok(row)
+            }
+        }
+        deserializer.deserialize_seq(Visitor)
+    }
+}
 
 fn persisted_json_span(
     start: Option<u32>,
@@ -25703,10 +25747,19 @@ fn decode_structural_roles(
                 name_end,
                 keyword_start,
                 keyword_end,
+                canonical_operator,
             ) = row;
+            if canonical_operator.is_some()
+                && role != brokk_bifrost_core::analyzer::structural::kinds::Role::Operator as u8
+            {
+                return Err(serde::de::Error::custom(
+                    "canonical operator on non-operator role",
+                ));
+            }
             let ordinal =
                 next_consecutive_ordinal(&mut previous_node, &mut ordinal, source_node_id);
             Ok(PersistedStructuralRole {
+                canonical_operator,
                 source_node_id,
                 ordinal,
                 role,

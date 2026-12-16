@@ -17,7 +17,6 @@ mod gem_artifact;
 mod hierarchy;
 mod imports;
 mod mixins;
-mod mutation_facts;
 mod rbs_artifact;
 mod semantic;
 mod signature_storage;
@@ -198,8 +197,6 @@ type AuthorityCell<T> =
     Arc<WorkspaceAuthorityMemo<brokk_bifrost_analysis::analyzer::common::QueryCacheCell<T>>>;
 type ReverseImports = HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>;
 type AutoloadConstantFiles = HashMap<String, HashSet<ProjectFile>>;
-type SingletonMutationMemo =
-    brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<(Box<str>, Box<str>), bool>;
 /// The collection epoch at which every disk signature file of the snapshot
 /// had stored facts (`None`: some did not), checked once and again after a
 /// collection, and the answers per `(owner, member)`.
@@ -327,7 +324,6 @@ pub struct RubyAnalyzer {
     >,
     /// Workspace scans for rewrites of a model-declared singleton method,
     /// keyed by owner constant path and member name (#9336).
-    singleton_member_mutation_free: Arc<WorkspaceAuthorityMemo<SingletonMutationMemo>>,
     /// Workspace RBS declarations of one `(owner, member)` (#12967).
     workspace_signatures: Arc<WorkspaceAuthorityMemo<WorkspaceSignatureMemo>>,
 }
@@ -337,39 +333,6 @@ brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::impl_forward_query
 );
 
 impl RubyAnalyzer {
-    /// Whether no workspace Ruby file can replace the singleton method
-    /// `member` of the model-declared constant `owner`, memoized per snapshot.
-    /// A cancelled scan answers open and is not memoized.
-    pub(crate) fn external_singleton_mutation_free(
-        &self,
-        owner: &str,
-        member: &str,
-        keep_going: &dyn Fn() -> bool,
-    ) -> bool {
-        self.singleton_member_mutation_free.read(
-            &memo_attribution(self),
-            |memo| {
-                let key = (Box::<str>::from(owner), Box::<str>::from(member));
-                if let Some(value) = memo.get(&key) {
-                    **value
-                } else {
-                    mutation_facts::singleton_member_mutation_free(
-                        self,
-                        owner,
-                        member,
-                        mutation_facts::SINGLETON_MUTATION_MAX_NODES,
-                        keep_going,
-                    )
-                    .inspect(|&value| {
-                        memo.insert(key, value);
-                    })
-                    .unwrap_or(false)
-                }
-            },
-            |answer| mutation_facts::singleton_inputs(owner, member, *answer),
-        )
-    }
-
     /// What the workspace's RBS signature files declare for `member` of
     /// `owner` (a `::`-joined constant path), memoized per snapshot. A
     /// cancelled read answers "nothing declared" and is not memoized.
@@ -615,16 +578,6 @@ impl RubyAnalyzer {
                     // The cell charges the inline map inside its `Accounted` allocation.
                     brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(map).saturating_sub(std::mem::size_of_val(map))
                 }),
-            )),
-            singleton_member_mutation_free: Arc::new(WorkspaceAuthorityMemo::new(
-                WorkspaceFactFamily::RubySingletonMemberMutation,
-                SingletonMutationMemo::with_entry_cap(
-                    &budget,
-                    "ruby.singleton_member_mutation_free",
-                    Some(4096),
-                    |key| key.0.len() + key.1.len(),
-                    |_| 0,
-                ),
             )),
             workspace_signatures: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::RubyWorkspaceSignatures,
@@ -1241,19 +1194,6 @@ impl LanguageSupport for RubySupport {
         )
     }
 
-    fn workspace_module_member_mutation_free(
-        &self,
-        analyzer: &dyn IAnalyzer,
-        module: &str,
-        member: &str,
-        max_nodes: usize,
-        keep_going: &dyn Fn() -> bool,
-    ) -> Option<bool> {
-        mutation_facts::singleton_member_mutation_free(
-            analyzer, module, member, max_nodes, keep_going,
-        )
-    }
-
     fn is_signature_input(&self, file: &ProjectFile) -> bool {
         workspace_signatures::is_ruby_signature_input_path(file.rel_path())
     }
@@ -1272,20 +1212,6 @@ impl LanguageSupport for RubySupport {
         subject: &brokk_bifrost_analysis::analyzer::FactSubject,
     ) -> Option<brokk_bifrost_analysis::analyzer::semantic::ids::StableDigest> {
         match (family, language, subject) {
-            (
-                WorkspaceFactFamily::RubySingletonMemberMutation,
-                Language::Ruby,
-                brokk_bifrost_analysis::analyzer::FactSubject::NamedMember { owner, member },
-            ) => Some(mutation_facts::answer_digest(
-                mutation_facts::singleton_member_mutation_free(
-                    analyzer,
-                    owner,
-                    member,
-                    mutation_facts::SINGLETON_MUTATION_MAX_NODES,
-                    &|| true,
-                )
-                .unwrap_or(false),
-            )),
             (
                 WorkspaceFactFamily::RubyWorkspaceSignatures,
                 Language::Ruby,

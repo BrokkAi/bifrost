@@ -91,6 +91,7 @@ pub fn parse_kotlin_file(file: &ProjectFile, source: &str, tree: &Tree) -> Parse
         source_collector: PrimarySourceFactCollector::new(source),
         source_declaration_nodes: HashMap::default(),
         singleton_owners: HashSet::default(),
+        pending_body_counts: HashMap::default(),
     };
     visitor.walk(root);
     parsed
@@ -143,6 +144,61 @@ struct KotlinVisitor<'a> {
     /// (unlike Scala's `$`-suffixed object names), so the walk that classifies
     /// the declaration is the only place the fact exists.
     singleton_owners: HashSet<CodeUnit>,
+    pending_body_counts:
+        HashMap<usize, Vec<(CodeUnit, brokk_bifrost_core::analyzer::model::Range)>>,
+}
+
+fn kotlin_body_skip(node: Node<'_>, body: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "line_comment" | "multiline_comment" | "string_content"
+    ) || (matches!(node.kind(), "{" | "}" | "=")
+        && body.kind() == "function_body"
+        && node.parent().is_some_and(|parent| parent.id() == body.id()))
+}
+
+fn kotlin_body_atomic(node: Node<'_>, source: &str) -> bool {
+    match node.kind() {
+        "character_literal" | "long_literal" | "unsigned_literal" => true,
+        "interpolated_expression" => {
+            let mut cursor = node.walk();
+            let mut children = node
+                .children(&mut cursor)
+                .filter(|child| !matches!(child.kind(), "line_comment" | "multiline_comment"));
+            let Some(first) = children.next() else {
+                return false;
+            };
+            let mut last = first;
+            let mut count = 1;
+            let mut all_content = first.kind() == "string_content";
+            for child in children {
+                all_content &= child.kind() == "string_content";
+                last = child;
+                count += 1;
+            }
+            all_content
+                || (count >= 2 && first.kind() == "'" && last.kind() == "'")
+                || (count == 2
+                    && matches!(
+                        first.kind(),
+                        "integer_literal" | "hex_literal" | "bin_literal"
+                    )
+                    && !last.is_named()
+                    && source
+                        .get(last.byte_range())
+                        .is_some_and(|text| matches!(text, "L" | "u" | "U" | "uL" | "UL")))
+        }
+        "string_literal" => {
+            let mut cursor = node.walk();
+            !node.named_children(&mut cursor).any(|child| {
+                matches!(
+                    child.kind(),
+                    "interpolated_expression" | "interpolated_identifier"
+                )
+            })
+        }
+        _ => false,
+    }
 }
 
 impl<'a> KotlinVisitor<'a> {
@@ -166,8 +222,31 @@ impl<'a> KotlinVisitor<'a> {
         let mut scheduled = Vec::new();
         let mut imports = Vec::new();
         let mut generic_imports = Vec::new();
-        let mut stack = vec![(root, None)];
-        while let Some((node, enclosing)) = stack.pop() {
+        enum Frame<'tree> {
+            Enter(Node<'tree>, Option<u32>),
+            Exit(Node<'tree>),
+        }
+        let mut stack = vec![Frame::Enter(root, None)];
+        let mut body_counts = brokk_bifrost_core::analyzer::tree_walk::ActiveBodyCounts::default();
+        while let Some(frame) = stack.pop() {
+            let (node, enclosing) = match frame {
+                Frame::Enter(node, enclosing) => (node, enclosing),
+                Frame::Exit(node) => {
+                    body_counts.exit_node(node, &mut self.parsed.body_normalized_token_counts);
+                    continue;
+                }
+            };
+            if let Some(entries) = self.pending_body_counts.remove(&node.id()) {
+                for (unit, range) in entries {
+                    body_counts.register(node, node, unit, range);
+                }
+            }
+            body_counts.enter_node(
+                node,
+                self.source,
+                kotlin_body_skip,
+                kotlin_body_atomic(node, self.source),
+            );
             if let Some(parent) = node.parent()
                 && let Some(owner) = containers.get(&parent.id()).cloned()
             {
@@ -258,11 +337,27 @@ impl<'a> KotlinVisitor<'a> {
                     .expect("complete Kotlin collection is unbounded");
                 structural_parent = Some(id);
             }
+            stack.push(Frame::Exit(node));
+            let mut cursor = node.walk();
+            let mut children = Vec::new();
+            if body_counts.has_active() {
+                for child in node.children(&mut cursor) {
+                    if child.is_named() {
+                        children.push(child);
+                    } else {
+                        body_counts.visit_anonymous(child, self.source, kotlin_body_skip, |node| {
+                            kotlin_body_atomic(node, self.source)
+                        });
+                    }
+                }
+            } else {
+                children.extend(node.named_children(&mut cursor));
+            }
             stack.extend(
-                named_children_of(node)
+                children
                     .into_iter()
                     .rev()
-                    .map(|child| (child, structural_parent)),
+                    .map(|child| Frame::Enter(child, structural_parent)),
             );
         }
         let native = super::resolution::extract_kotlin_resolution(
@@ -545,6 +640,20 @@ impl<'a> KotlinVisitor<'a> {
             Some(name_node),
             parent,
         );
+        if !node.has_error()
+            && !node.is_missing()
+            && let Some(body) = first_named_child(node, "function_body")
+            && !body.has_error()
+            && !body.is_missing()
+        {
+            self.pending_body_counts
+                .entry(body.id())
+                .or_default()
+                .push((
+                    code_unit.clone(),
+                    brokk_bifrost_core::analyzer::tree_walk::node_range(node),
+                ));
+        }
         let signature = kotlin_callable_header(node, self.source);
         // A `fun` is an instance member of the type scope that owns it, except
         // inside an `object` or `companion object`: those owners are
@@ -635,6 +744,36 @@ impl<'a> KotlinVisitor<'a> {
             .map(|list| kotlin_function_parameter_facts(list, self.source))
             .unwrap_or_else(KotlinParameterFacts::empty);
         let code_unit = self.declare_constructor(node, &class_name, owner, &facts);
+        if !node.has_error() && !node.is_missing() {
+            if let Some(body) = first_named_child(node, "statements") {
+                if !body.has_error() && !body.is_missing() {
+                    self.pending_body_counts
+                        .entry(body.id())
+                        .or_default()
+                        .push((
+                            code_unit.clone(),
+                            brokk_bifrost_core::analyzer::tree_walk::node_range(node),
+                        ));
+                }
+            } else {
+                let mut cursor = node.walk();
+                let mut saw_open = false;
+                let mut saw_close = false;
+                for child in node.children(&mut cursor) {
+                    saw_open |= child.kind() == "{";
+                    saw_close |= child.kind() == "}";
+                }
+                if saw_open && saw_close {
+                    self.parsed.body_normalized_token_counts.insert(
+                        (
+                            code_unit.clone(),
+                            brokk_bifrost_core::analyzer::tree_walk::node_range(node),
+                        ),
+                        0,
+                    );
+                }
+            }
+        }
         let header_end = parameter_list
             .map(|parameters| parameters.end_byte())
             .unwrap_or(node.end_byte());
@@ -1340,6 +1479,90 @@ mod tests {
 
     // Grammar/adapter boundary: package identifiers are distinct segments;
     // object_declaration and companion_object carry different authored roles.
+    #[test]
+    fn kotlin_callable_body_counts_cover_literals_and_bodies() {
+        fn count(source: &str, name: &str) -> Option<u32> {
+            let (_, parsed) = parse(source);
+            let unit = parsed
+                .declarations()
+                .iter()
+                .find(|u| u.identifier() == name && u.is_callable())?;
+            let range = *parsed.ranges.get(unit)?.first()?;
+            parsed
+                .body_normalized_token_counts
+                .get(&(unit.clone(), range))
+                .copied()
+        }
+        assert_eq!(count("fun f() {}", "f"), Some(0));
+        assert_eq!(count("fun f() = run { 1 }", "f"), Some(4));
+        for literal in ["1", "1L", "1u", "1uL", "0x10L", "0b10u"] {
+            assert_eq!(count(&format!("fun f() = {literal}"), "f"), Some(1));
+        }
+        let literal_interp = count(r#"fun f() = "${1}""#, "f");
+        assert!(literal_interp.is_some());
+        for expression in [
+            "1L",
+            "1u",
+            "1uL",
+            "0x10L",
+            "0b10u",
+            "'a'",
+            "'\\n'",
+            r#""hello""#,
+            r#"""""hello"""""#,
+            r#""""#,
+            "/* c */ 1L",
+        ] {
+            assert_eq!(
+                count(&format!("fun f() = \"${{{expression}}}\""), "f"),
+                literal_interp,
+                "{expression}"
+            );
+        }
+        assert!(count(r#"fun f(x: Int) = "${"a$x"}""#, "f").unwrap() > literal_interp.unwrap());
+        let interp = count(r#"fun f(x: Int) = "$x""#, "f");
+        assert!(interp.is_some());
+        assert_eq!(interp, count(r#"fun f(x: Int) = "prefix $x suffix""#, "f"));
+        assert_eq!(
+            interp,
+            count("fun f(x: Int) = \"\"\"prefix $x suffix\"\"\"", "f")
+        );
+        assert!(count("class C { constructor(x: Int) { f(x) } }", "C").is_some_and(|n| n > 0));
+        assert_eq!(
+            count("class C { constructor(x: Int) { /* note */ } }", "C"),
+            Some(0)
+        );
+        assert_eq!(
+            count("class C(x: Int) { constructor() : this(1) }", "C"),
+            None
+        );
+
+        assert!(count("fun f() { val x = { 1 + 2 } }", "f").unwrap() > 0);
+        assert_eq!(count("fun f() = \"unterminated", "f"), None);
+
+        let a = count("fun f(x: Int) = g(x, 1)", "f");
+        let b = count("fun f(longName: Int) = g(\n longName, 123,\n)", "f");
+        assert!(a.is_some_and(|n| n > 0));
+        assert_eq!(a, b);
+        assert_eq!(
+            count("fun f() = \"short\"", "f"),
+            count("fun f() = \"longer text\"", "f")
+        );
+        assert_eq!(
+            count("fun f(x: Int) = \"short $x\"", "f"),
+            count("fun f(y: Int) = \"much longer $y\"", "f")
+        );
+        let simple = count("fun f(x: Int) = \"short $x\"", "f").unwrap();
+        let complex = count("fun f(x: Int) = \"prefix ${x + 1}\"", "f").unwrap();
+        assert!(complex > simple);
+        assert_eq!(count("fun f() { val x = (1 + ) }", "f"), None);
+        assert!(count("class C { constructor(x: Int) {} }", "C").is_some());
+        assert_eq!(
+            count("abstract class C { abstract fun f(): Int }", "f"),
+            None
+        );
+    }
+
     #[test]
     fn declaration_shape_grammar_boundary() {
         let source = r#"package a.b.c

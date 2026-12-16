@@ -412,8 +412,7 @@ candidate_sites_unfiltered(host,blob_id,site) AS (
   -- and an unsupported scope or binder that parsed cleanly cannot hide an
   -- authored spelling. Nominating those here let an unrelated target-name
   -- occurrence in the same blob open every gap in it. Keep each selected
-  -- name and host ahead of the wildcard seek: the global wildcard bucket may
-  -- contain gaps for every unrelated blob in the store.
+  -- name and host ahead of the wildcard seek, which is keyed by host blob.
   SELECT names.host,candidate.blob_id,candidate.site
   FROM target_name_closure AS names
   CROSS JOIN target_hosts AS host ON host.host=names.host
@@ -459,8 +458,7 @@ candidate_sites_unfiltered(host,blob_id,site) AS (
   -- the target in its input. Expression-position macros are recorded as
   -- UnsupportedExpression. Keep these typed frontiers even when the name
   -- index has no target occurrence; ordinary nameless gaps stay name-scoped.
-  -- As above, seek the wildcard by selected host rather than scanning the
-  -- store-wide wildcard bucket for every request.
+  -- As above, seek the wildcard by selected host blob.
   SELECT host.host,candidate.blob_id,candidate.site
   FROM macro_wildcard_hosts AS host
   CROSS JOIN main.source_rust_macro_inputs AS input

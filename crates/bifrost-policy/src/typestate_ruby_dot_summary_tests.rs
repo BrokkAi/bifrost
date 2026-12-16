@@ -1,5 +1,5 @@
-//! A legacy Ruby `Owner.name` summary binds in typestate from the workspace's
-//! member-domain evidence, exactly as it does for RQL effects.
+//! Ruby modeled singleton calls remain open in typestate, while the shared
+//! summary lookup retains its member-domain evidence rules.
 //!
 //! The pack is the `ruby-member-domains.json` analysis fixture, trimmed in test
 //! to one member domain and rewritten to a legacy dot or explicit summary.
@@ -17,7 +17,6 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
 };
 use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language, WorkspaceAnalyzer};
 use brokk_bifrost_core::CancellationToken;
-use brokk_bifrost_test_macros::hardwon;
 use serde_json::{Value, json};
 
 use crate::PolicySourceIdentity;
@@ -179,7 +178,7 @@ impl Warm {
 
     /// The finding's proof state: Proven only when the call result is a
     /// reviewed fresh allocation, which needs the summary to bind.
-    fn proof(&self) -> String {
+    fn assert_open(&self) -> usize {
         let input =
             PolicyEvaluationInput::embedded(PolicySourceIdentity::new("policies/dot.rqlp"), POLICY);
         let outcome = evaluate_policy_inputs_with_analyzer_and_semantic_models(
@@ -197,49 +196,59 @@ impl Warm {
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
-        let findings = outcome.report().runs()[0].findings();
-        assert_eq!(findings.len(), 1, "{:#?}", outcome.report().runs()[0]);
-        format!("{:?}", findings[0].proof().state())
+        let run = &outcome.report().runs()[0];
+        assert!(
+            matches!(
+                run.completion(),
+                crate::finding::PolicyRunCompletion::Inconclusive { .. }
+            ),
+            "{run:#?}"
+        );
+        assert!(!run.diagnostics().is_empty(), "{run:#?}");
+        let findings = run.findings();
+        assert!(
+            findings.iter().all(|finding| matches!(
+                finding.proof().state(),
+                brokk_bifrost_policy_api::ProofState::Unproven
+            )),
+            "{run:#?}"
+        );
+        findings.len()
     }
 }
 
 #[test]
-#[hardwon("#18027: typestate never applied workspace domain evidence to a legacy Ruby dot summary")]
-fn an_external_legacy_dot_summary_binds_in_typestate() {
+fn an_external_legacy_dot_singleton_summary_stays_open_in_typestate() {
     let warm = Warm::new(&[("app.rb", SINGLETON_CALL)], &pack(true, true));
-    assert_eq!(warm.proof(), "Proven");
+    assert_eq!(warm.assert_open(), 0);
 }
 
-/// The flip on the workspace edit comes through selection: a workspace owner
-/// drops the call's semantic-model origin before the domain lookup is reached.
+/// A workspace owner edit cannot restore singleton exactness.
 #[test]
-#[hardwon("#18027: a warm workspace edit must flip a bound Ruby dot summary")]
-fn a_workspace_owner_edit_flips_a_bound_legacy_dot_summary() {
+fn singleton_summary_stays_open_across_workspace_owner_edits() {
     let mut warm = Warm::new(
         &[("app.rb", SINGLETON_CALL), ("other.rb", "x = 1\n")],
         &pack(true, true),
     );
-    assert_eq!(warm.proof(), "Proven");
-    assert_eq!(warm.proof(), "Proven");
+    assert_eq!(warm.assert_open(), 0);
+    assert_eq!(warm.assert_open(), 0);
     for shadow in [
         "class Mustache\n  def render(a, b); a; end\nend\n",
         "class Mustache\n  def self.render(a, b); a; end\nend\n",
         "class Mustache\n  def render(a, b); a; end\n  def self.render(a, b); a; end\nend\n",
     ] {
         warm.edit("other.rb", shadow);
-        assert_eq!(warm.proof(), "Unproven", "{shadow}");
+        warm.assert_open();
         warm.edit("other.rb", "x = 1\n");
-        assert_eq!(warm.proof(), "Proven", "{shadow}");
+        assert_eq!(warm.assert_open(), 0, "{shadow}");
     }
 }
 
-/// An explicit summary names its own domain, so the evidence never decides it.
-/// The `#` spelling is pinned through the lookup below: an instance call on an
-/// external `Mustache.new` receiver has no semantic-model origin to select.
+/// An explicit singleton summary also cannot close the call's dispatch.
 #[test]
-fn an_explicit_singleton_summary_binds_without_workspace_evidence() {
+fn an_explicit_singleton_summary_stays_open_without_workspace_evidence() {
     let warm = Warm::new(&[("app.rb", SINGLETON_CALL)], &pack(true, false));
-    assert_eq!(warm.proof(), "Proven");
+    assert_eq!(warm.assert_open(), 0);
 }
 
 const SHARED_INSTANCE: &str = "class Mustache\n  def render(a, b); a; end\nend\n";

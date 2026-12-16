@@ -5208,6 +5208,7 @@ fn stopped_native_point_does_not_disable_retained_batch() {
                 | BoundedResolution::Complete {
                     value: JavaNativeDefinitionResolution {
                         outcome: DefinitionLookupOutcome {
+                            selection_reason: None,
                             status: DefinitionLookupStatus::Unavailable
                                 | DefinitionLookupStatus::Incomplete,
                             ..
@@ -5226,6 +5227,7 @@ fn stopped_native_point_does_not_disable_retained_batch() {
             BoundedResolution::Complete {
                 value: JavaNativeDefinitionResolution {
                     outcome: DefinitionLookupOutcome {
+                        selection_reason: None,
                         status: DefinitionLookupStatus::Resolved,
                         ..
                     },

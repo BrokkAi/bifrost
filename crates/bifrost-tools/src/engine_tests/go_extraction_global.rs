@@ -1273,6 +1273,7 @@ mod go_extraction_tests_global {
                 focus_end_byte: 12,
             };
             let outcome = |status| DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,

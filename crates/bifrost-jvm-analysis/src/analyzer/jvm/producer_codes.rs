@@ -93,6 +93,13 @@ codes! {
     ARTIFACT_ROLE = "artifact.role" => Fallback,
 }
 
+pub(crate) fn reusable_class_diagnostic(diagnostic: &ProducerDiagnostic) -> bool {
+    matches!(
+        class_of(&diagnostic.code),
+        Some(CodeClass::Gap | CodeClass::Artifact)
+    ) && !classify(diagnostic).is_execution_dependent()
+}
+
 pub(crate) fn classify(diagnostic: &ProducerDiagnostic) -> QueryReadIncomplete {
     let detail = || {
         brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
@@ -130,6 +137,20 @@ mod tests {
     use super::*;
     use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
     use brokk_bifrost_analysis::analyzer::semantic_model::ProducerDiagnosticSeverity;
+
+    #[test]
+    fn record_cap_cannot_authorize_class_receipt() {
+        let diagnostic = ProducerDiagnostic {
+            severity: ProducerDiagnosticSeverity::Warning,
+            code: LIMIT_RECORDS.code.into(),
+            location: None,
+            source_entry: None,
+            declaration: None,
+            message: "record cap reached".into(),
+        };
+        assert!(classify(&diagnostic).is_execution_dependent());
+        assert!(!reusable_class_diagnostic(&diagnostic));
+    }
 
     #[test]
     fn jmod_module_name_mismatch_is_an_artifact_failure() {

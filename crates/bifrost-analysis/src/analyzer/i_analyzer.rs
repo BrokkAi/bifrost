@@ -346,8 +346,15 @@ pub type PersistedImportGraphBase = Option<([u8; 32], [u8; 32])>;
 #[derive(Debug)]
 pub struct PersistedImportAdjacency {
     pub by_file: HashMap<ProjectFile, Vec<ProjectFile>>,
+    pub gaps: Vec<(
+        String,
+        Vec<brokk_bifrost_core::analyzer::capabilities::ImportSourceGap>,
+    )>,
+    pub gap_charges: Vec<brokk_bifrost_core::retention_budget::AllocationCharge>,
     pub rows_read: usize,
     pub exhausted: bool,
+    pub retention_refused: bool,
+    pub reuse: crate::analyzer::reuse_verdict::ReuseVerdict,
 }
 
 /// Direction for a persistent file import adjacency query.
@@ -7529,6 +7536,16 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         &self,
         _content_identity: crate::analyzer::content_identity::WorkspaceContentIdentity,
         _direction: PersistedImportDirection,
+        _files: &[ProjectFile],
+        _edge_limit: usize,
+    ) -> Result<Option<PersistedImportAdjacency>, StoreError> {
+        Ok(None)
+    }
+
+    #[doc(hidden)]
+    fn read_persisted_reverse_import_edges(
+        &self,
+        _content_identity: crate::analyzer::content_identity::WorkspaceContentIdentity,
         _files: &[ProjectFile],
         _edge_limit: usize,
     ) -> Result<Option<PersistedImportAdjacency>, StoreError> {

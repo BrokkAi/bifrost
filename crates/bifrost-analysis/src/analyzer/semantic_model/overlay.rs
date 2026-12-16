@@ -6143,7 +6143,10 @@ impl SemanticModelOverlay {
         owner: &SemanticModelSymbol,
         member: &SemanticModelSymbol,
     ) -> bool {
-        if member.callable_family_complete {
+        if member.callable_family_complete
+            && symbol_exhaustion_allowed(member)
+            && symbol_exhaustion_allowed(owner)
+        {
             return false;
         }
         let inherent_is_unique = || {
@@ -8024,26 +8027,78 @@ impl SemanticModelOverlay {
     }
 }
 
-pub(crate) fn type_declaration_records_conflict(matched: &SemanticModelMatch<TypeFact>) -> bool {
-    declaration_records_conflict(matched)
-        && matched.records.first().is_some_and(|first| {
-            matched
-                .records
-                .iter()
-                .any(|candidate| !type_declarations_equivalent(&first.record, &candidate.record))
-        })
+fn jvm_record_pair<T>(
+    left: &crate::analyzer::store::active_models::ActivatedSemanticModelRecord<T>,
+    right: &crate::analyzer::store::active_models::ActivatedSemanticModelRecord<T>,
+) -> bool {
+    matches!(
+        left.shard.manifest.language.as_str(),
+        "java" | "kotlin" | "scala"
+    ) && matches!(
+        right.shard.manifest.language.as_str(),
+        "java" | "kotlin" | "scala"
+    )
 }
-pub(crate) fn declaration_records_conflict<T>(matched: &SemanticModelMatch<T>) -> bool {
-    if matched.disposition != SemanticModelMatchDisposition::Conflict {
-        return false;
+
+fn jvm_declaration_comparison_applies<T>(matched: &SemanticModelMatch<T>) -> bool {
+    match matched.disposition {
+        SemanticModelMatchDisposition::Empty | SemanticModelMatchDisposition::Open(_) => false,
+        SemanticModelMatchDisposition::Conflict => declaration_records_conflict(matched),
+        SemanticModelMatchDisposition::Unique => {
+            matched.records.len() < 2 || !distinct_verified_jdk_artifacts(matched)
+        }
     }
+}
+
+pub(crate) fn type_declaration_records_conflict(matched: &SemanticModelMatch<TypeFact>) -> bool {
+    matched.records.first().is_some_and(|first| {
+        let compare_jvm =
+            jvm_record_pair(first, first) && jvm_declaration_comparison_applies(matched);
+        matched.records.iter().any(|other| {
+            if jvm_record_pair(first, other) {
+                compare_jvm
+                    && !type_declarations_equivalent(
+                        &effective_claims(first.record.as_ref(), &first.shard),
+                        &effective_claims(other.record.as_ref(), &other.shard),
+                    )
+            } else {
+                declaration_records_conflict(matched)
+                    && !type_declarations_equivalent(&first.record, &other.record)
+            }
+        })
+    })
+}
+
+fn member_declaration_records_conflict(matched: &SemanticModelMatch<MemberFact>) -> bool {
+    matched.records.first().is_some_and(|first| {
+        if !jvm_record_pair(first, first) {
+            return declaration_records_conflict(matched);
+        }
+        let compare_jvm = jvm_declaration_comparison_applies(matched);
+        matched.records.iter().any(|other| {
+            if jvm_record_pair(first, other) {
+                compare_jvm
+                    && effective_claims(first.record.as_ref(), &first.shard)
+                        != effective_claims(other.record.as_ref(), &other.shard)
+            } else {
+                declaration_records_conflict(matched)
+            }
+        })
+    })
+}
+fn distinct_verified_jdk_artifacts<T>(matched: &SemanticModelMatch<T>) -> bool {
     let mut artifacts = HashSet::default();
-    !matched.records.iter().all(|record| {
+    matched.records.iter().all(|record| {
         let evidence = &record.shard.matched_evidence;
         evidence.ecosystem == "jdk"
             && !evidence.verified_raw_artifacts.is_empty()
             && artifacts.insert(evidence.verified_raw_artifacts.as_slice())
     })
+}
+
+pub(crate) fn declaration_records_conflict<T>(matched: &SemanticModelMatch<T>) -> bool {
+    matched.disposition == SemanticModelMatchDisposition::Conflict
+        && !distinct_verified_jdk_artifacts(matched)
 }
 
 pub fn explain_semantic_model_site(
@@ -9798,6 +9853,58 @@ pub(crate) fn emit_rule_match(
     }
 }
 
+// JVM inventory claims cannot exhaust a partially activated provider.
+fn jvm_exhaustion_allowed(language: &str, completeness: Completeness) -> bool {
+    !matches!(language, "java" | "kotlin" | "scala") || completeness == Completeness::Complete
+}
+
+trait DemoteJvmClaims: Clone {
+    fn demote_jvm_claims(&mut self);
+}
+
+impl DemoteJvmClaims for TypeFact {
+    fn demote_jvm_claims(&mut self) {
+        self.callable_surface_complete = false;
+        self.implemented_traits_complete = false;
+        self.generic_trait_impls_complete = false;
+        if let Some(inventory) = &mut self.jvm_inventory {
+            inventory.callables_complete = false;
+            inventory.values_complete = false;
+            inventory.types_complete = false;
+            inventory.supertypes_complete = false;
+            for member in &mut inventory.additional_members {
+                member.demote_jvm_claims();
+            }
+        }
+    }
+}
+
+impl DemoteJvmClaims for MemberFact {
+    fn demote_jvm_claims(&mut self) {
+        self.callable_family_complete = false;
+        self.exact_return_classes.clear();
+    }
+}
+
+fn effective_claims<'a, T: DemoteJvmClaims>(
+    record: &'a T,
+    shard: &ActiveSemanticModelShard,
+) -> std::borrow::Cow<'a, T> {
+    if jvm_exhaustion_allowed(&shard.manifest.language, shard.completeness()) {
+        std::borrow::Cow::Borrowed(record)
+    } else {
+        let mut record = record.clone();
+        record.demote_jvm_claims();
+        std::borrow::Cow::Owned(record)
+    }
+}
+
+fn symbol_exhaustion_allowed(symbol: &SemanticModelSymbol) -> bool {
+    jvm_exhaustion_allowed(&symbol.language, symbol.source_completeness)
+        && (!matches!(symbol.language.as_str(), "java" | "kotlin" | "scala")
+            || symbol.provenance.completeness == SemanticModelCompleteness::Complete)
+}
+
 #[doc(hidden)]
 pub fn type_symbol(
     analyzer: &(impl SemanticModelLocations + ?Sized),
@@ -9806,6 +9913,8 @@ pub fn type_symbol(
     record: &TypeFact,
     ambiguous: bool,
 ) -> SemanticModelSymbol {
+    let effective = effective_claims(record, shard);
+    let record = effective.as_ref();
     let location = location(
         analyzer,
         shard,
@@ -9893,6 +10002,8 @@ pub fn member_symbol(
     qualified_owner: Option<&str>,
     ambiguous: bool,
 ) -> SemanticModelSymbol {
+    let effective = effective_claims(record, shard);
+    let record = effective.as_ref();
     let qualified_name = format!(
         "{}.{}",
         qualified_owner.unwrap_or(&record.owner),
@@ -10654,6 +10765,31 @@ pub mod tests {
         }
     }
 
+    #[test]
+    #[hardwon(
+        "#21138: a complete per-callable flow from a partial provider was treated as exhaustive"
+    )]
+    fn partial_provider_with_complete_collection_flow_stays_open() {
+        let callable = "callable.normalize";
+        let partial = collection_flow_contract(callable, SemanticModelCompleteness::Partial, false);
+        assert_eq!(partial.coverage, Some(Completeness::Complete));
+        let mut overlay = overlay(Vec::new(), Vec::new());
+        overlay.collection_flows.push(Arc::new(partial));
+        overlay
+            .collection_flows_by_callable
+            .insert(callable.to_owned(), vec![0]);
+        let mut symbol = class("normalize", "python");
+        symbol.id = callable.into();
+        assert_eq!(overlay.collection_flows_for(&symbol).records.len(), 1);
+        assert!(overlay.unique_complete_collection_flow(&symbol).is_none());
+        overlay.collection_flows[0] = Arc::new(collection_flow_contract(
+            callable,
+            SemanticModelCompleteness::Complete,
+            false,
+        ));
+        assert!(overlay.unique_complete_collection_flow(&symbol).is_some());
+    }
+
     #[cfg(test)]
     #[test]
     fn collection_flow_lookup_preserves_typed_contract_and_conflicts() {
@@ -11083,15 +11219,13 @@ pub mod tests {
     #[test]
     #[hardwon("#3312: same-arity Java overloads selected by argument layout")]
     fn external_callable_lookup_keeps_same_arity_overloads_layout_compatible() {
-        let mut owner = class("pkg.Owner", "java");
-        owner.provenance.completeness = SemanticModelCompleteness::Partial;
+        let owner = class("pkg.Owner", "java");
         let mut first = method(
             &owner,
             "member.run.first",
             "run",
             Some(signature(&[Some("value")], false)),
         );
-        first.provenance.completeness = SemanticModelCompleteness::Partial;
         first.callable_family_complete = true;
         let mut second = method(
             &owner,
@@ -11099,7 +11233,6 @@ pub mod tests {
             "run",
             Some(signature(&[Some("other")], false)),
         );
-        second.provenance.completeness = SemanticModelCompleteness::Partial;
         second.callable_family_complete = true;
         let overlay = overlay(vec![owner, first, second], Vec::new());
 
@@ -11431,14 +11564,14 @@ pub mod tests {
         let claimed_result = lookup(&claimed_overlay, 1);
         assert_eq!(
             claimed_result.disposition,
-            SemanticModelCallableDisposition::Unique
+            SemanticModelCallableDisposition::Incomplete(
+                SemanticModelCallableIncompleteReason::PartialModel
+            )
         );
-        let selected = claimed_result.unique().expect("one claimed family");
-        assert!(selected.callable_family_complete);
         assert_eq!(
-            selected.provenance.completeness,
-            SemanticModelCompleteness::Partial,
-            "the family claim must not promote pack provenance"
+            claimed_result.records.len(),
+            1,
+            "the declaration remains visible"
         );
         assert_eq!(
             claimed_overlay
@@ -11451,6 +11584,25 @@ pub mod tests {
                 SemanticModelCallableIncompleteReason::PartialModel
             ),
             "a scoped callable claim does not close an unmodeled sibling name"
+        );
+
+        let mut complete_owner = owner.clone();
+        complete_owner.provenance.completeness = SemanticModelCompleteness::Complete;
+        let mut complete_claimed = claimed.clone();
+        complete_claimed.provenance.completeness = SemanticModelCompleteness::Complete;
+        let complete_overlay = overlay(vec![complete_owner, complete_claimed], Vec::new());
+        assert_eq!(
+            lookup(&complete_overlay, 1).disposition,
+            SemanticModelCallableDisposition::Unique
+        );
+        assert_eq!(
+            complete_overlay
+                .callable_for_application(
+                    SemanticModelCallableKey::new("java", "pkg.Owner", "unmodeled", true, 1),
+                    &SemanticModelCallApplication::positional(1),
+                )
+                .disposition,
+            SemanticModelCallableDisposition::Empty
         );
 
         claimed.callable_family_complete = false;
@@ -11737,11 +11889,9 @@ pub mod tests {
     fn java_functional_return_requires_positive_inventory_and_an_agreeing_method() {
         let mut object = class("java.lang.Object", "java");
         object.callable_surface_complete = true;
-        object.provenance.completeness = SemanticModelCompleteness::Partial;
         let mut action = class("fixture.Action", "java");
         action.kind = SemanticModelSymbolKind::Interface;
         action.callable_surface_complete = true;
-        action.provenance.completeness = SemanticModelCompleteness::Partial;
         let void_signature = Signature {
             bounds: None,
             type_parameters: Vec::new(),
@@ -11826,6 +11976,45 @@ pub mod tests {
                         &cancellation
                     )
                     .is_none()
+            );
+        }
+        // A partial interface or Object inventory must leave SAM proof open,
+        // while their positive method declarations remain in the overlay.
+        for partial_object in [false, true] {
+            let mut partial_action = action.clone();
+            let mut partial_base = object.clone();
+            if partial_object {
+                partial_base.provenance.completeness = SemanticModelCompleteness::Partial;
+            } else {
+                partial_action.provenance.completeness = SemanticModelCompleteness::Partial;
+            }
+            let model = overlay(
+                vec![
+                    partial_base,
+                    partial_action,
+                    hash.clone(),
+                    declared_hash.clone(),
+                    run.clone(),
+                    factory.clone(),
+                    default.clone(),
+                ],
+                Vec::new(),
+            );
+            assert!(
+                model
+                    .java_functional_method(
+                        &named(&model, "fixture.Action"),
+                        &named(&model, "java.lang.Object"),
+                        &mut 1000,
+                        &crate::CancellationToken::default(),
+                    )
+                    .is_none()
+            );
+            assert!(
+                !model
+                    .members_of_in_family(&action.id, "java")
+                    .records
+                    .is_empty()
             );
         }
         action.callable_surface_complete = false;
@@ -13498,7 +13687,7 @@ fn overlay_declarations(
             &id,
             composition::member_declaration_families(active, rows, &member_publication),
         )? {
-            let ambiguous = declaration_records_conflict(&matched);
+            let ambiguous = member_declaration_records_conflict(&matched);
             for activated in matched.records {
                 symbols.push(member_symbol(
                     analyzer,

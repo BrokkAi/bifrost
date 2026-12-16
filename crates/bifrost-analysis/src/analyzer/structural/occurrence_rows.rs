@@ -155,6 +155,13 @@ impl OccurrenceDerivationOptions {
     };
 }
 
+/// Execution classification for an open selection.
+#[derive(Debug, Clone, Copy)]
+pub struct SelectionIncompleteness {
+    pub label: Option<&'static str>,
+    pub execution_cause: Option<crate::analyzer::read_ledger::DerivationExecutionCause>,
+}
+
 /// One classified identifier position.
 #[derive(Debug, Clone)]
 pub struct OccurrenceRow {
@@ -179,6 +186,8 @@ pub struct OccurrenceRow {
     pub resolution_status: Option<DefinitionLookupStatus>,
     /// A read gap that prevented this occurrence's target from being certified.
     pub resolution_incompleteness: Option<crate::analyzer::QueryReadIncomplete>,
+    /// Selection evidence is separate from read and rejection-coverage gaps.
+    pub selection_incompleteness: Option<SelectionIncompleteness>,
     pub target: OccurrenceTarget,
     /// Source candidates retained only for unproven forward-edge derivation.
     /// They are not certified occurrence targets and must never be serialized.
@@ -709,6 +718,7 @@ fn classify_rows(
                 decoded_spelling,
                 resolution_status: None,
                 resolution_incompleteness: None,
+                selection_incompleteness: None,
                 target: OccurrenceTarget::None,
                 forward_candidates: Vec::new(),
                 candidates: None,
@@ -943,6 +953,15 @@ fn resolve_reference_targets(
             } else {
                 Vec::new()
             };
+        if options.candidates && outcome.status == DefinitionLookupStatus::Incomplete {
+            use crate::analyzer::usages::get_definition::incomplete_lookup_execution_cause;
+            rows[index].selection_incompleteness = Some(SelectionIncompleteness {
+                label: outcome.selection_reason,
+                execution_cause: incomplete_lookup_execution_cause(
+                    outcome.incomplete_evidence.as_ref(),
+                ),
+            });
+        }
         if let Some(mut trace) = trace.clone() {
             if let Some(gap) = gap {
                 trace.read_incompleteness = Some(gap.clone());

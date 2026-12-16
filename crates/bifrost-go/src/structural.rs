@@ -4,8 +4,8 @@ use brokk_bifrost_core::analyzer::tree_walk::{has_ancestor_of_kinds, has_recover
 
 use crate::syntax::first_named_child;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
-    attach_positional_argument_roles, attach_role_with_derived_name, attach_terminal_callee,
-    field_name_in_parent, unquoted_string_content_span,
+    attach_operator_role, attach_positional_argument_roles, attach_role_with_derived_name,
+    attach_terminal_callee, field_name_in_parent, unquoted_string_content_span,
 };
 use brokk_bifrost_core::analyzer::structural::callable::CallSiteContext;
 use brokk_bifrost_core::analyzer::structural::edges::{
@@ -1452,6 +1452,7 @@ impl StructuralSpec for GoStructuralSpec {
 
     fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
         &[
+            (NormalizedKind::Assignment, Role::Operator),
             (NormalizedKind::CollectionEntry, Role::Key),
             (NormalizedKind::CollectionEntry, Role::Value),
         ]
@@ -1654,6 +1655,7 @@ impl StructuralSpec for GoStructuralSpec {
                 }
             }
             NormalizedKind::Assignment => {
+                attach_operator_role(sink, node, &["=", ":="], Some);
                 let left_names = match node.kind() {
                     "var_spec" | "const_spec" => attach_name_field_targets(sink, Role::Left, node),
                     _ => attach_value_field_targets(sink, Role::Left, node, "left"),

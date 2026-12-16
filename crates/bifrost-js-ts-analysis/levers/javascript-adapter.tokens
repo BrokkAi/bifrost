@@ -69,3 +69,7 @@
 19837-jsts-operator-abort-after-operands
 19850-jsts-template-substitution-abort
 19483-jsts-member-store-abort
+21808-module-const-primitive-literals
+21800-js-ts-string-switch-selector
+21809-implicit-conversion-call-points
+21809-computed-key-and-delete-call-points

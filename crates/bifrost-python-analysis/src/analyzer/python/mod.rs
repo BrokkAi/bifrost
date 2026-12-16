@@ -1806,6 +1806,7 @@ impl CodeUnitIndex for PythonAnalyzer {
         languages,
         location_declarations,
         location_ranges,
+        ranges_with_body_normalized_token_counts,
         lookup_candidates_by_identifier,
         lookup_candidates_by_short_name,
         materialization_records,
@@ -2833,6 +2834,10 @@ impl LanguageSupport for PythonSupport {
     }
 
     fn member_name_is_one_runtime_callable(&self) -> bool {
+        true
+    }
+
+    fn local_callable_dispatch(&self) -> bool {
         true
     }
 

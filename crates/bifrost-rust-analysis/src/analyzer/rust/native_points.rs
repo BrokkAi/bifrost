@@ -1771,6 +1771,7 @@ fn resolve_rust_definition_with_operation<P: DefinitionProjection>(
             "the relative module anchor in this macro template requires an invocation context",
         )
         .with_reason(DefinitionLookupReason::MacroExpansionContextRequired)
+        .with_selection_reason("macro_expansion_context_required")
         .into_complete_resolution();
     }
 
@@ -1841,6 +1842,7 @@ fn resolve_rust_definition_with_operation<P: DefinitionProjection>(
                 "the selected Rust cfg predicate contains an undecidable atom",
             )
             .with_reason(DefinitionLookupReason::UnknownActivation)
+            .with_selection_reason("unknown_activation")
             .into_complete_resolution();
         }
         Ok(None) => {
@@ -2120,6 +2122,7 @@ fn finish_rust_reference_resolution<P: DefinitionProjection>(
                     brokk_bifrost_analysis::analyzer::usages::get_definition::MACRO_FRAGMENT_NO_NAMESPACE_DIAGNOSTIC_KIND,
                     "the matched macro fragment carries no namespace and has no replayed reference site",
                 ).with_reason(DefinitionLookupReason::MacroFragmentNoNamespace)
+                .with_selection_reason(brokk_bifrost_analysis::analyzer::usages::get_definition::MACRO_FRAGMENT_NO_NAMESPACE_DIAGNOSTIC_KIND)
                 .into_complete_value();
             }
 
@@ -2458,6 +2461,7 @@ fn prepare_rust_forward_query(
                             "the selected Rust cfg predicate contains an undecidable atom",
                         )
                         .with_reason(DefinitionLookupReason::UnknownActivation)
+                        .with_selection_reason("unknown_activation")
                         .into_complete_resolution(),
                     );
                 }
@@ -3084,6 +3088,7 @@ fn adapt_declaration_value(
         DefinitionLookupStatus::Ambiguous
     };
     let outcome = DefinitionLookupOutcome {
+        selection_reason: None,
         selected_sites,
         inventory_evidence: None,
         incomplete_evidence: None,
@@ -4871,7 +4876,8 @@ fn apply_call_evidence(
                     DefinitionLookupStatus::Incomplete,
                     "rust_variant_proof_incomplete",
                     format!("Rust standard variant proof was incomplete: {reason}"),
-                );
+                )
+                .with_selection_reason("rust_variant_proof_incomplete");
                 *outcome = if let Some(cause) = cause {
                     incomplete
                         .with_reason(DefinitionLookupReason::Execution(cause))
@@ -4915,6 +4921,7 @@ fn adapt_definition_step(
             "the selected Rust caller profile is not supported by native resolution",
         )
         .with_reason(DefinitionLookupReason::UnknownActivation)
+        .with_selection_reason("unsupported_caller_profile")
         .into_complete_value(),
         SelectedRustCallerReferenceOutcome::Operation(outcome) => match outcome {
             SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Missing(_)) => {
@@ -5038,6 +5045,16 @@ fn adapt_definition_step(
                     ),
                     _ => (DefinitionLookupStatus::Unavailable, DefinitionLookupReason::Execution(brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider)),
                 };
+                let selection_reason = match &lookup_reason {
+                    DefinitionLookupReason::UnprojectedDefinition { .. } => {
+                        Some("unprojected_definition")
+                    }
+                    DefinitionLookupReason::UnplacedDefinition => Some("unplaced_definition"),
+                    DefinitionLookupReason::SelectedGlobRouteMissing => {
+                        Some("selected_glob_route_missing")
+                    }
+                    _ => None,
+                };
                 let mut outcome = complete_definition(
                     site,
                     status,
@@ -5046,6 +5063,7 @@ fn adapt_definition_step(
                 )
                 .with_reason(lookup_reason)
                 .into_complete_value();
+                outcome.selection_reason = selection_reason;
                 if let Some(refusal) = primitive_refusal {
                     outcome.diagnostics.push(DefinitionLookupDiagnostic {
                         claim: None,
@@ -5783,6 +5801,49 @@ fn rust_external_macro_frontiers(
     Some(frontiers)
 }
 
+// Only known inventory evidence names become static labels. Unknown evidence
+// remains class-only; nothing from the JSON is retained in an occurrence row.
+fn inventory_selection_reason(reason: &str) -> Option<&'static str> {
+    match reason {
+        "UnsupportedMacroGeneratedModule" => Some("UnsupportedMacroGeneratedModule"),
+        "UnsupportedGlobConflictVisibility" => Some("UnsupportedGlobConflictVisibility"),
+        "InconsistentPrecedence" => Some("InconsistentPrecedence"),
+        "OpenBoundary" => Some("OpenBoundary"),
+        "CyclicExpansion" => Some("CyclicExpansion"),
+        "GeneratedItemSurface" => Some("GeneratedItemSurface"),
+        "UnloweredDeclaration" => Some("UnloweredDeclaration"),
+        "UnsupportedImportTarget" => Some("UnsupportedImportTarget"),
+        "UnresolvedVisibility" => Some("UnresolvedVisibility"),
+        "UnknownActivation" => Some("UnknownActivation"),
+        "public_module_ambiguous" => Some("public_module_ambiguous"),
+        "public_module_unavailable" => Some("public_module_unavailable"),
+        "public_module_inventory_unavailable" => Some("public_module_inventory_unavailable"),
+        "EditedMacroHost" => Some("EditedMacroHost"),
+        "AmbiguousGlobSource" => Some("AmbiguousGlobSource"),
+        "OverlayUnplacedModule" => Some("OverlayUnplacedModule"),
+        "OverlayAddedModule" => Some("OverlayAddedModule"),
+        "ambiguous" => Some("ambiguous"),
+        "unbound_external" => Some("unbound_external"),
+        "unbound_incomplete" => Some("unbound_incomplete"),
+        "bound_without_declaration" => Some("bound_without_declaration"),
+        "AmbiguousGeneratedDeclaration" => Some("AmbiguousGeneratedDeclaration"),
+        "MissingVariantDefinition" => Some("MissingVariantDefinition"),
+        "UnavailableLocalDependency" => Some("UnavailableLocalDependency"),
+        "MacroModuleItem" => Some("MacroModuleItem"),
+        "UnstagedMacroItem" => Some("UnstagedMacroItem"),
+        "PlacedOutsideRequestCrates" => Some("PlacedOutsideRequestCrates"),
+        "UnloweredExportedDeclaration" => Some("UnloweredExportedDeclaration"),
+        "UnavailableAbsoluteRoot" => Some("UnavailableAbsoluteRoot"),
+        "UnplacedRoutePrefix" => Some("UnplacedRoutePrefix"),
+        "MixedRoutePrefix" => Some("MixedRoutePrefix"),
+        "UnexportedRouteSegment" => Some("UnexportedRouteSegment"),
+        "UnresolvedConsultedImport" => Some("UnresolvedConsultedImport"),
+        "UncertifiedExternalGlob" => Some("UncertifiedExternalGlob"),
+        "RustImplicitPreludeUnknown" => Some("RustImplicitPreludeUnknown"),
+        _ => None,
+    }
+}
+
 fn adapt_definition_answer(
     site: &brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
     answers: Vec<SelectedRustReferenceAnswer>,
@@ -5962,6 +6023,49 @@ fn adapt_definition_answer(
             })
     });
     lexical.dedup();
+    // Details and evidence can arrive in any order. Select the lexical minimum
+    // recognized reason so the label is stable across equivalent inventories.
+    let selection_reason = inventory_details
+        .iter()
+        .flat_map(|detail| {
+            let parsed: serde_json::Value =
+                serde_json::from_str(detail).expect("an open inventory detail is JSON");
+            parsed["evidence"]
+                .as_array()
+                .expect("an open inventory detail lists its evidence")
+                .iter()
+                .filter_map(|evidence| {
+                    evidence["reason"]
+                        .as_str()
+                        .and_then(inventory_selection_reason)
+                })
+                .collect::<Vec<_>>()
+        })
+        // The store suppresses a duplicate inventory detail when its binding
+        // semantic already has named evidence. Require the named evidence to
+        // contain the same inventory reason, rather than trusting its position.
+        .chain(named_reasons.iter().filter_map(|(kind, detail)| {
+            let label = inventory_selection_reason(kind)?;
+            // Consulted import and glob obligations are already selected by
+            // the producer's binding completion; their detail is not an
+            // inventory evidence array (and may be prose).
+            if matches!(
+                *kind,
+                "UnresolvedConsultedImport"
+                    | "UncertifiedExternalGlob"
+                    | "UnsupportedGlobConflictVisibility"
+                    | "RustImplicitPreludeUnknown"
+            ) {
+                return Some(label);
+            }
+            let parsed: serde_json::Value = serde_json::from_str(detail).ok()?;
+            parsed["evidence"]
+                .as_array()?
+                .iter()
+                .any(|item| item["reason"].as_str() == Some(*kind))
+                .then_some(label)
+        }))
+        .min();
     // One open inventory can be open for more than one reason (an undecided
     // item macro, a withheld declaration); each reason its evidence names is
     // one diagnostic kind, carrying the whole detail.
@@ -6054,6 +6158,15 @@ fn adapt_definition_answer(
         &site.text,
         module_import_decides_route_head,
     );
+    let open_attribute_frontier = attribute_frontier_closure.is_none()
+        && answers
+            .iter()
+            .flat_map(|answer| &answer.retained_gap_frontiers)
+            .any(|frontier| frontier.kind.is_attribute_macro_frontier());
+    let open_macro_frontier = answers
+        .iter()
+        .flat_map(|answer| &answer.retained_gap_frontiers)
+        .any(|frontier| frontier.kind.evidence_name() == "explicit_macro_invocation");
     // A reference that reached a block-local item names it, although the item
     // has no parser unit; see `rust_block_local_binding_is_decided`.
     let binding_complete = matches!(completion, ResolutionCompletion::Complete)
@@ -6527,14 +6640,36 @@ fn adapt_definition_answer(
     if consulted_import_gap {
         lookup_reasons.push(DefinitionLookupReason::ConsultedImportGap);
     }
+    // All applicable producer reasons participate in one lexical minimum,
+    // independent of answer or evidence order. Closed frontiers are excluded.
+    let completion = completion.with_gap_origins(&gap_origins);
+    let selection_reason = selection_reason
+        .into_iter()
+        .chain(
+            (!generated_surface_gaps.is_empty() || open_attribute_frontier)
+                .then_some("GeneratedItemSurface"),
+        )
+        .chain((!macro_expansion_gaps.is_empty()).then_some("UnsupportedMacroGeneratedSurface"))
+        .chain(open_macro_frontier.then_some("explicit_macro_invocation"))
+        .chain(macro_module_head_unbound.then_some("MacroModuleHeadUnbound"))
+        .chain((binding_complete && examined_answers == 0).then_some("unprojected_type_frontier"))
+        .min()
+        .or_else(|| {
+            brokk_bifrost_analysis::analyzer::native_points::selection_reason_from_completion(
+                &completion,
+            )
+        });
     // Every helper above reads the bare completion. The typed origin of a
     // stored gap is attached only to the evidence the lookup publishes, where
     // `incomplete_reads` certifies a gap by it.
     DefinitionLookupOutcome {
+        selection_reason: (status == DefinitionLookupStatus::Incomplete)
+            .then_some(selection_reason)
+            .flatten(),
         selected_sites,
         inventory_evidence: None,
         incomplete_evidence: Some(DefinitionLookupEvidence {
-            completion: completion.with_gap_origins(&gap_origins),
+            completion,
             snapshot_stops,
             frozen_reasons,
             reasons: lookup_reasons,
@@ -7086,6 +7221,12 @@ impl CompleteOutcome<DefinitionLookupOutcome> {
         self.0.add_incomplete_reason(reason);
         self
     }
+
+    fn with_selection_reason(mut self, reason: &'static str) -> Self {
+        assert_eq!(self.0.status, DefinitionLookupStatus::Incomplete);
+        self.0.selection_reason = Some(reason);
+        self
+    }
 }
 
 // Predicates stay at their lifecycle sites: these constructors share only
@@ -7160,6 +7301,7 @@ fn definition_with_cause(
     cause: StopCause,
 ) -> CompleteOutcome<DefinitionLookupOutcome> {
     let mut outcome = DefinitionLookupOutcome {
+        selection_reason: None,
         selected_sites: Vec::new(),
         inventory_evidence: None,
         incomplete_evidence: None,

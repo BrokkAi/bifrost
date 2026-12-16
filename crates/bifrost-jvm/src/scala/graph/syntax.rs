@@ -1429,6 +1429,7 @@ struct ScalaPackageContextSegment {
     start_byte: usize,
     prefixes: Vec<String>,
     package_segments: Vec<String>,
+    package_locations: Vec<(usize, usize)>,
 }
 
 impl brokk_bifrost_core::retention_budget::RetainedBytes for ScalaPackageContextIndex {
@@ -1439,7 +1440,9 @@ impl brokk_bifrost_core::retention_budget::RetainedBytes for ScalaPackageContext
                 .segments
                 .iter()
                 .map(|segment| {
-                    segment.prefixes.retained_bytes() + segment.package_segments.retained_bytes()
+                    segment.prefixes.retained_bytes()
+                        + segment.package_segments.retained_bytes()
+                        + brokk_bifrost_core::hash::vec_slot_bytes(&segment.package_locations)
                 })
                 .sum::<usize>()
     }
@@ -1469,11 +1472,12 @@ impl ScalaPackageContextIndex {
 
         let mut segments = Vec::<ScalaPackageContextSegment>::new();
         for start_byte in boundaries {
-            let (prefixes, package_segments) =
+            let (prefixes, package_segments, package_locations) =
                 crate::scala::wildcard_imports::scala_package_context_at(root, source, start_byte);
             if let Some(last) = segments.last()
                 && last.prefixes == prefixes
                 && last.package_segments == package_segments
+                && last.package_locations == package_locations
             {
                 continue;
             }
@@ -1481,6 +1485,7 @@ impl ScalaPackageContextIndex {
                 start_byte,
                 prefixes,
                 package_segments,
+                package_locations,
             });
         }
         if segments.is_empty() {
@@ -1488,6 +1493,7 @@ impl ScalaPackageContextIndex {
                 start_byte: 0,
                 prefixes: Vec::new(),
                 package_segments: Vec::new(),
+                package_locations: Vec::new(),
             });
         }
         Self { segments }
@@ -1499,6 +1505,27 @@ impl ScalaPackageContextIndex {
             .partition_point(|segment| segment.start_byte <= byte)
             .saturating_sub(1);
         &self.segments[index].package_segments
+    }
+
+    pub(crate) fn package_boundary_at(&self, byte: usize, package: &str) -> Option<(usize, usize)> {
+        let index = self
+            .segments
+            .partition_point(|segment| segment.start_byte <= byte)
+            .saturating_sub(1);
+        let segment = &self.segments[index];
+        let locations = &segment.package_locations;
+        let mut path = String::new();
+        let mut selected = None;
+        for (part, &location) in segment.package_segments.iter().zip(locations) {
+            if !path.is_empty() {
+                path.push('.');
+            }
+            path.push_str(part);
+            if path == package {
+                selected = Some(location);
+            }
+        }
+        selected
     }
 
     pub fn advance_to(&self, byte: usize, cursor: &mut usize) -> &[String] {

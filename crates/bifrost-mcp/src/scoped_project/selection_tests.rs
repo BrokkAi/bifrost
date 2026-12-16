@@ -1977,3 +1977,28 @@ fn source_literal_wildcards_and_refused_symlinks_behave_consistently() {
         "{overlong_glob}: {indeterminate}"
     );
 }
+
+#[test]
+#[hardwon("#21950: MCP scoped JavaScript policy runs must tolerate an unattested pinned view")]
+fn scoped_javascript_run_policy_preserves_the_selected_finding() {
+    const MAIN_JS: &str =
+        "function sink(value) {}\nexport function loader([request]) { sink(request); }\n";
+    const POLICY_RQLP: &str = r#"(policy :schema-version 1 :id "test.issue-17117" :name "Request parameter flow"
+ :message "Request reaches sink" :severity warning
+ :analysis (analysis :type taint :mode may
+  :call-modeling (call-modeling :unmodeled optimistic)
+  :sources (endpoint-set :entries [(source :id input :display-name "input" :categories [input.user-controlled] :selector (rql :schema-version 1 (language javascript (call :callee (name "source")))) :bind return-value :labels [attacker-controlled])])
+  :entry-points (endpoint-set :entries [(entry-point :id handler :selector (rql :schema-version 1 (language javascript (function (name "loader")))) :parameter (argument :index 0) :labels [attacker-controlled])])
+  :sinks (endpoint-set :entries [(sink :id sink :display-name "sink" :categories [data.sensitive] :selector (rql :schema-version 1 (language javascript (call :callee (name "sink")))) :dangerous-operand (argument :index 0) :accepts [attacker-controlled])])))
+"#;
+    let fixture = fixture(&[
+        ("src/main.js", MAIN_JS),
+        ("policy.rqlp", POLICY_RQLP),
+        ("package.json", "{\"type\":\"module\"}"),
+        ("tsconfig.json", "{\"compilerOptions\":{}}"),
+    ]);
+    let service = SearchToolsService::new_manual_ephemeral(fixture.root.clone()).unwrap();
+    let run = tool_run(&service, &["src/main.js"]);
+    assert_eq!(run["completion"]["type"], "inconclusive", "{run}");
+    assert_eq!(finding_paths(&run), ["src/main.js"]);
+}

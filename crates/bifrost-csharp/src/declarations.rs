@@ -86,6 +86,45 @@ fn csharp_package_fq(package_name: &str) -> FqName {
     fq
 }
 
+fn csharp_body_skip(node: Node<'_>, body: Node<'_>, parent_kind: Option<&str>) -> bool {
+    if matches!(node.kind(), "comment" | "interpolation_format_clause") {
+        return true;
+    }
+    if brokk_bifrost_core::analyzer::tree_walk::is_outer_body_brace(node, body, |child| {
+        child.kind() == "comment"
+    }) {
+        return true;
+    }
+    if !node.is_named()
+        && node.kind() == "=>"
+        && body.kind() == "arrow_expression_clause"
+        && node.parent().is_some_and(|parent| parent.id() == body.id())
+    {
+        return true;
+    }
+    parent_kind == Some("interpolated_string_expression") && node.kind() != "interpolation"
+}
+
+fn csharp_body_atomic(node: Node<'_>) -> bool {
+    match node.kind() {
+        "string_literal"
+        | "verbatim_string_literal"
+        | "raw_string_literal"
+        | "character_literal"
+        | "integer_literal"
+        | "real_literal"
+        | "boolean_literal"
+        | "null_literal" => true,
+        "interpolated_string_expression" => {
+            let mut cursor = node.walk();
+            !node
+                .named_children(&mut cursor)
+                .any(|child| child.kind() == "interpolation")
+        }
+        _ => false,
+    }
+}
+
 pub fn parse_csharp_file(file: &ProjectFile, source: &str, tree: &Tree) -> ParsedFile {
     parse_csharp_file_with_step(file, source, tree, |_, _| Default::default())
 }
@@ -141,6 +180,7 @@ fn parse_csharp_file_with_step<'s>(
         source_imports: Vec::new(),
         current_is_test_method: false,
         current_properties: CSharpDeclarationProperties::default(),
+        pending_body_counts: HashMap::default(),
     };
     // Declaration admission preserves the existing namespace/type-container
     // rules. Every node still enters structural and type-identifier extraction,
@@ -164,8 +204,24 @@ fn parse_csharp_file_with_step<'s>(
             (node.id(), work)
         })
         .collect();
-    let mut stack = vec![(root, None)];
-    while let Some((node, enclosing)) = stack.pop() {
+    let mut stack = vec![(root, None, None, false)];
+    let mut body_counts = brokk_bifrost_core::analyzer::tree_walk::ActiveBodyCounts::default();
+    while let Some((node, enclosing, parent_kind, exiting)) = stack.pop() {
+        if exiting {
+            body_counts.exit_node(node, &mut visitor.parsed.body_normalized_token_counts);
+            continue;
+        }
+        if let Some(entries) = visitor.pending_body_counts.remove(&node.id()) {
+            for (unit, range) in entries {
+                body_counts.register(node, node, unit, range);
+            }
+        }
+        body_counts.enter_node(
+            node,
+            source,
+            |n, b| csharp_body_skip(n, b, parent_kind),
+            csharp_body_atomic(node),
+        );
         collect_csharp_type_identifier(node, source, &mut visitor.parsed.type_identifiers);
         visitor.current_is_test_method = csharp_method_has_runnable_test_attribute(node, source);
         if visitor.current_is_test_method {
@@ -226,10 +282,11 @@ fn parse_csharp_file_with_step<'s>(
                 .expect("complete C# preparation has no structural admission limit");
             structural_parent = Some(id);
         }
+        stack.push((node, enclosing, parent_kind, true));
         for index in (0..node.child_count()).rev() {
             if let Some(child) = node.child(index) {
                 visitor.ancestry.record_parent(child, node);
-                stack.push((child, structural_parent));
+                stack.push((child, structural_parent, Some(node.kind()), false));
             }
         }
     }
@@ -375,9 +432,25 @@ struct CSharpVisitor<'context, 'source, 'tree> {
     source_imports: Vec<SourceImportFact>,
     current_is_test_method: bool,
     current_properties: CSharpDeclarationProperties,
+    pending_body_counts: HashMap<usize, Vec<(CodeUnit, Range)>>,
 }
 
 impl CSharpVisitor<'_, '_, '_> {
+    fn queue_callable_body(&mut self, node: Node<'_>, unit: &CodeUnit) {
+        if node.has_error() || node.is_missing() {
+            return;
+        }
+        if let Some(body) = node.child_by_field_name("body")
+            && !body.has_error()
+            && !body.is_missing()
+        {
+            self.pending_body_counts
+                .entry(body.id())
+                .or_default()
+                .push((unit.clone(), node_range(node)));
+        }
+    }
+
     fn capture_semantic_declaration(&mut self, node: Node<'_>) {
         let kind = match node.kind() {
             "method_declaration" if self.current_properties.is_static => {
@@ -613,7 +686,9 @@ impl CSharpVisitor<'_, '_, '_> {
             | "record_declaration"
             | "record_struct_declaration" => self.visit_type_declaration(node, scope, stack),
             "method_declaration" => {
-                self.visit_method(node, scope);
+                if let Some(unit) = self.visit_method(node, scope) {
+                    self.queue_callable_body(node, &unit);
+                }
             }
             "constructor_declaration" => self.visit_constructor(node, scope),
             "property_declaration" => self.visit_property(node, scope),
@@ -918,6 +993,7 @@ impl CSharpVisitor<'_, '_, '_> {
             Some(parent.clone()),
             None,
         );
+        self.queue_callable_body(node, &code_unit);
         let signature = csharp_constructor_skeleton(node, self.source);
         self.add_source_signature(
             node,
@@ -2239,6 +2315,76 @@ mod primary_source_tests {
         let tree = crate::preprocessor::parse_csharp(source).expect("C# primary tree");
         let file = ProjectFile::new(std::env::temp_dir(), "Primary.cs");
         parse_csharp_file(&file, source, &tree)
+    }
+
+    #[test]
+    fn csharp_body_counts_cover_interpolation_and_bodyless_members() {
+        fn count(source: &str, name: &str) -> Option<u32> {
+            let parsed = parse(source);
+            let unit = parsed
+                .declarations()
+                .iter()
+                .find(|u| u.identifier() == name && u.is_callable())?;
+            let range = *parsed.ranges.get(unit)?.first()?;
+            parsed
+                .body_normalized_token_counts
+                .get(&(unit.clone(), range))
+                .copied()
+        }
+        assert_eq!(count("class C { int F() {} }", "F"), Some(0));
+        assert_eq!(count("class C { int F() => 1; }", "F"), Some(1));
+        assert!(count("class C { object F() => () => 1; }", "F").unwrap() > 1);
+        for source in [
+            "interface C { void F(); }",
+            "abstract class C { abstract void F(); }",
+            "class C { extern void F(); }",
+            "partial class C { partial void F(); }",
+        ] {
+            assert_eq!(count(source, "F"), None, "{source}");
+        }
+        assert_eq!(count("class C(int x) {}", "C"), None);
+        assert_eq!(count("class C { int F() { return (1 + ); } }", "F"), None);
+        let simple = count(r#"class C { string F(int x) => $"{x}"; }"#, "F");
+        assert!(simple.is_some());
+        assert_eq!(
+            count(r#"class C { string F(int x) => $"{x:F2}"; }"#, "F"),
+            simple
+        );
+        assert_eq!(count("class C { C() => Init(); }", "C"), Some(3));
+        assert_eq!(count("class C { C() { Init(); } }", "C"), Some(3));
+        let recovered = parse("class C { void Broken( }\nvoid Kept() {}\n");
+        let kept = recovered
+            .declarations()
+            .iter()
+            .find(|u| u.identifier() == "Kept" && u.is_callable())
+            .expect("recovered member admitted");
+        let range = *recovered.ranges.get(kept).unwrap().first().unwrap();
+        assert!(
+            !recovered
+                .body_normalized_token_counts
+                .contains_key(&(kept.clone(), range))
+        );
+        for source in [
+            r#"class C { string F(int x) => $"prefix {x} suffix"; }"#,
+            r#"class C { string F(int x) => $@"prefix {x} suffix"; }"#,
+            "class C { string F(int x) => $\"\"\"prefix {x} suffix\"\"\"; }",
+        ] {
+            assert_eq!(count(source, "F"), simple, "{source}");
+        }
+        assert!(
+            count(r#"class C { string F(int x) => $"{x, 10}"; }"#, "F").unwrap() > simple.unwrap()
+        );
+        assert!(
+            count(r#"class C { string F(int x) => $"a {$"b {x}"}"; }"#, "F").unwrap()
+                > simple.unwrap()
+        );
+        for source in [
+            r#"class C { string F() => $"hi"; }"#,
+            r#"class C { string F() => $@"hi"; }"#,
+            "class C { string F() => $\"\"\"hi\"\"\"; }",
+        ] {
+            assert_eq!(count(source, "F"), Some(1), "{source}");
+        }
     }
 
     #[test]

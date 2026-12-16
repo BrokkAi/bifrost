@@ -380,6 +380,7 @@ pub enum WorkspaceFactFamily {
     RubyMixinRelations,
     RubySemanticFacts,
     RubyTypesByIdentifier,
+    /// Retired: old persisted reads remain decodable but cannot be replayed.
     RubySingletonMemberMutation,
     RubyWorkspaceSignatures,
     PhpDirectDescendants,

@@ -376,6 +376,11 @@ pub(super) struct ModelMemberRow {
     pub owner: SemanticId,
     pub receiver: ResolutionSlotValue,
     pub provider: crate::analyzer::resolution::HierarchyProviderKey,
+    /// Agreed runtime `between_groups` rank across all unambiguous model
+    /// declarations on this `(owner, spelling)` class-dictionary slot (`Some(0)`
+    /// for all-property, `Some(2)` for all-callable, `None` when any declaration
+    /// is unproven, ranks disagree, or an ambiguous sibling exists).
+    pub runtime_slot_rank: Option<u32>,
     /// The inventory completion this row was read under. A mixed exact and
     /// ambiguous spelling keeps the rows but never their exactness.
     pub completion: ResolutionCompletion,
@@ -470,6 +475,26 @@ pub(super) fn member_rows(
             completion: completion.clone(),
             inventory_complete: Some(known),
         });
+    let runtime_slot_rank = if has_ambiguous {
+        None
+    } else {
+        let mut agreed: Option<Option<u32>> = None;
+        for member in &members {
+            let rank = match member.declaration.kind {
+                SemanticModelSymbolKind::Property if !member.declaration.is_static => Some(0),
+                SemanticModelSymbolKind::Method
+                | SemanticModelSymbolKind::Function
+                | SemanticModelSymbolKind::Constructor => Some(2),
+                _ => None,
+            };
+            agreed = Some(match agreed {
+                None => rank,
+                Some(previous) if previous == rank => previous,
+                Some(_) => None,
+            });
+        }
+        agreed.flatten()
+    };
     let mut rows = Vec::new();
     for member in members {
         for &receiver in context.member_values {
@@ -479,6 +504,7 @@ pub(super) fn member_rows(
                     owner: token,
                     receiver,
                     provider: provider.clone(),
+                    runtime_slot_rank,
                     completion: completion.clone(),
                 },
             )));
@@ -497,7 +523,7 @@ pub(super) fn classify(
     use super::member_access::*;
     let root = row.receiver.ty().identity();
     let token = context.rules.model_token(&row.symbol);
-    let binding = if row.symbol.has_receiver() && !row.symbol.is_static {
+    let mut binding = if row.symbol.has_receiver() && !row.symbol.is_static {
         match row.receiver {
             ResolutionSlotValue::Runtime { .. } => {
                 let mut hash = CanonicalHasher::new(b"python-model-receiver-parameter:v1");
@@ -516,7 +542,24 @@ pub(super) fn classify(
     } else {
         MemberBinding::Unchanged
     };
-    let completion = if matches!(binding, MemberBinding::Unknown) {
+    // Axis 0 (`Fixed(0)`) places every modeled runtime binding ahead of
+    // source annotation-only declarations (`Fixed(1)`) without reaching an
+    // unproven descriptor rank on Axis 1.
+    let between_groups: Box<[AccessKey]> = Box::new([
+        AccessKey::Fixed(0),
+        match row.receiver {
+            ResolutionSlotValue::TypeObject(_, _) => AccessKey::Fixed(2),
+            ResolutionSlotValue::Runtime { .. } => match row.runtime_slot_rank {
+                Some(rank) => AccessKey::Fixed(rank),
+                None => AccessKey::unproven(super::python_demand::model_open(
+                    context.rules,
+                    token,
+                    brokk_bifrost_store_api::resolution::FrozenLabel::PythonModelDescriptorRoleUnknown,
+                )),
+            },
+        },
+    ]);
+    let mut completion = if matches!(binding, MemberBinding::Unknown) {
         row.completion.combine(&super::python_demand::model_open(
             context.rules,
             token,
@@ -525,6 +568,15 @@ pub(super) fn classify(
     } else {
         row.completion.clone()
     };
+    if matches!(row.receiver, ResolutionSlotValue::Runtime { .. }) {
+        context.apply_super_class_replacements(
+            access,
+            row.owner,
+            token,
+            &mut binding,
+            &mut completion,
+        )?;
+    }
     let key = if access.selection.own_dictionary {
         AccessKey::Fixed(0)
     } else {
@@ -541,10 +593,10 @@ pub(super) fn classify(
         Box::new(AccessFacts {
             member_owner: None,
             ordered_range: None,
-            alternative: AccessAlternativeId(root),
+            alternative: super::python_members::receiver_world_alternative(row.receiver),
             group: AccessGroupId(0),
             within_group: Box::new([key]),
-            between_groups: Box::new([AccessKey::Fixed(0)]),
+            between_groups,
             provider: row.provider.clone(),
             occurrence: row.provider.occurrence(),
             binding,

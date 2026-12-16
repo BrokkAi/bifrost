@@ -173,10 +173,17 @@ pub fn dispatch_read_attribution_with_range(
 /// edit anywhere in the workspace. A record keyed by the full digest could
 /// therefore never be verified after any edit, however unrelated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum IcfgAttestation {
+    Content,
+    Empty,
+    Unattested,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IcfgProviderBehaviorIdentity {
-    #[doc(hidden)]
-    pub digest: StableDigest,
+    digest: StableDigest,
     read: StableDigest,
+    attestation: IcfgAttestation,
     /// The active semantic model set, as `ReadKey::Models` names it. Already
     /// folded into both halves above; kept apart so a consumer that is
     /// otherwise independent of the workspace can still key on the model set.
@@ -194,24 +201,66 @@ impl IcfgProviderBehaviorIdentity {
         Self {
             digest,
             read: digest,
+            attestation: IcfgAttestation::Content,
             models: no_active_model_set_digest(),
         }
     }
 
-    pub const fn digest(self) -> StableDigest {
-        self.digest
+    /// Whether this behavior has an attested dispatch universe.
+    pub const fn is_reusable(self) -> bool {
+        !matches!(self.attestation, IcfgAttestation::Unattested)
     }
 
-    pub const fn as_bytes(&self) -> &[u8; 32] {
+    pub const fn reusable_keys(self) -> Option<(StableDigest, StableDigest)> {
+        if self.is_reusable() {
+            Some((self.digest, self.read))
+        } else {
+            None
+        }
+    }
+
+    /// A key for shared or durable caches, if the workspace is attested.
+    pub const fn digest(self) -> Option<StableDigest> {
+        if self.is_reusable() {
+            Some(self.digest)
+        } else {
+            None
+        }
+    }
+
+    pub const fn as_bytes(&self) -> Option<&[u8; 32]> {
+        if self.is_reusable() {
+            Some(self.digest.as_bytes())
+        } else {
+            None
+        }
+    }
+
+    pub const fn read_digest(self) -> Option<StableDigest> {
+        if self.is_reusable() {
+            Some(self.read)
+        } else {
+            None
+        }
+    }
+
+    pub const fn read_bytes(&self) -> Option<&[u8; 32]> {
+        if self.is_reusable() {
+            Some(self.read.as_bytes())
+        } else {
+            None
+        }
+    }
+
+    /// Only for keys confined to one freshly constructed, private solve.
+    #[doc(hidden)]
+    pub const fn local_bytes(&self) -> &[u8; 32] {
         self.digest.as_bytes()
     }
 
-    /// This identity without the workspace's content identity.
-    pub const fn read_digest(self) -> StableDigest {
-        self.read
-    }
-
-    pub const fn read_bytes(&self) -> &[u8; 32] {
+    /// Only for keys confined to one freshly constructed, private solve.
+    #[doc(hidden)]
+    pub const fn local_read_bytes(&self) -> &[u8; 32] {
         self.read.as_bytes()
     }
 
@@ -275,6 +324,14 @@ impl IcfgProviderBehaviorIdentity {
     ) -> (Self, crate::analyzer::i_analyzer::QueryReadReceipt) {
         let mut digest = LengthDelimitedDigest::new(domains.0);
         let mut read = LengthDelimitedDigest::new(domains.1);
+        let content = workspace.analyzer().workspace_content_identity();
+        let attestation = if content.is_some() {
+            IcfgAttestation::Content
+        } else if workspace.analyzer().languages().is_empty() {
+            IcfgAttestation::Empty
+        } else {
+            IcfgAttestation::Unattested
+        };
         // Isolate evaluation-level effects, including retained update or inventory
         // failures, so they reach only consumers that replay this receipt,
         // not whichever evaluation happens to build the provider.
@@ -286,6 +343,9 @@ impl IcfgProviderBehaviorIdentity {
             crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(
                 workspace.analyzer(),
                 || {
+                    if matches!(attestation, IcfgAttestation::Unattested) {
+                        workspace.analyzer().refuse_read_reuse();
+                    }
                     crate::analyzer::semantic_model::dependency_discovery_output_digest_from_boundaries(|language| {
                         crate::analyzer::i_analyzer::record_unit_dependency_discovery_read(
                             workspace.analyzer(), language,
@@ -383,27 +443,21 @@ impl IcfgProviderBehaviorIdentity {
         // The read half deliberately stops here: it names the same engine,
         // and which files that engine has is what a read set's own `File` and
         // `Artifact` keys state exactly.
-        match workspace.analyzer().workspace_content_identity() {
+        match content {
             Some(identity) => {
                 digest.push(b"workspace-dispatch-universe");
                 digest.push(identity.digest().as_bytes());
             }
-            None => {
-                // Every production language analyzer publishes a content
-                // identity. Only a workspace with no language delegates has a
-                // genuinely empty dispatch universe that is safe to name with
-                // one shared marker.
-                assert!(
-                    workspace.analyzer().languages().is_empty(),
-                    "a nonempty workspace analyzer must state a content identity for ICFG caching"
-                );
+            None if matches!(attestation, IcfgAttestation::Empty) => {
                 digest.push(b"empty-workspace-dispatch-universe");
             }
+            None => {}
         }
         (
             Self {
                 digest: digest.finish(),
                 read: read.finish(),
+                attestation,
                 models: workspace.analyzer().model_snapshot_digest(snapshot),
             },
             discovery_receipt,
@@ -441,6 +495,7 @@ impl IcfgProviderBehaviorIdentity {
             Self {
                 digest: digest.finish(),
                 read: read.finish(),
+                attestation: base.attestation,
                 models: base.models,
             },
             discovery_receipt,

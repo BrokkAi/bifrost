@@ -1166,6 +1166,10 @@
 5658-r3b-type-checking-open
 21117-occurrence-target-diagnostic-sites
 20886-java-lang-default-import-self-competition
+# #21138: JVM exhaustion requires effective pack Complete; raw class-jar identity/seal.
+21138-jvm-partial-pack-reader-trust-exhaustive
+
+21381-completeness-bit-merge
 21386-go-fortest-method-family-fail-closed
 21267-prb1-gradle-fail-closed
 21280-python-rebound-receiver-fields
@@ -1181,8 +1185,10 @@
 21506-dependency-evidence-ecosystem-scope
 21517-java-scala-subclass-receiver-coverage
 20807-workspace-exact-content-gap-rows
+20012-import-source-gaps
 21527-trait-ancestors-fail-closed
 21524-jvm-extractor-convention-arity
+21554-python-class-literal-attrs
 21549-assert-on-violation-inconclusive
 21535-shared-witness-gap
 21567-flow-relations-axis-scope
@@ -1191,7 +1197,20 @@
 21539-guard-polarity-and-predicate-hooks
 21617-jvm-summary-bind-guard
 21588-modeled-callback-not-followed
+21641-python-world-super-model-rank
 21592-callable-formal-marker
 21540-executable-file-initializer-callers
 21624-modeled-unknown-call
+21723-assignment-operator-roles
+21106-fail-closed-type-ancestors
+20012-js-ts-module-resolution-modes
 21725-operator-name-from-token
+21756-canonical-operator-names
+21756-operator-value-capabilities
+21794-type-flow-rebind-gaps
+21805-candidates-of-open-selection
+21895-call-bindings-authored-limit-demand
+21879-ruby-withdraw-exact-singleton
+21805-selection-reason-labels
+21894-ruby-possible-singleton-targets
+21941-unresolved-external-extends-import-routing

@@ -4,9 +4,9 @@ use brokk_bifrost_core::analyzer::tree_walk::has_recovery_ancestor;
 
 use brokk_bifrost_core::analyzer::common::try_node_source_text as node_text;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
-    CalleeSpineStep, attach_positional_argument_roles, attach_role_with_derived_name,
-    attach_terminal_callee, field_name_in_parent, first_named_child, nearest_ancestor, node_range,
-    terminal_callee_leaf, unquoted_string_content_span,
+    CalleeSpineStep, attach_operator_role, attach_positional_argument_roles,
+    attach_role_with_derived_name, attach_terminal_callee, field_name_in_parent, first_named_child,
+    nearest_ancestor, node_range, terminal_callee_leaf, unquoted_string_content_span,
 };
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     linear_chain_tokens, qualified_chain_root, spelled_generic_arity,
@@ -1093,6 +1093,7 @@ impl JsTsStructuralSpec {
             }
             NormalizedKind::Assignment => match node.kind() {
                 "variable_declarator" => {
+                    attach_operator_role(sink, node, &["="], expression_name_node);
                     if let Some(name) = node.child_by_field_name("name") {
                         attach_role_with_derived_name(sink, Role::Left, name, expression_name_node);
                         add_js_ts_binding_names(sink, name);
@@ -1107,9 +1108,15 @@ impl JsTsStructuralSpec {
                     }
                 }
                 "assignment_expression" | "augmented_assignment_expression" => {
-                    if let Some(operator) = js_ts_assignment_operator(node) {
-                        sink.role(Role::Operator, operator);
-                    }
+                    attach_operator_role(
+                        sink,
+                        node,
+                        &[
+                            "=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", ">>=", ">>>=",
+                            "<<=", "**=", "&&=", "||=", "??=",
+                        ],
+                        expression_name_node,
+                    );
                     if let Some(left) = node.child_by_field_name("left") {
                         attach_role_with_derived_name(sink, Role::Left, left, expression_name_node);
                     }
@@ -1488,6 +1495,10 @@ impl StructuralSpec for JsTsStructuralSpec {
         (node.kind() == "new_expression").then(|| CallSiteFacts::of_kind(CallKind::Constructor))
     }
 
+    fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+        &[(NormalizedKind::Assignment, Role::Operator)]
+    }
+
     fn supports_role(&self, role: Role) -> bool {
         role != Role::Block
             && brokk_bifrost_core::analyzer::structural::spec::supports_role_without_kwarg(role)
@@ -1621,30 +1632,6 @@ impl StructuralSpec for JsTsStructuralSpec {
     fn extract(&self, node: Node<'_>, kind: NormalizedKind, sink: &mut RoleSink<'_>) {
         self.extract_with_parent(node, kind, sink, |node| node.parent());
     }
-}
-
-fn js_ts_assignment_operator(assignment: Node<'_>) -> Option<Node<'_>> {
-    let mut cursor = assignment.walk();
-    assignment.children(&mut cursor).find(|child| {
-        matches!(
-            child.kind(),
-            "=" | "+="
-                | "-="
-                | "*="
-                | "/="
-                | "%="
-                | "^="
-                | "&="
-                | "|="
-                | ">>="
-                | ">>>="
-                | "<<="
-                | "**="
-                | "&&="
-                | "||="
-                | "??="
-        )
-    })
 }
 
 /// One `elements` role edge per element of an `array` or `object` literal.
@@ -1918,10 +1905,6 @@ mod assignment_grammar_tests {
                         .map(|(_, kind)| *kind),
                     Some(NormalizedKind::Assignment),
                     "{operator}"
-                );
-                assert_eq!(
-                    node_text(js_ts_assignment_operator(assignment).unwrap(), &source),
-                    Some(operator)
                 );
                 let file = brokk_bifrost_core::analyzer::ProjectFile::new(
                     std::env::temp_dir(),

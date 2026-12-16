@@ -58,6 +58,7 @@ pub(crate) struct CppCReading {
     /// Declaration ranges under the C reading. A C-only unit is not in the
     /// `cpp` row-set, so the store cannot answer for it.
     pub(crate) ranges: HashMap<CodeUnit, Vec<Range>>,
+    pub(crate) body_normalized_token_counts: HashMap<(CodeUnit, Range), u32>,
     /// Child edges under the C reading (a file-scope tag is a child of the
     /// module, not of the aggregate that lexically contains it).
     pub(crate) children: HashMap<CodeUnit, Vec<CodeUnit>>,
@@ -93,6 +94,13 @@ impl CppCReading {
             bytes = bytes
                 .saturating_add(unit.allocated_bytes())
                 .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(ranges));
+        }
+        bytes = bytes.saturating_add(brokk_bifrost_cpp::allocated_cpp_table_bytes::<(
+            (CodeUnit, Range),
+            u32,
+        )>(self.body_normalized_token_counts.capacity()));
+        for (unit, _) in self.body_normalized_token_counts.keys() {
+            bytes = bytes.saturating_add(unit.allocated_bytes());
         }
         for map in [&self.children, &self.site_equivalents] {
             bytes = bytes.saturating_add(brokk_bifrost_cpp::allocated_cpp_table_bytes::<(
@@ -156,6 +164,7 @@ impl CppCReading {
         Self {
             declarations: c_state.declarations.iter().cloned().collect(),
             ranges: c_state.ranges.clone(),
+            body_normalized_token_counts: c_state.body_normalized_token_counts.clone(),
             children: (*c_state.children).clone(),
             top_level_declarations: c_state.top_level_declarations.clone(),
             c_only,
@@ -380,6 +389,30 @@ impl CppAnalyzer {
     ) -> Option<Vec<Range>> {
         let reading = self.published_c_reading(token, code_unit.source())?;
         reading.ranges.get(code_unit).cloned()
+    }
+
+    pub(crate) fn c_reading_ranges_with_body_normalized_token_counts(
+        &self,
+        token: QueryToken<'_>,
+        code_unit: &CodeUnit,
+    ) -> Option<Vec<(Range, Option<u32>)>> {
+        let reading = self.published_c_reading(token, code_unit.source())?;
+        Some(
+            reading
+                .ranges
+                .get(code_unit)?
+                .iter()
+                .map(|range| {
+                    (
+                        *range,
+                        reading
+                            .body_normalized_token_counts
+                            .get(&(code_unit.clone(), *range))
+                            .copied(),
+                    )
+                })
+                .collect(),
+        )
     }
 
     /// The published C reading's declarations that no C++ identity shares a

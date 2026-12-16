@@ -328,11 +328,7 @@ impl AnalyzerStore {
                     let current_oid = if kind == "source" {
                         project.read_source_snapshot(&file)?.oid()
                     } else if language == crate::analyzer::Language::Python {
-                        // Python configuration capture hashes decoded UTF-8 text.
-                        Oid::hash_object(
-                            git2::ObjectType::Blob,
-                            provider.read_source(&file)?.as_bytes(),
-                        )?
+                        provider.read_file_snapshot(&file)?.oid()
                     } else {
                         // Other native contexts retain the physical generation.
                         Oid::hash_object(git2::ObjectType::Blob, &provider.read_disk_bytes(&file)?)?

@@ -3953,6 +3953,11 @@ impl SemanticExecutionBudget {
     pub(crate) fn try_charge_traversal(&self, steps: usize) -> Result<(), BudgetRefusal> {
         self.charge_external_work(0, steps)
     }
+
+    pub(crate) fn refuse_local_limit(&self) -> BudgetRefusal {
+        let mut state = self.state.lock().expect("semantic execution budget lock");
+        Self::refuse(&mut state)
+    }
 }
 
 /// A charge a [`SemanticExecutionBudget`] refused. Only the ledger's

@@ -234,3 +234,7 @@ schemas/semantic-model-compiled-manifest-v31.schema.json text eol=lf
 # Cache-identity lever token files (#11570): each line names one change, and two
 # branches that each add a line must keep both without a conflict.
 crates/*/levers/*.tokens merge=union
+
+# Preserve encoded manifest fixtures exactly.
+tests/fixtures/golden/python-lock-model-activation/encoding-*/requirements.txt -text
+tests/fixtures/golden/python-lock-model-activation/encoding-*/setup.py -text

@@ -1991,6 +1991,7 @@ mod tests {
                     decoded_spelling: None,
                     resolution_status: None,
                     resolution_incompleteness: None,
+                    selection_incompleteness: None,
                     target: OccurrenceTarget::None,
                     forward_candidates: Vec::new(),
                     candidates: None,

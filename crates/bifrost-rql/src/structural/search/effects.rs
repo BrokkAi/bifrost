@@ -8356,6 +8356,32 @@ pub(super) fn nilness_supports_dialect(dialect: crate::analyzer::LanguageDialect
     dialect == crate::analyzer::LanguageDialect::Standard(crate::analyzer::Language::Go)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CANCEL_NILNESS_FOR_TEST: std::cell::RefCell<Option<CancellationToken>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static CANCEL_NILNESS_STAGE_FOR_TEST: std::cell::RefCell<Option<(&'static str, usize, CancellationToken)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn nilness_test_cancel(stage: &'static str) {
+    CANCEL_NILNESS_STAGE_FOR_TEST.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some((wanted, remaining, _)) = slot.as_mut()
+            && *wanted == stage
+        {
+            *remaining -= 1;
+            if *remaining == 0 {
+                let (_, _, token) = slot.take().unwrap();
+                token.cancel();
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn nilness_operation_expansions<'a>(
     analyzer: &dyn IAnalyzer,
@@ -8369,13 +8395,40 @@ pub(super) fn nilness_operation_expansions<'a>(
     procedure: &SemanticProcedureValue,
     facts: Option<&FileFacts>,
 ) -> Vec<PipelineExpansion> {
+    use crate::analyzer::semantic::BindingOriginIndex;
+    use crate::cancellation::is_cancelled_at_checkpoint;
     use brokk_bifrost_flow_api::scalar_state::ScalarFact;
     use brokk_bifrost_flow_lib::scalar_state::ScalarCallEffects;
     use brokk_bifrost_flow_lib::scalar_state::ScalarEdgeWrite;
     use brokk_bifrost_flow_lib::scalar_state::ScalarStateDerivation;
-    use brokk_bifrost_flow_lib::scalar_state::unique_binding_origin;
     use brokk_bifrost_flow_lib::scalar_state::{NIL_ORIGIN_WORK_LIMIT, ScalarTyping};
 
+    #[cfg(test)]
+    CANCEL_NILNESS_FOR_TEST.with(|token| {
+        if let Some(token) = token.borrow_mut().take() {
+            token.cancel();
+        }
+    });
+    macro_rules! stop_if_cancelled {
+        () => {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                super::pipeline::push_cancelled_diagnostic(diagnostics);
+                return Vec::new();
+            }
+        };
+    }
+    let mut step = 0_usize;
+    macro_rules! checkpoint {
+        () => {{
+            let cancelled = is_cancelled_at_checkpoint(cancellation, step);
+            step = step.wrapping_add(1);
+            if cancelled {
+                super::pipeline::push_cancelled_diagnostic(diagnostics);
+                return Vec::new();
+            }
+        }};
+    }
+    stop_if_cancelled!();
     let semantics = procedure.handle.semantics();
     if !nilness_supports_dialect(semantics.locator().language()) {
         return Vec::new();
@@ -8385,6 +8438,7 @@ pub(super) fn nilness_operation_expansions<'a>(
     if let Some(shapes) = shapes.as_deref() {
         prepare_result_operation_call_lookups(analyzer, cache, limits, cancellation, file, shapes);
     }
+    stop_if_cancelled!();
     let shape_for_call = |call: &crate::analyzer::semantic::SemanticCallSite| {
         exact_semantic_call_range(semantics, call)
             .and_then(|range| shapes.as_deref()?.get(&range)?.as_ref())
@@ -8393,45 +8447,60 @@ pub(super) fn nilness_operation_expansions<'a>(
     let mut edge_writes = Vec::new();
     let mut infeasible_edges = Vec::new();
     let mut candidates = Vec::new();
+    let mut call_callees = HashSet::default();
+    let mut binding_origins = None;
     for call in semantics.call_sites() {
+        checkpoint!();
+        call_callees.insert(call.callee);
         let Some(shape) = shape_for_call(call) else {
             continue;
         };
         if modeled_call_proves_normal_continuation_absent(analyzer, cache, shape)
             && let Some(normal) = call.normal_continuation.target()
         {
-            let normal_edges = semantics
-                .successor_edges(call.point)
-                .filter_map(|(edge, control)| (control.target_point == normal).then_some(edge))
-                .collect::<Vec<_>>();
+            let mut normal_edges = Vec::new();
+            for (edge, control) in semantics.successor_edges(call.point) {
+                checkpoint!();
+                if control.target_point == normal {
+                    normal_edges.push(edge);
+                }
+            }
             debug_assert!(
                 !normal_edges.is_empty(),
                 "a retained normal call continuation has at least one CFG edge"
             );
             infeasible_edges.extend(normal_edges);
         }
-        let Some((conditional_writes, preconditions)) =
-            complete_modeled_call_facts(analyzer, cache, shape)
-        else {
+        stop_if_cancelled!();
+        let modeled_facts = complete_modeled_call_facts(analyzer, cache, shape);
+        stop_if_cancelled!();
+        let Some((conditional_writes, preconditions)) = modeled_facts else {
             continue;
         };
         modeled_address_calls.push(call.id);
         for write in conditional_writes {
+            checkpoint!();
             if write.target != CompiledIndirectWriteTarget::Pointee {
                 continue;
             }
             let Some(argument) = call.arguments.get(write.parameter_ordinal as usize) else {
                 continue;
             };
-            let Some(target) = unique_binding_origin(&procedure.handle, argument.value) else {
+            stop_if_cancelled!();
+            let target = binding_origins
+                .get_or_insert_with(|| BindingOriginIndex::new(&procedure.handle))
+                .unique_binding_origin(argument.value);
+            stop_if_cancelled!();
+            let Some(target) = target else {
                 continue;
             };
             let Some(result) = call.normal_result(write.result_ordinal as usize) else {
                 continue;
             };
-            let Some((true_edge, false_edge)) =
-                direct_boolean_guard_edges(&procedure.handle, result)
-            else {
+            stop_if_cancelled!();
+            let guard_edges = direct_boolean_guard_edges(&procedure.handle, result);
+            stop_if_cancelled!();
+            let Some((true_edge, false_edge)) = guard_edges else {
                 continue;
             };
             edge_writes.push(ScalarEdgeWrite {
@@ -8465,22 +8534,39 @@ pub(super) fn nilness_operation_expansions<'a>(
             origin: "scalar_refinement",
         });
     }
+    stop_if_cancelled!();
     modeled_address_calls.sort_unstable();
+    stop_if_cancelled!();
     modeled_address_calls.dedup();
+    stop_if_cancelled!();
     edge_writes.sort_unstable_by_key(|write| (write.edge, write.target));
+    stop_if_cancelled!();
     edge_writes.dedup();
+    stop_if_cancelled!();
     infeasible_edges.sort_unstable();
+    stop_if_cancelled!();
     infeasible_edges.dedup();
+    stop_if_cancelled!();
     let reference_receiver_calls = semantic.reference_receiver_calls(file, &procedure.handle);
+    stop_if_cancelled!();
     let call_effects = ScalarCallEffects {
         modeled_address_calls: &modeled_address_calls,
         reference_receiver_calls: &reference_receiver_calls,
         edge_writes: &edge_writes,
         infeasible_edges: &infeasible_edges,
     };
-    let scalar = ScalarStateDerivation::derive_with_call_effects(&procedure.handle, call_effects);
+    let Some(scalar) = ScalarStateDerivation::try_derive_with_call_effects(
+        &procedure.handle,
+        call_effects,
+        cancellation,
+    ) else {
+        super::pipeline::push_cancelled_diagnostic(diagnostics);
+        return Vec::new();
+    };
     let procedure_id = procedure.wire_id();
+    stop_if_cancelled!();
     let receiver_preparations = semantics.implicit_receiver_preparation_memory_events();
+    stop_if_cancelled!();
     // A compound read-modify-write (`*p += 1`, `s.f %= d`) loads through its
     // location at the operation point and stores through the same location
     // at a separate write point that only the load's normal continuation
@@ -8494,42 +8580,54 @@ pub(super) fn nilness_operation_expansions<'a>(
             (span.start_byte(), span.end_byte())
         })
     };
-    let mut source_loads = HashMap::<_, Vec<_>>::default();
+    stop_if_cancelled!();
+    let mut source_loads =
+        HashMap::<_, (crate::analyzer::semantic::ProgramPointId, bool)>::default();
+    let mut deref_value_uses = HashSet::default();
     for point in semantics.points() {
+        checkpoint!();
         for event in &point.events {
+            checkpoint!();
+            if matches!(
+                event.effect,
+                SemanticEffect::ValueUse {
+                    kind: ValueUseKind::Dereference,
+                    ..
+                }
+            ) {
+                deref_value_uses.insert((point.id, event.source));
+            }
             if let SemanticEffect::MemoryLoad { location, .. } = event.effect
                 && let Some(span) = source_span(event.source)
             {
                 source_loads
                     .entry((location, span))
-                    .or_default()
-                    .push(point.id);
+                    .and_modify(|(first, other)| *other |= *first != point.id)
+                    .or_insert((point.id, false));
             }
         }
     }
-    let compound_store_accesses = semantics
-        .points()
-        .iter()
-        .flat_map(|point| point.events.iter().map(move |event| (point.id, event)))
-        .filter_map(|(point, event)| {
-            let SemanticEffect::MemoryStore { kind, location, .. } = event.effect else {
-                return None;
-            };
-            let use_kind = match kind {
-                MemoryAccessKind::Dereference => ResultContractUseKind::Dereference,
-                MemoryAccessKind::Field => ResultContractUseKind::Field,
-                _ => return None,
-            };
-            let span = source_span(event.source)?;
-            source_loads
-                .get(&(location, span))?
-                .iter()
-                .any(|&load_point| load_point != point)
-                .then_some((point, use_kind))
-        })
-        .collect::<HashSet<_>>();
+    let mut compound_store_accesses = HashSet::default();
     for point in semantics.points() {
+        checkpoint!();
         for (event_index, event) in point.events.iter().enumerate() {
+            #[cfg(test)]
+            nilness_test_cancel("discovery");
+            checkpoint!();
+            if let SemanticEffect::MemoryStore { kind, location, .. } = event.effect {
+                let use_kind = match kind {
+                    MemoryAccessKind::Dereference => Some(ResultContractUseKind::Dereference),
+                    MemoryAccessKind::Field => Some(ResultContractUseKind::Field),
+                    _ => None,
+                };
+                if let (Some(use_kind), Some(span)) = (use_kind, source_span(event.source))
+                    && source_loads
+                        .get(&(location, span))
+                        .is_some_and(|(first, other)| *first != point.id || *other)
+                {
+                    compound_store_accesses.insert((point.id, use_kind));
+                }
+            }
             if receiver_preparations.contains(&(point.id, event_index)) {
                 continue;
             }
@@ -8544,17 +8642,7 @@ pub(super) fn nilness_operation_expansions<'a>(
                 SemanticEffect::MemoryLoad {
                     kind: MemoryAccessKind::Dereference,
                     ..
-                } if point.events.iter().any(|other| {
-                    other.source == event.source
-                        && matches!(
-                            other.effect,
-                            SemanticEffect::ValueUse {
-                                kind: ValueUseKind::Dereference,
-                                ..
-                            }
-                        )
-                }) =>
-                {
+                } if deref_value_uses.contains(&(point.id, event.source)) => {
                     continue;
                 }
                 SemanticEffect::MemoryLoad {
@@ -8581,11 +8669,7 @@ pub(super) fn nilness_operation_expansions<'a>(
                     location,
                     result,
                 } => {
-                    if semantics
-                        .call_sites()
-                        .iter()
-                        .any(|call| call.callee == result)
-                    {
+                    if call_callees.contains(&result) {
                         continue;
                     }
                     let Some(crate::analyzer::semantic::MemoryLocation {
@@ -8637,24 +8721,27 @@ pub(super) fn nilness_operation_expansions<'a>(
     // Compose reviewed result/error contracts into the same scalar relation.
     // This reuses the contract validator instead of teaching nilness a second
     // interpretation of result provenance or success guards.
-    let contract_shapes = semantics
-        .call_sites()
-        .iter()
-        .filter_map(shape_for_call)
-        .filter(|shape| shape.outcome.coverage.is_exact())
-        .map(|shape| CallShapeValue {
+    for call in semantics.call_sites() {
+        checkpoint!();
+        let Some(shape) = shape_for_call(call).filter(|shape| shape.outcome.coverage.is_exact())
+        else {
+            continue;
+        };
+        let shape = CallShapeValue {
             report: Arc::new(shape.clone()),
             seed: None,
             facts: None,
             resolved_external_callee: None,
             fixed_array_invocation: None,
-        })
-        .collect::<Vec<_>>();
-    for shape in contract_shapes {
-        if result_contract_call_expansions(analyzer, cache, diagnostics, &shape).is_empty() {
+        };
+        stop_if_cancelled!();
+        let expansions = result_contract_call_expansions(analyzer, cache, diagnostics, &shape);
+        stop_if_cancelled!();
+        if expansions.is_empty() {
             continue;
         }
-        for contract in call_result_contract_expansions(
+        stop_if_cancelled!();
+        let contracts = call_result_contract_expansions(
             analyzer,
             workspace,
             semantic,
@@ -8663,11 +8750,15 @@ pub(super) fn nilness_operation_expansions<'a>(
             cancellation,
             diagnostics,
             &shape,
-        ) {
+        );
+        stop_if_cancelled!();
+        for contract in contracts {
+            checkpoint!();
             let PipelineValue::CallResultContract(contract) = contract.value else {
                 unreachable!("result-contract expansion returned another row kind");
             };
-            for operation in result_contract_operation_use_expansions(
+            stop_if_cancelled!();
+            let operations = result_contract_operation_use_expansions(
                 analyzer,
                 workspace,
                 semantic,
@@ -8677,7 +8768,10 @@ pub(super) fn nilness_operation_expansions<'a>(
                 cancellation,
                 diagnostics,
                 &contract,
-            ) {
+            );
+            stop_if_cancelled!();
+            for operation in operations {
+                checkpoint!();
                 let PipelineValue::ResultContractUse(operation) = operation.value else {
                     unreachable!("result-contract-use expansion returned another row kind");
                 };
@@ -8704,9 +8798,14 @@ pub(super) fn nilness_operation_expansions<'a>(
         }
     }
 
-    candidates.retain(|candidate| {
-        !compound_store_accesses.contains(&(candidate.point, candidate.use_kind))
-    });
+    let mut retained_candidates = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        checkpoint!();
+        if !compound_store_accesses.contains(&(candidate.point, candidate.use_kind)) {
+            retained_candidates.push(candidate);
+        }
+    }
+    let candidates = retained_candidates;
     // A joined MaybeNil from a procedure-local nil proof is definite only
     // when some nil test reaches this operation on every path; a path that
     // also depends on an undecided, possibly correlated, branch is possible.
@@ -8714,34 +8813,62 @@ pub(super) fn nilness_operation_expansions<'a>(
     // use, so it stays definite. Certainty is decided before duplicates of
     // one operation collapse, so definite contract evidence survives a
     // possible local fact for the same operation.
+    stop_if_cancelled!();
     let typing = ScalarTyping::default();
+    stop_if_cancelled!();
     let mut nil_origins = None;
     let mut nil_origin_work = NIL_ORIGIN_WORK_LIMIT;
-    let mut candidates = candidates
-        .into_iter()
-        .map(|candidate| {
-            let fact = candidate
-                .fact
-                .unwrap_or_else(|| scalar.fact_at(candidate.point, candidate.subject));
-            let fact = if matches!(
-                fact,
-                ScalarFact::Unconstrained | ScalarFact::Truthy | ScalarFact::Falsy
-            ) {
-                ScalarFact::Unknown
-            } else {
-                fact
+    let mut evaluated_candidates = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        checkpoint!();
+        let fact = candidate
+            .fact
+            .unwrap_or_else(|| scalar.fact_at(candidate.point, candidate.subject));
+        let fact = if matches!(
+            fact,
+            ScalarFact::Unconstrained | ScalarFact::Truthy | ScalarFact::Falsy
+        ) {
+            ScalarFact::Unknown
+        } else {
+            fact
+        };
+        let path_undecided = if fact == ScalarFact::MaybeNil
+            && candidate.origin == "scalar_refinement"
+        {
+            if nil_origins.is_none() {
+                stop_if_cancelled!();
+                let Some(origins) =
+                    scalar.try_nil_origins(&procedure.handle, call_effects, &typing, cancellation)
+                else {
+                    super::pipeline::push_cancelled_diagnostic(diagnostics);
+                    return Vec::new();
+                };
+                nil_origins = Some(origins);
+                stop_if_cancelled!();
+            }
+            stop_if_cancelled!();
+            let Some(guaranteed) = nil_origins
+                .as_ref()
+                .expect("nil origins were initialized")
+                .try_guarantees(
+                    candidate.subject,
+                    candidate.point,
+                    &mut nil_origin_work,
+                    cancellation,
+                )
+            else {
+                super::pipeline::push_cancelled_diagnostic(diagnostics);
+                return Vec::new();
             };
-            let path_undecided = fact == ScalarFact::MaybeNil
-                && candidate.origin == "scalar_refinement"
-                && (cancellation.is_some_and(CancellationToken::is_cancelled)
-                    || !nil_origins
-                        .get_or_insert_with(|| {
-                            scalar.nil_origins(&procedure.handle, call_effects, &typing)
-                        })
-                        .guarantees(candidate.subject, candidate.point, &mut nil_origin_work));
-            (candidate, fact, path_undecided)
-        })
-        .collect::<Vec<_>>();
+            stop_if_cancelled!();
+            !guaranteed
+        } else {
+            false
+        };
+        evaluated_candidates.push((candidate, fact, path_undecided));
+    }
+    let mut candidates = evaluated_candidates;
+    stop_if_cancelled!();
     candidates.sort_unstable_by_key(|(candidate, fact, path_undecided)| {
         let exact = !matches!(fact, ScalarFact::Unknown | ScalarFact::Unreachable);
         (
@@ -8755,14 +8882,19 @@ pub(super) fn nilness_operation_expansions<'a>(
             )),
         )
     });
+    stop_if_cancelled!();
     candidates.dedup_by(|(left, _, _), (right, _, _)| {
         left.point == right.point
             && left.subject == right.subject
             && left.use_kind == right.use_kind
     });
 
+    stop_if_cancelled!();
     let mut rows = Vec::with_capacity(candidates.len());
     for (candidate, fact, path_undecided) in candidates {
+        #[cfg(test)]
+        nilness_test_cancel("rows");
+        checkpoint!();
         let point_handle = procedure
             .handle
             .point_handle(candidate.point)
@@ -16227,58 +16359,144 @@ impl EffectGraphBuilder {
     /// callee parameter that is itself of interest. Only edges into a
     /// procedure of interest pay for argument classification.
     fn compute_interest(&mut self, inputs: &mut EffectWalkInputs<'_, '_>) {
+        macro_rules! stop_interest {
+            () => {
+                if crate::cancellation::optional_is_cancelled(inputs.cancellation) {
+                    self.graph.truncated = true;
+                    return;
+                }
+            };
+        }
+        let mut step = 0_usize;
         for walked in &self.walked {
-            let mut parameters = walked
-                .sites
-                .iter()
-                .filter_map(|site| site.receiver_parameter)
-                .collect::<Vec<_>>();
+            if crate::cancellation::is_cancelled_at_checkpoint(inputs.cancellation, step) {
+                self.graph.truncated = true;
+                return;
+            }
+            step = step.wrapping_add(1);
+            let mut parameters = Vec::new();
+            for site in &walked.sites {
+                if crate::cancellation::is_cancelled_at_checkpoint(inputs.cancellation, step) {
+                    self.graph.truncated = true;
+                    return;
+                }
+                step = step.wrapping_add(1);
+                if let Some(parameter) = site.receiver_parameter {
+                    parameters.push(parameter);
+                }
+            }
+            stop_interest!();
             parameters.sort_unstable();
+            stop_interest!();
             parameters.dedup();
+            stop_interest!();
             if !parameters.is_empty() {
                 let entry = self.interest.entry(walked.unit.clone()).or_default();
                 entry.extend(parameters);
+                stop_interest!();
                 entry.sort_unstable();
+                stop_interest!();
                 entry.dedup();
+                stop_interest!();
             }
         }
         loop {
+            if crate::cancellation::is_cancelled_at_checkpoint(inputs.cancellation, step) {
+                self.graph.truncated = true;
+                return;
+            }
+            step = step.wrapping_add(1);
             let mut grew = false;
             for walked_index in 0..self.walked.len() {
+                if crate::cancellation::is_cancelled_at_checkpoint(inputs.cancellation, step) {
+                    self.graph.truncated = true;
+                    return;
+                }
+                step = step.wrapping_add(1);
                 for site_index in 0..self.walked[walked_index].sites.len() {
+                    if crate::cancellation::is_cancelled_at_checkpoint(inputs.cancellation, step) {
+                        self.graph.truncated = true;
+                        return;
+                    }
+                    step = step.wrapping_add(1);
                     let site = &self.walked[walked_index].sites[site_index];
                     let Some(call) = site.call.clone() else {
                         continue;
                     };
                     let file = site.file.clone();
-                    let callees = site
-                        .arms
-                        .iter()
-                        .filter_map(|arm| arm.callee.as_ref())
-                        .map(|callee| self.callee_key(callee))
-                        .collect::<Vec<_>>();
+                    let mut callees = Vec::new();
+                    for arm in &site.arms {
+                        if crate::cancellation::is_cancelled_at_checkpoint(
+                            inputs.cancellation,
+                            step,
+                        ) {
+                            self.graph.truncated = true;
+                            return;
+                        }
+                        step = step.wrapping_add(1);
+                        if let Some(callee) = &arm.callee {
+                            callees.push(self.callee_key(callee));
+                        }
+                    }
                     for callee in callees {
+                        if crate::cancellation::is_cancelled_at_checkpoint(
+                            inputs.cancellation,
+                            step,
+                        ) {
+                            self.graph.truncated = true;
+                            return;
+                        }
+                        step = step.wrapping_add(1);
                         let Some(wanted) = self.interest.get(&callee).cloned() else {
                             continue;
                         };
-                        let Some(facts) = self.argument_facts(inputs, &file, &call, &callee) else {
+                        if crate::cancellation::optional_is_cancelled(inputs.cancellation) {
+                            self.graph.truncated = true;
+                            return;
+                        }
+                        let facts = self.argument_facts(inputs, &file, &call, &callee);
+                        if crate::cancellation::optional_is_cancelled(inputs.cancellation) {
+                            self.graph.truncated = true;
+                            return;
+                        }
+                        let Some(facts) = facts else {
                             continue;
                         };
                         for ordinal in wanted {
-                            let Some(crate::analyzer::semantic::ArgumentClass::CallerParameter(
-                                caller,
-                            )) = facts
-                                .iter()
-                                .find(|(candidate, _)| *candidate == ordinal)
-                                .map(|(_, class)| class.clone())
-                            else {
+                            if crate::cancellation::is_cancelled_at_checkpoint(
+                                inputs.cancellation,
+                                step,
+                            ) {
+                                self.graph.truncated = true;
+                                return;
+                            }
+                            step = step.wrapping_add(1);
+                            let mut caller = None;
+                            for (candidate, class) in &facts {
+                                if crate::cancellation::is_cancelled_at_checkpoint(
+                                    inputs.cancellation,
+                                    step,
+                                ) {
+                                    self.graph.truncated = true;
+                                    return;
+                                }
+                                step = step.wrapping_add(1);
+                                if *candidate == ordinal {
+                                    if let crate::analyzer::semantic::ArgumentClass::CallerParameter(value) = class {
+                                        caller = Some(*value);
+                                    }
+                                    break;
+                                }
+                            }
+                            let Some(caller) = caller else {
                                 continue;
                             };
                             let unit = self.walked[walked_index].unit.clone();
                             let entry = self.interest.entry(unit).or_default();
-                            if !entry.contains(&caller) {
-                                entry.push(caller);
-                                entry.sort_unstable();
+                            if let Err(position) = entry.binary_search(&caller) {
+                                stop_interest!();
+                                entry.insert(position, caller);
+                                stop_interest!();
                                 grew = true;
                             }
                         }
@@ -16547,6 +16765,12 @@ impl EffectGraphBuilder {
                     if !self.walked_by_node.contains_key(&base) {
                         self.walk_pending(inputs);
                         self.compute_interest(inputs);
+                        if inputs
+                            .cancellation
+                            .is_some_and(CancellationToken::is_cancelled)
+                        {
+                            return;
+                        }
                     }
                     let callee = self.callee_key(callee_unit);
                     let callee_context =

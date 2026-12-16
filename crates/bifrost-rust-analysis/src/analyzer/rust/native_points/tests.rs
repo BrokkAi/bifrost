@@ -3342,6 +3342,7 @@ fn native_imported_enum_has_no_bare_callable_value() {
 #[hardwon("28289e10b43a: macro evidence was lost from an open export inventory")]
 #[hardwon("#7040: a public diagnostic exposed a store-local blob row id")]
 #[hardwon("#14199: public macro evidence exposed a parser-local occurrence ID")]
+#[hardwon("#21805: open inventory selection reason was lost when evidence became an owned string")]
 fn native_open_export_inventory_carries_macro_evidence() {
     let source = "mod provider { generate!(); } use crate::provider::Missing;";
     let query = |unrelated_first| {
@@ -3438,6 +3439,10 @@ fn native_open_export_inventory_carries_macro_evidence() {
         outcome.status,
         DefinitionLookupStatus::Incomplete,
         "{outcome:#?}"
+    );
+    assert_eq!(
+        outcome.selection_reason,
+        Some("UnsupportedMacroGeneratedModule")
     );
     let diagnostic = outcome
         .diagnostics
@@ -5462,6 +5467,7 @@ fn attribute_generated_declaration_route_preserves_incomplete_source_evidence() 
 #[hardwon(
     "#4460: an attribute-generated type kept its authored implementation candidate incomplete"
 )]
+#[hardwon("#21805: a generated Rust item surface lost its selection reason")]
 #[test]
 fn same_module_attribute_generated_type_route_preserves_its_incomplete_candidate() {
     let source = "#[my_attr]\npub enum Local { A }\nimpl From<u8> for Local { fn from(_: u8) -> Self { Self::A } }\npub fn caller() { let _ = Local::from(1); }\n";
@@ -5469,6 +5475,11 @@ fn same_module_attribute_generated_type_route_preserves_its_incomplete_candidate
     assert_eq!(
         outcome.status,
         DefinitionLookupStatus::Incomplete,
+        "{outcome:#?}"
+    );
+    assert_eq!(
+        outcome.selection_reason,
+        Some("GeneratedItemSurface"),
         "{outcome:#?}"
     );
     assert!(
@@ -9686,6 +9697,7 @@ fn incomplete_reason_classes_preserve_boundary_status_and_require_surface_eviden
 
 #[test]
 #[hardwon("#17862: a two-hop workspace re-export to an external boundary remains incomplete")]
+#[hardwon("#21805: a named consulted re-export reason was dropped from candidate selection")]
 fn two_hop_external_reexport_remains_incomplete() {
     let files = [
         (
@@ -9710,6 +9722,11 @@ fn two_hop_external_reexport_remains_incomplete() {
             .diagnostics
             .iter()
             .any(|d| d.kind == "UnresolvedConsultedImport"),
+        "{outcome:#?}"
+    );
+    assert_eq!(
+        outcome.selection_reason,
+        Some("UnresolvedConsultedImport"),
         "{outcome:#?}"
     );
 }
@@ -9957,6 +9974,7 @@ fn external_glob_reexport_is_open_but_closed_and_shadowed_names_are_not() {
 
 #[test]
 #[hardwon("#17973: a child bare macro through an external glob returned a complete false negative")]
+#[hardwon("#21805: an uncertified external glob lost its named selection reason")]
 fn external_glob_child_bare_macro_is_incomplete() {
     let source = "mod bridge { pub use dep::*; mod child { use super::*; fn run() { foo!(); } } }";
     let outcome = definition_in_workspace(
@@ -9987,6 +10005,13 @@ fn external_glob_child_bare_macro_is_incomplete() {
             .any(|diagnostic| diagnostic.kind == "UncertifiedExternalGlob"),
         "{outcome:#?}"
     );
+    if outcome.status == DefinitionLookupStatus::Incomplete {
+        assert_eq!(
+            outcome.selection_reason,
+            Some("UncertifiedExternalGlob"),
+            "{outcome:#?}"
+        );
+    }
 }
 
 #[test]
@@ -10290,4 +10315,16 @@ fn impl_trait_trace_keeps_declared_external_import() {
         ) && row.boundary == BoundaryStatus::ExternalUnknown),
         "{trace:#?}"
     );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21805: owned inventory reason strings lost their static label"
+)]
+fn unknown_inventory_selection_reason_has_no_label() {
+    assert_eq!(
+        inventory_selection_reason("UnsupportedMacroGeneratedModule"),
+        Some("UnsupportedMacroGeneratedModule")
+    );
+    assert_eq!(inventory_selection_reason("FutureRustGapReason"), None);
 }

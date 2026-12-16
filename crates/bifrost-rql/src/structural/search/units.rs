@@ -4951,6 +4951,11 @@ fn merge_duplicate_row(
     if item.unknown_fields != row.item.unknown_fields {
         return false;
     }
+    // A duplicate can arrive through an identity-only dispatch alternative.
+    // Preserve that uncertainty even when the exact row was seen first.
+    if item.domain == DetailedCodeQueryDomain::CallBinding && item.evidence.is_none() {
+        item.evidence.clone_from(&row.item.evidence);
+    }
     debug_assert_eq!(
         item.provenance.len(),
         evidence.provenance.len(),
@@ -6396,7 +6401,17 @@ pub(super) fn project_native_unit_row_item(
             terminal_source_file(&native.value).expect("call rows have a source file"),
         )),
         range: row.display_range(cache),
-        evidence: None,
+        evidence: match &native.value {
+            PipelineValue::CallBinding(value) if value.site.possible_runtime_target => Some(
+                brokk_bifrost_rql_api::structural::results::public_semantic_evidence(
+                    false,
+                    false,
+                    Some("declared target is only a possible runtime target".to_owned()),
+                    None,
+                ),
+            ),
+            _ => None,
+        },
         coverage: None,
         fields,
         projected_field_names: native

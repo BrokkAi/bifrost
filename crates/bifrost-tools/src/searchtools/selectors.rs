@@ -2941,6 +2941,7 @@ mod tests {
         let analyzer = CppAnalyzer::from_project(fixture.project().clone());
         let scope = AnalyzerQueryScope::new(&analyzer);
         let complete = DefinitionLookupOutcome {
+            selection_reason: None,
             selected_sites: Vec::new(),
             inventory_evidence: None,
             incomplete_evidence: None,

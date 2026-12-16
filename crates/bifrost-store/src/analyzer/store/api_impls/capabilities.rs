@@ -486,6 +486,7 @@ forward_store_api! { JvmStoreApi {
     fn jvm_external_certified_generation(
         &self,
         certificates: Vec<JvmExternalCertificate>,
+        receipts: Vec<String>,
     ) -> Result<Option<i64>>;
     fn jvm_external_inventory_generation(&self) -> Result<i64>;
     fn jvm_external_provider_inventory_digest(&self, provider: &str) -> Result<[u8; 32]>;

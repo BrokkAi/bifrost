@@ -12,9 +12,9 @@ use crate::syntax::{
 };
 use brokk_bifrost_core::analyzer::common::node_source_text as node_text;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
-    CalleeSpineStep, attach_argument_role_with_derived_name, attach_role_with_derived_name,
-    attach_terminal_callee, field_name_in_parent, first_named_child, nearest_ancestor,
-    terminal_callee_leaf,
+    CalleeSpineStep, attach_argument_role_with_derived_name, attach_operator_role,
+    attach_role_with_derived_name, attach_terminal_callee, field_name_in_parent, first_named_child,
+    nearest_ancestor, terminal_callee_leaf,
 };
 use brokk_bifrost_core::analyzer::structural::callable::{
     CallShapeCoverage, CallSiteContext, CallSiteFacts, CalleeSpelling,
@@ -1244,6 +1244,10 @@ impl StructuralSpec for RubyStructuralSpec {
         )
     }
 
+    fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+        &[(NormalizedKind::Assignment, Role::Operator)]
+    }
+
     fn supports_role(&self, role: Role) -> bool {
         !matches!(role, Role::Decorator | Role::Iterable | Role::Element)
     }
@@ -1364,6 +1368,7 @@ impl StructuralSpec for RubyStructuralSpec {
                 }
             }
             NormalizedKind::Assignment => {
+                attach_operator_role(sink, node, &["="], Some);
                 if let Some(left) = node.child_by_field_name("left") {
                     let left = expression_target_node(left);
                     attach_role_with_derived_name(sink, Role::Left, left, expression_name_node);

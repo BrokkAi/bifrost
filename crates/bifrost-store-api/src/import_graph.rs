@@ -9,8 +9,15 @@ pub enum WorkspaceImportDirection {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct WorkspaceImportGraphRead {
+    pub rows_read: usize,
     pub edges: Vec<(String, String)>,
+    pub gaps: Vec<(
+        String,
+        Vec<brokk_bifrost_core::analyzer::capabilities::ImportSourceGap>,
+    )>,
+    pub gap_charges: Vec<brokk_bifrost_core::retention_budget::AllocationCharge>,
     pub exhausted: bool,
+    pub retention_refused: bool,
     /// The verdict of the edge-limit refusal that set `exhausted`, carried to
     /// the caller that captures the adjacency.
     pub reuse: ReuseVerdict,
@@ -26,6 +33,8 @@ impl CarriesReuseVerdict for WorkspaceImportGraphRead {
 #[doc(hidden)]
 pub struct WorkspaceImportGraphSource {
     pub source_path: String,
+    /// None retains the existing value; Some replaces it, including empty.
+    pub gaps: Option<Vec<brokk_bifrost_core::analyzer::capabilities::ImportSourceGap>>,
     pub source_identity: [u8; 32],
     pub module_path_keys: Vec<String>,
     pub complete_resolution_dependencies: bool,

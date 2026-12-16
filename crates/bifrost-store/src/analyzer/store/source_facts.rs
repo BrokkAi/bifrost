@@ -1342,6 +1342,8 @@ fn encode_structural_facts(
     }
     node_json.push(']');
 
+    // Role arrays retain their ten-slot encoding unless a canonical operator
+    // spelling is present, in which case it is the eleventh string slot.
     let mut role_json = String::with_capacity(facts.structural.role_count() * 32 + 2);
     role_json.push('[');
     let mut role_count = 0usize;
@@ -1373,6 +1375,10 @@ fn encode_structural_facts(
             push_json_optional(&mut role_json, keyword.map(|(start, _)| start));
             role_json.push(',');
             push_json_optional(&mut role_json, keyword.map(|(_, end)| end));
+            if let Some(name) = role.canonical_operator {
+                role_json.push(',');
+                role_json.push_str(&serde_json::to_string(name).expect("operator name serializes"));
+            }
             role_json.push(']');
         }
     }
@@ -2383,7 +2389,7 @@ mod roundtrip_properties {
                 }),
             })
             .collect();
-        let roles = [
+        let mut roles: Vec<_> = [
             brokk_bifrost_core::analyzer::structural::facts::ArgumentMode::Plain,
             brokk_bifrost_core::analyzer::structural::facts::ArgumentMode::Spread,
             brokk_bifrost_core::analyzer::structural::facts::ArgumentMode::Ref,
@@ -2392,6 +2398,7 @@ mod roundtrip_properties {
         ]
         .into_iter()
         .map(|mode| RoleTarget {
+            canonical_operator: None,
             role: Role::Kwarg,
             mode,
             keyword: Some(id(2)),
@@ -2400,6 +2407,15 @@ mod roundtrip_properties {
             name: Some(id(1)),
         })
         .collect();
+        roles.push(RoleTarget {
+            canonical_operator: Some("is not"),
+            role: Role::Operator,
+            mode: brokk_bifrost_core::analyzer::structural::facts::ArgumentMode::Plain,
+            keyword: None,
+            node: None,
+            occurrence: id(0),
+            name: Some(id(1)),
+        });
         ParsedSourceFacts {
             js_ts: None,
             php: None,
@@ -2413,7 +2429,7 @@ mod roundtrip_properties {
             occurrences,
             structural: StructuralFactRows::new(
                 nodes,
-                CompactRows::from_parts(vec![0, 5, 5, 5, 5], roles),
+                CompactRows::from_parts(vec![0, 6, 6, 6, 6], roles),
                 CompactRows::from_parts(vec![0, 0, 0, 0, 0], vec![]),
                 vec![],
             )
@@ -2712,6 +2728,36 @@ mod roundtrip_properties {
                 .unwrap();
         assert_eq!(coverage.label(), "candidate_macro_derived");
         assert!(!coverage.is_exact());
+        let encoded_roles: serde_json::Value = serde_json::from_str(&roles).unwrap();
+        assert_eq!(encoded_roles[0].as_array().unwrap().len(), 10);
+        assert_eq!(encoded_roles[5].as_array().unwrap().len(), 11);
+        assert_eq!(
+            decode_structural_roles(&roles).unwrap()[5]
+                .canonical_operator
+                .as_deref(),
+            Some("is not")
+        );
+        assert_eq!(
+            decode_structural_roles(&roles).unwrap()[0].canonical_operator,
+            None
+        );
+        for invalid in [serde_json::json!(3), serde_json::Value::Null] {
+            let mut malformed = encoded_roles.clone();
+            malformed[5][10] = invalid;
+            assert!(decode_structural_roles(&malformed.to_string()).is_err());
+        }
+        let mut extra = encoded_roles.clone();
+        extra[5]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("extra"));
+        assert!(decode_structural_roles(&extra.to_string()).is_err());
+        let mut wrong_role = encoded_roles.clone();
+        wrong_role[0]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("is not"));
+        assert!(decode_structural_roles(&wrong_role.to_string()).is_err());
         let mut corrupt_roles: serde_json::Value = serde_json::from_str(&roles).unwrap();
         corrupt_roles[0][2] = serde_json::json!(9);
         assert!(decode_structural_roles(&corrupt_roles.to_string()).is_err());
@@ -2723,10 +2769,11 @@ mod roundtrip_properties {
                 brokk_bifrost_core::analyzer::structural::facts::ArgumentMode::Spread,
                 brokk_bifrost_core::analyzer::structural::facts::ArgumentMode::Ref,
                 brokk_bifrost_core::analyzer::structural::facts::ArgumentMode::Out,
-                brokk_bifrost_core::analyzer::structural::facts::ArgumentMode::In
+                brokk_bifrost_core::analyzer::structural::facts::ArgumentMode::In,
+                brokk_bifrost_core::analyzer::structural::facts::ArgumentMode::Plain
             ]
         );
-        for role in roles {
+        for role in roles.into_iter().take(5) {
             let keyword = role.keyword.unwrap();
             let name = role.name.unwrap();
             assert_eq!((keyword.start, keyword.end), (20, 30));
@@ -2750,6 +2797,60 @@ mod roundtrip_properties {
             read().unwrap().unwrap().role_coverage,
             vec![(2, Role::Members.code(), 0, None)]
         );
+        let loaded = read().unwrap().unwrap();
+        assert_eq!(
+            loaded.roles[5].canonical_operator.as_deref(),
+            Some("is not")
+        );
+        assert!(
+            loaded.roles[..5]
+                .iter()
+                .all(|role| role.canonical_operator.is_none())
+        );
+        for malformed in [
+            {
+                let mut row = encoded_roles.clone();
+                row[5][10] = serde_json::json!(42);
+                row
+            },
+            {
+                let mut row = encoded_roles.clone();
+                row[5]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!("extra"));
+                row
+            },
+            {
+                let mut row = encoded_roles.clone();
+                row[0]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!("is not"));
+                row
+            },
+        ] {
+            let json = malformed.to_string();
+            store.conn.execute(move |conn| {
+                conn.execute(
+                    "UPDATE source_structural_facts SET roles=jsonb(?1) WHERE blob_id=?2",
+                    params![json, blob_id],
+                )
+                .unwrap();
+            });
+            assert_eq!(
+                read().unwrap_err().kind(),
+                super::super::StoreErrorKind::Corrupt
+            );
+        }
+        let original_roles = encoded_roles.to_string();
+        store.conn.execute(move |conn| {
+            conn.execute(
+                "UPDATE source_structural_facts SET roles=jsonb(?1) WHERE blob_id=?2",
+                params![original_roles, blob_id],
+            )
+            .unwrap();
+        });
         let member = Role::Members.code();
         let arg = Role::Arg.code();
         let callee = Role::Callee.code();

@@ -9700,7 +9700,16 @@ pub fn low_level_boundary(
                     synthetic_rust_builtin_macro_external(identity, semantic_call)
                 });
             let rust_builtin_target_is_complete = rust_builtin_target.is_some();
-            match rust_builtin_target
+            let declared_only = exact_external_call.is_none()
+                && external_callee_identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.declared_shape().is_some());
+            let declared_target = external_callee_identity
+                .as_ref()
+                .filter(|identity| identity.declared_shape().is_some())
+                .zip(semantic_call)
+                .and_then(|(identity, call)| synthetic_external_identity_target(identity, call));
+            match declared_target.or(rust_builtin_target)
                 .or(php_global_target)
                 .or_else(|| {
                 resolver_owned_callee
@@ -9730,7 +9739,7 @@ pub fn low_level_boundary(
                             .filter(|identity| identity.language() == Language::Rust)
                             .zip(semantic_call)
                             .and_then(|(identity, semantic_call)| {
-                                synthetic_rust_external_identity_target(identity, semantic_call)
+                                synthetic_external_identity_target(identity, semantic_call)
                             })
                     })
             }) {
@@ -9744,7 +9753,7 @@ pub fn low_level_boundary(
                     ),
                     exact_external_target: None,
                     unmaterialized_external_target: Some(target),
-                    proof: ProofStatus::Proven,
+                    proof: if declared_only { ProofStatus::Unproven("model declaration is only a possible runtime target".into()) } else { ProofStatus::Proven },
                     completeness: if rust_builtin_target_is_complete {
                         EvidenceCompleteness::Complete
                     } else {
@@ -9753,7 +9762,7 @@ pub fn low_level_boundary(
                                 .into(),
                         )
                     },
-                    partial_cause: (!rust_builtin_target_is_complete)
+                    partial_cause: (!rust_builtin_target_is_complete && !declared_only)
                         .then_some(DispatchBoundaryPartialCause::ExternalBodyUnavailable),
                     provenance: Box::new([]),
                 },
@@ -9882,22 +9891,55 @@ pub(crate) fn synthetic_rust_builtin_macro_external(
 
 /// Build an unmaterialized external target from a resolver-owned Rust
 /// `(owner_fqn, member)` identity without fabricating an exact external proof.
-pub(crate) fn synthetic_rust_external_identity_target(
+pub(crate) fn synthetic_external_identity_target(
     identity: &crate::analyzer::semantic::ResolverOwnedExternalCalleeIdentity,
     semantic_call: &SemanticCallSite,
 ) -> Option<UnmaterializedExternalTarget> {
-    let arity = u32::try_from(semantic_call.arguments.len()).ok()?;
-    Some(
-        UnmaterializedExternalTarget::new_modeled(
-            identity.owner_fqn(),
-            identity.member(),
-            SemanticLanguage::Standard(Language::Rust),
-            arity,
+    let (arity, has_receiver) = match identity.declared_shape() {
+        Some(shape) => shape,
+        None => (
+            u32::try_from(semantic_call.arguments.len()).ok()?,
             semantic_call.receiver.is_some(),
-        )?
-        .with_call_arguments(&semantic_call.arguments)
-        .with_target_identity_only(),
+        ),
+    };
+    let language = SemanticLanguage::Standard(identity.language());
+    let anchor = zero_source_anchor();
+    let locator_owner = match identity.ruby_is_static() {
+        Some(true) => format!("{}::", identity.owner_fqn()),
+        Some(false) => format!("{}#", identity.owner_fqn()),
+        None => identity.owner_fqn().to_owned(),
+    };
+    let owner =
+        DeclarationSegment::named(DeclarationSegmentKind::Type, locator_owner, anchor, 0).ok()?;
+    let kind = if has_receiver {
+        DeclarationSegmentKind::Method
+    } else {
+        DeclarationSegmentKind::Function
+    };
+    let member = DeclarationSegment::named(kind, identity.member(), anchor, arity).ok()?;
+    let locator = SemanticLocator::new(
+        unmaterialized_external_mount(),
+        unmaterialized_external_path(),
+        language,
+        DeclarationLocator::new(vec![owner, member]).ok()?,
+        SemanticRole::Procedure,
+        anchor,
+    );
+    let mut target = UnmaterializedExternalTarget::new_with_normalized_static_owner(
+        identity.owner_fqn().to_owned(),
+        identity.member().to_owned(),
+        arity,
+        has_receiver,
+        None,
+        locator,
     )
+    .with_call_arguments(&semantic_call.arguments)
+    .with_target_identity_only();
+    target.ruby_is_static = identity.ruby_is_static();
+    if identity.declared_shape().is_some() {
+        target = target.with_possible_runtime_target();
+    }
+    Some(target)
 }
 
 /// Build the resolver-owned target for a PHP global function. PHP's builtin

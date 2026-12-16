@@ -1918,6 +1918,7 @@ impl CodeUnitIndex for CSharpAnalyzer {
         parent_of,
         project,
         ranges,
+        ranges_with_body_normalized_token_counts,
         ranges_with_limit,
         retain_analyzed,
         search_definitions,

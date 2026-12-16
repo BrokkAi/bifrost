@@ -36,14 +36,33 @@ use brokk_bifrost_core::analyzer::structural::callable::{
 use brokk_bifrost_core::analyzer::structural::code::VocabularyCode;
 use std::fmt;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RoleTarget {
+    pub canonical_operator: Option<std::borrow::Cow<'static, str>>,
     pub role: Role,
     pub mode: brokk_bifrost_core::analyzer::structural::facts::ArgumentMode,
     pub keyword: Option<Span>,
     pub node: Option<u32>,
     pub span: Span,
     pub name: Option<Span>,
+}
+
+// Selection digests hash this representation: keep legacy roles byte-identical.
+impl fmt::Debug for RoleTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("RoleTarget");
+        debug
+            .field("role", &self.role)
+            .field("mode", &self.mode)
+            .field("keyword", &self.keyword)
+            .field("node", &self.node)
+            .field("span", &self.span)
+            .field("name", &self.name);
+        if let Some(canonical) = &self.canonical_operator {
+            debug.field("canonical_operator", canonical);
+        }
+        debug.finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +302,7 @@ fn materialize_rows(
         roles.push_row(rows.roles(node_id).iter().map(|role| {
             let range = source_facts.occurrence(role.occurrence).range;
             RoleTarget {
+                canonical_operator: role.canonical_operator.map(std::borrow::Cow::Borrowed),
                 role: role.role,
                 mode: role.mode,
                 keyword: role.keyword.map(|keyword| {
@@ -623,6 +643,7 @@ impl FileFacts {
                     ordinal: u32::try_from(ordinal).map_err(|_| {
                         StructuralFactsPersistenceError::invalid("structural role row exceeds u32")
                     })?,
+                    canonical_operator: target.canonical_operator.as_deref().map(str::to_owned),
                     role: target.role.code(),
                     mode: target.mode,
                     keyword: target.keyword.map(persist_span).transpose()?,
@@ -1016,7 +1037,15 @@ impl FileFacts {
                         target.node
                     )));
                 }
+                if target.canonical_operator.is_some()
+                    && Role::from_code(target.role) != Some(Role::Operator)
+                {
+                    return Err(StructuralFactsPersistenceError::invalid(
+                        "canonical operator on non-operator role",
+                    ));
+                }
                 roles.push(RoleTarget {
+                    canonical_operator: target.canonical_operator.map(std::borrow::Cow::Owned),
                     role: Role::from_code(target.role).ok_or_else(|| {
                         StructuralFactsPersistenceError::invalid(format!(
                             "unknown structural role code {}",
@@ -1304,6 +1333,18 @@ impl FileFacts {
                     .sum::<u64>(),
             )
             .saturating_add(self.roles.allocated_estimated_bytes())
+            .saturating_add(
+                self.roles
+                    .values()
+                    .iter()
+                    .filter_map(|role| match &role.canonical_operator {
+                        Some(std::borrow::Cow::Owned(value)) => {
+                            Some(allocation_size(value.capacity()) as u64)
+                        }
+                        _ => None,
+                    })
+                    .sum::<u64>(),
+            )
             .saturating_add(self.occurrence_roles.allocated_estimated_bytes())
             .saturating_add(allocated_vec_slot_bytes(&self.recovered_regions) as u64)
             .saturating_add(allocated_vec_slot_bytes(&self.role_coverage) as u64)
@@ -1364,6 +1405,7 @@ mod tests {
 
     fn role_target(role: Role, start_byte: usize) -> RoleTarget {
         RoleTarget {
+            canonical_operator: None,
             role,
             mode: brokk_bifrost_core::analyzer::structural::facts::ArgumentMode::Plain,
             keyword: None,
@@ -1478,6 +1520,7 @@ mod tests {
         let mut roles = CompactRowsBuilder::with_capacity(2, 2);
         roles.push_row([
             RoleTarget {
+                canonical_operator: None,
                 role: Role::Callee,
                 mode: brokk_bifrost_core::analyzer::structural::facts::ArgumentMode::Plain,
                 keyword: None,
@@ -1492,6 +1535,7 @@ mod tests {
                 }),
             },
             RoleTarget {
+                canonical_operator: None,
                 role: Role::Kwarg,
                 mode: brokk_bifrost_core::analyzer::structural::facts::ArgumentMode::Spread,
                 keyword: Some(Span {
@@ -1540,6 +1584,34 @@ mod tests {
         assert_eq!(
             persisted.role_coverage,
             vec![(0, Role::Element.code(), 1, Some(vec![0, 1]))]
+        );
+    }
+
+    #[test]
+    fn role_debug_preserves_legacy_selection_digest_input() {
+        assert_eq!(
+            format!("{:?}", role_target(Role::Callee, 0)),
+            "RoleTarget { role: Callee, mode: Plain, keyword: None, node: None, span: Span { start_byte: 0, end_byte: 1 }, name: None }"
+        );
+    }
+
+    #[test]
+    fn canonical_operator_hydrates_and_rejects_other_roles() {
+        let fixture = relational_fixture();
+        let mut rows = fixture.persisted_rows().unwrap();
+        rows.roles[0].canonical_operator = Some("is not".to_owned());
+        assert!(FileFacts::from_persisted_rows(fixture.source().into(), rows.clone()).is_err());
+        rows.roles[0].role = Role::Operator.code();
+        let hydrated = FileFacts::from_persisted_rows(fixture.source().into(), rows).unwrap();
+        assert_eq!(
+            hydrated.roles(0)[0].canonical_operator.as_deref(),
+            Some("is not")
+        );
+        assert_eq!(
+            hydrated.persisted_rows().unwrap().roles[0]
+                .canonical_operator
+                .as_deref(),
+            Some("is not")
         );
     }
 
@@ -2017,7 +2089,11 @@ mod tests {
         let mut nodes = Vec::with_capacity(8);
         nodes.push(node());
         let mut roles = CompactRowsBuilder::with_capacity(1, 1);
-        roles.push_row([role_target(Role::Callee, 0)]);
+        let mut target = role_target(Role::Operator, 0);
+        let mut spelling = String::with_capacity(128);
+        spelling.push_str("is not");
+        target.canonical_operator = Some(std::borrow::Cow::Owned(spelling));
+        roles.push_row([target]);
         let roles = roles.finish();
         let occurrence_roles = empty_occurrence_rows(1);
         let facts = FileFacts::new(
@@ -2046,6 +2122,7 @@ mod tests {
             + allocated_vec_slot_bytes(&facts.line_starts) as u64
             + allocated_vec_slot_bytes(&facts.nodes) as u64
             + facts.roles.allocated_estimated_bytes()
+            + allocation_size(128) as u64
             + facts.occurrence_roles.allocated_estimated_bytes()
             + facts
                 .nodes
@@ -2058,7 +2135,7 @@ mod tests {
         assert_eq!(facts.estimated_bytes(), capacity_based);
         assert_eq!(facts.role_count(), 1);
         assert_eq!(facts.roles(0).len(), 1);
-        assert_eq!(facts.role_targets(0, Role::Callee).count(), 1);
+        assert_eq!(facts.role_targets(0, Role::Operator).count(), 1);
         assert_eq!(facts.occurrence_role_count(), 0);
         assert!(facts.occurrence_roles(0).is_empty());
     }

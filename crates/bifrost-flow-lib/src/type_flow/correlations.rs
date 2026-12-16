@@ -1212,6 +1212,8 @@ pub fn open_bindings_from_copy_graph(
             }
         }
     }
+    // A rebinding gap changes that binding, not the source of a copied value.
+    open_values.extend(crate::flow_state::rebinding_gap_bindings(semantics));
     open_values
         .into_iter()
         .filter(|value| binding_values.contains(value))
@@ -2170,7 +2172,15 @@ pub fn unknown_write_bindings(
         SemanticEffect::Invoke { .. }
         | SemanticEffect::CallContinuation { .. }
         | SemanticEffect::MemoryInterference
+        | SemanticEffect::AsyncSuspend { .. }
         | SemanticEffect::Synchronization { .. } => sorted_bindings(open_bindings),
+        SemanticEffect::Gap { gap } if semantics.gap(*gap).is_some_and(|gap| {
+            gap.subject == brokk_bifrost_analysis::analyzer::semantic::SemanticGapSubject::Point
+                && matches!(gap.capability,
+                    brokk_bifrost_analysis::analyzer::semantic::SemanticCapability::Calls
+                    | brokk_bifrost_analysis::analyzer::semantic::SemanticCapability::GeneratorSuspension
+                    | brokk_bifrost_analysis::analyzer::semantic::SemanticCapability::AsyncSuspendResume)
+        }) => sorted_bindings(open_bindings),
         SemanticEffect::Gap { gap } => semantics
             .gap(*gap)
             .filter(|gap| {
@@ -2222,6 +2232,7 @@ pub fn correlation_event_candidate(effect: &SemanticEffect) -> bool {
             | SemanticEffect::CallContinuation { .. }
             | SemanticEffect::MemoryInterference
             | SemanticEffect::AsyncResume { .. }
+            | SemanticEffect::AsyncSuspend { .. }
             | SemanticEffect::Synchronization { .. }
             | SemanticEffect::Gap { .. }
             | SemanticEffect::MemoryLoad { .. }

@@ -7,3 +7,5 @@
 
 # Certify direct Python collection element coverage.
 20000-python-element-coverage
+21756-canonical-operator-names
+21654-python-body-normalized-token-count

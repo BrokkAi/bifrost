@@ -648,6 +648,7 @@ impl JvmContextPreparation {
         heap.map(&self.package_plan);
         for (package, planned) in &self.package_plan {
             heap.add(heap.allocation_bytes(package.capacity()));
+            heap.hash_set(&planned.open_pack_members);
             heap.map(&planned.candidates);
             for candidates in planned.candidates.values() {
                 heap.vec(candidates);
@@ -1840,6 +1841,7 @@ pub(super) type JvmPackageIndexMemo = ExactReadMemo<JvmPackageTargetKey, Arc<Jvm
 struct JvmPlannedPackage {
     empty: bool,
     candidates: HashMap<SemanticId, Vec<JvmPackageCandidate>>,
+    open_pack_members: HashSet<SemanticId>,
 }
 
 type JvmFilePackagePlan = HashMap<String, JvmPlannedPackage>;
@@ -4862,6 +4864,24 @@ impl SelectedResolutionOperation<'_, '_> {
                         package_candidates.into_iter().flatten().any(|candidate| {
                             matches!(candidate, JvmPackageCandidate::SourceMount { .. })
                         });
+                    if prepared
+                        .package_plan
+                        .get(&package_owner)
+                        .is_some_and(|planned| {
+                            planned
+                                .open_pack_members
+                                .contains(&source_demand.semantic(&self.ready.shared_names()))
+                        })
+                    {
+                        scoped_gaps.push(self.jvm_open_pack_package_member_gap(
+                            JvmImportContextGapSpec {
+                                source: source.fragment(), source_token: token, source_reference: None,
+                                kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackPackageMemberOpen,
+                                owner: Some(package_owner.clone()), lookup: source_demand.clone(),
+                                detail: format!("Package `{package_owner}` has an incomplete external member inventory"),
+                            }, cancellation,
+                        )?);
+                    }
                     if !pack_members.is_empty() {
                         scoped_gaps.push(self.jvm_pack_package_member_gap(
                             JvmImportContextGapSpec {
@@ -7478,6 +7498,23 @@ impl SelectedResolutionOperation<'_, '_> {
         Ok(gap)
     }
 
+    fn jvm_open_pack_package_member_gap(
+        &self,
+        spec: JvmImportContextGapSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<JvmImportContextGap> {
+        let mut gap = self.jvm_import_context_gap(spec, cancellation)?;
+        let status = crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed;
+        gap.boundary_status = Some(status);
+        gap.pack_completion =
+            ResolutionCompletion::incomplete([ResolutionIncompleteReason::OpenBoundary {
+                semantic: gap.reason,
+                status,
+                provenance: None,
+            }]);
+        Ok(gap)
+    }
+
     fn jvm_pack_package_member_gap(
         &self,
         spec: JvmImportContextGapSpec,
@@ -8266,24 +8303,6 @@ impl SelectedResolutionOperation<'_, '_> {
         })
     }
 
-    /// The single active-pack answer for one package/name/namespace point.
-    /// The Kotlin file package plan calls jvm_active_package_members_batch directly.
-    /// The JVM package-outcome detector (jvm_pure_package_exports) does not call
-    /// this single-name wrapper (#8764).
-    pub(in crate::analyzer) fn jvm_active_package_members(
-        &self,
-        language: Language,
-        package: &str,
-        name: &str,
-        namespace: ResolutionNamespace,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<Vec<JvmExternalPackageMember>>> {
-        let demands = [(package.to_owned(), name.to_owned(), namespace)];
-        Ok(self
-            .jvm_active_package_members_batch(language, &demands, cancellation)?
-            .map(|mut rows| rows.pop().expect("one package member demand")))
-    }
-
     /// One indexed statement for every package/name demand in a file plan.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn jvm_active_package_members_batch(
@@ -8291,21 +8310,21 @@ impl SelectedResolutionOperation<'_, '_> {
         language: Language,
         demands: &[(String, String, ResolutionNamespace)],
         cancellation: &CancellationToken,
-    ) -> Result<Option<Vec<Vec<JvmExternalPackageMember>>>> {
+    ) -> Result<Option<(Vec<Vec<JvmExternalPackageMember>>, bool)>> {
         let rules = nominal_language_rules(language).expect("JVM caller");
         if cancellation.is_cancelled() {
             return Ok(None);
         }
         let mut admitted = vec![Vec::new(); demands.len()];
         if language != Language::Kotlin || demands.is_empty() {
-            return Ok(Some(admitted));
+            return Ok(Some((admitted, false)));
         }
         let Some(active) = self
             .ready
             .model_authority()
             .and_then(|authority| authority.active_models())
         else {
-            return Ok(Some(admitted));
+            return Ok(Some((admitted, false)));
         };
         let shards = active.shards();
         let mut providers = shards
@@ -8314,14 +8333,28 @@ impl SelectedResolutionOperation<'_, '_> {
             .collect::<Vec<_>>();
         self.ready
             .gate_jvm_inventory_providers(&active, &mut providers)?;
+        let selected = super::super::jvm_external_publication::selected_jvm_inventory_providers(
+            Some(&active),
+            &providers,
+        );
+        let providers = &selected.declarations;
         if providers.is_empty() {
-            return Ok(Some(admitted));
+            return Ok(Some((admitted, false)));
         }
         let guarded = super::super::jvm_external_publication::jvm_inventory_guarded_sql(
             JVM_ACTIVE_PACKAGE_MEMBERS_SQL,
             3,
         );
         let generation = self.ready.jvm_inventory_generation()?;
+        let open = selected.partial
+            || matches!(
+                super::super::jvm_external_publication::JvmInventoryMemoProof::capture(
+                    self.ready.inventory.connection(),
+                    providers,
+                    generation,
+                )?,
+                super::super::jvm_external_publication::JvmInventoryMemoProof::Legacy(_)
+            );
         let mut statement = self.ready.inventory.connection().prepare_cached(&guarded)?;
         let rows = statement
             .query_map(
@@ -8437,7 +8470,43 @@ impl SelectedResolutionOperation<'_, '_> {
                 completion,
             });
         }
-        Ok(Some(admitted))
+        Ok(Some((admitted, open)))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "test adapter returns observed rows and openness"
+    )]
+    pub fn jvm_active_package_member_outcome_for_test(
+        &self,
+        package: &str,
+        name: &str,
+        namespace: ResolutionNamespace,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<(Vec<(u32, bool)>, bool)>> {
+        let Some((mut admitted, open)) = self.jvm_active_package_members_batch(
+            Language::Kotlin,
+            &[(package.to_owned(), name.to_owned(), namespace)],
+            cancellation,
+        )?
+        else {
+            return Ok(None);
+        };
+        let members = admitted.pop().expect("one demand has one result");
+        Ok(Some((
+            members
+                .into_iter()
+                .map(|member| {
+                    (
+                        member.member.ordinal,
+                        member.completion == ResolutionCompletion::Complete,
+                    )
+                })
+                .collect(),
+            open,
+        )))
     }
 
     #[doc(hidden)]
@@ -8762,7 +8831,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     .map(move |(_, name, namespace, _)| (package.clone(), name.clone(), *namespace))
             })
             .collect::<Vec<_>>();
-        let Some(batch_members) =
+        let Some((batch_members, pack_inventory_open)) =
             self.jvm_active_package_members_batch(language, &batch_demands, cancellation)?
         else {
             return Ok(None);
@@ -8808,6 +8877,20 @@ impl SelectedResolutionOperation<'_, '_> {
                 JvmPlannedPackage {
                     empty: index.empty,
                     candidates,
+                    open_pack_members: if pack_inventory_open {
+                        demands
+                            .iter()
+                            .filter(|(_, _, namespace, _)| {
+                                matches!(
+                                    namespace,
+                                    ResolutionNamespace::Callable | ResolutionNamespace::Value
+                                )
+                            })
+                            .map(|(lookup, _, _, _)| *lookup)
+                            .collect()
+                    } else {
+                        HashSet::default()
+                    },
                 },
             );
         }
@@ -9035,6 +9118,20 @@ impl SelectedResolutionOperation<'_, '_> {
                     .into_iter()
                     .flatten()
                     .any(|candidate| matches!(candidate, JvmPackageCandidate::SourceMount { .. }));
+                if is_default_import
+                    && !compiler_root
+                    && planned.open_pack_members.contains(&reference.lookup)
+                {
+                    scoped_gaps.push(self.jvm_open_pack_package_member_gap(
+                        JvmImportContextGapSpec {
+                            source: source_mount.fragment(), source_token: reference.token,
+                            source_reference: Some(reference.reference),
+                            kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackPackageMemberOpen,
+                            owner: Some(package.to_owned()), lookup: source_recipe.clone(),
+                            detail: format!("Package `{package}` has an incomplete external member inventory"),
+                        }, cancellation,
+                    )?);
+                }
                 // A compiler-root answer is fixed by the language; acquisition cannot add a pack gap.
                 if is_default_import && !compiler_root && !pack_members.is_empty() {
                     scoped_gaps.push(self.jvm_pack_package_member_gap(
@@ -11319,7 +11416,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 {
                     let typed = self.ready.typed_source();
                     let enumerated_without_field =
-                        match typed.model_owner_has_no_static_value(&owner, &member) {
+                        match typed.model_owner_has_no_static_value(&owner, &member)? {
                             Some(decided) => decided,
                             None => match self.declared_jvm_owner(Language::Java, &owner)? {
                                 Some(identity) => {
@@ -12401,7 +12498,7 @@ fn jvm_singleton_route_identity(
 pub(super) fn jvm_implicit_package_gap_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "jvm-default-import-package-open" | "jvm-pack-package-member"
+        "jvm-default-import-package-open" | "jvm-pack-package-member" | "JvmPackPackageMemberOpen"
     )
 }
 
@@ -12932,6 +13029,14 @@ pub(super) fn jvm_implicit_provider_gap_root(
     language: Language,
     gap: &JvmImportContextGap,
 ) -> Option<(JvmImplicitRootProvider, u32)> {
+    // Explicit imports have no source reference and retain explicit-import
+    // precedence even when their package is also an implicit root.
+    if gap.kind
+        == brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackPackageMemberOpen.label()
+        && gap.source_reference.is_none()
+    {
+        return None;
+    }
     brokk_bifrost_jvm::intrinsics::language_implicit_roots(language)
         .iter()
         .copied()
@@ -17980,6 +18085,39 @@ mod tests {
     use super::*;
     #[cfg(test)]
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#21138: an explicit partial pack import was assigned implicit-root precedence")]
+    fn partial_pack_gap_keeps_explicit_import_precedence() {
+        let mut gap = JvmImportContextGap {
+            source_token: SemanticId::local(0, 1),
+            source_reference: None,
+            lookup: ResolutionLookupSemanticRecipe::new(
+                Language::Kotlin,
+                ResolutionNamespace::Callable,
+                "Name",
+            ),
+            reason: SemanticId::local(0, 2),
+            kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackPackageMemberOpen
+                .label(),
+            owner: Some("kotlin.collections".to_owned()),
+            boundary_status: Some(
+                crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+            ),
+            nominal_type_identity: None,
+            external_member_targets: Vec::new(),
+            pack_completion: ResolutionCompletion::incomplete([
+                ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::local(0, 2)),
+            ]),
+            suppress_if_same_package_candidate: false,
+        };
+        assert_eq!(jvm_implicit_provider_gap_root(Language::Kotlin, &gap), None);
+        gap.source_reference = Some(SemanticId::local(0, 3));
+        assert_eq!(
+            jvm_implicit_provider_gap_root(Language::Kotlin, &gap),
+            Some((JvmImplicitRootProvider::Package("kotlin.collections"), 0))
+        );
+    }
 
     #[cfg(test)]
     #[test]

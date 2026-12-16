@@ -103,11 +103,18 @@ enum MapTarget {
     Targets(Vec<String>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackageTargetKind {
+    ExactMap,
+    LegacyEntry,
+}
+
 #[derive(Debug)]
 struct PackageScope {
     dir: PathBuf,
     name: Option<String>,
     exports: Option<HashMap<String, MapTarget>>,
+    root_fallback_groups: Vec<(PathBuf, usize)>,
     imports: HashMap<String, MapTarget>,
 }
 
@@ -219,7 +226,7 @@ fn safe_capture(value: &str) -> bool {
 /// naming it may address, in the order they are tried.
 #[derive(Debug)]
 pub struct WorkspacePackageIndex {
-    entries: HashMap<String, Vec<PathBuf>>,
+    entries: HashMap<String, Vec<(PathBuf, PackageTargetKind)>>,
     scopes: Vec<PackageScope>,
     named_scopes: HashMap<String, Option<usize>>,
     scope_dirs: HashMap<PathBuf, usize>,
@@ -227,6 +234,7 @@ pub struct WorkspacePackageIndex {
     declared_names: HashSet<String>,
     non_registry_dependencies: HashSet<String>,
     pub(crate) manifest_evidence: Vec<crate::tsconfig::JsTsFileEvidence>,
+    pub(crate) manifest_states: HashMap<PathBuf, crate::tsconfig::ImportConfigState>,
     pub(crate) listing: brokk_bifrost_core::analyzer::project_reads::PublishedInventoryReads,
     dependency_complete: bool,
     pub(crate) recorded_capture:
@@ -246,6 +254,7 @@ impl Default for WorkspacePackageIndex {
             declared_names: HashSet::default(),
             non_registry_dependencies: HashSet::default(),
             manifest_evidence: Vec::new(),
+            manifest_states: HashMap::default(),
             listing: Default::default(),
             dependency_complete: false,
             recorded_capture: Mutex::new(None),
@@ -262,6 +271,13 @@ impl WorkspacePackageIndex {
     pub(crate) fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.root.capacity()
+            + self.manifest_states.capacity()
+                * (std::mem::size_of::<(PathBuf, crate::tsconfig::ImportConfigState)>() + 32)
+            + self
+                .manifest_states
+                .keys()
+                .map(PathBuf::capacity)
+                .sum::<usize>()
             + self.named_scopes.capacity() * (std::mem::size_of::<(String, Option<usize>)>() + 32)
             + self
                 .named_scopes
@@ -276,6 +292,13 @@ impl WorkspacePackageIndex {
                 .iter()
                 .map(|scope| {
                     scope.dir.capacity()
+                        + scope.root_fallback_groups.capacity()
+                            * std::mem::size_of::<(PathBuf, usize)>()
+                        + scope
+                            .root_fallback_groups
+                            .iter()
+                            .map(|(path, _)| path.capacity())
+                            .sum::<usize>()
                         + scope.name.as_ref().map_or(0, String::capacity)
                         + [scope.exports.as_ref(), Some(&scope.imports)]
                             .into_iter()
@@ -324,15 +347,19 @@ impl WorkspacePackageIndex {
                     brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(&item.file)
                 })
                 .sum::<usize>()
-            + self.entries.capacity() * (std::mem::size_of::<(String, Vec<PathBuf>)>() + 32)
+            + self.entries.capacity()
+                * (std::mem::size_of::<(String, Vec<(PathBuf, PackageTargetKind)>)>() + 32)
             + self
                 .entries
                 .iter()
                 .map(|(name, paths)| {
                     name.capacity() * 2
                         + 64
-                        + paths.capacity() * std::mem::size_of::<PathBuf>()
-                        + paths.iter().map(|p| p.capacity() * 2 + 64).sum::<usize>()
+                        + paths.capacity() * std::mem::size_of::<(PathBuf, PackageTargetKind)>()
+                        + paths
+                            .iter()
+                            .map(|(p, _)| p.capacity() * 2 + 64)
+                            .sum::<usize>()
                 })
                 .sum::<usize>()
     }
@@ -351,13 +378,14 @@ impl WorkspacePackageIndex {
         reads: &mut HashSet<PathBuf>,
     ) -> Self {
         let root = project.root();
-        let mut entries: HashMap<String, Vec<PathBuf>> = HashMap::default();
+        let mut entries: HashMap<String, Vec<(PathBuf, PackageTargetKind)>> = HashMap::default();
         let mut scopes = Vec::new();
         let mut named_scopes: HashMap<String, Option<usize>> = HashMap::default();
         let mut scope_dirs: HashMap<PathBuf, usize> = HashMap::default();
         let mut non_registry_dependencies = HashSet::default();
         let mut dependency_complete = true;
         let mut manifest_evidence = Vec::new();
+        let mut manifest_states = HashMap::default();
         let mut unreadable = Vec::new();
         let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
             b"js-ts-workspace-packages-v2",
@@ -381,6 +409,14 @@ impl WorkspacePackageIndex {
             let path = root.join(rel).normalize();
             reads.insert(path);
             let (manifest, state) = read_manifest_snapshot(project, file);
+            let manifest_state = if manifest.is_ok() {
+                crate::tsconfig::ImportConfigState::Complete
+            } else if matches!(state, crate::tsconfig::JsTsFileState::Present(_)) {
+                crate::tsconfig::ImportConfigState::Malformed
+            } else {
+                crate::tsconfig::ImportConfigState::Unavailable
+            };
+            manifest_states.insert(rel.to_path_buf(), manifest_state);
             manifest_evidence.push(crate::tsconfig::JsTsFileEvidence {
                 file: file.clone(),
                 state,
@@ -390,6 +426,14 @@ impl WorkspacePackageIndex {
                 Err(()) => {
                     unreadable
                         .push(brokk_bifrost_core::path_utils::workspace_relative_slash_path(rel));
+                    hash.field(
+                        "manifest-failure-kind",
+                        match manifest_state {
+                            crate::tsconfig::ImportConfigState::Malformed => b"malformed",
+                            crate::tsconfig::ImportConfigState::Unavailable => b"unavailable",
+                            crate::tsconfig::ImportConfigState::Complete => unreachable!(),
+                        },
+                    );
                     hash.field(
                         "unusable-manifest",
                         brokk_bifrost_core::path_utils::workspace_relative_slash_path(rel)
@@ -440,13 +484,14 @@ impl WorkspacePackageIndex {
                 exports: manifest
                     .get("exports")
                     .map(|value| parse_map(Some(value), true)),
+                root_fallback_groups: root_fallback_groups(&manifest, root, package_dir),
                 imports: parse_map(manifest.get("imports"), false),
             });
             let Some(name) = name else {
                 continue;
             };
             let bases = entries.entry(name).or_default();
-            for target in entry_targets(&manifest) {
+            for (target, kind) in entry_targets_with_kinds(&manifest) {
                 // A target is written relative to the package directory. Anything
                 // that leaves the workspace is unindexable, and refusing it also
                 // keeps a hostile `"main": "../../../etc/passwd"` out of the
@@ -456,8 +501,8 @@ impl WorkspacePackageIndex {
                     continue;
                 };
                 let relative = relative.to_path_buf();
-                if !bases.contains(&relative) {
-                    bases.push(relative);
+                if !bases.iter().any(|(path, _)| path == &relative) {
+                    bases.push((relative, kind));
                 }
             }
         }
@@ -465,31 +510,47 @@ impl WorkspacePackageIndex {
         names.sort();
         for name in names {
             hash.field("name", name.as_bytes());
-            hash.sequence("entry-targets", &entries[name], |hash, path| {
+            hash.sequence("entry-targets", &entries[name], |hash, (path, kind)| {
                 hash.value(
                     brokk_bifrost_core::path_utils::workspace_relative_slash_path(path).as_bytes(),
-                )
+                );
+                hash.value(match kind {
+                    PackageTargetKind::ExactMap => b"exact",
+                    PackageTargetKind::LegacyEntry => b"legacy",
+                });
             });
         }
         for scope in &scopes {
+            let PackageScope {
+                dir,
+                name,
+                exports,
+                root_fallback_groups,
+                imports,
+            } = scope;
             hash.field(
                 "scope",
-                brokk_bifrost_core::path_utils::workspace_relative_slash_path(&scope.dir)
-                    .as_bytes(),
+                brokk_bifrost_core::path_utils::workspace_relative_slash_path(dir).as_bytes(),
             );
-            hash.field("scope-name", scope.name.as_deref().unwrap_or("").as_bytes());
+            hash.field("scope-name", name.as_deref().unwrap_or("").as_bytes());
             hash.field(
                 "exports-present",
-                if scope.exports.is_some() {
-                    b"yes"
-                } else {
-                    b"no"
-                },
+                if exports.is_some() { b"yes" } else { b"no" },
             );
-            for (label, map) in [
-                ("exports", scope.exports.as_ref()),
-                ("imports", Some(&scope.imports)),
-            ] {
+            if !root_fallback_groups.is_empty() {
+                hash.sequence(
+                    "root-fallback-groups",
+                    root_fallback_groups,
+                    |hash, (path, group)| {
+                        hash.value(
+                            brokk_bifrost_core::path_utils::workspace_relative_slash_path(path)
+                                .as_bytes(),
+                        );
+                        hash.value(&(*group as u64).to_le_bytes());
+                    },
+                );
+            }
+            for (label, map) in [("exports", exports.as_ref()), ("imports", Some(imports))] {
                 if let Some(map) = map {
                     let mut keys: Vec<_> = map.keys().collect();
                     keys.sort();
@@ -530,6 +591,7 @@ impl WorkspacePackageIndex {
             declared_names,
             non_registry_dependencies,
             manifest_evidence,
+            manifest_states,
             listing: Default::default(),
             dependency_complete,
             recorded_capture: Mutex::new(None),
@@ -557,7 +619,23 @@ impl WorkspacePackageIndex {
     }
 
     pub fn answer(&self) -> [u8; 32] {
-        self.answer
+        let Self {
+            entries: _,
+            scopes: _,
+            named_scopes: _,
+            scope_dirs: _,
+            root: _,
+            declared_names: _,
+            non_registry_dependencies: _,
+            manifest_evidence: _,
+            manifest_states: _,
+            listing: _,
+            dependency_complete: _,
+            recorded_capture: _,
+            complete: _,
+            answer,
+        } = self;
+        *answer
     }
 
     /// Resolve workspace package bases from `source`. Subpaths with exports use
@@ -567,6 +645,17 @@ impl WorkspacePackageIndex {
     /// closed on an incomplete index, and allow one bare workspace lookup but
     /// no `#` chains.
     pub fn bases(&self, source: &ProjectFile, specifier: &str) -> Vec<PathBuf> {
+        self.bases_with_kinds(source, specifier)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    pub(crate) fn bases_with_kinds(
+        &self,
+        source: &ProjectFile,
+        specifier: &str,
+    ) -> Vec<(PathBuf, PackageTargetKind)> {
         if specifier.starts_with("node:") {
             return Vec::new();
         }
@@ -599,7 +688,10 @@ impl WorkspacePackageIndex {
             for target in targets {
                 let target = substitute_target(target, matched.as_deref());
                 if target.starts_with("./") {
-                    bases.extend(self.relative_target(&scope.dir, &target));
+                    bases.extend(
+                        self.relative_target(&scope.dir, &target)
+                            .map(|path| (path, PackageTargetKind::ExactMap)),
+                    );
                 } else if !target.starts_with('#')
                     && !target.starts_with('.')
                     && safe_segments(&target)
@@ -610,7 +702,7 @@ impl WorkspacePackageIndex {
                     if crate::imports::node_builtin_module(&target).is_some() {
                         break;
                     }
-                    let workspace = self.bare_bases(&target);
+                    let workspace = self.bare_bases_with_kinds(&target);
                     if workspace.is_empty() {
                         break;
                     }
@@ -619,25 +711,35 @@ impl WorkspacePackageIndex {
             }
             return bases;
         }
-        self.bare_bases(specifier)
+        self.bare_bases_with_kinds(specifier)
     }
 
-    // All bases of an imports map or exported subpath originate in the map.
-    // Root entries and legacy subpaths retain their existing precedence.
-    pub(crate) fn is_explicit_map(&self, specifier: &str) -> bool {
+    pub(crate) fn is_earlier_fallback(
+        &self,
+        specifier: &str,
+        earlier: &Path,
+        later: &Path,
+    ) -> bool {
         if specifier.starts_with('#') {
             return true;
         }
         let Some((name, _)) = crate::imports::npm_package_of_module_specifier(specifier) else {
             return false;
         };
-        if specifier.len() == name.len() {
+        let Some(index) = self.named_scopes.get(name).and_then(|index| *index) else {
             return false;
+        };
+        let scope = &self.scopes[index];
+        if specifier.len() != name.len() {
+            return scope.exports.is_some();
         }
-        self.named_scopes
-            .get(name)
-            .and_then(|index| *index)
-            .is_some_and(|index| self.scopes[index].exports.is_some())
+        let find = |path: &Path| {
+            scope
+                .root_fallback_groups
+                .iter()
+                .find_map(|(candidate, group)| (candidate == path).then_some(*group))
+        };
+        matches!((find(earlier), find(later)), (Some(left), Some(right)) if left < right)
     }
 
     fn relative_target(&self, dir: &Path, target: &str) -> Option<PathBuf> {
@@ -649,7 +751,7 @@ impl WorkspacePackageIndex {
         Some(path.strip_prefix(&self.root).ok()?.to_path_buf())
     }
 
-    fn bare_bases(&self, specifier: &str) -> Vec<PathBuf> {
+    fn bare_bases_with_kinds(&self, specifier: &str) -> Vec<(PathBuf, PackageTargetKind)> {
         if specifier.starts_with("node:") {
             return Vec::new();
         }
@@ -681,6 +783,7 @@ impl WorkspacePackageIndex {
         let Some(exports) = &scope.exports else {
             return self
                 .relative_target(&scope.dir, &request)
+                .map(|path| (path, PackageTargetKind::LegacyEntry))
                 .into_iter()
                 .collect();
         };
@@ -697,6 +800,7 @@ impl WorkspacePackageIndex {
             .iter()
             .filter_map(|target| {
                 self.relative_target(&scope.dir, &substitute_target(target, matched.as_deref()))
+                    .map(|path| (path, PackageTargetKind::ExactMap))
             })
             .collect()
     }
@@ -755,9 +859,113 @@ pub fn decode_package_manifest(bytes: &[u8], max_bytes: u64) -> Result<Value, St
     Ok(manifest)
 }
 
+/// Enumerate literal workspace targets named by an already decoded manifest.
+pub fn literal_manifest_targets(manifest: &Value, package_dir: &Path) -> Vec<PathBuf> {
+    let mut values = Vec::new();
+    for key in ["main", "module", "types", "typings", "exports", "imports"] {
+        if let Some(value) = manifest.get(key) {
+            values.push((value, matches!(key, "exports" | "imports")));
+        }
+    }
+    let mut targets = std::collections::BTreeSet::new();
+    while let Some((value, must_be_relative)) = values.pop() {
+        match value {
+            Value::String(target)
+                if !target.is_empty()
+                    && !target.contains('*')
+                    && (!must_be_relative || target.starts_with("./")) =>
+            {
+                let path = package_dir.join(target).normalize();
+                if let Some(path) =
+                    brokk_bifrost_core::analyzer_owned_paths::normalize_relative(&path)
+                {
+                    targets.insert(path);
+                }
+            }
+            Value::Array(items) => {
+                values.extend(items.iter().map(|value| (value, must_be_relative)))
+            }
+            Value::Object(items) => {
+                values.extend(items.values().map(|value| (value, must_be_relative)))
+            }
+            _ => {}
+        }
+    }
+    targets.into_iter().collect()
+}
+
+/// Listed paths under wildcard targets can change package-map resolution.
+pub fn manifest_wildcard_prefixes(manifest: &Value, package_dir: &Path) -> Vec<PathBuf> {
+    let mut values = Vec::new();
+    values.extend(
+        ["exports", "imports"]
+            .into_iter()
+            .filter_map(|key| manifest.get(key)),
+    );
+    let mut prefixes = std::collections::BTreeSet::new();
+    while let Some(value) = values.pop() {
+        match value {
+            Value::String(target) if target.starts_with("./") => {
+                if let Some((prefix, _)) = target.split_once('*') {
+                    let path = package_dir.join(prefix).normalize();
+                    if let Some(path) =
+                        brokk_bifrost_core::analyzer_owned_paths::normalize_relative(&path)
+                    {
+                        prefixes.insert(path);
+                    }
+                }
+            }
+            Value::Array(items) => values.extend(items),
+            Value::Object(items) => values.extend(items.values()),
+            _ => {}
+        }
+    }
+    prefixes.into_iter().collect()
+}
+
+fn root_fallback_groups(manifest: &Value, root: &Path, dir: &Path) -> Vec<(PathBuf, usize)> {
+    let Some(items) = manifest
+        .get("exports")
+        .and_then(exports_root_value)
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    if items.len() < 2 {
+        return Vec::new();
+    }
+    let mut groups = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let mut ranked = Vec::new();
+        collect_condition_targets(item, EntryRank::ExportsUnconditioned, 0, &mut ranked);
+        for (_, target) in ranked {
+            if target.is_empty() {
+                continue;
+            }
+            let absolute = root.join(dir).join(target).normalize();
+            let Ok(path) = absolute.strip_prefix(root) else {
+                continue;
+            };
+            let path = path.to_path_buf();
+            if !groups.iter().any(|(existing, _)| existing == &path) {
+                groups.push((path, index));
+            }
+        }
+    }
+    groups
+}
+
 /// The entry targets a manifest offers for the package root, ordered so the
 /// ones that can name workspace source are tried first.
+#[cfg(test)]
 fn entry_targets(manifest: &Value) -> Vec<String> {
+    entry_targets_with_kinds(manifest)
+        .into_iter()
+        .map(|(target, _)| target)
+        .collect()
+}
+
+fn entry_targets_with_kinds(manifest: &Value) -> Vec<(String, PackageTargetKind)> {
     let mut ranked: Vec<(EntryRank, String)> = Vec::new();
     if let Some(root_export) = manifest.get("exports").and_then(exports_root_value) {
         // The seed is the best `exports` rank, so every target's rank is decided
@@ -771,9 +979,14 @@ fn entry_targets(manifest: &Value) -> Vec<String> {
     }
     ranked.sort_by_key(|(rank, _)| *rank);
     let mut targets = Vec::with_capacity(ranked.len());
-    for (_, target) in ranked {
-        if !target.is_empty() && !targets.contains(&target) {
-            targets.push(target);
+    for (rank, target) in ranked {
+        let kind = if matches!(rank, EntryRank::Main | EntryRank::Module) {
+            PackageTargetKind::LegacyEntry
+        } else {
+            PackageTargetKind::ExactMap
+        };
+        if !target.is_empty() && !targets.iter().any(|(prior, _)| prior == &target) {
+            targets.push((target, kind));
         }
     }
     targets
@@ -851,6 +1064,83 @@ mod tests {
 
     fn targets(manifest: &str) -> Vec<String> {
         entry_targets(&serde_json::from_str(manifest).unwrap())
+    }
+
+    #[test]
+    fn fallback_groups_do_not_mix_conditional_or_legacy_entries() {
+        let dir = Path::new("pkg");
+        for text in [
+            r#"{"exports":{".":[{"default":"./index.js","types":"./index.d.ts"}]}}"#,
+            r#"{"exports":{".":[]},"main":"./index.js","module":"./index.mjs"}"#,
+        ] {
+            assert!(
+                root_fallback_groups(
+                    &serde_json::from_str(text).unwrap(),
+                    Path::new("/workspace"),
+                    dir
+                )
+                .is_empty()
+            );
+        }
+        let manifest =
+            serde_json::from_str(r#"{"exports":{".":["./first.mjs","./fallback.ts"]}}"#).unwrap();
+        assert_eq!(
+            root_fallback_groups(&manifest, Path::new("/workspace"), dir),
+            vec![(dir.join("first.mjs"), 0), (dir.join("fallback.ts"), 1)]
+        );
+        let escaped =
+            serde_json::from_str(r#"{"exports":{".":["","../../outside.ts","./inside.ts"]}}"#)
+                .unwrap();
+        assert_eq!(
+            root_fallback_groups(&escaped, Path::new("/workspace"), dir),
+            vec![(dir.join("inside.ts"), 2)]
+        );
+    }
+
+    #[test]
+    fn malformed_and_unavailable_manifests_have_distinct_answers() {
+        use brokk_bifrost_core::analyzer::{
+            Language,
+            project::{FilesystemProject, Project, ProjectSourceSnapshot},
+        };
+        use std::io;
+        struct Unreadable(FilesystemProject);
+        impl Project for Unreadable {
+            fn root(&self) -> &Path {
+                self.0.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+                self.0.all_files()
+            }
+            fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+                self.0.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.0.file_by_rel_path(path)
+            }
+            fn read_source_snapshot_limited(
+                &self,
+                _: &ProjectFile,
+                _: usize,
+            ) -> io::Result<Option<ProjectSourceSnapshot>> {
+                Err(io::Error::other("unavailable"))
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("package.json"), "{").unwrap();
+        let disk = FilesystemProject::new(temp.path()).unwrap();
+        let files = BTreeSet::from([ProjectFile::new(disk.root(), "package.json")]);
+        let malformed =
+            WorkspacePackageIndex::build_with_reads(&disk, &files, &mut HashSet::default());
+        let unavailable = WorkspacePackageIndex::build_with_reads(
+            &Unreadable(disk),
+            &files,
+            &mut HashSet::default(),
+        );
+        assert_ne!(malformed.answer(), unavailable.answer());
     }
 
     #[test]
@@ -1023,6 +1313,25 @@ mod tests {
         std::fs::write(root.join("nested/package.json"), "{}").unwrap();
         files.insert(ProjectFile::new(project.root(), "nested/package.json"));
         assert_ne!(third, build(&files));
+    }
+
+    #[test]
+    fn entry_provenance_changes_the_workspace_package_answer() {
+        use brokk_bifrost_core::analyzer::project::{FilesystemProject, Project};
+        let root = tempfile::tempdir().unwrap();
+        let mut answers = Vec::new();
+        for manifest in [
+            r#"{"name":"pkg","main":"./widget.prod"}"#,
+            r#"{"name":"pkg","exports":"./widget.prod"}"#,
+        ] {
+            std::fs::write(root.path().join("package.json"), manifest).unwrap();
+            let project = FilesystemProject::new(root.path()).unwrap();
+            let files = project.all_files().unwrap();
+            let index =
+                WorkspacePackageIndex::build_with_reads(&project, &files, &mut HashSet::default());
+            answers.push(index.answer());
+        }
+        assert_ne!(answers[0], answers[1]);
     }
 
     #[test]

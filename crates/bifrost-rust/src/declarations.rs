@@ -26,7 +26,8 @@ use brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollector
 use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
 use brokk_bifrost_core::analyzer::structural::spec::{CompiledKinds, StructuralSpec};
 use brokk_bifrost_core::analyzer::tree_walk::{
-    NamedChildren, TreeWalkAction, named_children_iter, node_range,
+    ActiveBodyCounts, NamedChildren, TreeWalkAction, is_outer_body_brace, named_children_iter,
+    node_range,
 };
 use brokk_bifrost_core::analyzer::usages::model::{ImportBinder, ImportBinding, ImportKind};
 use brokk_bifrost_core::analyzer::{CodeUnit, ProjectFile};
@@ -545,6 +546,51 @@ impl SourceOccurrenceSink for RustEmbeddedDeclarationSourceBridge<'_, '_> {
         assert_eq!(provenance, SourceOccurrenceProvenance::Embedded);
         self.collector
             .intern_subspan_bytes(start_byte, end_byte, provenance)
+    }
+}
+
+fn rust_body_comment(node: Node<'_>) -> bool {
+    matches!(node.kind(), "line_comment" | "block_comment")
+}
+
+fn rust_body_skip(node: Node<'_>, body: Node<'_>) -> bool {
+    rust_body_comment(node) || is_outer_body_brace(node, body, rust_body_comment)
+}
+
+fn rust_body_atomic(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "string_literal" | "raw_string_literal" | "char_literal" | "unit_expression"
+    )
+}
+
+fn count_replayed_rust_body(
+    node: Node<'_>,
+    unit: Option<CodeUnit>,
+    source: &str,
+    parsed: &mut ParsedFile,
+) {
+    if node.kind() != "function_item" || node.has_error() || node.is_missing() {
+        return;
+    }
+    let Some(unit) = unit.filter(|unit| unit.is_callable()) else {
+        return;
+    };
+    let Some(body) = node.child_by_field_name("body") else {
+        return;
+    };
+    if body.has_error() || body.is_missing() {
+        return;
+    }
+    if let Some(count) = brokk_bifrost_core::analyzer::tree_walk::count_body_tokens(
+        body,
+        source,
+        rust_body_skip,
+        rust_body_atomic,
+    ) {
+        parsed
+            .body_normalized_token_counts
+            .insert((unit, node_range(node)), count);
     }
 }
 
@@ -1134,6 +1180,7 @@ enum RustPrimaryFrame<'tree> {
         native_active: bool,
     },
     Exit {
+        node: Node<'tree>,
         native_exit: bool,
     },
 }
@@ -1148,6 +1195,17 @@ pub(crate) fn walk_rust_primary_tree<'tree, State>(
     state: &mut State,
     mut enter: impl FnMut(Node<'tree>, bool, bool, &mut State) -> (bool, TreeWalkAction),
     mut exit: impl FnMut(bool, &mut State),
+) {
+    walk_rust_primary_tree_with_nodes(root, state, &mut enter, |_, native_exit, state| {
+        exit(native_exit, state)
+    });
+}
+
+fn walk_rust_primary_tree_with_nodes<'tree, State>(
+    root: Node<'tree>,
+    state: &mut State,
+    mut enter: impl FnMut(Node<'tree>, bool, bool, &mut State) -> (bool, TreeWalkAction),
+    mut exit: impl FnMut(Node<'tree>, bool, &mut State),
 ) {
     let mut stack = vec![RustPrimaryFrame::Enter {
         node: root,
@@ -1175,7 +1233,7 @@ pub(crate) fn walk_rust_primary_tree<'tree, State>(
                     );
                 let native_exit =
                     native_active && matches!(&native_action, TreeWalkAction::DescendWithExit);
-                stack.push(RustPrimaryFrame::Exit { native_exit });
+                stack.push(RustPrimaryFrame::Exit { node, native_exit });
                 // Keep walking even after both language-specific consumers
                 // decline a node. Structural collection is grammar-blind and
                 // must still see every primary node in that subtree.
@@ -1188,7 +1246,7 @@ pub(crate) fn walk_rust_primary_tree<'tree, State>(
                     native_active: native_descend,
                 }));
             }
-            RustPrimaryFrame::Exit { native_exit } => exit(native_exit, state),
+            RustPrimaryFrame::Exit { node, native_exit } => exit(node, native_exit, state),
         }
     }
 }
@@ -1930,6 +1988,7 @@ struct RustPrimaryParseState<'source, 'parsed, 'tree> {
     structural_active: Vec<bool>,
     operand_forest: &'tree brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxForest,
     structural_kinds: &'source CompiledKinds,
+    body_counts: ActiveBodyCounts<'tree>,
 }
 
 impl<'source, 'parsed, 'tree> RustPrimaryParseState<'source, 'parsed, 'tree> {
@@ -1989,6 +2048,7 @@ impl<'source, 'parsed, 'tree> RustPrimaryParseState<'source, 'parsed, 'tree> {
             structural_active: vec![true],
             operand_forest,
             structural_kinds,
+            body_counts: ActiveBodyCounts::default(),
         }
     }
 
@@ -2063,6 +2123,23 @@ impl<'source, 'parsed, 'tree> RustPrimaryParseState<'source, 'parsed, 'tree> {
                 declaration_properties,
             )
         };
+        if node.kind() == "function_item"
+            && !node.has_error()
+            && !node.is_missing()
+            && let Some(unit) = code_unit.as_ref().filter(|unit| unit.is_callable())
+            && let Some(body) = node.child_by_field_name("body")
+            && !body.has_error()
+            && !body.is_missing()
+        {
+            self.body_counts
+                .register(body, node, unit.clone(), node_range(node));
+        }
+        self.body_counts.enter_node(
+            node,
+            self.declarations.source,
+            rust_body_skip,
+            rust_body_atomic(node),
+        );
         let source_macro_needed =
             source_macro_position == Some(RustItemMacroSourcePosition::DirectItem);
         let mut replay_graph =
@@ -2297,7 +2374,11 @@ impl<'source, 'parsed, 'tree> RustPrimaryParseState<'source, 'parsed, 'tree> {
         (declaration_descend, native_action)
     }
 
-    fn exit(&mut self, native_exit: bool) {
+    fn exit(&mut self, node: Node<'tree>, native_exit: bool) {
+        self.body_counts.exit_node(
+            node,
+            &mut self.declarations.parsed.body_normalized_token_counts,
+        );
         self.structural_active
             .pop()
             .expect("balanced structural activity frames");
@@ -2746,13 +2827,13 @@ fn parse_rust_file_with_package(
         .with_file_hooks(hooks.as_ref().map(|hooks| {
             hooks as &dyn brokk_bifrost_core::analyzer::structural::spec::StructuralFileHooks<'_>
         }));
-    walk_rust_primary_tree(
+    walk_rust_primary_tree_with_nodes(
         root,
         &mut traversal,
         |node, declaration_active, native_active, state| {
             state.enter(node, declaration_active, native_active)
         },
-        |native_exit, state| state.exit(native_exit),
+        |node, native_exit, state| state.exit(node, native_exit),
     );
     traversal.finish(root);
 
@@ -3553,7 +3634,7 @@ impl<'graph, 'source, 'external, 'collector>
                     let package_name = self.contexts[context].package_name.as_str();
                     let parent_in_test_region = self.contexts[context].in_test_region;
                     if node.kind() == "function_item" {
-                        visit_rust_function(
+                        let unit = visit_rust_function(
                             self.naming,
                             self.file,
                             self.source,
@@ -3564,6 +3645,7 @@ impl<'graph, 'source, 'external, 'collector>
                             self.parsed,
                             self.source_bridge,
                         );
+                        count_replayed_rust_body(node, unit, self.source, self.parsed);
                     } else if node.kind() == "const_item" {
                         register_rust_field(
                             self.naming,
@@ -3673,7 +3755,7 @@ impl<'graph, 'source, 'external, 'collector>
                 );
             }
             "function_item" => {
-                visit_rust_function(
+                let unit = visit_rust_function(
                     self.naming,
                     self.file,
                     self.source,
@@ -3684,6 +3766,7 @@ impl<'graph, 'source, 'external, 'collector>
                     self.parsed,
                     self.source_bridge,
                 );
+                count_replayed_rust_body(node, unit, self.source, self.parsed);
             }
             "foreign_mod_item" => {
                 let in_test_region =
@@ -3841,7 +3924,7 @@ impl<'graph, 'source, 'external, 'collector>
                 }
             }
             "function_item" | "function_signature_item" => {
-                visit_rust_function(
+                let unit = visit_rust_function(
                     self.naming,
                     self.file,
                     self.source,
@@ -3852,6 +3935,7 @@ impl<'graph, 'source, 'external, 'collector>
                     self.parsed,
                     self.source_bridge,
                 );
+                count_replayed_rust_body(node, unit, self.source, self.parsed);
             }
             "associated_type" | "type_item" => {
                 visit_rust_alias(
@@ -6814,6 +6898,83 @@ mod embedded_replay_tests {
 
     fn parse_fixture(source: &str) -> ParsedFile {
         crate::test_helpers::parse_rust_fixture(source)
+    }
+
+    #[test]
+    fn rust_callable_body_counts_cover_primary_and_replay() {
+        fn count(source: &str, name: &str) -> Option<u32> {
+            let parsed = parse_fixture(source);
+            let unit = parsed
+                .declarations()
+                .iter()
+                .find(|u| u.identifier() == name && u.is_callable())?;
+            let range = *parsed.ranges.get(unit)?.first()?;
+            parsed
+                .body_normalized_token_counts
+                .get(&(unit.clone(), range))
+                .copied()
+        }
+        assert_eq!(count("fn f() {}", "f"), Some(0));
+        assert_eq!(count("fn f() { /* c */ /// doc\n }", "f"), Some(0));
+        assert_eq!(count("fn f() { { 1 } }", "f"), Some(3));
+        assert_eq!(count("fn f() { g() }", "f"), Some(3));
+        assert_eq!(count("fn f() { (x) }", "f"), Some(3));
+        for literal in [
+            r#""a""#,
+            r#""longer""#,
+            r#"b"bytes""#,
+            r#"c"cstr""#,
+            r##"r#"raw"#"##,
+            r##"br#"braw"#"##,
+            r##"cr#"craw"#"##,
+            "'x'",
+            "b'x'",
+            "1",
+            "1u64",
+            "1.5f64",
+            "true",
+            "()",
+            "( /* c */ )",
+        ] {
+            assert_eq!(
+                count(&format!("fn f() {{ {literal} }}"), "f"),
+                Some(1),
+                "{literal}"
+            );
+        }
+        for source in [
+            "fn f() {}",
+            "struct S; impl S { fn f() {} }",
+            "trait T { fn f() {} }",
+            "struct S; impl T for S { fn f() {} }",
+            "extern \"C\" fn f() {}",
+        ] {
+            assert_eq!(count(source, "f"), Some(0), "{source}");
+        }
+        assert_eq!(count("trait T { fn f(); }", "f"), None);
+        assert_eq!(count("extern \"C\" { fn f(); }", "f"), None);
+        assert_eq!(count("fn f() { let x = (1 + ); }", "f"), None);
+        assert_eq!(count("fn f() { \"unterminated }", "f"), None);
+        assert!(count("fn f() { fn nested() {} let c = || 1; }", "f").is_some_and(|n| n > 0));
+        assert_eq!(
+            count("cfg_if::cfg_if! { if #[cfg(test)] { fn f() { 1 } } }", "f"),
+            Some(1)
+        );
+        let parsed = parse_fixture(
+            "#[proc_macro] pub fn derive(input: TokenStream) -> TokenStream { input } fn outer() { fn local() {} }",
+        );
+        let names: Vec<_> = parsed
+            .declarations()
+            .iter()
+            .map(|u| (u.identifier(), u.kind()))
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|(name, kind)| *name == "derive" && *kind == CodeUnitType::Macro)
+        );
+        assert!(names.iter().any(|(name, _)| *name == "outer"));
+        assert!(!names.iter().any(|(name, _)| *name == "local"));
     }
 
     #[test]

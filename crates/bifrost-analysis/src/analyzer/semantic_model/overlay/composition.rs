@@ -145,7 +145,14 @@ pub fn representative_identity(
             .iter()
             .any(|other| {
                 other.shard.extraction().is_some()
-                    && !owner_structure_agrees(&first.record, &other.record)
+                    && if jvm_record_pair(&first, other) {
+                        !owner_structure_agrees(
+                            &effective_claims(first.record.as_ref(), &first.shard),
+                            &effective_claims(other.record.as_ref(), &other.shard),
+                        )
+                    } else {
+                        !owner_structure_agrees(&first.record, &other.record)
+                    }
             });
     }
     if result.disagreement {
@@ -1338,7 +1345,14 @@ pub(super) fn compose_symbols(
                 symbols[index].provenance.ambiguous = !owner_ids.contains(&first.record.owner)
                     || artifacts.any(|other| {
                         !owner_ids.contains(&other.record.owner)
-                            || !member_declarations_agree(&first.record, &other.record)
+                            || if jvm_record_pair(&first, &other) {
+                                !member_declarations_agree(
+                                    &effective_claims(first.record.as_ref(), &first.shard),
+                                    &effective_claims(other.record.as_ref(), &other.shard),
+                                )
+                            } else {
+                                !member_declarations_agree(&first.record, &other.record)
+                            }
                     });
             }
             continue;
@@ -1421,6 +1435,8 @@ pub(super) fn compose_symbols(
             structural_diagnostics(&curated, artifact, active, &mut diagnostics)?;
             fill_semantics(artifact, &curated);
             if preserve_authored_family
+                && symbol_exhaustion_allowed(&curated)
+                && symbol_exhaustion_allowed(artifact)
                 && authored_family_survives(
                     artifact.provenance.activation.approximation,
                     curated.callable_family_target_independent,
@@ -2037,7 +2053,10 @@ fn fill_semantics(artifact: &mut SemanticModelSymbol, curated: &SemanticModelSym
             }
         }
     }
-    if !curated.exact_return_classes.is_empty() {
+    if !curated.exact_return_classes.is_empty()
+        && symbol_exhaustion_allowed(curated)
+        && symbol_exhaustion_allowed(artifact)
+    {
         artifact
             .exact_return_classes
             .clone_from(&curated.exact_return_classes);

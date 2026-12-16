@@ -5,7 +5,7 @@
 //! kinds and roles a query references, and for turning unsupported features
 //! into stable diagnostics.
 
-use crate::query::{CodeQuerySeed, OccurrenceFilter, Pattern};
+use crate::query::{CodeQuerySeed, OccurrenceFilter, Pattern, StringPredicate};
 use brokk_bifrost_core::analyzer::Language;
 use brokk_bifrost_core::analyzer::structural::edges::EdgeAxis;
 use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
@@ -30,12 +30,14 @@ impl KindRequirement {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum QueryFeature {
     Kind(NormalizedKind),
     Role(Role),
     KindRole(NormalizedKind, Role),
     KindRoleIfEmitted(NormalizedKind, Role),
+    KindOperatorValue(NormalizedKind, String),
+    KindOperatorValueIfEmitted(NormalizedKind, String),
     DeclarationModifiers(KindRequirement),
     DeclarationTypeKind(KindRequirement),
     /// Exact language-neutral value of a normalized boolean literal.
@@ -103,6 +105,16 @@ pub enum QueryFeature {
     RouteRelation(RouteHopKind),
 }
 
+/// A value certificate supplements whole-pair support.
+pub fn operator_value_supported(
+    kind: NormalizedKind,
+    value: &str,
+    pairs: &[(NormalizedKind, Role)],
+    values: &[(NormalizedKind, &'static str)],
+) -> bool {
+    Role::Operator.kind_capability_supported(kind, pairs) || values.contains(&(kind, value))
+}
+
 /// Static counterpart to the execution provider's query feature check.
 pub fn spec_supports_feature(spec: &dyn StructuralSpec, feature: QueryFeature) -> bool {
     let supports_kinds = |requirement, authoritative: &[NormalizedKind]| {
@@ -134,6 +146,21 @@ pub fn spec_supports_feature(spec: &dyn StructuralSpec, feature: QueryFeature) -
             !spec.emitted_kinds().contains(&kind)
                 || role.kind_capability_supported(kind, spec.supported_kind_roles())
         }
+        QueryFeature::KindOperatorValue(kind, value) => operator_value_supported(
+            kind,
+            &value,
+            spec.supported_kind_roles(),
+            spec.supported_kind_operator_values(),
+        ),
+        QueryFeature::KindOperatorValueIfEmitted(kind, value) => {
+            !spec.emitted_kinds().contains(&kind)
+                || operator_value_supported(
+                    kind,
+                    &value,
+                    spec.supported_kind_roles(),
+                    spec.supported_kind_operator_values(),
+                )
+        }
         QueryFeature::BooleanLiteralValue => spec.supports_boolean_literal_value(),
         QueryFeature::AsyncCallableValue => spec.supports_async_callable_value(),
         QueryFeature::UnsafeContext => spec.supports_unsafe_context(),
@@ -156,6 +183,39 @@ pub fn spec_supports_feature(spec: &dyn StructuralSpec, feature: QueryFeature) -
     }
 }
 
+// Only conjunctions of positive same-node predicates can establish an exact
+// operator value. Every distinct exact name is an obligation; alternatives or
+// negation require the whole pair instead.
+fn exact_operator_values(pattern: &Pattern) -> Option<Vec<&str>> {
+    let mut pending = vec![pattern];
+    let mut values = Vec::new();
+    while let Some(pattern) = pending.pop() {
+        if pattern.not.is_some() || pattern.not_has.is_some() || !pattern.any.is_empty() {
+            return None;
+        }
+        if let Some(StringPredicate::Exact(value)) = &pattern.name {
+            values.push(value.as_str());
+        }
+        pending.extend(pattern.all.iter());
+    }
+    (!values.is_empty()).then_some(values)
+}
+
+/// Whether an exact positive operator pattern has all required values supported.
+/// Use the same exact-name demands and value support as feature admission.
+pub fn operator_pattern_supported(
+    pattern: &Pattern,
+    kind: NormalizedKind,
+    pairs: &[(NormalizedKind, Role)],
+    values: &[(NormalizedKind, &'static str)],
+) -> bool {
+    exact_operator_values(pattern).is_some_and(|required| {
+        required
+            .into_iter()
+            .all(|value| operator_value_supported(kind, value, pairs, values))
+    })
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueryFeatures {
     features: Vec<QueryFeature>,
@@ -165,34 +225,50 @@ impl QueryFeatures {
     pub fn for_query(query: &CodeQuerySeed) -> Self {
         let mut features = Vec::new();
         query.walk_patterns_with_owners(
-            |pattern, role, effective_kinds, owner_kinds, owner_exclusions| {
+            |pattern,
+             role,
+             effective_kinds,
+             owner_kinds,
+             owner_exclusions,
+             negated,
+             role_pattern| {
                 features.extend(pattern.kinds.iter().copied().map(QueryFeature::Kind));
                 features.extend(pattern.not_kinds.iter().copied().map(QueryFeature::Kind));
                 features.extend(role.map(QueryFeature::Role));
                 if let Some(role) = role {
+                    let values = if role == Role::Operator && !negated && role_pattern {
+                        exact_operator_values(pattern)
+                    } else {
+                        None
+                    };
                     let kinds = if owner_kinds.is_empty() {
                         brokk_bifrost_core::analyzer::structural::kinds::ALL_KINDS
                     } else {
                         owner_kinds
                     };
-                    features.extend(
-                        kinds
-                            .iter()
-                            .copied()
-                            .filter(|&kind| {
-                                role.needs_kind_capability(kind)
-                                    && !owner_exclusions
-                                        .iter()
-                                        .any(|&excluded| kind.satisfies(excluded))
-                            })
-                            .map(|kind| {
+                    for &kind in kinds.iter().filter(|&&kind| {
+                        role.needs_kind_capability(kind)
+                            && !owner_exclusions
+                                .iter()
+                                .any(|&excluded| kind.satisfies(excluded))
+                    }) {
+                        if let Some(values) = &values {
+                            features.extend(values.iter().map(|value| {
                                 if owner_kinds.is_empty() {
-                                    QueryFeature::KindRoleIfEmitted(kind, role)
+                                    QueryFeature::KindOperatorValueIfEmitted(
+                                        kind,
+                                        (*value).to_owned(),
+                                    )
                                 } else {
-                                    QueryFeature::KindRole(kind, role)
+                                    QueryFeature::KindOperatorValue(kind, (*value).to_owned())
                                 }
-                            }),
-                    );
+                            }));
+                        } else if owner_kinds.is_empty() {
+                            features.push(QueryFeature::KindRoleIfEmitted(kind, role));
+                        } else {
+                            features.push(QueryFeature::KindRole(kind, role));
+                        }
+                    }
                 }
                 collect_declaration_attribute_features(pattern, effective_kinds, &mut features);
                 if pattern.boolean_value.is_some() {
@@ -258,11 +334,15 @@ impl QueryFeatures {
         mut supports: impl FnMut(QueryFeature) -> bool,
     ) -> UnsupportedQueryFeatures {
         let mut unsupported = UnsupportedQueryFeatures::default();
-        for &feature in &self.features {
-            if supports(feature) {
+        for feature in &self.features {
+            if supports(feature.clone()) {
                 continue;
             }
-            match feature {
+            match feature.clone() {
+                QueryFeature::KindOperatorValue(kind, value)
+                | QueryFeature::KindOperatorValueIfEmitted(kind, value) => {
+                    unsupported.kind_operator_values.push((kind, value))
+                }
                 QueryFeature::Kind(kind) => unsupported.kinds.push(kind),
                 QueryFeature::Role(role) => unsupported.roles.push(role),
                 QueryFeature::KindRole(kind, role) => unsupported.kind_roles.push((kind, role)),
@@ -326,6 +406,7 @@ pub struct UnsupportedQueryFeatures {
     kinds: Vec<NormalizedKind>,
     roles: Vec<Role>,
     kind_roles: Vec<(NormalizedKind, Role)>,
+    kind_operator_values: Vec<(NormalizedKind, String)>,
     modifiers: Vec<KindRequirement>,
     type_kinds: Vec<KindRequirement>,
     boolean_literal_value: bool,
@@ -366,6 +447,12 @@ impl UnsupportedQueryFeatures {
             diagnostics.push(QueryCapabilityDiagnostic {
                 language,
                 unsupported: UnsupportedFeatureGroup::KindRoles(self.kind_roles),
+            });
+        }
+        if !self.kind_operator_values.is_empty() {
+            diagnostics.push(QueryCapabilityDiagnostic {
+                language,
+                unsupported: UnsupportedFeatureGroup::KindOperatorValues(self.kind_operator_values),
             });
         }
         for (requirements, axis) in [
@@ -501,6 +588,15 @@ impl QueryCapabilityDiagnostic {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            UnsupportedFeatureGroup::KindOperatorValues(values) => format!(
+                "structural adapter for {} does not support operator value(s): {}",
+                self.language.config_label(),
+                values
+                    .iter()
+                    .map(|(kind, value)| format!("{}:{:?}", kind.label(), value))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             UnsupportedFeatureGroup::BooleanLiteralValue => format!(
                 "structural adapter for {} does not support exact boolean-literal values",
                 self.language.config_label()
@@ -569,6 +665,7 @@ enum UnsupportedFeatureGroup {
     Kinds(Vec<NormalizedKind>),
     Roles(Vec<Role>),
     KindRoles(Vec<(NormalizedKind, Role)>),
+    KindOperatorValues(Vec<(NormalizedKind, String)>),
     BooleanLiteralValue,
     AsyncCallableValue,
     UnsafeContext,
@@ -593,6 +690,23 @@ mod tests {
     use super::*;
     use crate::query::CodeQuery;
     use serde_json::json;
+
+    #[test]
+    fn value_only_operator_certificates_have_no_subtypes() {
+        use brokk_bifrost_core::analyzer::structural::kinds::ALL_KINDS;
+        for language in Language::ANALYZABLE {
+            if let Some(spec) = brokk_bifrost_analysis::analyzer::structural_spec_for(language) {
+                for &(kind, value) in spec.supported_kind_operator_values() {
+                    assert!(
+                        ALL_KINDS
+                            .iter()
+                            .all(|&candidate| candidate == kind || !candidate.satisfies(kind)),
+                        "{language:?}: {kind:?} operator {value:?} has a subtype"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn query_features_are_grouped_and_sorted() {

@@ -304,9 +304,10 @@ impl ValueFlowQueryState {
             plan_allocation: Arc::as_ptr(&plan) as usize,
             provider_behavior: provider.behavior_identity(),
         };
-        let analysis = match (!FRESH_ICFG_RESULTS_FOR_TEST.get())
-            .then(|| self.cache.get(&cache_key).cloned())
-            .flatten()
+        let analysis = match (!FRESH_ICFG_RESULTS_FOR_TEST.get()
+            && cache_key.provider_behavior.is_reusable())
+        .then(|| self.cache.get(&cache_key).cloned())
+        .flatten()
         {
             Some(cached) => {
                 self.work.cache_hits = self.work.cache_hits.saturating_add(1);
@@ -363,13 +364,15 @@ impl ValueFlowQueryState {
                             ),
                         );
                         replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
-                        self.cache.insert(
-                            cache_key,
-                            CachedValueFlowAnalysis {
-                                analysis: None,
-                                diagnostics: solve_diagnostics.into(),
-                            },
-                        );
+                        if cache_key.provider_behavior.is_reusable() {
+                            self.cache.insert(
+                                cache_key,
+                                CachedValueFlowAnalysis {
+                                    analysis: None,
+                                    diagnostics: solve_diagnostics.into(),
+                                },
+                            );
+                        }
                         return Vec::new();
                     }
                 };
@@ -439,13 +442,15 @@ impl ValueFlowQueryState {
                     result: Arc::new(solved),
                 });
                 replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
-                self.cache.insert(
-                    cache_key,
-                    CachedValueFlowAnalysis {
-                        analysis: Some(Arc::clone(&analysis)),
-                        diagnostics: solve_diagnostics.into(),
-                    },
-                );
+                if cache_key.provider_behavior.is_reusable() {
+                    self.cache.insert(
+                        cache_key,
+                        CachedValueFlowAnalysis {
+                            analysis: Some(Arc::clone(&analysis)),
+                            diagnostics: solve_diagnostics.into(),
+                        },
+                    );
+                }
                 analysis
             }
         };

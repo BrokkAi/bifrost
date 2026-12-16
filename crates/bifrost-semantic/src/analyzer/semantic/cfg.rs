@@ -521,6 +521,7 @@ impl ProcedureCfgBuilder {
         });
         if let Some(locator) = source_locator {
             let source = SourceMappingId::new(1);
+            self.parts.full_execution_region = Some(source);
             self.parts.source_mappings.push(SourceMapping {
                 id: source,
                 locator,

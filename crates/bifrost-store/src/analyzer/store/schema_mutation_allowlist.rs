@@ -711,7 +711,7 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     (
         "bifrost-store/src/analyzer/store/import_graph.rs",
         Typed,
-        5,
+        6,
         Derivation,
     ),
     (
@@ -983,7 +983,9 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     // Migration 0601 installs Rust selection epoch triggers on the migration-owned connection.
     // Migration 0602 adds the nullable semantic IR publication summary on that connection.
     // Migration 0603 adds a nullable per-range body count on the owned schema connection.
-    ("bifrost-core/src/cache_db.rs", Ddl, 20, OwnConnection),
+    // Migration 0604 rebuilds the Rust reverse-gap candidate-name index on the owned schema connection.
+    // The populated 0605 upgrade test constructs its predecessor on a test-owned connection.
+    ("bifrost-core/src/cache_db.rs", Ddl, 22, OwnConnection),
     ("bifrost-mcp/src/revision_record.rs", Transaction, 1, NotSql),
     (
         "bifrost-store/src/analyzer/store/candidate_isolation.rs",

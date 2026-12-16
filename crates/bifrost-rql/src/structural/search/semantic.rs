@@ -1803,7 +1803,17 @@ impl<'a> SemanticQueryContext<'a> {
     ) -> Vec<crate::analyzer::semantic::CallSiteId> {
         let procedure_id = procedure_wire_id(procedure);
         let mut calls = Vec::new();
+        let mut execution_dependent = false;
+        let mut step = 0_usize;
         for call in procedure.semantics().call_sites() {
+            step = step.wrapping_add(1);
+            if self
+                .cancellation
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                execution_dependent = true;
+                break;
+            }
             if call.member_selection.is_none() {
                 continue;
             }
@@ -1818,22 +1828,41 @@ impl<'a> SemanticQueryContext<'a> {
                 end_line: span.end().line() as usize + 1,
             };
             let (answer, dispatch_incompleteness) = self.dispatch_at_source_with_cause(file, range);
-            if dispatch_incompleteness.execution_cause().is_some() {
-                self.mark_execution_dependent();
-            }
-            let contexts = answer
-                .call_contexts
-                .iter()
-                .filter(|context| context.procedure_id == procedure_id)
-                .collect::<Vec<_>>();
-            if !contexts.is_empty()
-                && contexts.iter().all(|context| {
-                    context.member_receiver_preparation
-                        == Some(crate::analyzer::semantic::MemberReceiverPreparation::Reference)
-                })
+            if crate::cancellation::optional_is_cancelled(self.cancellation)
+                || dispatch_incompleteness
+                    == Incompleteness::Operational(DerivationExecutionCause::Cancelled)
             {
+                execution_dependent = true;
+                break;
+            }
+            if dispatch_incompleteness.execution_cause().is_some() {
+                execution_dependent = true;
+            }
+            let mut saw_matching = false;
+            let mut all_reference = true;
+            let mut cancelled = false;
+            for context in &answer.call_contexts {
+                if crate::cancellation::is_cancelled_at_checkpoint(self.cancellation, step) {
+                    cancelled = true;
+                    break;
+                }
+                step = step.wrapping_add(1);
+                if context.procedure_id == procedure_id {
+                    saw_matching = true;
+                    all_reference &= context.member_receiver_preparation
+                        == Some(crate::analyzer::semantic::MemberReceiverPreparation::Reference);
+                }
+            }
+            if cancelled {
+                execution_dependent = true;
+                break;
+            }
+            if saw_matching && all_reference {
                 calls.push(call.id);
             }
+        }
+        if execution_dependent {
+            self.mark_execution_dependent();
         }
         calls
     }
@@ -3424,10 +3453,80 @@ impl<'a> SemanticQueryContext<'a> {
         let include_candidate_macro_owners =
             crate::analyzer::languages::language_support(artifact.key().language().language())
                 .is_some_and(|support| support.publishes_candidate_macro_alternates());
-        artifact
-            .source_call_candidate_procedures(range, include_candidate_macro_owners)
-            .into_iter()
-            .map(|id| self.procedure_source_call_index(file, artifact, id))
+        let candidates = if artifact.has_unavailable_slots() {
+            enum ScanStop {
+                Cancelled,
+                AlreadyStopped,
+                Budget,
+            }
+            match artifact.source_call_candidates_bounded(
+                range,
+                include_candidate_macro_owners,
+                || {
+                    if self.cancellation().is_cancelled() {
+                        return Err(ScanStop::Cancelled);
+                    }
+                    if let Some((_, execution)) = &self.receipt_execution {
+                        let (_, probe) = execution.fork();
+                        if !probe.charge_traversal(self.traversal_steps.saturating_add(1)) {
+                            return Err(ScanStop::Budget);
+                        }
+                    }
+                    if !self.charge_consumer_traversal(file, 1, "source call owner selection") {
+                        return Err(ScanStop::AlreadyStopped);
+                    }
+                    self.budget.charge_work(SemanticWork {
+                        nested_entries: 1,
+                        ..SemanticWork::default()
+                    });
+                    Ok(())
+                },
+            ) {
+                Ok(candidates) => candidates,
+                Err(ScanStop::Cancelled) => {
+                    self.report_source_call_index_cancellation(file);
+                    return None;
+                }
+                Err(ScanStop::AlreadyStopped) => return None,
+                Err(ScanStop::Budget) => {
+                    if !self.budget_exhausted {
+                        self.exhaust_traversal_budget(file, "source call owner selection");
+                    }
+                    return None;
+                }
+            }
+        } else {
+            artifact.source_call_candidates(range, include_candidate_macro_owners)
+        };
+        let mut unavailable = false;
+        for (header, cause) in candidates.unavailable() {
+            if self.cancellation().is_cancelled() {
+                self.report_source_call_index_cancellation(file);
+                return None;
+            }
+            let detail = cause.source_call_evidence_gap(header);
+            self.analyzer().record_query_incomplete(
+                crate::analyzer::QueryReadIncomplete::SemanticEvidenceGap(detail.clone().into()),
+            );
+            self.push_diagnostic(
+                CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                Incompleteness::Content,
+                CodeQueryDiagnosticImpact::Incomplete,
+                file,
+                &detail,
+            );
+            unavailable = true;
+        }
+        if unavailable {
+            if self.cancellation().is_cancelled() {
+                self.report_source_call_index_cancellation(file);
+            }
+            return None;
+        }
+        candidates
+            .procedures()
+            .iter()
+            .map(|&id| self.procedure_source_call_index(file, artifact, id))
             .collect()
     }
 
@@ -12045,6 +12144,45 @@ fn outer() {
             ..AnalyzerConfig::default()
         });
         (project, workspace)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13314: equal-span source calls must not select one owner for exact lookups"
+    )]
+    fn exact_source_call_rejects_equal_span_ties() {
+        let (project, workspace) = source_call_index_workspace();
+        let file = project.file("subject.go");
+        let mut context =
+            SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+        context.start_artifact_window(file.clone());
+        let (artifact, _, _) = context.materialize(&file).unwrap();
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|p| p.call_sites().len() >= 2)
+            .unwrap();
+        let index = context
+            .procedure_source_call_index(&file, &artifact, procedure.id())
+            .unwrap();
+        let first = index.candidates[0].clone();
+        let mut second = index.candidates[1].clone();
+        assert_ne!(first.call.id(), second.call.id());
+        second.span = first.span.clone();
+        let range = crate::analyzer::Range {
+            start_byte: first.span.start,
+            end_byte: first.span.end,
+            start_line: 0,
+            end_line: 0,
+        };
+        let single = Arc::new(SemanticSourceCallIndex {
+            candidates: Box::new([first.clone()]),
+        });
+        assert!(unique_exact_source_call_candidate(&[single], range).is_some());
+        let tied = Arc::new(SemanticSourceCallIndex {
+            candidates: Box::new([first, second]),
+        });
+        assert!(unique_exact_source_call_candidate(&[tied], range).is_none());
     }
 
     fn assert_independent_row_keeps_the_window_pinned(

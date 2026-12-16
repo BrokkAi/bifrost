@@ -708,6 +708,67 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#21794: a rebound copy must not reopen its source binding")]
+    fn rebinding_a_copy_keeps_the_guarded_source_closed() {
+        let source = "class A { touch() {} }\nclass B { touch() {} }\nfunction root(y) {\n if (y instanceof A) {\n  let x = y;\n  const f = () => { x = new B(); };\n  f();\n  y.touch();\n  x.touch();\n }\n}\n";
+        for (language, path) in [
+            (Language::JavaScript, "app.js"),
+            (Language::TypeScript, "app.ts"),
+        ] {
+            let project = InlineTestProject::with_language(language)
+                .file(path, source)
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = workspace
+                .materialize_program_semantics(
+                    &project.file(path),
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("semantics materialize")
+                .available_value()
+                .cloned()
+                .expect("semantics available");
+            let procedure = artifact
+                .procedures()
+                .iter()
+                .find(|procedure| {
+                    procedure
+                        .locator()
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|segment| segment.name())
+                        == Some("root")
+                })
+                .and_then(|procedure| artifact.procedure_handle(procedure.id()))
+                .expect("root exists");
+            let y = parameter(&procedure, "y");
+            let rebound = crate::flow_state::rebinding_gap_bindings(procedure.semantics())
+                .collect::<Vec<_>>();
+            assert_eq!(rebound.len(), 1, "the closure marks exactly x: {rebound:?}");
+            let x = rebound[0];
+            let adapter = type_flow_adapter(language).expect("type-flow adapter exists");
+            let bindings = derive(&workspace, adapter, &procedure, &mut budget, &cancellation)
+                .expect("binding refinement completes");
+            assert_eq!(
+                bindings.binding_for_guard(0),
+                Some(y),
+                "the source guard is retained"
+            );
+            assert!(
+                bindings.open_bindings().contains(&x),
+                "the rebound copy must reopen"
+            );
+            assert!(
+                !bindings.open_bindings().contains(&y),
+                "a copied source must remain closed"
+            );
+        }
+    }
+
+    #[test]
     fn correlation_reuses_the_binding_event_inventory() {
         let source = concat!(
             "def correlate(condition):\n",

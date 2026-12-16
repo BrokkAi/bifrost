@@ -52,11 +52,15 @@ pub struct FunctionSource {
     /// Null when the test classification was unavailable; a request that
     /// excludes tests then reports the reason as incompleteness (#11385).
     pub is_test: Option<bool>,
-    /// Normalized syntax tokens in the callable body, excluding signature and
-    /// comments. Formatting, identifier and literal spelling do not affect
-    /// the count. Null means unavailable, including bodyless declarations,
-    /// syntax recovery and languages not yet supported. Counts are approximate
-    /// across languages and are not statement counts or execution costs.
+    /// `body_normalized_token_count` estimates callable body size from syntax
+    /// tokens. It excludes the signature, outer block delimiters, comments,
+    /// whitespace-only leaves, comma and semicolon tokens, and optional leading
+    /// TypeScript union and intersection operators. Plain literals count once.
+    /// For interpolated strings, the count includes embedded syntax and ignores
+    /// surrounding text and quotes. Nested functions contribute to the enclosing
+    /// body. Changes to syntax such as adding grouping parentheses can change the
+    /// count. Counts are approximate across languages. The value is null for
+    /// bodyless declarations, syntax recovery and unsupported languages.
     pub body_normalized_token_count: Option<u32>,
     /// Exact indexed text, extended backwards to attached comments.
     pub source: String,
@@ -409,6 +413,12 @@ mod tests {
             .file("sample.go", "package sample\nfunc empty() {}\nfunc work(x int) int { return x + 1 }\nfunc external(x int) int\n")
             .file("sample.py", "def f():\n    return 1\n")
             .file("sample.rs", "fn rust_function() { let _x = 1; }\n")
+            .file("sample.js", "function js_function() { return 1; }\n")
+            .file("sample.ts", "function ts_function(): number { return 1; }\n")
+            .file("sample.rb", "def ruby_function()\n  1\nend\n")
+            .file("sample.c", "int c_function() { return 1; }\n")
+            .file("sample.cpp", "int cpp_function() { return 1; }\n")
+            .file("Sample.cs", "class Sample { int CsFunction() => 1; }\n")
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
         let result =
@@ -427,8 +437,14 @@ mod tests {
                 .is_some_and(|count| count > 0)
         );
         assert_eq!(find("external").body_normalized_token_count, None);
-        assert_eq!(find("f").body_normalized_token_count, None);
-        assert_eq!(find("rust_function").body_normalized_token_count, None);
+        for name in ["f", "js_function", "ts_function"] {
+            assert!(find(name).body_normalized_token_count.is_some());
+        }
+        assert_eq!(find("ruby_function").body_normalized_token_count, None);
+        assert!(find("rust_function").body_normalized_token_count.is_some());
+        for name in ["c_function", "cpp_function", "CsFunction"] {
+            assert!(find(name).body_normalized_token_count.is_some(), "{name}");
+        }
         let payload = serde_json::to_value(find("external")).unwrap();
         assert!(
             payload
@@ -451,7 +467,7 @@ mod tests {
             .file("go.mod", "module example.com/body\n\ngo 1.22\n")
             .file(
                 "sample.go",
-                "package body\nfunc f(x int) int { return x + 1 }\n",
+                "package body\nfunc f(x int) int { return g(x, 1) }\n",
             )
             .build();
         let database = tempfile::tempdir().unwrap();
@@ -501,7 +517,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(conn.execute("UPDATE unit_ranges SET body_normalized_token_count=NULL WHERE body_normalized_token_count IS NOT NULL", []).unwrap() > 0);
+        assert!(conn.execute("UPDATE unit_ranges SET body_normalized_token_count=body_normalized_token_count + 100 WHERE body_normalized_token_count IS NOT NULL", []).unwrap() > 0);
         assert_eq!(
             conn.execute(
                 "UPDATE analysis_epochs SET epoch='old-go-body-count-epoch' WHERE lang='go'",
@@ -526,13 +542,128 @@ mod tests {
         drop(conn);
         let analyzer = build();
         file.write(
-            "package body\nfunc f(longName int) int {\n // comment\n return longName + 1234\n}\n",
+            "package body\nfunc f(longName int) int {\n // comment\n return g(longName, 1234)\n}\n",
         )
         .unwrap();
         let updated = analyzer.update(&BTreeSet::from([file]));
         assert_eq!(read(&updated), before);
         drop(updated);
         assert_eq!(read(&build()), before);
+    }
+
+    #[test]
+    fn function_sources_python_jsts_reopen_backfill_and_update() {
+        use brokk_bifrost_analysis::TreeSitterAnalyzer;
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
+            LanguageAdapter, store_context_from_store,
+        };
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        use std::{collections::BTreeSet, sync::Arc};
+        fn check<A: LanguageAdapter + Clone>(
+            name: &str,
+            lang: &str,
+            before_source: &str,
+            after_source: &str,
+            adapter: impl Fn(&brokk_bifrost_core::analyzer::ProjectFile) -> A,
+        ) {
+            let project = InlineTestProject::new().file(name, before_source).build();
+            let file = project.file(name);
+            let database = tempfile::tempdir().unwrap();
+            let db = database.path().join("cache.db");
+            let build = || {
+                let project = project.project_dyn();
+                let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+                let context = store_context_from_store(
+                    project.as_ref(),
+                    crate::engine_tests::shared_store_for_test(store),
+                    false,
+                );
+                TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+                    project,
+                    adapter(&file),
+                    AnalyzerConfig::default(),
+                    context,
+                    None,
+                )
+                .unwrap()
+            };
+            let read = |analyzer: &TreeSitterAnalyzer<A>| {
+                list_function_sources(analyzer, ListFunctionSourcesParams::default())
+                    .records
+                    .into_iter()
+                    .find(|r| r.name == "f")
+                    .unwrap()
+                    .body_normalized_token_count
+                    .unwrap()
+            };
+            let analyzer = build();
+            let count = read(&analyzer);
+            assert!(count > 0);
+            drop(analyzer);
+            let analyzer = build();
+            analyzer.reset_prepared_syntax_parse_counts_for_test();
+            assert_eq!(read(&analyzer), count);
+            assert_eq!(analyzer.prepared_syntax_parse_count_for_test(&file), 0);
+            drop(analyzer);
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let generation: i64 = conn
+                .query_row(
+                    "SELECT generation FROM analysis_epochs WHERE lang=?1",
+                    [lang],
+                    |row| row.get(0),
+                )
+                .unwrap_or_else(|error| panic!("epoch {lang}: {error}"));
+            assert!(conn.execute("UPDATE unit_ranges SET body_normalized_token_count=NULL WHERE body_normalized_token_count IS NOT NULL", []).unwrap() > 0);
+            assert_eq!(
+                conn.execute(
+                    "UPDATE analysis_epochs SET epoch='old-body-count' WHERE lang=?1",
+                    [lang]
+                )
+                .unwrap(),
+                1
+            );
+            drop(conn);
+            let analyzer = build();
+            assert_eq!(read(&analyzer), count);
+            drop(analyzer);
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let current: i64 = conn
+                .query_row(
+                    "SELECT generation FROM analysis_epochs WHERE lang=?1",
+                    [lang],
+                    |row| row.get(0),
+                )
+                .unwrap_or_else(|error| panic!("epoch {lang}: {error}"));
+            assert_ne!(generation, current);
+            drop(conn);
+            let analyzer = build();
+            file.write(after_source).unwrap();
+            let updated = analyzer.update(&BTreeSet::from([file.clone()]));
+            assert_eq!(read(&updated), count);
+        }
+        check(
+            "sample.py",
+            "python",
+            "def f(x):\n    return x + 1\n",
+            "def f(long_name):\n    # comment\n    return long_name + 123\n",
+            |file| {
+                brokk_bifrost_python_analysis::analyzer::python::adapter::PythonAdapter::for_test_file(file)
+            },
+        );
+        check(
+            "sample.js",
+            "javascript",
+            "function f(x) { return x + 1; }\n",
+            "function f(longName) {\n  // comment\n  return longName + 123\n}\n",
+            |_| brokk_bifrost_js_ts_analysis::analyzer::javascript::JavascriptAdapter,
+        );
+        check(
+            "sample.ts",
+            "typescript:ts",
+            "function f(x: number) { return x + 1; }\n",
+            "function f(longName: number) {\n  // comment\n  return longName + 123\n}\n",
+            |_| brokk_bifrost_js_ts_analysis::analyzer::typescript::TypescriptAdapter,
+        );
     }
 
     /// Master's workspace inventory, captured as a typed answer.

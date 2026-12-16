@@ -1890,6 +1890,7 @@ struct JavaPrimaryParseState<'tree, 'source, 'parsed> {
     source_declaration_metadata: Vec<SourceDeclarationMetadataLink>,
     source_imports: Vec<SourceImportFact>,
     generic_imports: Vec<SourceImportId>,
+    body_counts: brokk_bifrost_core::analyzer::tree_walk::ActiveBodyCounts<'tree>,
 }
 
 impl<'tree, 'source, 'parsed> JavaPrimaryParseState<'tree, 'source, 'parsed> {
@@ -1937,6 +1938,7 @@ impl<'tree, 'source, 'parsed> JavaPrimaryParseState<'tree, 'source, 'parsed> {
             source_declaration_metadata: Vec::new(),
             source_imports: Vec::new(),
             generic_imports: Vec::new(),
+            body_counts: Default::default(),
         }
     }
 
@@ -2450,6 +2452,23 @@ impl<'tree, 'source, 'parsed> JavaPrimaryParseState<'tree, 'source, 'parsed> {
         true
     }
 
+    fn register_body_count(&mut self, node: Node<'tree>, unit: &CodeUnit) {
+        if unit.is_callable()
+            && !node.has_error()
+            && !node.is_missing()
+            && let Some(body) = node.child_by_field_name("body")
+            && !body.has_error()
+            && !body.is_missing()
+        {
+            self.body_counts.register(
+                body,
+                node,
+                unit.clone(),
+                brokk_bifrost_core::analyzer::tree_walk::node_range(node),
+            );
+        }
+    }
+
     fn enter_declaration(&mut self, node: Node<'tree>) {
         let mut pushed = false;
         match node.kind() {
@@ -2491,6 +2510,7 @@ impl<'tree, 'source, 'parsed> JavaPrimaryParseState<'tree, 'source, 'parsed> {
                     modifiers,
                     properties,
                 ) {
+                    self.register_body_count(node, &unit);
                     self.declaration_contexts.push(JavaDeclarationContext {
                         unit,
                         top_level,
@@ -2531,6 +2551,7 @@ impl<'tree, 'source, 'parsed> JavaPrimaryParseState<'tree, 'source, 'parsed> {
                         properties,
                     )
                 {
+                    self.register_body_count(node, &unit);
                     self.declaration_contexts.push(JavaDeclarationContext {
                         unit,
                         top_level,
@@ -2592,6 +2613,7 @@ impl<'tree, 'source, 'parsed> JavaPrimaryParseState<'tree, 'source, 'parsed> {
                     Some(parent),
                     Some(top_level.clone()),
                 );
+                self.register_body_count(node, &unit);
                 self.declaration_contexts.push(JavaDeclarationContext {
                     unit,
                     top_level,
@@ -2813,10 +2835,33 @@ enum JavaPrimaryFrame<'tree> {
     Enter {
         node: Node<'tree>,
         native_active: bool,
+        parent_kind: Option<&'static str>,
     },
     Exit {
+        node: Node<'tree>,
         native_exit: bool,
     },
+}
+
+fn java_body_skip(node: Node<'_>, body: Node<'_>, parent_kind: Option<&str>) -> bool {
+    matches!(node.kind(), "line_comment" | "block_comment")
+        || (matches!(body.kind(), "block" | "constructor_body")
+            && matches!(node.kind(), "{" | "}")
+            && node.parent().is_some_and(|parent| parent.id() == body.id()))
+        || (parent_kind == Some("string_literal") && node.kind() != "string_interpolation")
+}
+
+fn java_body_atomic(node: Node<'_>) -> bool {
+    match node.kind() {
+        "character_literal" => true,
+        "string_literal" => {
+            let mut cursor = node.walk();
+            !node
+                .named_children(&mut cursor)
+                .any(|child| child.kind() == "string_interpolation")
+        }
+        _ => false,
+    }
 }
 
 fn walk_java_primary_tree<'tree>(
@@ -2826,13 +2871,21 @@ fn walk_java_primary_tree<'tree>(
     let mut stack = vec![JavaPrimaryFrame::Enter {
         node: root,
         native_active: true,
+        parent_kind: None,
     }];
     while let Some(frame) = stack.pop() {
         match frame {
             JavaPrimaryFrame::Enter {
                 node,
                 native_active,
+                parent_kind,
             } => {
+                state.body_counts.enter_node(
+                    node,
+                    state.source,
+                    |child, body| java_body_skip(child, body, parent_kind),
+                    java_body_atomic(node),
+                );
                 let native_action = state.enter(node, native_active);
                 let native_descend = native_active
                     && matches!(
@@ -2841,16 +2894,22 @@ fn walk_java_primary_tree<'tree>(
                     );
                 let native_exit =
                     native_active && matches!(&native_action, TreeWalkAction::DescendWithExit);
-                stack.push(JavaPrimaryFrame::Exit { native_exit });
+                stack.push(JavaPrimaryFrame::Exit { node, native_exit });
                 let mut cursor = node.walk();
                 let mut children = node.children(&mut cursor).collect::<Vec<_>>();
                 children.reverse();
                 stack.extend(children.into_iter().map(|child| JavaPrimaryFrame::Enter {
                     node: child,
                     native_active: native_descend,
+                    parent_kind: Some(node.kind()),
                 }));
             }
-            JavaPrimaryFrame::Exit { native_exit } => state.exit(native_exit),
+            JavaPrimaryFrame::Exit { node, native_exit } => {
+                state
+                    .body_counts
+                    .exit_node(node, &mut state.parsed.body_normalized_token_counts);
+                state.exit(native_exit);
+            }
         }
     }
 }
@@ -3103,6 +3162,89 @@ mod source_shape_tests {
             "src/Fixture.java",
         );
         parse_java_file(&file, source, &tree)
+    }
+
+    #[test]
+    fn callable_body_counts_use_the_existing_java_walk() {
+        fn count(source: &str, name: &str) -> Option<u32> {
+            let parsed = parse(source);
+            let unit = parsed
+                .declarations()
+                .iter()
+                .find(|u| u.identifier() == name && u.is_callable())?;
+            let range = *parsed.ranges.get(unit)?.first()?;
+            parsed
+                .body_normalized_token_counts
+                .get(&(unit.clone(), range))
+                .copied()
+        }
+        assert_eq!(count("class C { void f() {} }", "f"), Some(0));
+        assert_eq!(count("abstract class C { abstract void f(); }", "f"), None);
+        assert_eq!(count("class C { native int f(); }", "f"), None);
+        assert_eq!(
+            count("class C { String f() { return \"unterminated; } }", "f"),
+            None
+        );
+        let text_block = count(
+            "class C { String f() { return \"\"\"\nhello\n\"\"\"; } }",
+            "f",
+        );
+        let longer_block = count(
+            "class C { String f() { return \"\"\"\nlonger text\n\"\"\"; } }",
+            "f",
+        );
+        assert!(text_block.is_some());
+        assert_eq!(text_block, longer_block);
+
+        assert!(
+            count("class C { void f() { Runnable r = () -> { g(); }; } }", "f").unwrap()
+                > count("class C { void f() {} }", "f").unwrap()
+        );
+        let first = count(
+            r#"class C { String f(int x) { return STR."short \{x}"; } }"#,
+            "f",
+        );
+        let second = count(
+            r#"class C { String f(int y) { return STR."much longer \{y}"; } }"#,
+            "f",
+        );
+        assert!(first.is_some());
+        assert_eq!(first, second);
+        assert_eq!(
+            first,
+            count(r#"class C { String f(int x) { return STR."\{x}"; } }"#, "f")
+        );
+        assert_eq!(
+            first,
+            count(
+                "class C { String f(int x) { return STR.\"\"\"\nshort \\s \\{x}\n\"\"\"; } }",
+                "f"
+            )
+        );
+
+        let compact = count("class C { int f(int x) { return g(x, 123); } }", "f");
+        let expanded = count(
+            "class C { int f(int longer) { // comment\n return g( longer, 1 ); } }",
+            "f",
+        );
+        assert!(compact.is_some_and(|n| n > 0));
+        assert_eq!(compact, expanded);
+        assert!(count("class C { C() { super(); } }", "C").is_some());
+        assert!(
+            count(
+                "record C(int x) { C { if (x < 0) throw new IllegalArgumentException(); } }",
+                "C"
+            )
+            .is_some()
+        );
+        assert_eq!(
+            count("class C { void f() { String s = \"x\"; } }", "f"),
+            count(
+                "class C { void f() { String longer = \"much longer\"; } }",
+                "f"
+            )
+        );
+        assert_eq!(count("class C { int f() { return (1 + ); } }", "f"), None);
     }
 
     #[test]

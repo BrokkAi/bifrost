@@ -1325,9 +1325,11 @@ fn project_kotlin_external_boundary(
                 ));
             }
             let family_unproven = owners.iter().any(|candidate| {
-                !candidate
-                    .shard
-                    .independently_enumerates_jvm_owner(&candidate.record)
+                candidate.shard.completeness()
+                    != brokk_bifrost_analysis::analyzer::semantic_model::Completeness::Complete
+                    || !candidate
+                        .shard
+                        .independently_enumerates_jvm_owner(&candidate.record)
                     || !candidate
                         .record
                         .jvm_inventory
@@ -1340,6 +1342,7 @@ fn project_kotlin_external_boundary(
                 // call targets, which is never true for an unproven
                 // family. Fail closed: claim nothing and report the gap.
                 value.status = DefinitionLookupStatus::Incomplete;
+                value.selection_reason = Some("kotlin_external_constructor_family_unproven");
                 value.diagnostics.push(DefinitionLookupDiagnostic {
                     kind: "kotlin_external_constructor_family_unproven".to_owned(),
                     message: format!(
@@ -1370,6 +1373,7 @@ fn project_kotlin_external_boundary(
                 // decision proves the receiver.
                 if value.status == DefinitionLookupStatus::NoDefinition {
                     value.status = DefinitionLookupStatus::Incomplete;
+                    value.selection_reason = Some("kotlin_external_member_prefix_unproven");
                     value.diagnostics.push(DefinitionLookupDiagnostic {
                         kind: "kotlin_external_member_prefix_unproven".to_owned(),
                         message: format!(
@@ -1555,6 +1559,7 @@ pub(crate) fn project_jvm_declaration_site(
     }
     BoundedResolution::Complete {
         value: DefinitionLookupOutcome {
+            selection_reason: None,
             selected_sites: Vec::new(),
             inventory_evidence: None,
             incomplete_evidence: None,
@@ -2084,6 +2089,7 @@ fn kotlin_import_target_incomplete(
 ) -> DefinitionLookupOutcome {
     if outcome.status == DefinitionLookupStatus::NoDefinition {
         outcome.status = DefinitionLookupStatus::Incomplete;
+        outcome.selection_reason = Some("kotlin_import_target_unavailable");
         outcome.reference.get_or_insert_with(|| {
             let mut reference = site.clone();
             reference.text = candidate.to_owned();

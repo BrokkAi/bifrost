@@ -626,6 +626,11 @@ pub(in crate::analyzer::js_ts::semantic) fn expression_value_kind(
         }
         "string" | "template_string" | "undefined" | "regex" | "string_fragment"
         | "escape_sequence" => SemanticValueKind::Constant,
+        "subscript_expression" => {
+            super::constant_string_selector::switch_selector_string_value(node, source)
+                .map(SemanticValueKind::ConstantString)
+                .unwrap_or(SemanticValueKind::Temporary)
+        }
         "meta_property" if has_child_kind(node, "import") => {
             SemanticValueKind::LanguageDefined("js.import_meta".into())
         }
@@ -1052,12 +1057,7 @@ pub(in crate::analyzer::js_ts::semantic) fn pattern_write_steps<'tree>(
                 let key = node.child_by_field_name("key");
                 if let Some(key) = key {
                     if key.kind() == "computed_property_name" {
-                        match first_non_extra_named_child(key) {
-                            Some(expression) => {
-                                steps.push(PatternWriteStep::ComputedKey(expression))
-                            }
-                            None => steps.push(PatternWriteStep::Unsupported(key)),
-                        }
+                        steps.push(PatternWriteStep::ComputedKey(key));
                     }
                 } else {
                     steps.push(PatternWriteStep::Unsupported(node));

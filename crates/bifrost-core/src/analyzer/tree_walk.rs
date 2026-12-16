@@ -10,8 +10,10 @@
 //! that do need those -- the per-language extractors -- stay in
 //! `brokk-bifrost-analysis`, which re-exports these at their original paths.
 
+use crate::analyzer::CodeUnit;
 use crate::analyzer::model::{Language, ParseError, ParseErrorKind, Range};
 use crate::cancellation::CancellationToken;
+use crate::hash::HashMap;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tree_sitter::Node;
@@ -39,18 +41,26 @@ impl BodyLeafCounter {
         }
     }
 
-    pub fn enter(&mut self, node: Node<'_>, skip: bool, atomic: bool) {
+    fn enter(&mut self, node: Node<'_>, content: Option<bool>, skip: bool, atomic: bool) {
+        if node.is_missing() || node.is_error() || node.has_error() {
+            self.count = None;
+        }
         if self.suppressed_depth != 0 {
             self.suppressed_depth += 1;
             return;
         }
-        if node.is_missing() || node.is_error() || (atomic && node.has_error()) {
-            self.count = None;
-        }
         if skip {
             self.suppressed_depth = 1;
         } else if atomic || node.child_count() == 0 {
-            if node.end_byte() > node.start_byte() {
+            let countable = if atomic {
+                true
+            } else if let Some(content) = content {
+                content
+            } else {
+                self.count = None;
+                false
+            };
+            if countable {
                 self.count = self.count.and_then(|count| count.checked_add(1));
             }
             if atomic {
@@ -67,6 +77,190 @@ impl BodyLeafCounter {
 
     pub fn finish(self) -> Option<u32> {
         self.count
+    }
+}
+
+fn body_leaf_content(node: Node<'_>, source: &str, atomic: bool) -> Option<bool> {
+    if atomic || node.child_count() != 0 || matches!(node.kind(), "," | ";") {
+        Some(false)
+    } else {
+        source
+            .get(node.byte_range())
+            .map(|text| !text.trim().is_empty())
+    }
+}
+
+fn walk_body_subtree<'tree>(root: Node<'tree>, mut visit: impl FnMut(Node<'tree>, bool)) {
+    let mut stack = vec![(root, false)];
+    while let Some((node, exiting)) = stack.pop() {
+        visit(node, exiting);
+        if !exiting {
+            stack.push((node, true));
+            let mut cursor = node.walk();
+            let children: Vec<_> = node.children(&mut cursor).collect();
+            stack.extend(children.into_iter().rev().map(|child| (child, false)));
+        }
+    }
+}
+
+/// Counts normalized body tokens in a balanced subtree traversal.
+pub fn count_body_tokens<'tree>(
+    body: Node<'tree>,
+    source: &str,
+    skip: impl Fn(Node<'tree>, Node<'tree>) -> bool,
+    atomic: impl Fn(Node<'tree>) -> bool,
+) -> Option<u32> {
+    let mut counter = BodyLeafCounter::new();
+    walk_body_subtree(body, |node, exiting| {
+        if exiting {
+            counter.exit();
+        } else {
+            let is_atomic = atomic(node);
+            counter.enter(
+                node,
+                body_leaf_content(node, source, is_atomic),
+                skip(node, body),
+                is_atomic,
+            );
+        }
+    });
+    counter.finish()
+}
+
+/// Whether this token is an outer brace of the selected body.
+pub fn is_outer_body_brace(
+    node: Node<'_>,
+    body: Node<'_>,
+    is_comment: impl Fn(Node<'_>) -> bool,
+) -> bool {
+    if node.is_named() || !matches!(node.kind(), "{" | "}") {
+        return false;
+    }
+    if !node.parent().is_some_and(|parent| parent.id() == body.id()) {
+        return false;
+    }
+    let mut cursor = body.walk();
+    let mut children = body
+        .children(&mut cursor)
+        .filter(|child| !is_comment(*child));
+    let Some(first) = children.next() else {
+        return false;
+    };
+    let Some(last) = children.last() else {
+        return false;
+    };
+    first.id() != last.id()
+        && !first.is_named()
+        && first.kind() == "{"
+        && !last.is_named()
+        && last.kind() == "}"
+}
+
+/// Counts all live callable bodies during an existing balanced tree walk.
+#[derive(Default)]
+pub struct ActiveBodyCounts<'tree> {
+    entries: Vec<(Node<'tree>, usize, CodeUnit, Range, BodyLeafCounter, bool)>,
+}
+
+impl<'tree> ActiveBodyCounts<'tree> {
+    pub fn register(
+        &mut self,
+        body: Node<'tree>,
+        declaration: Node<'tree>,
+        unit: CodeUnit,
+        range: Range,
+    ) {
+        self.entries.push((
+            body,
+            declaration.id(),
+            unit,
+            range,
+            BodyLeafCounter::new(),
+            false,
+        ));
+    }
+
+    pub fn has_active(&self) -> bool {
+        self.entries.iter().any(|entry| entry.5)
+    }
+
+    pub fn enter_node(
+        &mut self,
+        node: Node<'tree>,
+        source: &str,
+        skip: impl Fn(Node<'tree>, Node<'tree>) -> bool,
+        atomic: bool,
+    ) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let content = body_leaf_content(node, source, atomic);
+        for (body, _, _, _, counter, active) in &mut self.entries {
+            *active |= body.id() == node.id();
+            if *active {
+                counter.enter(node, content, skip(node, *body), atomic);
+            }
+        }
+    }
+
+    pub fn visit_anonymous(
+        &mut self,
+        node: Node<'tree>,
+        source: &str,
+        skip: impl Fn(Node<'tree>, Node<'tree>) -> bool,
+        atomic: impl Fn(Node<'tree>) -> bool,
+    ) {
+        if node.child_count() == 0 {
+            let is_atomic = atomic(node);
+            let content = body_leaf_content(node, source, is_atomic);
+            for (body, _, _, _, counter, active) in &mut self.entries {
+                if *active {
+                    counter.enter(node, content, skip(node, *body), is_atomic);
+                    counter.exit();
+                }
+            }
+            return;
+        }
+        walk_body_subtree(node, |current, exiting| {
+            if exiting {
+                for (_, _, _, _, counter, active) in &mut self.entries {
+                    if *active {
+                        counter.exit();
+                    }
+                }
+            } else {
+                let is_atomic = atomic(current);
+                let content = body_leaf_content(current, source, is_atomic);
+                for (body, _, _, _, counter, active) in &mut self.entries {
+                    if *active {
+                        counter.enter(current, content, skip(current, *body), is_atomic);
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn exit_node(&mut self, node: Node<'tree>, output: &mut HashMap<(CodeUnit, Range), u32>) {
+        for (_, _, _, _, counter, active) in &mut self.entries {
+            if *active {
+                counter.exit();
+            }
+        }
+        let mut index = 0;
+        while index < self.entries.len() {
+            let (body, decl, _, _, _, active) = &self.entries[index];
+            if !((*active && body.id() == node.id()) || *decl == node.id()) {
+                index += 1;
+                continue;
+            }
+            let (body, _, unit, range, counter, active) = self.entries.remove(index);
+            if active
+                && body.id() == node.id()
+                && let Some(count) = counter.finish()
+            {
+                output.insert((unit, range), count);
+            }
+        }
     }
 }
 

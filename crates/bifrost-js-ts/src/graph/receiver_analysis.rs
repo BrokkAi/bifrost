@@ -4835,7 +4835,7 @@ mod tests {
     fn duplicate_factory_uses_last_implementation() {
         with_sources(
             "receiver.cjs",
-            "const {make} = require('./factory'); make().b();",
+            "const {make} = require('./factory.cjs'); make().b();",
             &[(
                 "factory.cjs",
                 "class A { a() {} } class B { b() {} } function make() { return new A(); } function make() { return new B(); } exports.make = make;",
@@ -5365,7 +5365,7 @@ mod tests {
     #[test]
     fn factory_member_call_grammar_matrix() {
         for callee in ["makers.make", "makers['make']", "makers[\"make\"]"] {
-            let source = format!("const makers = require('./factory'); {callee}().m();");
+            let source = format!("const makers = require('./factory.cjs'); {callee}().m();");
             with_sources(
                 "receiver.cjs",
                 &source,

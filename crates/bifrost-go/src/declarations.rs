@@ -30,20 +30,6 @@ use crate::structural::GO_STRUCTURAL_SPEC;
 
 pub use brokk_bifrost_core::analyzer::common::node_source_text as go_node_text;
 
-fn is_go_trailing_comma(node: Node<'_>) -> bool {
-    if node.kind() != "," {
-        return false;
-    }
-    let mut sibling = node.next_sibling();
-    while let Some(next) = sibling {
-        if next.kind() != "comment" {
-            return matches!(next.kind(), ")" | "}" | "]");
-        }
-        sibling = next.next_sibling();
-    }
-    false
-}
-
 /// The generic receiver base and positional binder syntax, after pointer wrappers.
 /// Receiver arguments declare names rather than referring to package type names.
 pub fn go_generic_receiver_type(mut kind: Node<'_>) -> Option<Node<'_>> {
@@ -1370,14 +1356,7 @@ where
     source_imports: Vec<SourceImportFact>,
     generic_imports: Vec<SourceImportId>,
     source_declaration_units: Vec<(SourceDeclarationId, CodeUnit)>,
-    body_count: Option<(
-        Node<'structural>,
-        usize,
-        CodeUnit,
-        brokk_bifrost_core::analyzer::Range,
-        brokk_bifrost_core::analyzer::tree_walk::BodyLeafCounter,
-        bool,
-    )>,
+    body_count: brokk_bifrost_core::analyzer::tree_walk::ActiveBodyCounts<'structural>,
 }
 
 impl<'source, 'file, 'parsed, 'structural> GoPrimaryParseState<'source, 'file, 'parsed, 'structural>
@@ -1415,29 +1394,25 @@ where
             source_imports: Vec::new(),
             generic_imports: Vec::new(),
             source_declaration_units: Vec::new(),
-            body_count: None,
+            body_count: Default::default(),
         }
     }
 
     fn enter_node(&mut self, node: Node<'structural>, native_active: bool) -> TreeWalkAction {
-        if let Some((body, _, _, _, counter, active)) = &mut self.body_count {
-            if node.id() == body.id() {
-                *active = true;
-            }
-            if *active {
-                let outer_delimiter = matches!(node.kind(), "{" | "}")
+        self.body_count.enter_node(
+            node,
+            self.source,
+            |node, body| {
+                let outer = matches!(node.kind(), "{" | "}")
                     && (node.start_byte() == body.start_byte()
                         || node.end_byte() == body.end_byte());
-                let skip = matches!(node.kind(), "comment" | ";")
-                    || outer_delimiter
-                    || is_go_trailing_comma(node);
-                let atomic = matches!(
-                    node.kind(),
-                    "interpreted_string_literal" | "raw_string_literal" | "rune_literal"
-                );
-                counter.enter(node, skip, atomic);
-            }
-        }
+                node.kind() == "comment" || outer
+            },
+            matches!(
+                node.kind(),
+                "interpreted_string_literal" | "raw_string_literal" | "rune_literal"
+            ),
+        );
         self.native.capture_source_node(node);
         match node.kind() {
             "identifier" | "type_identifier" | "field_identifier" | "package_identifier" => {
@@ -1832,14 +1807,12 @@ where
             && !body.has_error()
             && !body.is_missing()
         {
-            self.body_count = Some((
+            self.body_count.register(
                 body,
-                node.id(),
+                node,
                 code_unit.clone(),
                 brokk_bifrost_core::analyzer::tree_walk::node_range(node),
-                brokk_bifrost_core::analyzer::tree_walk::BodyLeafCounter::new(),
-                false,
-            ));
+            );
         }
         Some(code_unit)
     }
@@ -2366,27 +2339,8 @@ where
     }
 
     fn exit_node(&mut self, node: Node<'structural>, native_exit: bool) {
-        if let Some((_, _, _, _, counter, true)) = &mut self.body_count {
-            counter.exit();
-        }
-        if self
-            .body_count
-            .as_ref()
-            .is_some_and(|(body, declaration, _, _, _, active)| {
-                (*active && body.id() == node.id()) || *declaration == node.id()
-            })
-        {
-            let (body, _, unit, range, counter, active) =
-                self.body_count.take().expect("Go body state");
-            if active
-                && body.id() == node.id()
-                && let Some(count) = counter.finish()
-            {
-                self.parsed
-                    .body_normalized_token_counts
-                    .insert((unit, range), count);
-            }
-        }
+        self.body_count
+            .exit_node(node, &mut self.parsed.body_normalized_token_counts);
         if native_exit {
             self.native.exit();
         }
@@ -2565,6 +2519,7 @@ mod coordinated_producer_tests {
             assert!(single.is_some());
             assert_eq!(single, count(&source(multi), "f"));
         }
+        assert_eq!(count("package p\nfunc f() { g(a,b) }", "f"), Some(5));
         assert_eq!(count("package p\nfunc empty() {}", "empty"), Some(0));
         assert_eq!(count("package p\nfunc asmOnly(x int) int", "asmOnly"), None);
         assert_eq!(

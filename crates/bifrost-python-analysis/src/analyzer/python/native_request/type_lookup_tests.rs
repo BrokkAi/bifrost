@@ -342,3 +342,70 @@ fn cls_in_a_classmethod_reports_its_class_as_a_complete_type_reference() {
         "{result:#?}"
     );
 }
+
+fn definition_for_selection_reason(
+    source: &str,
+    name: &str,
+) -> brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupOutcome {
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+        DefinitionLookupRequest, resolve_definition_batch_with_source,
+    };
+    let fixture = AnalyzerFixture::new_for_language(Language::Python, &[("app.py", source)]);
+    crate::prepare_python_workspace_for_test(&fixture.analyzer);
+    let file = ProjectFile::new(fixture.project_root(), "app.py");
+    let start = source.rfind(name).expect("reference");
+    let request = DefinitionLookupRequest {
+        file: file.clone(),
+        line: None,
+        column: None,
+        start_byte: Some(start),
+        end_byte: Some(start + name.len()),
+    };
+    resolve_definition_batch_with_source(
+        fixture.analyzer.analyzer(),
+        vec![request],
+        file,
+        std::sync::Arc::from(source),
+    )
+    .remove(0)
+}
+
+#[test]
+#[hardwon("#21805: a Python receiver-prefix content bound lost its selection label")]
+fn receiver_prefix_bound_declares_selection_reason() {
+    let mut source = String::from("def run(value):\n    value");
+    for _ in 0..129 {
+        source.push_str(".next()");
+    }
+    source.push_str(".find()\n");
+    let outcome = definition_for_selection_reason(&source, "find");
+    assert_eq!(outcome.status, brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::Incomplete, "{outcome:#?}");
+    assert_eq!(
+        outcome.selection_reason,
+        Some("python_receiver_prefix_bound"),
+        "{outcome:#?}"
+    );
+}
+
+#[test]
+#[hardwon("#21805: a module-qualified Python external provider gap lost its selection label")]
+fn external_provider_open_declares_selection_reason() {
+    let source =
+        "import missing_m2_provider\n\ndef probe():\n    missing_m2_provider.qualified()\n";
+    let outcome = definition_for_selection_reason(source, "qualified");
+    // The consumer certifies this particular import as an unindexed boundary
+    // after projection; the producer's binding reason remains available.
+    assert_eq!(outcome.status, brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::UnresolvableImportBoundary, "{outcome:#?}");
+    assert!(
+        outcome
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == "python_provider_open"),
+        "{outcome:#?}"
+    );
+    assert_eq!(
+        outcome.selection_reason,
+        Some("python_provider_open"),
+        "{outcome:#?}"
+    );
+}

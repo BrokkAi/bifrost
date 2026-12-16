@@ -525,6 +525,28 @@ impl QueryRoot for QueryLeaf {
 <!-- code-query-case:hierarchy-supertypes:expected -->
 ```json
 {
+  "diagnostics": [
+    {
+      "code": "hierarchy_incomplete",
+      "impact": "incomplete",
+      "incompleteness": "content",
+      "language": "rust",
+      "message": "hierarchy of rust.QueryLeaf is incomplete: coverage_incomplete",
+      "source": {
+        "end_byte": 85,
+        "path": "rust/hierarchy.rs",
+        "range": {
+          "end_column": 2,
+          "end_line": 7,
+          "start_column": 1,
+          "start_line": 5
+        },
+        "start_byte": 49
+      },
+      "step_index": 1,
+      "step_op": "supertypes"
+    }
+  ],
   "results": [
     {
       "end_line": 3,

@@ -70,6 +70,13 @@ pub type PythonWorkspaceRootReader = Box<
     dyn Fn(&Path, &PythonEnvironmentSnapshotInputs) -> Result<PythonWorkspaceRoot> + Send + 'static,
 >;
 pub trait AnalyzerStoreJvmPythonApi: Send + Sync {
+    fn publish_jvm_external_receipted_projection(
+        &self,
+        source: JvmExternalProjection,
+    ) -> Result<bool>;
+    fn jvm_external_partial_receipt(&self, provider: &str, receipt: &str) -> Result<bool>;
+
+    fn jvm_external_uncertified_receipts(&self, providers: &[String]) -> Result<Vec<String>>;
     fn jvm_inventory_read_clock(
         &self,
         generation: i64,
@@ -93,6 +100,23 @@ pub trait AnalyzerStoreJvmPythonApi: Send + Sync {
         }
         Ok(())
     }
+    fn publish_jvm_external_owner_inventories_from_activation_with_cancellation(
+        &self,
+        active: &ResolvedActiveSemanticModels,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("JVM publication cancelled"));
+        }
+        for shard in &active.shards {
+            if cancellation.is_cancelled() {
+                return Err(StoreError::cancelled("JVM publication cancelled"));
+            }
+            self.publish_jvm_external_owner_inventory_from_activation(shard, active)?;
+        }
+        Ok(())
+    }
+    /// The callback projects a pinned catalog handle or owned exact artifact bytes.
     fn publish_jvm_external_projection_with_certificate(
         &self,
         source: &mut dyn FnMut() -> Result<Option<JvmExternalProjection>>,
@@ -209,6 +233,7 @@ const _: fn(&dyn crate::store_api::AnalyzerStoreApi) = |store| {
         semantic_sha256: String::new(),
         provider_id: String::new(),
         source_identity: String::new(),
+        exhaustive: true,
         owners: vec![],
         members: vec![],
         supertypes: vec![],
@@ -265,6 +290,19 @@ mod tests {
         calls: usize,
     }
     impl AnalyzerStoreJvmPythonApi for CallbackStore {
+        fn publish_jvm_external_receipted_projection(
+            &self,
+            _: JvmExternalProjection,
+        ) -> Result<bool> {
+            unimplemented!()
+        }
+        fn jvm_external_partial_receipt(&self, _: &str, _: &str) -> Result<bool> {
+            unimplemented!()
+        }
+
+        fn jvm_external_uncertified_receipts(&self, _providers: &[String]) -> Result<Vec<String>> {
+            unimplemented!()
+        }
         fn jvm_inventory_read_clock(
             &self,
             _generation: i64,

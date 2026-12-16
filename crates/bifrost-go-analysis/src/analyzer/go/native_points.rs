@@ -1218,6 +1218,7 @@ fn go_declaration_definition(
         }
     }
     Some(DefinitionLookupOutcome {
+        selection_reason: None,
         selected_sites: Vec::new(),
         inventory_evidence: None,
         incomplete_evidence: None,
@@ -3925,6 +3926,7 @@ impl<'a> GoNativePointRequest<'a> {
                             query.analyzer, answer.answer.binding().completion(), &[],
                         );
                         DefinitionLookupOutcome {
+                            selection_reason: None,
                             selected_sites: Vec::new(),
                             inventory_evidence: None,
                             incomplete_evidence: None,
@@ -4413,6 +4415,7 @@ impl<'a> GoNativePointRequest<'a> {
                             let mut reference = query.site.clone();
                             reference.text = projection.direct_target.canonical_symbol;
                             *outcome = DefinitionLookupOutcome {
+                                selection_reason: None,
                                 selected_sites: Vec::new(),
                                 inventory_evidence: None,
                                 incomplete_evidence: None,
@@ -4721,6 +4724,7 @@ impl<'a> GoNativePointRequest<'a> {
             *exact_external_call = None;
             *external_callee_identity = None;
             let DefinitionLookupOutcome {
+                selection_reason: _,
                 selected_sites,
                 // Keep query-local causes of incompleteness, never target proof.
                 inventory_evidence: _,

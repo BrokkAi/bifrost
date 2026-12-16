@@ -10,6 +10,32 @@ use brokk_bifrost_store_api::{
     jvm_external_publication::JvmExternalProjection,
     model_catalog::CatalogValue as Value,
 };
+
+/// JVM provider IDs bind the manifest semantic digest, which includes manifest
+/// completeness. Keep that identity sound if activation policy ever changes.
+pub fn effective_jvm_completeness(
+    shard: &crate::active_models::ActiveSemanticModelShard,
+) -> brokk_bifrost_semantic_model::analyzer::semantic_model::Completeness {
+    let effective = shard.completeness();
+    assert_eq!(
+        effective,
+        manifest_jvm_completeness(&shard.manifest),
+        "JVM activation completeness must match its digest-bound manifest"
+    );
+    effective
+}
+
+/// Catalog-only JVM projections can use the manifest because JVM activation
+/// does not downgrade completeness. The semantic digest binds this value.
+pub fn manifest_jvm_completeness(
+    manifest: &brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::CompiledPackManifest,
+) -> brokk_bifrost_semantic_model::analyzer::semantic_model::Completeness {
+    assert!(matches!(
+        manifest.language.as_str(),
+        "java" | "kotlin" | "scala"
+    ));
+    manifest.completeness
+}
 /// A projected declaration parameter. Missing bounds cannot prove unboundedness.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,17 +93,19 @@ pub fn complete_jvm_pack_declaration_names(
         .map(|shard| shard.shard_id.as_str())
         .collect();
     let mut observed = brokk_bifrost_core::hash::HashSet::default();
-    let mut names = HashMap::default();
+    let mut by_shard = HashMap::<String, Vec<(String, String)>>::default();
+    let mut ids = brokk_bifrost_core::hash::HashSet::default();
     for (shard, id, name) in rows {
         if !expected.contains(shard.as_str()) {
             continue;
         }
-        observed.insert(shard);
+        observed.insert(shard.clone());
         match (id, name) {
             (Some(id), Some(name)) => {
-                if names.insert(id, name).is_some() {
+                if !ids.insert(id.clone()) {
                     return Err("duplicate pack declaration id");
                 }
+                by_shard.entry(shard).or_default().push((id, name));
             }
             (None, None) => {}
             _ => return Err("invalid pack declaration name row"),
@@ -86,9 +114,29 @@ pub fn complete_jvm_pack_declaration_names(
     if observed.len() != expected.len() {
         return Ok(None);
     }
+    let mut seen_names = brokk_bifrost_core::hash::HashSet::default();
+    let mut names = HashMap::default();
+    for shard in &manifest.shards {
+        if let Some(entries) = by_shard.remove(&shard.shard_id) {
+            for (id, name) in entries {
+                if seen_names.insert(name.clone()) {
+                    names.insert(id, name);
+                }
+            }
+        }
+    }
     Ok(Some(names))
 }
 
+/// Whether this owner can contribute a public inventory row.
+pub fn jvm_external_owner_is_projectable(
+    owner: &brokk_bifrost_semantic_model::analyzer::semantic_model::TypeFact,
+) -> bool {
+    owner.jvm_hierarchy_only.is_none() && owner.guard.is_none()
+}
+
+/// A record the builder drops (guarded owner or member, collapsed duplicate, or member of a dropped owner) clears `exhaustive` and its id never enters any resolution map.
+///
 /// Convert one declaration shard to the exact inventory table column order.
 ///
 /// `catalog_names` resolves `Declared` parent ids outside this shard to
@@ -102,6 +150,50 @@ pub fn jvm_external_projection<'a>(
     members: impl IntoIterator<Item = &'a MemberFact>,
     complete: bool,
     catalog_names: &HashMap<String, String>,
+) -> Result<JvmExternalProjection> {
+    jvm_external_projection_impl(
+        semantic_sha256,
+        source_identity,
+        types,
+        members,
+        complete,
+        catalog_names,
+        None,
+    )
+}
+
+/// Project against the complete pack-wide retained owner map.
+pub fn jvm_external_projection_for_pack<'a>(
+    semantic_sha256: String,
+    source_identity: String,
+    types: impl IntoIterator<
+        Item = &'a brokk_bifrost_semantic_model::analyzer::semantic_model::TypeFact,
+    >,
+    members: impl IntoIterator<Item = &'a MemberFact>,
+    complete: bool,
+    catalog_names: &HashMap<String, String>,
+) -> Result<JvmExternalProjection> {
+    jvm_external_projection_impl(
+        semantic_sha256,
+        source_identity,
+        types,
+        members,
+        complete,
+        catalog_names,
+        Some(catalog_names),
+    )
+}
+
+fn jvm_external_projection_impl<'a>(
+    semantic_sha256: String,
+    source_identity: String,
+    types: impl IntoIterator<
+        Item = &'a brokk_bifrost_semantic_model::analyzer::semantic_model::TypeFact,
+    >,
+    members: impl IntoIterator<Item = &'a MemberFact>,
+    complete: bool,
+    catalog_names: &HashMap<String, String>,
+    retained_pack_names: Option<&HashMap<String, String>>,
 ) -> Result<JvmExternalProjection> {
     let provider_id = jvm_external_provider_id(&semantic_sha256);
     let all_types = types.into_iter().collect::<Vec<_>>();
@@ -121,42 +213,66 @@ pub fn jvm_external_projection<'a>(
         .filter(|owner| owner.jvm_hierarchy_only.is_none())
         .collect::<Vec<_>>();
     let members = members.into_iter().collect::<Vec<_>>();
-    let mut names_by_id = types
+    let mut exhaustive = complete;
+    let mut seen_names = brokk_bifrost_core::hash::HashSet::default();
+    let mut duplicate_names = brokk_bifrost_core::hash::HashSet::default();
+    let mut kept_types = Vec::new();
+    for owner in &types {
+        if !jvm_external_owner_is_projectable(owner) {
+            exhaustive = false;
+            continue;
+        }
+        if !seen_names.insert(owner.name.as_str()) {
+            duplicate_names.insert(owner.name.as_str());
+            exhaustive = false;
+            continue;
+        }
+        if retained_pack_names.is_some_and(|names| !names.contains_key(&owner.id)) {
+            exhaustive = false;
+            continue;
+        }
+        kept_types.push(*owner);
+    }
+    let kept_ids: brokk_bifrost_core::hash::HashSet<_> =
+        kept_types.iter().map(|owner| owner.id.as_str()).collect();
+    let local_ids: brokk_bifrost_core::hash::HashSet<_> =
+        all_types.iter().map(|owner| owner.id.as_str()).collect();
+    let mut names_by_id = kept_types
         .iter()
-        .filter(|owner| !all_hidden_ids.contains(owner.id.as_str()))
         .map(|owner| (owner.id.as_str(), owner.name.as_str()))
         .collect::<HashMap<_, _>>();
-    // Shard-local records win; a hidden declaration is never catalog-visible.
     for (id, name) in catalog_names {
-        if !all_hidden_ids.contains(id.as_str()) {
+        if !local_ids.contains(id.as_str()) {
             names_by_id.entry(id.as_str()).or_insert(name.as_str());
         }
     }
-    let mut owners_by_name = HashMap::<&str, usize>::default();
-    for owner in &types {
-        *owners_by_name.entry(&owner.name).or_default() += 1;
-    }
     let mut members_by_owner = HashMap::<&str, Vec<&MemberFact>>::default();
-    for member in members {
-        members_by_owner
-            .entry(&member.owner)
-            .or_default()
-            .push(member);
+    let mut owners_with_guarded_members = brokk_bifrost_core::hash::HashSet::default();
+    for member in &members {
+        if member.guard.is_some() {
+            if kept_ids.contains(member.owner.as_str()) {
+                owners_with_guarded_members.insert(member.owner.as_str());
+                exhaustive = false;
+            }
+            continue;
+        }
+        if kept_ids.contains(member.owner.as_str()) {
+            members_by_owner
+                .entry(&member.owner)
+                .or_default()
+                .push(*member);
+        }
     }
     let mut projection = JvmExternalProjection {
         semantic_sha256,
         provider_id: provider_id.clone(),
         source_identity,
+        exhaustive: complete,
         owners: Vec::new(),
         members: Vec::new(),
         supertypes: Vec::new(),
     };
-    let mut projected_names = brokk_bifrost_core::hash::HashSet::default();
-    for owner in types {
-        // A duplicate fact must not contribute rows to the first fact's owner.
-        if !projected_names.insert(owner.name.as_str()) {
-            continue;
-        }
+    for owner in kept_types {
         let owner_members = members_by_owner.get(owner.id.as_str());
         let additional_members = owner
             .jvm_inventory
@@ -185,11 +301,10 @@ pub fn jvm_external_projection<'a>(
                 && (matches!(&parent.target, TypeRef::Named { name, .. } if !name.is_empty())
                     || matches!(&parent.target, TypeRef::Declared { id, .. } if names_by_id.contains_key(id.as_str())))
         };
-        let owner_base_complete = (complete || owner.jvm_inventory.is_some())
-            && owners_by_name[owner.name.as_str()] == 1
+        let owner_base_complete = complete
+            && !duplicate_names.contains(owner.name.as_str())
             && owner.guard.is_none()
-            && owner_members
-                .is_none_or(|members| members.iter().all(|member| member.guard.is_none()))
+            && !owners_with_guarded_members.contains(owner.id.as_str())
             && additional_members
                 .clone()
                 .all(|member| member.guard.is_none());
@@ -249,8 +364,11 @@ pub fn jvm_external_projection<'a>(
             .flatten()
             .copied()
             .chain(additional_members)
-            .filter(|member| member.guard.is_none())
         {
+            if member.guard.is_some() {
+                exhaustive = false;
+                continue;
+            }
             // The lowerer of these rows resolves nominal signature spellings.
             // A producer records proven types as `Declared` ids; rewrite them
             // through the same shard and catalog names the parent edges use.
@@ -268,7 +386,7 @@ pub fn jvm_external_projection<'a>(
                 text(jvm_declared_visibility(member.visibility).label()),
                 boolean(member.is_static),
                 boolean(signature.is_some()),
-                boolean(member.callable_family_complete),
+                boolean(complete && member.callable_family_complete),
                 member
                     .non_overridable
                     .as_ref()
@@ -335,6 +453,9 @@ pub fn jvm_external_projection<'a>(
         }
         for (ordinal, parent) in hierarchy.iter().enumerate() {
             if !hierarchy_projected(parent) {
+                if !hierarchy_hidden(parent) {
+                    exhaustive = false;
+                }
                 continue;
             }
             let fqn = match &parent.target {
@@ -356,6 +477,20 @@ pub fn jvm_external_projection<'a>(
                     })?),
                 ]);
             }
+        }
+    }
+    if members.iter().any(|member| {
+        !all_hidden_ids.contains(member.owner.as_str()) && !kept_ids.contains(member.owner.as_str())
+    }) {
+        exhaustive = false;
+    }
+    projection.exhaustive = exhaustive;
+    if !exhaustive {
+        for owner in &mut projection.owners {
+            owner[2..6].fill(Value::Integer(0));
+        }
+        for member in &mut projection.members {
+            member[8] = Value::Integer(0);
         }
     }
     Ok(projection)
@@ -593,6 +728,49 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#21138: partial JVM packs cannot certify owner or member exhaustion")]
+    fn partial_projection_preserves_members_but_withdraws_exhaustion() {
+        let (mut owner, _, mut member) = facts();
+        owner.jvm_inventory.as_mut().unwrap().supertypes.clear();
+        member.callable_family_complete = true;
+        let project = |complete| {
+            jvm_external_projection(
+                "digest".into(),
+                "source".into(),
+                [&owner],
+                [&member],
+                complete,
+                &HashMap::default(),
+            )
+            .unwrap()
+        };
+        let complete = project(true);
+        let partial = project(false);
+        assert!(complete.exhaustive);
+        assert!(!partial.exhaustive);
+        assert_eq!(complete.owners[0][2..6], vec![Value::Integer(1); 4]);
+        assert_eq!(partial.owners[0][2..6], vec![Value::Integer(0); 4]);
+        assert_eq!(complete.members.len(), 1);
+        assert_eq!(partial.members.len(), 1);
+        assert_eq!(complete.members[0][8], Value::Integer(1));
+        assert_eq!(partial.members[0][8], Value::Integer(0));
+        let mut guarded_member = member.clone();
+        guarded_member.guard = Some(DeclarationGuard::default());
+        let guarded = jvm_external_projection(
+            "digest".into(),
+            "source".into(),
+            [&owner],
+            [&guarded_member],
+            true,
+            &HashMap::default(),
+        )
+        .unwrap();
+        assert!(!guarded.exhaustive);
+        assert_eq!(guarded.owners[0][2..6], vec![Value::Integer(0); 4]);
+        assert!(guarded.members.is_empty());
+    }
+
+    #[test]
     #[hardwon(
         "#17104: a hidden ancestor zeroed owner-local declared coverage, so Scala and Kotlin lost declared constructor and member resolution"
     )]
@@ -670,12 +848,19 @@ mod tests {
             Value::Integer(1),
             Value::Integer(0),
         ];
+        let guarded = jvm_external_projection(
+            "digest".into(),
+            "source".into(),
+            [&guarded_owner, &hidden],
+            [&member],
+            true,
+            &HashMap::default(),
+        )
+        .unwrap();
+        assert!(!guarded.exhaustive);
+        assert!(guarded.owners.is_empty());
+        assert!(guarded.members.is_empty());
         for (types, member, expected) in [
-            (
-                vec![guarded_owner, hidden.clone()],
-                member.clone(),
-                &declared_open,
-            ),
             (
                 vec![visible.clone(), hidden.clone()],
                 guarded_member,
@@ -689,12 +874,12 @@ mod tests {
             (
                 vec![unresolved, hidden.clone()],
                 member.clone(),
-                &hierarchy_open,
+                &declared_open,
             ),
             (
                 vec![empty_name, hidden.clone()],
                 member.clone(),
-                &hierarchy_open,
+                &declared_open,
             ),
             (
                 vec![visible.clone(), hidden.clone(), hidden.clone()],
@@ -795,15 +980,8 @@ mod tests {
             .iter()
             .find(|row| row[1] == Value::Text("com.acme.Widget".into()))
             .unwrap();
-        assert_eq!(
-            owner[2..6],
-            [
-                Value::Integer(1),
-                Value::Integer(1),
-                Value::Integer(1),
-                Value::Integer(0)
-            ]
-        );
+        assert!(!projection.exhaustive);
+        assert_eq!(owner[2..6], vec![Value::Integer(0); 4]);
         assert!(projection.supertypes.is_empty());
     }
 

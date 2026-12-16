@@ -80,6 +80,7 @@ pub(crate) fn go_selected_model_receiver_call_at_call(
     };
     let mut result = GoSelectedModelReceiverCall {
         outcome: DefinitionLookupOutcome {
+            selection_reason: None,
             selected_sites: Vec::new(),
             inventory_evidence: None,
             incomplete_evidence: None,

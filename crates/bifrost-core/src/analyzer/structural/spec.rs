@@ -51,6 +51,13 @@ pub fn supports_kind_from_table(
             .any(|(_, fact_kind)| fact_kind.satisfies(kind))
 }
 
+/// One operator in a transient comparison-chain domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComparisonOperator {
+    pub span: Span,
+    pub canonical_name: Option<&'static str>,
+}
+
 /// A binding whose name is written outside its owning scope.
 /// The name retains its source token identity; the consuming scope owns its
 /// activation, as for a parameter written directly in that scope.
@@ -905,8 +912,17 @@ pub trait StructuralSpec: Send + Sync + 'static {
         !matches!(role, Role::Block)
     }
 
-    /// Whether this adapter supports a newly introduced kind/role combination.
+    /// Kind/role combinations whose queries this adapter answers completely.
+    /// Declare a pair only when every grammar form of that kind emits the role
+    /// or provably has no such role; the default supports none of the gated pairs.
     fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+        &[]
+    }
+
+    /// Operator values for which every matching owner is modeled completely.
+    /// Declared kinds must have no subtypes: capability checks use the same
+    /// owner-kind semantics as whole-pair certificates.
+    fn supported_kind_operator_values(&self) -> &'static [(NormalizedKind, &'static str)] {
         &[]
     }
 
@@ -1000,15 +1016,15 @@ pub trait StructuralSpec: Send + Sync + 'static {
     /// Complete comparison operator spans from this grammar node. Unknown by
     /// default. This transient shape is only a negative candidate proof: it
     /// does not publish singular roles or correlated operand pairs.
-    /// Each span must be both the exact name and text spelling used by an
-    /// un-normalized Operator role; otherwise the adapter must return None.
+    /// Each span and optional canonical name must match the corresponding
+    /// Operator role, retaining raw source text for text predicates.
     /// Call `step` before inspecting each child or growing the result and once
     /// before returning a complete answer; a stopped callback must return None.
     fn comparison_operator_spans(
         &self,
         _node: Node<'_>,
         _step: &mut dyn FnMut() -> bool,
-    ) -> Option<Vec<Span>> {
+    ) -> Option<Vec<ComparisonOperator>> {
         None
     }
 
@@ -1823,6 +1839,7 @@ impl CompiledKinds {
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub struct PendingRoleTarget {
+    pub canonical_operator: Option<&'static str>,
     pub role: Role,
     pub mode: ArgumentMode,
     pub keyword: Option<SourceOccurrenceId>,
@@ -2411,6 +2428,39 @@ impl<'a> RoleSink<'a> {
         let _ = self.push(role, ArgumentMode::Plain, None, target, Some(name_node));
     }
 
+    /// Attach a selected operator node with a grammar-proven spelling.
+    pub fn canonical_operator_node(&mut self, node: Node<'_>, spelling: &'static str) {
+        if self.push(Role::Operator, ArgumentMode::Plain, None, node, Some(node)) {
+            let target = self.roles.last_mut().expect("operator edge was pushed");
+            assert_eq!(target.role, Role::Operator);
+            target.canonical_operator = Some(spelling);
+        }
+    }
+
+    /// Attach an operator with a grammar-proven canonical spelling and exact span.
+    pub fn canonical_operator(&mut self, span: Span, spelling: &'static str) {
+        if !self.should_continue() {
+            return;
+        }
+        let Some(occurrence) = self.checked_span(span) else {
+            return;
+        };
+        push_role_value(
+            &mut self.admission,
+            &mut self.stop,
+            &mut self.roles,
+            PendingRoleTarget {
+                canonical_operator: Some(spelling),
+                role: Role::Operator,
+                mode: ArgumentMode::Plain,
+                keyword: None,
+                target: PendingRoleTargetKind::Span(span),
+                occurrence,
+                name: Some(occurrence),
+            },
+        );
+    }
+
     /// Attach the terminal name of a path and, when it spans multiple nodes,
     /// the full path span as a second name edge.
     pub fn role_named_between_nodes(
@@ -2493,6 +2543,7 @@ impl<'a> RoleSink<'a> {
             &mut self.stop,
             &mut self.roles,
             PendingRoleTarget {
+                canonical_operator: None,
                 role: Role::Kwarg,
                 mode: ArgumentMode::Plain,
                 keyword: Some(keyword),
@@ -2533,6 +2584,7 @@ impl<'a> RoleSink<'a> {
             &mut self.stop,
             &mut self.roles,
             PendingRoleTarget {
+                canonical_operator: None,
                 role: if keyword.is_some() {
                     Role::Kwarg
                 } else {
@@ -2580,6 +2632,7 @@ impl<'a> RoleSink<'a> {
             &mut self.stop,
             &mut self.roles,
             PendingRoleTarget {
+                canonical_operator: None,
                 role,
                 mode,
                 keyword,
@@ -2619,6 +2672,7 @@ impl<'a> RoleSink<'a> {
             &mut self.stop,
             &mut self.roles,
             PendingRoleTarget {
+                canonical_operator: None,
                 role,
                 mode,
                 keyword,

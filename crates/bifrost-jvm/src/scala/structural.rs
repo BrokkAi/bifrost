@@ -3,8 +3,9 @@
 use crate::scala::ambient_use::scala_declaration_ambient_use;
 use brokk_bifrost_core::analyzer::model::AmbientUseRole;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
-    attach_argument_role_with_derived_name, attach_role_with_derived_name, attach_terminal_callee,
-    chain_name_child, field_name_in_parent, first_named_child, nearest_ancestor,
+    attach_argument_role_with_derived_name, attach_operator_role, attach_role_with_derived_name,
+    attach_terminal_callee, chain_name_child, field_name_in_parent, first_named_child,
+    nearest_ancestor,
 };
 use brokk_bifrost_core::analyzer::structural::callable::{
     CallKind, CallSiteContext, CallSiteFacts,
@@ -1242,6 +1243,15 @@ impl StructuralSpec for ScalaStructuralSpec {
         )
     }
 
+    fn supported_kind_operator_values(&self) -> &'static [(NormalizedKind, &'static str)] {
+        &[(NormalizedKind::Assignment, "=")]
+    }
+
+    fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+        // Compound assignment is an infix call, so assignment/operator is incomplete.
+        &[]
+    }
+
     fn supports_role(&self, role: Role) -> bool {
         // #2647: not yet extracted by this adapter.
         role != Role::Block
@@ -1402,44 +1412,57 @@ impl StructuralSpec for ScalaStructuralSpec {
                     attach_class_parameters(sink, node);
                 }
             }
-            NormalizedKind::Assignment => match node.kind() {
-                "val_definition" | "var_definition" => {
-                    if let Some(pattern) = node.child_by_field_name("pattern") {
-                        attach_role_with_derived_name(sink, Role::Left, pattern, pattern_name_node);
-                        for name in scala_declaration_binding_names(node, sink.source()) {
-                            sink.add_name(name);
+            NormalizedKind::Assignment => {
+                attach_operator_role(sink, node, &["="], Some);
+                match node.kind() {
+                    "val_definition" | "var_definition" => {
+                        if let Some(pattern) = node.child_by_field_name("pattern") {
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Left,
+                                pattern,
+                                pattern_name_node,
+                            );
+                            for name in scala_declaration_binding_names(node, sink.source()) {
+                                sink.add_name(name);
+                            }
+                        }
+                        if let Some(value) = node.child_by_field_name("value") {
+                            let value = expression_target_node(value);
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Right,
+                                value,
+                                expression_name_node,
+                            );
+                        }
+                        attach_decorators(sink, node);
+                    }
+                    _ => {
+                        if let Some(left) = node.child_by_field_name("left") {
+                            let left = expression_target_node(left);
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Left,
+                                left,
+                                expression_name_node,
+                            );
+                            if let Some(name) = expression_name_node(left) {
+                                sink.set_name(name);
+                            }
+                        }
+                        if let Some(right) = node.child_by_field_name("right") {
+                            let right = expression_target_node(right);
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Right,
+                                right,
+                                expression_name_node,
+                            );
                         }
                     }
-                    if let Some(value) = node.child_by_field_name("value") {
-                        let value = expression_target_node(value);
-                        attach_role_with_derived_name(
-                            sink,
-                            Role::Right,
-                            value,
-                            expression_name_node,
-                        );
-                    }
-                    attach_decorators(sink, node);
                 }
-                _ => {
-                    if let Some(left) = node.child_by_field_name("left") {
-                        let left = expression_target_node(left);
-                        attach_role_with_derived_name(sink, Role::Left, left, expression_name_node);
-                        if let Some(name) = expression_name_node(left) {
-                            sink.set_name(name);
-                        }
-                    }
-                    if let Some(right) = node.child_by_field_name("right") {
-                        let right = expression_target_node(right);
-                        attach_role_with_derived_name(
-                            sink,
-                            Role::Right,
-                            right,
-                            expression_name_node,
-                        );
-                    }
-                }
-            },
+            }
             NormalizedKind::Import => attach_import_modules(sink, node),
             NormalizedKind::Decorator => {
                 if let Some(name) = annotation_name(node) {

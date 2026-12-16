@@ -53,16 +53,18 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
     DependencyArtifactRole, DependencyPackAdapter, DependencyPackLimits, DurablePackSource,
     DurablePackSourceKind, ExactArtifact, ExactDependencyArtifact, ExpectedReleaseInstall,
     ExternalArtifactKind, GENERATED_PRODUCTION_CACHE_VERSION, GeneratedProductionKey,
-    PackExtractionAccounting, PackExtractionGap, PackExtractionSourceEntry,
-    ProcedureSummaryMemberKey, ProducerDiagnostic, ProducerDiagnosticSeverity, Provenance,
-    ResolvedActiveSemanticModels, ReuseDecision, SEMANTIC_MODEL_SUPPORTED_SCHEMA_VERSIONS, Safety,
-    SemanticModelActivationControl, SemanticModelActivationEvidence,
-    SemanticModelActivationRequest, SemanticModelControlAction, SemanticModelControlScope,
-    SemanticModelPackSelector, SemanticModelResolutionOutcome, SemanticModelRuntimeOutcome,
-    SemanticPackCatalog, acquire_active_semantic_models, compile_exact_dependency_production,
-    compile_pack, decode_manifest, lowest_schema_version, pack_rejects_are_warning_only,
+    PackExtractionAccounting, ProcedureSummaryMemberKey, ProducerDiagnostic,
+    ProducerDiagnosticSeverity, Provenance, ResolvedActiveSemanticModels, ReuseDecision,
+    SEMANTIC_MODEL_SUPPORTED_SCHEMA_VERSIONS, Safety, SemanticModelActivationControl,
+    SemanticModelActivationEvidence, SemanticModelActivationRequest, SemanticModelControlAction,
+    SemanticModelControlScope, SemanticModelPackSelector, SemanticModelResolutionOutcome,
+    SemanticModelRuntimeOutcome, SemanticPackCatalog, acquire_active_semantic_models,
+    compile_exact_dependency_production, compile_pack, decode_manifest, lowest_schema_version,
     read_exact_artifact, read_exact_source_set, resolve_active_semantic_models,
     verify_recorded_generated_production_digest,
+};
+use brokk_bifrost_analysis::analyzer::semantic_model::{
+    PackExtractionGap, PackExtractionSourceEntry,
 };
 use brokk_bifrost_analysis::analyzer::store::active_models::{
     ActivatedSemanticModelRecord, SemanticModelMatch,
@@ -442,10 +444,37 @@ fn release_error_count(rejects: &[ReleaseReject]) -> u64 {
     u64::try_from(
         rejects
             .iter()
-            .filter(|r| r.severity == ReleaseRejectSeverity::Error)
+            .filter(|r| {
+                r.severity == ReleaseRejectSeverity::Error
+                    || matches!(
+                        r.code.as_str(),
+                        "scala.extraction.duplicate_declaration"
+                            | "scala.extraction.source_ambiguous"
+                    )
+            })
             .count(),
     )
     .unwrap_or(u64::MAX)
+}
+
+fn decide_release_pack(
+    validated: &brokk_bifrost_analysis::analyzer::semantic_model::catalog::AdmissionValidatedPack,
+    report: Option<
+        &brokk_bifrost_analysis::analyzer::semantic_model::producer::ProductionLossReport,
+    >,
+    rejects: &[ReleaseReject],
+    suppressed: u64,
+) -> Result<PackExtractionAccounting, BundleError> {
+    brokk_bifrost_analysis::analyzer::semantic_model::dependency::decide_release_pack_admission(
+        &validated.validated().manifest,
+        Some(validated),
+        report,
+        Some(&extraction_accounting(rejects, suppressed)),
+        release_error_count(rejects),
+        suppressed,
+    )
+    .map(|decision| decision.expect("decoded pack has a final admission decision"))
+    .map_err(|error| BundleError::new(error.to_string()))
 }
 
 impl ReleaseGeneratedProduction {
@@ -487,56 +516,6 @@ impl ReleaseGeneratedProduction {
         match self.input_slots.as_deref() {
             Some(slots) => catalog.install_release_generated(key, pack, source, extraction, slots),
             None => catalog.install_legacy_release_generated(key, pack, source, extraction),
-        }
-    }
-    fn install_with_receipt(
-        &self,
-        catalog: &SemanticPackCatalog,
-        release: &AcquisitionReceiptRelease,
-        key: &GeneratedProductionKey,
-        pack: &CompiledSemanticModelPack,
-        source: &DurablePackSource,
-        extraction: &PackExtractionAccounting,
-    ) -> Result<
-        (
-            brokk_bifrost_analysis::analyzer::semantic_model::catalog::GeneratedInstallOutcome,
-            Vec<AcquisitionReceiptSource>,
-        ),
-        brokk_bifrost_analysis::analyzer::semantic_model::CatalogError,
-    > {
-        if use_typed_receipt(&pack.manifest, self.loss_report.is_some()) {
-            let fallback = Default::default();
-            let report = self.loss_report.as_ref().unwrap_or(&fallback);
-            let errors = release_error_count(&self.rejects);
-            return match self.input_slots.as_deref() {
-                Some(slots) => catalog.install_release_generated_for_receipt_typed(
-                    release,
-                    key,
-                    pack,
-                    source,
-                    report,
-                    errors,
-                    self.suppressed_rejects,
-                    slots,
-                ),
-                None => catalog.install_legacy_release_generated_for_receipt_typed(
-                    release,
-                    key,
-                    pack,
-                    source,
-                    report,
-                    errors,
-                    self.suppressed_rejects,
-                ),
-            };
-        }
-        match self.input_slots.as_deref() {
-            Some(slots) => catalog.install_release_generated_for_receipt(
-                release, key, pack, source, extraction, slots,
-            ),
-            None => catalog.install_legacy_release_generated_for_receipt(
-                release, key, pack, source, extraction,
-            ),
         }
     }
 }
@@ -673,15 +652,27 @@ enum GeneratedProductionReuse {
     StaleSchema { recorded: u32, current: u32 },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VerifiedReleaseBundle {
     bundle: ReleaseBundle,
     generated_reuse: Vec<GeneratedProductionReuse>,
     curated_packs: Vec<CompiledSemanticModelPack>,
+    curated_witnesses:
+        Vec<brokk_bifrost_analysis::analyzer::semantic_model::catalog::AdmissionValidatedPack>,
+    generated_witnesses: Vec<
+        Option<brokk_bifrost_analysis::analyzer::semantic_model::catalog::AdmissionValidatedPack>,
+    >,
     /// One entry per indexed generated production. `Some` exactly where the
     /// matching `generated_reuse` entry is `Eligible`: a production this build
     /// will not install is verified from the index and never decoded.
     generated_packs: Vec<Option<CompiledSemanticModelPack>>,
+}
+
+impl std::fmt::Debug for VerifiedReleaseBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedReleaseBundle")
+            .field("bundle", &self.bundle)
+            .finish_non_exhaustive()
+    }
 }
 
 struct VerifiedBundleHeader {
@@ -744,12 +735,24 @@ fn verify_release_bundle_for_startup(
 /// that can satisfy this exact request. It cannot be passed to the exhaustive
 /// release installer or used as a proof for another request.
 #[cfg(feature = "download")]
-#[derive(Debug)]
 pub(crate) struct VerifiedAcquisitionBundle {
     bundle: ReleaseBundle,
     request: AcquisitionReceiptRequest,
     curated_packs: Vec<(usize, CompiledSemanticModelPack)>,
     generated_packs: Vec<(usize, CompiledSemanticModelPack)>,
+    curated_witnesses:
+        Vec<brokk_bifrost_analysis::analyzer::semantic_model::catalog::AdmissionValidatedPack>,
+    generated_witnesses:
+        Vec<brokk_bifrost_analysis::analyzer::semantic_model::catalog::AdmissionValidatedPack>,
+}
+
+#[cfg(feature = "download")]
+impl std::fmt::Debug for VerifiedAcquisitionBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedAcquisitionBundle")
+            .field("bundle", &self.bundle)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "download")]
@@ -2892,7 +2895,13 @@ pub(crate) fn verify_release_bundle_for_approval(
         .zip(&verified.generated_packs)
     {
         if decoded.is_none() {
-            verify_generated_production_pack(output_root, generated)?;
+            let (_compiled, validated) = verify_generated_production_pack(output_root, generated)?;
+            decide_release_pack(
+                &validated,
+                generated.loss_report.as_ref(),
+                &generated.rejects,
+                generated.suppressed_rejects,
+            )?;
         }
     }
     Ok(verified.bundle)
@@ -2921,11 +2930,20 @@ fn verify_release_bundle_for_cache_version(
         rejects,
     } = verify_release_bundle_header(output_root, current_cache_version)?;
     let mut curated_packs = Vec::with_capacity(index.packs.len());
-    for pack in &index.packs {
-        let compiled =
+    let mut curated_witnesses = Vec::with_capacity(index.packs.len());
+    let mut generated_witnesses = Vec::with_capacity(index.generated_productions.len());
+    for (pack, rejects) in index.packs.iter().zip(&rejects.packs) {
+        let (compiled, validated) =
             read_compiled_pack(output_root, &pack.pack_id, &pack.manifest, &pack.shards)?;
         verify_release_pack_metadata(output_root, pack, &compiled.manifest)?;
+        decide_release_pack(
+            &validated,
+            pack.loss_report.as_ref(),
+            &rejects.rejects,
+            rejects.suppressed_rejects,
+        )?;
         curated_packs.push(compiled);
+        curated_witnesses.push(validated);
     }
     let mut generated_packs = Vec::with_capacity(index.generated_productions.len());
     for (generated, reuse) in index.generated_productions.iter().zip(&generated_reuse) {
@@ -2934,14 +2952,25 @@ fn verify_release_bundle_for_cache_version(
         // keep their whole-bundle checksum coverage, and the decode cost
         // leaves the first request's critical path (#3364).
         generated_packs.push(if *reuse == GeneratedProductionReuse::Eligible {
-            Some(verify_generated_production_pack(output_root, generated)?)
+            let (compiled, validated) = verify_generated_production_pack(output_root, generated)?;
+            decide_release_pack(
+                &validated,
+                generated.loss_report.as_ref(),
+                &generated.rejects,
+                generated.suppressed_rejects,
+            )?;
+            generated_witnesses.push(Some(validated));
+            Some(compiled)
         } else {
+            generated_witnesses.push(None);
             None
         });
     }
     Ok(VerifiedReleaseBundle {
         bundle: ReleaseBundle { index, rejects },
         generated_reuse,
+        curated_witnesses,
+        generated_witnesses,
         curated_packs,
         generated_packs,
     })
@@ -2987,6 +3016,8 @@ pub(crate) fn verify_release_bundle_for_acquisition(
     } = verify_release_bundle_header(output_root, GENERATED_PRODUCTION_CACHE_VERSION)?;
 
     let mut curated_packs = Vec::new();
+    let mut curated_witnesses = Vec::new();
+    let mut generated_witnesses = Vec::new();
     for (position, pack) in index.packs.iter().enumerate() {
         let (manifest, manifest_bytes) =
             read_compiled_manifest(output_root, &pack.pack_id, &pack.manifest)?;
@@ -2998,14 +3029,22 @@ pub(crate) fn verify_release_bundle_for_acquisition(
             &manifest.ecosystem,
             None,
         ) {
-            let compiled = read_compiled_pack_from_manifest(
+            let (compiled, validated) = read_compiled_pack_from_manifest(
                 output_root,
                 &pack.pack_id,
                 manifest,
                 manifest_bytes,
                 &pack.shards,
             )?;
+            let pack_rejects = &rejects.packs[position];
+            decide_release_pack(
+                &validated,
+                pack.loss_report.as_ref(),
+                &pack_rejects.rejects,
+                pack_rejects.suppressed_rejects,
+            )?;
             curated_packs.push((position, compiled));
+            curated_witnesses.push(validated);
         }
     }
 
@@ -3031,19 +3070,28 @@ pub(crate) fn verify_release_bundle_for_acquisition(
             Some(&generated.production_digest),
         );
         if selected {
-            let compiled = read_compiled_pack_from_manifest(
+            let (compiled, validated) = read_compiled_pack_from_manifest(
                 output_root,
                 &generated.pack_id,
                 manifest,
                 manifest_bytes,
                 &generated.shards,
             )?;
+            decide_release_pack(
+                &validated,
+                generated.loss_report.as_ref(),
+                &generated.rejects,
+                generated.suppressed_rejects,
+            )?;
             generated_packs.push((position, compiled));
+            generated_witnesses.push(validated);
         }
     }
     Ok(VerifiedAcquisitionBundle {
         bundle: ReleaseBundle { index, rejects },
         request: request.clone(),
+        curated_witnesses,
+        generated_witnesses,
         curated_packs,
         generated_packs,
     })
@@ -3588,59 +3636,6 @@ fn verify_generated_production_identity(
     if let Some(report) = &generated.loss_report {
         validate_loss_report(report)?;
     }
-    let extraction = generated_extraction_accounting(generated);
-    let structured_jvm =
-        brokk_bifrost_analysis::analyzer::semantic_model::producer::generated_requires_loss_receipt(
-            &generated.language,
-            generated.schema_version,
-        );
-    if !pack_rejects_are_warning_only(&extraction)
-        || (!structured_jvm
-            && generated
-                .rejects
-                .iter()
-                .any(|reject| reject.severity == ReleaseRejectSeverity::Error))
-    {
-        return Err(BundleError::new(
-            "generated production has error-grade extraction rejects",
-        ));
-    }
-    // A generated production must clear the same activation bar that release
-    // packs clear below: every reject has one typed subject, and nothing was
-    // suppressed. This keeps generated installation and runtime activation on
-    // the same fail-closed contract.
-    // Otherwise the bundle ships a production that can never activate,
-    // silently -- the way #2756 shipped 3,535 suppressed JDK rejects behind
-    // an empty diagnostics list.
-    if generated.completeness != Completeness::Complete
-        && !extraction.warning_only_and_fully_accounted()
-    {
-        return Err(BundleError::new(format!(
-            "generated production {}@{} is not activation-ready: partial completeness requires \
-             warning-only fully-accounted extraction (reject_count={}, suppressed_reject_count={}, \
-             declaration_gaps={}, source_entries={})",
-            generated.pack_id,
-            generated.pack_version,
-            extraction.reject_count,
-            extraction.suppressed_reject_count,
-            extraction.gaps.len(),
-            extraction.source_entries.len()
-        )));
-    }
-    if generated_requires_loss_accounting(generated)
-        && !brokk_bifrost_analysis::analyzer::semantic_model::producer::generated_requires_loss_receipt(
-            &generated.language, generated.schema_version,
-        )
-    {
-        let diagnostic = extraction_accounting(&generated.rejects, generated.suppressed_rejects);
-        if extraction.error_reject_count < diagnostic.error_reject_count
-            || extraction.suppressed_reject_count < diagnostic.suppressed_reject_count
-        {
-            return Err(BundleError::new(
-                "generated production loss accounting omits errors or suppressed diagnostics",
-            ));
-        }
-    }
     Ok(())
 }
 
@@ -3649,15 +3644,21 @@ fn verify_generated_production_identity(
 fn verify_generated_production_pack(
     output_root: &Path,
     generated: &ReleaseGeneratedProduction,
-) -> Result<CompiledSemanticModelPack, BundleError> {
-    let compiled = read_compiled_pack(
+) -> Result<
+    (
+        CompiledSemanticModelPack,
+        brokk_bifrost_analysis::analyzer::semantic_model::catalog::AdmissionValidatedPack,
+    ),
+    BundleError,
+> {
+    let (compiled, validated) = read_compiled_pack(
         output_root,
         &generated.pack_id,
         &generated.manifest,
         &generated.shards,
     )?;
     verify_generated_manifest_metadata(generated, &compiled.manifest)?;
-    Ok(compiled)
+    Ok((compiled, validated))
 }
 
 fn verify_generated_manifest_metadata(
@@ -3746,47 +3747,6 @@ fn verify_rejects(
             validate_loss_report(report)?;
         }
         validate_release_reject_subjects(&pack.pack_id, &pack.pack_version, &pack_rejects.rejects)?;
-        // Audit the same accounting installation derives for this pack
-        // (`curated_extraction_accounting` mirrors `use_typed_receipt`): the
-        // structured loss report for a manifest that requires a JVM receipt,
-        // the loss report for any other schema-48 pack that carries one, and
-        // the display rejects otherwise. A required receipt that the index
-        // omits audits as an empty structured report, exactly as installation
-        // would derive it.
-        let (manifest, _) = read_compiled_manifest(output_root, &pack.pack_id, &pack.manifest)?;
-        let structured_jvm = manifest.schema_version >= 48
-            && manifest.extraction.is_some()
-            && brokk_bifrost_analysis::analyzer::semantic_model::producer::generated_requires_loss_receipt(
-                &manifest.language, manifest.schema_version,
-            );
-        let extraction = curated_extraction_accounting(pack, pack_rejects, &manifest);
-        if !pack_rejects_are_warning_only(&extraction)
-            || (!structured_jvm
-                && pack_rejects
-                    .rejects
-                    .iter()
-                    .any(|reject| reject.severity == ReleaseRejectSeverity::Error))
-        {
-            return Err(BundleError::new(format!(
-                "release pack {}@{} has error-grade extraction rejects",
-                pack.pack_id, pack.pack_version
-            )));
-        }
-        if pack.completeness != Completeness::Complete
-            && !extraction.warning_only_and_fully_accounted()
-        {
-            return Err(BundleError::new(format!(
-                "release pack {}@{} is not activation-ready: partial completeness requires \
-                 warning-only fully-accounted extraction (reject_count={}, \
-                 suppressed_reject_count={}, declaration_gaps={}, source_entries={})",
-                pack.pack_id,
-                pack.pack_version,
-                extraction.reject_count,
-                extraction.suppressed_reject_count,
-                extraction.gaps.len(),
-                extraction.source_entries.len()
-            )));
-        }
     }
     Ok(rejects)
 }
@@ -3854,6 +3814,7 @@ fn validate_loss_report(
     Ok(())
 }
 
+#[cfg(test)]
 fn loss_report_extraction_accounting(
     report: &brokk_bifrost_analysis::analyzer::semantic_model::producer::ProductionLossReport,
     rejects: &[ReleaseReject],
@@ -3876,6 +3837,7 @@ fn loss_report_extraction_accounting(
     )
 }
 
+#[cfg(test)]
 fn curated_extraction_accounting(
     pack: &ReleasePack,
     rejects: &ReleasePackRejects,
@@ -3916,6 +3878,7 @@ fn curated_extraction_accounting(
 
 // Only the JVM schema 48 contract mandates a receipt; other producers may
 // opt in by providing one. Historical diagnostic accounting remains readable.
+#[cfg(test)]
 fn generated_requires_loss_accounting(generated: &ReleaseGeneratedProduction) -> bool {
     generated.schema_version >= 48
         && (generated.loss_report.is_some()
@@ -3923,6 +3886,7 @@ fn generated_requires_loss_accounting(generated: &ReleaseGeneratedProduction) ->
                 && matches!(generated.language.as_str(), "java" | "kotlin" | "scala")))
 }
 
+#[cfg(test)]
 fn generated_extraction_accounting(
     generated: &ReleaseGeneratedProduction,
 ) -> PackExtractionAccounting {
@@ -3964,12 +3928,7 @@ fn extraction_accounting(
     PackExtractionAccounting {
         reject_count: rejects.len().try_into().unwrap_or(u64::MAX),
         suppressed_reject_count: suppressed_rejects,
-        error_reject_count: rejects
-            .iter()
-            .filter(|reject| reject.severity == ReleaseRejectSeverity::Error)
-            .count()
-            .try_into()
-            .unwrap_or(u64::MAX),
+        error_reject_count: release_error_count(rejects),
         gaps: rejects
             .iter()
             .filter_map(|reject| {
@@ -4124,15 +4083,202 @@ fn install_startup_bundle(
             (path.to_owned(), digest.to_owned())
         })
         .collect::<HashMap<_, _>>();
+    enum StartupPreflight {
+        Reusable(brokk_bifrost_analysis::analyzer::semantic_model::catalog::ReleaseReuseInspection),
+        Validated(
+            CompiledSemanticModelPack,
+            brokk_bifrost_analysis::analyzer::semantic_model::catalog::AdmissionValidatedPack,
+        ),
+    }
+    // Check the selected entries without publishing or leasing anything. Reuse
+    // the catalog's exact-read path before consulting distribution shard bytes.
+    let preflight = |pack_id: &str,
+                     manifest: &CompiledPackManifest,
+                     manifest_bytes: &[u8],
+                     manifest_object_digest: &str,
+                     shards: &[ReleaseShard],
+                     source: &DurablePackSource,
+                     allow_catalog: bool,
+                     report: Option<
+        &brokk_bifrost_analysis::analyzer::semantic_model::producer::ProductionLossReport,
+    >,
+                     rejects: &[ReleaseReject],
+                     suppressed: u64|
+     -> Result<_, BundleError> {
+        let audit = extraction_accounting(rejects, suppressed);
+        let decision = brokk_bifrost_analysis::analyzer::semantic_model::dependency::decide_release_pack_admission(
+            manifest, None, report, Some(&audit), release_error_count(rejects), suppressed,
+        ).map_err(|error| BundleError::new(error.to_string()))?;
+        if decision.is_some() {
+            return Ok(None);
+        }
+        if allow_catalog {
+            let shard_digests = manifest
+                .shards
+                .iter()
+                .map(|descriptor| {
+                    shards
+                        .iter()
+                        .find(|shard| shard.shard_id == descriptor.shard_id)
+                        .expect("verified index has every manifest shard")
+                        .asset
+                        .sha256
+                        .clone()
+                })
+                .collect::<Vec<_>>();
+            let expected = ExpectedReleaseInstall {
+                manifest,
+                manifest_bytes,
+                manifest_object_digest,
+                shard_digests: &shard_digests,
+            };
+            if let Some(inspection) = catalog
+                .inspect_release_reuse(
+                    &expected,
+                    source,
+                    report,
+                    &audit,
+                    release_error_count(rejects),
+                    suppressed,
+                )
+                .map_err(|error| BundleError::new(error.to_string()))?
+            {
+                return Ok(Some(StartupPreflight::Reusable(inspection)));
+            }
+        }
+        for shard in shards {
+            if checksums.get(&shard.asset.path) != Some(&shard.asset.sha256) {
+                return Err(BundleError::new(format!(
+                    "checksum for {} does not match SHA256SUMS",
+                    shard.asset.path
+                )));
+            }
+        }
+        let (pack, witness) = read_compiled_pack_from_manifest(
+            bundle_root,
+            pack_id,
+            manifest.clone(),
+            manifest_bytes.to_vec(),
+            shards,
+        )?;
+        decide_release_pack(&witness, report, rejects, suppressed)?;
+        Ok(Some(StartupPreflight::Validated(pack, witness)))
+    };
+    let mut curated_preflight = Vec::with_capacity(index.packs.len());
+    for ((pack, rejects), (manifest, manifest_bytes)) in index
+        .packs
+        .iter()
+        .zip(&rejects.packs)
+        .zip(&curated_manifests)
+    {
+        if !release_entry_selected(
+            ReleaseSelection::Startup(coverage),
+            &manifest.language,
+            &manifest.ecosystem,
+            None,
+        ) {
+            curated_preflight.push(None);
+            continue;
+        }
+        let source = DurablePackSource {
+            kind: DurablePackSourceKind::PreShipped,
+            source_id: format!(
+                "release:{}@{}:{}",
+                pack.pack_id, pack.pack_version, pack.manifest.sha256
+            ),
+        };
+        let checked = preflight(
+            &pack.pack_id,
+            manifest,
+            manifest_bytes,
+            &pack.manifest.sha256,
+            &pack.shards,
+            &source,
+            true,
+            pack.loss_report.as_ref(),
+            &rejects.rejects,
+            rejects.suppressed_rejects,
+        )?;
+        #[cfg(test)]
+        if matches!(checked, Some(StartupPreflight::Validated(..))) {
+            STARTUP_CURATED_SHARD_DECODES
+                .with(|count| count.set(count.get() + pack.shards.len() as u64));
+        }
+        curated_preflight.push(checked);
+    }
+    let mut generated_preflight = Vec::with_capacity(index.generated_productions.len());
+    for (generated, reuse) in index.generated_productions.iter().zip(&generated_reuse) {
+        if *reuse != GeneratedProductionReuse::Eligible {
+            generated_preflight.push(None);
+            continue;
+        }
+        let (manifest, bytes) =
+            read_compiled_manifest(bundle_root, &generated.pack_id, &generated.manifest)?;
+        verify_generated_manifest_metadata(generated, &manifest)?;
+        verify_indexed_shards(&generated.pack_id, &manifest, &generated.shards)?;
+        if !release_entry_selected(
+            ReleaseSelection::Startup(coverage),
+            &manifest.language,
+            &manifest.ecosystem,
+            Some(&generated.production_digest),
+        ) {
+            generated_preflight.push(None);
+            continue;
+        }
+        let key = GeneratedProductionKey::new(
+            generated.input_digest.clone(),
+            generated.producer_name.clone(),
+            generated.producer_version.clone(),
+            generated.schema_version,
+        )
+        .map_err(|error| BundleError::new(format!("invalid generated production key: {error}")))?;
+        let source = DurablePackSource {
+            kind: DurablePackSourceKind::PreShipped,
+            source_id: format!(
+                "release-generated:{}@{}:{}",
+                generated.source_pack_id,
+                generated.source_pack_version,
+                generated.production_digest
+            ),
+        };
+        let mapping = catalog
+            .generated_production(&key)
+            .map_err(|error| BundleError::new(error.to_string()))?
+            .is_some_and(|production| production.manifest_digest == manifest.content_sha256);
+        let check_inputs = manifest.extraction.is_some() && brokk_bifrost_analysis::analyzer::semantic_model::producer::generated_requires_loss_receipt(&manifest.language, manifest.schema_version);
+        let matches = if mapping && check_inputs {
+            match generated.input_slots.as_deref() {
+                Some(slots) => catalog
+                    .generated_inputs_match(&key, slots)
+                    .map_err(|error| BundleError::new(error.to_string()))?,
+                None => true,
+            }
+        } else {
+            mapping
+        };
+        generated_preflight.push(preflight(
+            &generated.pack_id,
+            &manifest,
+            &bytes,
+            &generated.manifest.sha256,
+            &generated.shards,
+            &source,
+            matches,
+            generated.loss_report.as_ref(),
+            &generated.rejects,
+            generated.suppressed_rejects,
+        )?);
+    }
     let mut leases = Vec::new();
     let install = (|| -> Result<BundleInstallationProof, BundleError> {
         let mut installed =
             Vec::with_capacity(index.packs.len() + index.generated_productions.len());
-        for ((pack, rejects), (manifest, manifest_bytes)) in index
+        for (((pack, rejects), (manifest, manifest_bytes)), prevalidated) in index
             .packs
             .iter()
             .zip(&rejects.packs)
             .zip(curated_manifests)
+            .zip(curated_preflight)
         {
             if !release_entry_selected(
                 ReleaseSelection::Startup(coverage),
@@ -4142,7 +4288,6 @@ fn install_startup_bundle(
             ) {
                 continue;
             }
-            let extraction = curated_extraction_accounting(pack, rejects, &manifest);
             let source = DurablePackSource {
                 kind: DurablePackSourceKind::PreShipped,
                 source_id: format!(
@@ -4171,8 +4316,11 @@ fn install_startup_bundle(
             };
             let fallback = Default::default();
             let report = pack.loss_report.as_ref().unwrap_or(&fallback);
+            let extraction = extraction_accounting(&rejects.rejects, rejects.suppressed_rejects);
             let typed = use_typed_receipt(&manifest, pack.loss_report.is_some());
-            let decision = (if typed {
+            let decision = (if let Some(StartupPreflight::Reusable(inspection)) = &prevalidated {
+                catalog.finish_release_reuse(inspection)
+            } else if typed {
                 catalog.exact_release_install_reusable_typed(
                     &expected,
                     &source,
@@ -4206,34 +4354,23 @@ fn install_startup_bundle(
                             )));
                         }
                     }
-                    #[cfg(test)]
-                    STARTUP_CURATED_SHARD_DECODES
-                        .with(|count| count.set(count.get() + pack.shards.len() as u64));
-                    let compiled = read_unvalidated_pack_from_manifest(
-                        bundle_root,
-                        &pack.pack_id,
-                        manifest,
-                        manifest_bytes,
-                        &pack.shards,
-                    )?;
-                    let digest = (if typed {
-                        catalog.install_release_typed(
-                            &compiled,
-                            &source,
-                            report,
-                            release_error_count(&rejects.rejects),
-                            rejects.suppressed_rejects,
-                        )
+                    let digest = if let Some(StartupPreflight::Validated(compiled, witness)) = prevalidated {
+                        let evidence = brokk_bifrost_analysis::analyzer::semantic_model::catalog::ReleaseAdmissionEvidence {
+                            witness: &witness, report: pack.loss_report.as_ref(), diagnostic_audit: &extraction,
+                            error_count: release_error_count(&rejects.rejects), suppressed_count: rejects.suppressed_rejects,
+                        };
+                        catalog.install_admitted_release(&compiled, &source, &evidence, None)
+                            .map(|(installed, _)| installed.manifest_digest)
                     } else {
-                        catalog.install_release(&compiled, &source, &extraction)
-                    })
-                    .map_err(|error| {
-                        BundleError::new(format!(
-                            "install {}@{}: {error}",
-                            pack.pack_id, pack.pack_version
-                        ))
-                    })?
-                    .manifest_digest;
+                        let compiled = read_unvalidated_pack_from_manifest(bundle_root, &pack.pack_id, manifest.clone(), manifest_bytes.clone(), &pack.shards)?;
+                        #[cfg(test)]
+                        STARTUP_CURATED_SHARD_DECODES.with(|count| count.set(count.get() + pack.shards.len() as u64));
+                        (if typed {
+                            catalog.install_release_typed(&compiled, &source, report, release_error_count(&rejects.rejects), rejects.suppressed_rejects)
+                        } else {
+                            catalog.install_release(&compiled, &source, &extraction)
+                        }).map(|installed| installed.manifest_digest)
+                    }.map_err(|error| BundleError::new(format!("install {}@{}: {error}", pack.pack_id, pack.pack_version)))?;
                     leases.push(
                         catalog
                             .lease(&digest, "release-bootstrap", Duration::from_secs(300))
@@ -4253,7 +4390,12 @@ fn install_startup_bundle(
             });
         }
         // Keep the existing generated-production path in this bounded prototype.
-        for (generated, reuse) in index.generated_productions.iter().zip(generated_reuse) {
+        for ((generated, reuse), prevalidated) in index
+            .generated_productions
+            .iter()
+            .zip(generated_reuse)
+            .zip(generated_preflight)
+        {
             if reuse != GeneratedProductionReuse::Eligible {
                 continue;
             }
@@ -4293,7 +4435,6 @@ fn install_startup_bundle(
                     generated.production_digest
                 ),
             };
-            let extraction = generated_extraction_accounting(generated);
             let shard_digests = manifest
                 .shards
                 .iter()
@@ -4336,7 +4477,11 @@ fn install_startup_bundle(
             if mapping_matches && inputs_match {
                 let fallback = Default::default();
                 let report = generated.loss_report.as_ref().unwrap_or(&fallback);
-                let result = if use_typed_receipt(&manifest, generated.loss_report.is_some()) {
+                let extraction =
+                    extraction_accounting(&generated.rejects, generated.suppressed_rejects);
+                let result = if let Some(StartupPreflight::Reusable(inspection)) = &prevalidated {
+                    catalog.finish_release_reuse(inspection)
+                } else if use_typed_receipt(&manifest, generated.loss_report.is_some()) {
                     catalog.exact_release_install_reusable_typed(
                         &expected,
                         &source,
@@ -4396,21 +4541,18 @@ fn install_startup_bundle(
                     )));
                 }
             }
-            let compiled = read_unvalidated_pack_from_manifest(
-                bundle_root,
-                &generated.pack_id,
-                manifest,
-                manifest_bytes,
-                &generated.shards,
-            )?;
-            let installation = generated
-                .install_in(catalog, &key, &compiled, &source, &extraction)
-                .map_err(|error| {
-                    BundleError::new(format!(
-                        "install generated {}@{}: {error}",
-                        generated.pack_id, generated.pack_version
-                    ))
-                })?;
+
+            let installation = if let Some(StartupPreflight::Validated(compiled, witness)) = prevalidated {
+                let extraction = extraction_accounting(&generated.rejects, generated.suppressed_rejects);
+                let evidence = brokk_bifrost_analysis::analyzer::semantic_model::catalog::ReleaseAdmissionEvidence {
+                    witness: &witness, report: generated.loss_report.as_ref(), diagnostic_audit: &extraction,
+                    error_count: release_error_count(&generated.rejects), suppressed_count: generated.suppressed_rejects,
+                };
+                catalog.install_admitted_generated_release(&key, &compiled, &source, &evidence, generated.input_slots.as_deref(), None).map(|(install, _)| install)
+            } else {
+                let compiled = read_unvalidated_pack_from_manifest(bundle_root, &generated.pack_id, manifest.clone(), manifest_bytes.clone(), &generated.shards)?;
+                generated.install_in(catalog, &key, &compiled, &source, &extraction_accounting(&generated.rejects, generated.suppressed_rejects))
+            }.map_err(|error| BundleError::new(format!("install generated {}@{}: {error}", generated.pack_id, generated.pack_version)))?;
             leases.push(
                 catalog
                     .lease(
@@ -4464,7 +4606,7 @@ pub(crate) fn install_acquisition_bundle(
 
 #[cfg(feature = "download")]
 fn curated_pack_satisfies_acquisition_request(
-    compiled: &CompiledSemanticModelPack,
+    witness: &brokk_bifrost_analysis::analyzer::semantic_model::catalog::AdmissionValidatedPack,
     request: &AcquisitionReceiptRequest,
 ) -> bool {
     let AcquisitionReceiptRequest::DeclaredPack(query) = request else {
@@ -4472,24 +4614,15 @@ fn curated_pack_satisfies_acquisition_request(
     };
     if !matches!(
         brokk_bifrost_analysis::analyzer::semantic_model::catalog::manifest_compatible(
-            &compiled.manifest,
+            &witness.validated().manifest,
             query,
         ),
         Ok(true)
     ) {
         return false;
     }
-    let limits = DecodeLimits::default();
-    compiled.shards.iter().any(|shard| {
-        let Ok(decoded) = brokk_bifrost_analysis::analyzer::semantic_model::decode_shard_for_manifest(
-            &compiled.manifest,
-            &shard.descriptor,
-            &shard.bytes,
-            &limits,
-        ) else {
-            return false;
-        };
-        decoded.activation().iter().any(|selector| {
+    witness.validated().shards.iter().any(|shard| {
+        shard.selectors.iter().any(|selector| {
             matches!(
                 brokk_bifrost_analysis::analyzer::semantic_model::catalog::selector_matches(
                     selector, query,
@@ -4506,13 +4639,13 @@ fn curated_pack_satisfies_acquisition_request(
 #[cfg(feature = "download")]
 fn generated_pack_satisfies_acquisition_request(
     key: &GeneratedProductionKey,
-    compiled: &CompiledSemanticModelPack,
+    witness: &brokk_bifrost_analysis::analyzer::semantic_model::catalog::AdmissionValidatedPack,
     request: &AcquisitionReceiptRequest,
 ) -> bool {
     match request {
         AcquisitionReceiptRequest::GeneratedProduction(requested_key) => key == requested_key,
         AcquisitionReceiptRequest::DeclaredPack(_) => {
-            curated_pack_satisfies_acquisition_request(compiled, request)
+            curated_pack_satisfies_acquisition_request(witness, request)
         }
     }
 }
@@ -4528,6 +4661,8 @@ pub(crate) fn install_verified_acquisition_bundle(
         request,
         curated_packs,
         generated_packs,
+        curated_witnesses,
+        generated_witnesses,
     } = verified;
     if curated_packs.is_empty() && generated_packs.is_empty() {
         return Ok(AcquisitionInstallationProof::EmptySlice { request });
@@ -4536,7 +4671,7 @@ pub(crate) fn install_verified_acquisition_bundle(
         "semantic_pack.release_bundle.install_acquisition",
     );
     let mut sources = Vec::new();
-    for (position, compiled) in curated_packs {
+    for ((position, compiled), witness) in curated_packs.into_iter().zip(curated_witnesses) {
         let pack = &bundle.index.packs[position];
         let rejects = &bundle.rejects.packs[position];
         // Grant the independent-acquisition source prefix ONLY to curated packs
@@ -4544,7 +4679,7 @@ pub(crate) fn install_verified_acquisition_bundle(
         // packs in the same language/ecosystem slice keep the standard `release:`
         // prefix so acquiring dependency Y cannot leave an exempt bypass for an
         // unrelated pack X.
-        let source_prefix = if curated_pack_satisfies_acquisition_request(&compiled, &request) {
+        let source_prefix = if curated_pack_satisfies_acquisition_request(&witness, &request) {
             brokk_bifrost_analysis::analyzer::semantic_model::ACQUIRED_RELEASE_SOURCE_PREFIX
         } else {
             "release:"
@@ -4556,34 +4691,27 @@ pub(crate) fn install_verified_acquisition_bundle(
                 source_prefix, pack.pack_id, pack.pack_version, pack.manifest.sha256
             ),
         };
-        let fallback = Default::default();
-        let report = pack.loss_report.as_ref().unwrap_or(&fallback);
-        let result = if use_typed_receipt(&compiled.manifest, pack.loss_report.is_some()) {
-            catalog.install_release_for_receipt_typed(
-                release,
-                &compiled,
-                &source,
-                report,
-                release_error_count(&rejects.rejects),
-                rejects.suppressed_rejects,
-            )
-        } else {
-            catalog.install_release_for_receipt(
-                release,
-                &compiled,
-                &source,
-                &curated_extraction_accounting(pack, rejects, &compiled.manifest),
-            )
-        };
-        let (_, proof) = result.map_err(|error| {
-            BundleError::new(format!(
-                "install {}@{}: {error}",
-                pack.pack_id, pack.pack_version
-            ))
-        })?;
+        let extraction = extraction_accounting(&rejects.rejects, rejects.suppressed_rejects);
+        let evidence =
+            brokk_bifrost_analysis::analyzer::semantic_model::catalog::ReleaseAdmissionEvidence {
+                witness: &witness,
+                report: pack.loss_report.as_ref(),
+                diagnostic_audit: &extraction,
+                error_count: release_error_count(&rejects.rejects),
+                suppressed_count: rejects.suppressed_rejects,
+            };
+        let (_, proof) = catalog
+            .install_admitted_release(&compiled, &source, &evidence, Some(release))
+            .map_err(|error| {
+                BundleError::new(format!(
+                    "install {}@{}: {error}",
+                    pack.pack_id, pack.pack_version
+                ))
+            })?;
+        let proof = proof.expect("receipt install returns a proof");
         sources.push(proof);
     }
-    for (position, compiled) in generated_packs {
+    for ((position, compiled), witness) in generated_packs.into_iter().zip(generated_witnesses) {
         let generated = &bundle.index.generated_productions[position];
         let key = GeneratedProductionKey::new(
             generated.input_digest.clone(),
@@ -4598,7 +4726,7 @@ pub(crate) fn install_verified_acquisition_bundle(
         // standard `release-generated:` prefix so acquiring dependency Y cannot
         // leave an exempt bypass for an unrelated generated pack X.
         let source_prefix = if generated_pack_satisfies_acquisition_request(
-            &key, &compiled, &request,
+            &key, &witness, &request,
         ) {
             brokk_bifrost_analysis::analyzer::semantic_model::ACQUIRED_RELEASE_GENERATED_SOURCE_PREFIX
         } else {
@@ -4614,14 +4742,23 @@ pub(crate) fn install_verified_acquisition_bundle(
                 generated.production_digest
             ),
         };
-        let (_, proof) = generated
-            .install_with_receipt(
-                catalog,
-                release,
+        let extraction = extraction_accounting(&generated.rejects, generated.suppressed_rejects);
+        let evidence =
+            brokk_bifrost_analysis::analyzer::semantic_model::catalog::ReleaseAdmissionEvidence {
+                witness: &witness,
+                report: generated.loss_report.as_ref(),
+                diagnostic_audit: &extraction,
+                error_count: release_error_count(&generated.rejects),
+                suppressed_count: generated.suppressed_rejects,
+            };
+        let (_, proof) = catalog
+            .install_admitted_generated_release(
                 &key,
                 &compiled,
                 &source,
-                &generated_extraction_accounting(generated),
+                &evidence,
+                generated.input_slots.as_deref(),
+                Some(release),
             )
             .map_err(|error| {
                 BundleError::new(format!(
@@ -4648,6 +4785,8 @@ fn install_verified_release_bundle(
         generated_reuse,
         curated_packs,
         generated_packs,
+        curated_witnesses,
+        generated_witnesses,
     } = verified;
     let _install_scope =
         brokk_bifrost_analysis::profiling::scope("semantic_pack.release_bundle.decode_and_install");
@@ -4657,8 +4796,8 @@ fn install_verified_release_bundle(
         .iter()
         .zip(&bundle.rejects.packs)
         .zip(curated_packs)
-        .map(|((pack, rejects), compiled)| {
-            let extraction = curated_extraction_accounting(pack, rejects, &compiled.manifest);
+        .zip(curated_witnesses)
+        .map(|(((pack, rejects), compiled), witness)| {
             let source = DurablePackSource {
                 kind: DurablePackSourceKind::PreShipped,
                 source_id: format!(
@@ -4666,49 +4805,13 @@ fn install_verified_release_bundle(
                     pack.pack_id, pack.pack_version, pack.manifest.sha256
                 ),
             };
-            let fallback = Default::default();
-            let report = pack.loss_report.as_ref().unwrap_or(&fallback);
-            let typed = use_typed_receipt(&compiled.manifest, pack.loss_report.is_some());
-            let (installed, proof) = if let Some(release) = receipt_release {
-                let result = if typed {
-                    catalog.install_release_for_receipt_typed(
-                        release,
-                        &compiled,
-                        &source,
-                        report,
-                        release_error_count(&rejects.rejects),
-                        rejects.suppressed_rejects,
-                    )
-                } else {
-                    catalog.install_release_for_receipt(release, &compiled, &source, &extraction)
-                };
-                let (installed, proof) = result.map_err(|error| {
-                    BundleError::new(format!(
-                        "install {}@{}: {error}",
-                        pack.pack_id, pack.pack_version
-                    ))
-                })?;
-                (installed, Some(proof))
-            } else {
-                let result = if typed {
-                    catalog.install_release_typed(
-                        &compiled,
-                        &source,
-                        report,
-                        release_error_count(&rejects.rejects),
-                        rejects.suppressed_rejects,
-                    )
-                } else {
-                    catalog.install_release(&compiled, &source, &extraction)
-                };
-                let installed = result.map_err(|error| {
-                    BundleError::new(format!(
-                        "install {}@{}: {error}",
-                        pack.pack_id, pack.pack_version
-                    ))
-                })?;
-                (installed, None)
+            let extraction = extraction_accounting(&rejects.rejects, rejects.suppressed_rejects);
+            let evidence = brokk_bifrost_analysis::analyzer::semantic_model::catalog::ReleaseAdmissionEvidence {
+                witness: &witness, report: pack.loss_report.as_ref(), diagnostic_audit: &extraction,
+                error_count: release_error_count(&rejects.rejects), suppressed_count: rejects.suppressed_rejects,
             };
+            let (installed, proof) = catalog.install_admitted_release(&compiled, &source, &evidence, receipt_release)
+                .map_err(|error| BundleError::new(format!("install {}@{}: {error}", pack.pack_id, pack.pack_version)))?;
             Ok((
                 ReleasePackInstallation {
                     diagnostics: installed.diagnostics,
@@ -4724,12 +4827,13 @@ fn install_verified_release_bundle(
         .collect::<Result<Vec<_>, BundleError>>()?;
     let (mut installed, sources): (Vec<_>, Vec<_>) = installed.into_iter().unzip();
     let mut sources = sources.into_iter().flatten().collect::<Vec<_>>();
-    for ((generated, reuse), compiled) in bundle
+    for (((generated, reuse), compiled), witness) in bundle
         .index
         .generated_productions
         .iter()
         .zip(generated_reuse)
         .zip(generated_packs)
+        .zip(generated_witnesses)
     {
         if reuse != GeneratedProductionReuse::Eligible {
             continue;
@@ -4753,29 +4857,32 @@ fn install_verified_release_bundle(
                 generated.production_digest
             ),
         };
-        let extraction = generated_extraction_accounting(generated);
-        let (installation, generated_sources) = if let Some(release) = receipt_release {
-            let (installation, sources) = generated
-                .install_with_receipt(catalog, release, &key, &compiled, &source, &extraction)
-                .map_err(|error| {
-                    BundleError::new(format!(
-                        "install generated {}@{}: {error}",
-                        generated.pack_id, generated.pack_version
-                    ))
-                })?;
-            (installation, sources)
-        } else {
-            let installation = generated
-                .install_in(catalog, &key, &compiled, &source, &extraction)
-                .map_err(|error| {
-                    BundleError::new(format!(
-                        "install generated {}@{}: {error}",
-                        generated.pack_id, generated.pack_version
-                    ))
-                })?;
-            (installation, Vec::new())
-        };
-        let manifest_digest = installation.install.manifest_digest;
+        let witness = witness.expect("eligible generated production has admission witness");
+        let extraction = extraction_accounting(&generated.rejects, generated.suppressed_rejects);
+        let evidence =
+            brokk_bifrost_analysis::analyzer::semantic_model::catalog::ReleaseAdmissionEvidence {
+                witness: &witness,
+                report: generated.loss_report.as_ref(),
+                diagnostic_audit: &extraction,
+                error_count: release_error_count(&generated.rejects),
+                suppressed_count: generated.suppressed_rejects,
+            };
+        let (installation, generated_sources) = catalog
+            .install_admitted_generated_release(
+                &key,
+                &compiled,
+                &source,
+                &evidence,
+                generated.input_slots.as_deref(),
+                receipt_release,
+            )
+            .map_err(|error| {
+                BundleError::new(format!(
+                    "install generated {}@{}: {error}",
+                    generated.pack_id, generated.pack_version
+                ))
+            })?;
+        let manifest_digest = installation.install.manifest_digest.clone();
         installed.push(ReleasePackInstallation {
             diagnostics: installation.install.diagnostics,
             pack_id: generated.pack_id.clone(),
@@ -4797,7 +4904,13 @@ fn read_compiled_pack(
     pack_id: &str,
     manifest_asset: &ReleaseAsset,
     indexed_shards: &[ReleaseShard],
-) -> Result<CompiledSemanticModelPack, BundleError> {
+) -> Result<
+    (
+        CompiledSemanticModelPack,
+        brokk_bifrost_analysis::analyzer::semantic_model::catalog::AdmissionValidatedPack,
+    ),
+    BundleError,
+> {
     let (manifest, manifest_bytes) = read_compiled_manifest(bundle_root, pack_id, manifest_asset)?;
     read_compiled_pack_from_manifest(
         bundle_root,
@@ -4861,7 +4974,13 @@ fn read_compiled_pack_from_manifest(
     manifest: CompiledPackManifest,
     manifest_bytes: Vec<u8>,
     indexed_shards: &[ReleaseShard],
-) -> Result<CompiledSemanticModelPack, BundleError> {
+) -> Result<
+    (
+        CompiledSemanticModelPack,
+        brokk_bifrost_analysis::analyzer::semantic_model::catalog::AdmissionValidatedPack,
+    ),
+    BundleError,
+> {
     let pack = read_unvalidated_pack_from_manifest(
         bundle_root,
         pack_id,
@@ -4871,12 +4990,13 @@ fn read_compiled_pack_from_manifest(
     )?;
     // The catalog boundary validates shard-local evidence and whole-pack
     // invariants together, including alias edges across shard boundaries.
-    brokk_bifrost_analysis::analyzer::semantic_model::catalog::validate_pack(
-        &pack,
-        &DecodeLimits::default(),
-    )
-    .map_err(|error| BundleError::new(format!("validate compiled pack {pack_id}: {error}")))?;
-    Ok(pack)
+    let validated =
+        brokk_bifrost_analysis::analyzer::semantic_model::catalog::validate_pack_for_admission(
+            &pack,
+            &DecodeLimits::default(),
+        )
+        .map_err(|error| BundleError::new(format!("validate compiled pack {pack_id}: {error}")))?;
+    Ok((pack, validated))
 }
 
 fn verify_indexed_shards(
@@ -5423,6 +5543,144 @@ mod tests {
     use brokk_bifrost_analysis::test_support::write_zip;
     use brokk_bifrost_test_macros::hardwon;
     use tempfile::tempdir;
+
+    fn hydration_fixture() -> CompiledSemanticModelPack {
+        let authored: AuthoredSemanticModelPack = serde_json::from_value(serde_json::json!({
+            "schema_version":32,"pack_id":"test.hydration","version":"1.0.0",
+            "producer":{"name":"test","version":"1.0.0"},"language":"java","ecosystem":"maven",
+            "compatibility":{"toolchains":[]},"provenance":{"source":"test"},"license":"MIT",
+            "completeness":"partial","safety":{"generated_code_only":false,"review_required":false},
+            "shards":[{"id":"a","activation":[{"targets":["test"]}],"payload":{"kind":"declaration_facts","types":[{"id":"type.a","name":"A","type_kind":"class","visibility":"public","locator":{"kind":"artifact","path":"test","symbol":"A"}}],"members":[],"relations":[]}},
+                      {"id":"b","activation":[{"targets":["test"]}],"payload":{"kind":"declaration_facts","types":[{"id":"type.b","name":"B","type_kind":"class","visibility":"public","locator":{"kind":"artifact","path":"test","symbol":"B"}}],"members":[],"relations":[]}}]
+        })).unwrap();
+        compile_pack(&authored, &CompilerOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn admission_distinguishes_conclusive_empty_and_distinct_losses() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::dependency::decide_release_pack_admission;
+        use brokk_bifrost_analysis::analyzer::semantic_model::producer::{
+            ProductionLoss, ProductionLossReport, VerifiedDeclarationLossKey,
+        };
+        let mut manifest = hydration_fixture().manifest;
+        manifest.schema_version = 48;
+        manifest.completeness = Completeness::Complete;
+        let mut report = ProductionLossReport {
+            exhaustive: true,
+            losses: vec![],
+        };
+        let decide = |manifest: &_, report: &_| {
+            decide_release_pack_admission(manifest, None, Some(report), None, 0, 0)
+        };
+        assert!(decide(&manifest, &report).unwrap().is_some());
+        report.exhaustive = false;
+        assert!(decide(&manifest, &report).unwrap().is_none());
+        report.exhaustive = true;
+        manifest.completeness = Completeness::Partial;
+        assert!(decide(&manifest, &report).unwrap().is_none());
+        report.losses.push(ProductionLoss::VerifiedDeclaration {
+            key: VerifiedDeclarationLossKey::new("example.Owner".into()),
+            reason: "unsupported bound".into(),
+        });
+        report.losses.push(ProductionLoss::VerifiedDeclaration {
+            key: VerifiedDeclarationLossKey::new("example.Owner".into()),
+            reason: "unsupported hierarchy".into(),
+        });
+        assert!(decide(&manifest, &report).unwrap().is_some());
+    }
+
+    #[test]
+    #[hardwon(
+        "#20684: pack audit refused the released v0.23.0 jdk and rust-stdlib bundles on legitimate repeated loss rows"
+    )]
+    fn admission_counts_repeated_loss_occurrences() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            PackExtractionAccounting, PackExtractionGap, PackExtractionSourceEntry,
+            admit_certified_hydration, validate_pack,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::dependency::decide_release_pack_admission;
+
+        let pack = hydration_fixture();
+        let validated = validate_pack(&pack, &DecodeLimits::default()).unwrap();
+        let witness = admit_certified_hydration(
+            &pack.manifest_bytes,
+            &pack.manifest,
+            validated.shards,
+            &DecodeLimits::default(),
+        )
+        .unwrap();
+        let gap = PackExtractionGap {
+            declaration: "example.Owner".into(),
+            reason: "unsupported".into(),
+        };
+        let entry = PackExtractionSourceEntry {
+            source_entry: "example/Owner.java".into(),
+            reason: "unreadable".into(),
+        };
+        let mut audit = PackExtractionAccounting {
+            reject_count: 4,
+            suppressed_reject_count: 0,
+            error_reject_count: 0,
+            gaps: vec![gap.clone(), gap],
+            source_entries: vec![entry.clone(), entry],
+        };
+        let decide = |audit: &_| {
+            decide_release_pack_admission(&pack.manifest, Some(&witness), None, Some(audit), 0, 0)
+        };
+        assert_eq!(decide(&audit).unwrap(), Some(audit.clone()));
+        audit.reject_count += 1;
+        assert!(decide(&audit).is_err());
+    }
+
+    #[test]
+    fn certified_admission_rejects_missing_shard() {
+        let pack = hydration_fixture();
+        let mut validated =
+            brokk_bifrost_analysis::analyzer::semantic_model::catalog::validate_pack(
+                &pack,
+                &DecodeLimits::default(),
+            )
+            .unwrap();
+        validated.shards.pop();
+        assert!(matches!(
+            brokk_bifrost_analysis::analyzer::semantic_model::catalog::admit_certified_hydration(
+                &pack.manifest_bytes,
+                &pack.manifest,
+                validated.shards,
+                &DecodeLimits::default()
+            ),
+            Err(
+                brokk_bifrost_analysis::analyzer::semantic_model::catalog::CatalogError::Integrity(
+                    _
+                )
+            )
+        ));
+    }
+
+    #[test]
+    fn certified_admission_rejects_mismatched_digest() {
+        let pack = hydration_fixture();
+        let mut validated =
+            brokk_bifrost_analysis::analyzer::semantic_model::catalog::validate_pack(
+                &pack,
+                &DecodeLimits::default(),
+            )
+            .unwrap();
+        validated.shards[0].bytes[0] ^= 1;
+        assert!(matches!(
+            brokk_bifrost_analysis::analyzer::semantic_model::catalog::admit_certified_hydration(
+                &pack.manifest_bytes,
+                &pack.manifest,
+                validated.shards,
+                &DecodeLimits::default()
+            ),
+            Err(
+                brokk_bifrost_analysis::analyzer::semantic_model::catalog::CatalogError::Integrity(
+                    _
+                )
+            )
+        ));
+    }
 
     #[test]
     #[hardwon(
@@ -6010,7 +6268,7 @@ mod tests {
             // Equal loss counts do not make different declaration receipts equivalent.
             let independent =
                 SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
-            let compiled =
+            let (compiled, _) =
                 read_compiled_pack(&bundle, &pack.pack_id, &pack.manifest, &pack.shards).unwrap();
             let report_with_loss = brokk_bifrost_analysis::analyzer::semantic_model::producer::ProductionLossReport {
                 exhaustive: true,
@@ -6500,14 +6758,14 @@ mod tests {
             }
         }
 
-        /// A certified, indexed shard is reused from catalog rows without decoding it.
+        /// A complete exhaustive zero receipt can reuse certified rows.
         /// Selector rows that disagree with each other, and a marker or certificate
         /// that is missing, never reuse silently: the decision is Install, or a
         /// repair that decodes the shard again.
         #[test]
         fn certified_reuse_reads_rows_and_row_damage_forces_install() {
             let fixture = ReusableFixture::installed();
-            // Every stored shard object is digest-verified once and none is decoded.
+            assert_eq!(fixture.manifest.completeness, Completeness::Complete);
             let shards = fixture.manifest.shards.len() as u64;
             assert_eq!(fixture.reuse(), ("reusable", 0, shards));
 
@@ -6541,6 +6799,86 @@ mod tests {
             let (kind, decodes, _) = fixture.reuse();
             assert_eq!((kind, decodes), ("repaired", 1));
             assert_eq!(fixture.reuse(), ("reusable", 0, shards));
+        }
+
+        #[test]
+        fn preflight_inspection_defers_certificate_repair_and_lease() {
+            let fixture = ReusableFixture::installed();
+            fixture
+                .sql("DELETE FROM catalog_shard_validations WHERE manifest_digest = '{manifest}'");
+            let pack = &fixture.release.index.packs[0];
+            let rejects = &fixture.release.rejects.packs[0];
+            let expected = ExpectedReleaseInstall {
+                manifest: &fixture.manifest,
+                manifest_bytes: &fixture.manifest_bytes,
+                manifest_object_digest: &pack.manifest.sha256,
+                shard_digests: &fixture.shard_digests,
+            };
+            let audit = extraction_accounting(&rejects.rejects, rejects.suppressed_rejects);
+            let catalog = fixture.open();
+            let inspection = catalog
+                .inspect_release_reuse(
+                    &expected,
+                    &fixture.source,
+                    pack.loss_report.as_ref(),
+                    &audit,
+                    release_error_count(&rejects.rejects),
+                    rejects.suppressed_rejects,
+                )
+                .unwrap()
+                .expect("installed pack remains reusable");
+            assert!(
+                catalog.shard_validation_count() > 0,
+                "inspection must validate the missing certificate"
+            );
+            let connection =
+                rusqlite::Connection::open(fixture.catalog_root.join("catalog.db")).unwrap();
+            let certificate_count: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM catalog_shard_validations WHERE manifest_digest = ?1",
+                    [&fixture.manifest.content_sha256],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                certificate_count, 0,
+                "inspection cannot publish certificate repairs"
+            );
+            let leases: i64 = connection
+                .query_row("SELECT count(*) FROM catalog_leases", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(leases, 0, "inspection cannot acquire a lease");
+            let decision = catalog.finish_release_reuse(&inspection).unwrap();
+            match decision {
+                ReuseDecision::Repaired { lease, .. } => lease.release().unwrap(),
+                _ => panic!("finishing inspection must repair before leasing"),
+            }
+        }
+
+        #[test]
+        fn ambiguous_stored_accounting_runs_decoded_decision() {
+            use brokk_bifrost_analysis::analyzer::semantic_model::artifact::thread_shard_wire_read_count;
+            let fixture = ReusableFixture::installed();
+            let pack = &fixture.release.index.packs[0];
+            let mut report = pack.loss_report.clone().unwrap();
+            report.exhaustive = false;
+            let expected = ExpectedReleaseInstall {
+                manifest: &fixture.manifest,
+                manifest_bytes: &fixture.manifest_bytes,
+                manifest_object_digest: &pack.manifest.sha256,
+                shard_digests: &fixture.shard_digests,
+            };
+            let catalog = fixture.open();
+            let before = thread_shard_wire_read_count();
+            let result = catalog.exact_release_install_reusable_typed(
+                &expected,
+                &fixture.source,
+                &report,
+                0,
+                0,
+            );
+            assert!(matches!(result, Ok(ReuseDecision::Install)));
+            assert!(thread_shard_wire_read_count() > before);
         }
 
         /// A certificate was earned under the limits of its time. A catalog reopened
@@ -6579,9 +6917,9 @@ mod tests {
             assert_eq!(fixture.reuse().0, "reusable");
         }
 
-        /// The first install validates (decodes) each stored shard exactly once.
+        /// The first install decodes each shard for admission and catalog installation.
         #[test]
-        fn first_install_decodes_each_shard_once() {
+        fn first_install_decodes_for_admission_and_installation() {
             use brokk_bifrost_analysis::analyzer::semantic_model::artifact::thread_shard_wire_read_count;
             let fixture = tempdir().unwrap();
             let (input, _) =
@@ -6617,7 +6955,8 @@ mod tests {
                 })
                 .unwrap();
             assert!(shards > 0);
-            assert_eq!(decodes, shards);
+            // #20684: admission and the catalog install each validate once.
+            assert_eq!(decodes, 2 * shards);
         }
 
         /// Startup hashes a manifest or notice once, against the index, and still
@@ -6732,6 +7071,185 @@ mod tests {
             );
             catalog.release_leases(&leases).unwrap();
             (installed, counts.0, counts.1, counts.2)
+        }
+
+        #[test]
+        fn scoped_and_empty_startup_never_open_unselected_shards() {
+            use brokk_bifrost_analysis::analyzer::packs_document::{
+                CoveredRelease, ReleaseCoverage,
+            };
+            let fixture = tempdir().unwrap();
+            let (jdk, _) =
+                jdk_generated_bundle_input(fixture.path(), "21.0.8", ">=21.0.0, <22.0.0");
+            let python_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/authored-model");
+            let python = BundleInput {
+                spec_path: python_root.join("unittest-assertions-2026.9.7.spec.json"),
+                artifact_path: python_root.join("unittest-assertions-2026.9.7.json"),
+            };
+            let root = fixture.path().join("bundle");
+            let mut release = generate_release_bundle(
+                &root,
+                &[jdk, python],
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            let jdk_pack = release
+                .index
+                .packs
+                .iter_mut()
+                .find(|pack| pack.language == "java")
+                .unwrap();
+            jdk_pack.loss_report = None;
+            let jdk_shards = jdk_pack
+                .shards
+                .iter()
+                .map(|s| s.asset.path.clone())
+                .collect::<Vec<_>>();
+            let generated = &mut release.index.generated_productions[0];
+            generated.loss_report = None;
+            let generated_shards = generated
+                .shards
+                .iter()
+                .map(|s| s.asset.path.clone())
+                .collect::<Vec<_>>();
+            publish_index(&root, &release.index);
+            for shard in jdk_shards.iter().chain(&generated_shards) {
+                fs::remove_file(root.join(shard)).unwrap();
+            }
+            let python_shards = release
+                .index
+                .packs
+                .iter()
+                .find(|pack| pack.language == "python")
+                .unwrap()
+                .shards
+                .iter()
+                .map(|shard| {
+                    let path = root.join(&shard.asset.path);
+                    let bytes = fs::read(&path).unwrap();
+                    fs::remove_file(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect::<Vec<_>>();
+            let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            let before = brokk_bifrost_analysis::analyzer::semantic_model::artifact::thread_shard_wire_read_count();
+            let (none, leases) = install_release_bundle_with_leases(
+                &root,
+                &catalog,
+                &ReleaseCoverage::Covered(CoveredRelease::default()),
+            )
+            .unwrap();
+            assert!(none.is_empty());
+            assert!(leases.is_empty());
+            assert_eq!(brokk_bifrost_analysis::analyzer::semantic_model::artifact::thread_shard_wire_read_count() - before, 0);
+            for (path, bytes) in python_shards {
+                fs::write(path, bytes).unwrap();
+            }
+            let mut selected = CoveredRelease::default();
+            selected.languages.insert("python".to_owned());
+            let (installed, leases) = install_release_bundle_with_leases(
+                &root,
+                &catalog,
+                &ReleaseCoverage::Covered(selected),
+            )
+            .unwrap();
+            assert!(!installed.is_empty());
+            assert!(installed.iter().all(|item| item.pack_id != "bifrost.jdk"));
+            catalog.release_leases(&leases).unwrap();
+        }
+
+        #[test]
+        fn legacy_zero_audit_reuses_catalog_when_distribution_shard_is_corrupt() {
+            let fixture = tempdir().unwrap();
+            let python_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/authored-model");
+            let input = BundleInput {
+                spec_path: python_root.join("unittest-assertions-2026.9.7.spec.json"),
+                artifact_path: python_root.join("unittest-assertions-2026.9.7.json"),
+            };
+            let root = fixture.path().join("bundle");
+            let release = generate_release_bundle(
+                &root,
+                &[input],
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            assert_eq!(release.index.packs.len(), 1);
+            assert!(release.index.packs[0].loss_report.is_none());
+            let database = fixture.path().join("catalog");
+            let (first, _, _, _) = install(&root, &database);
+            assert_eq!(first.len(), 1);
+            fs::write(
+                root.join(&release.index.packs[0].shards[0].asset.path),
+                b"corrupt unused shard",
+            )
+            .unwrap();
+            let (second, distribution_decodes, _, _) = install(&root, &database);
+            assert_eq!(first, second);
+            assert_eq!(distribution_decodes, 0);
+        }
+
+        #[test]
+        fn complete_zero_loss_reuses_without_decoding() {
+            let fixture = tempdir().unwrap();
+            let (input, _) =
+                jdk_generated_bundle_input(fixture.path(), "21.0.8", ">=21.0.0, <22.0.0");
+            let root = fixture.path().join("bundle");
+            let database = fixture.path().join("catalog");
+            let release = generate_release_bundle(
+                &root,
+                &[input],
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            assert!(release.index.packs.iter().all(|pack| {
+                pack.completeness == Completeness::Complete
+                    && pack
+                        .loss_report
+                        .as_ref()
+                        .is_some_and(|r| r.exhaustive && r.losses.is_empty())
+            }));
+            let (first, _, _, _) = install(&root, &database);
+            let before = brokk_bifrost_analysis::analyzer::semantic_model::artifact::thread_shard_wire_read_count();
+            let (second, _, _, _) = install(&root, &database);
+            assert_eq!(first, second);
+            assert_eq!(brokk_bifrost_analysis::analyzer::semantic_model::artifact::thread_shard_wire_read_count() - before, 0);
+        }
+
+        #[test]
+        fn later_invalid_pack_does_not_install_earlier_pack() {
+            use brokk_bifrost_analysis::analyzer::semantic_model::producer::ProductionLoss;
+            let fixture = tempdir().unwrap();
+            let first_dir = fixture.path().join("first");
+            let second_dir = fixture.path().join("second");
+            fs::create_dir_all(&first_dir).unwrap();
+            fs::create_dir_all(&second_dir).unwrap();
+            let (first, _) = jdk_generated_bundle_input(&first_dir, "21.0.8", ">=21.0.0, <22.0.0");
+            let (second, _) =
+                jdk_generated_bundle_input(&second_dir, "22.0.1", ">=22.0.0, <23.0.0");
+            let root = fixture.path().join("bundle");
+            let mut release = generate_release_bundle(
+                &root,
+                &[first, second],
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            assert_eq!(release.index.packs.len(), 2);
+            release.index.packs[1]
+                .loss_report
+                .as_mut()
+                .unwrap()
+                .losses
+                .push(ProductionLoss::Unscoped);
+            publish_index(&root, &release.index);
+            let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            assert!(install_release_bundle_with_leases(&root, &catalog, &brokk_bifrost_analysis::analyzer::packs_document::ReleaseCoverage::WholeRelease).is_err());
+            assert!(
+                catalog
+                    .inventory_bounded(usize::MAX)
+                    .unwrap()
+                    .packs
+                    .is_empty()
+            );
         }
 
         fn shard_keys(database: &Path, manifest_digest: &str) -> Vec<i64> {
@@ -6926,9 +7444,7 @@ verified_raw_artifacts: (Some(artifact_sha256.to_owned())).into_iter().map(|sha2
                         &brokk_bifrost_analysis::analyzer::packs_document::ReleaseCoverage::WholeRelease,
                     ).err().expect("different structured receipt for the same manifest must fail");
                     assert!(
-                        error.to_string().contains(
-                            "existing extraction receipt conflicts with verified evidence"
-                        ),
+                        error.to_string().contains("not activation-ready"),
                         "{error}"
                     );
                     assert_eq!(
@@ -7476,6 +7992,109 @@ verified_raw_artifacts: (Some(artifact_sha256.to_owned())).into_iter().map(|sha2
                     .contains("repeat the pinned activation exactly")
             );
         }
+    }
+
+    #[cfg(feature = "download")]
+    #[test]
+    #[hardwon("#20684: Complete packs must not bypass release admission audit")]
+    fn unaudited_complete_release_is_refused_at_every_exit() {
+        use brokk_bifrost_analysis::analyzer::packs_document::ReleaseCoverage;
+        use brokk_bifrost_analysis::analyzer::semantic_model::producer::ProductionLossReport;
+        let (mut spec, shards) = authored_pin_fixture();
+        let fixture = tempdir().unwrap();
+        fs::write(fixture.path().join("NOTICE.txt"), "synthetic test notice\n").unwrap();
+        let mut artifact: serde_json::Value =
+            serde_json::from_slice(&synthetic_authored_model_bytes(&spec, &shards)).unwrap();
+        artifact["schema_version"] = serde_json::json!(48);
+        artifact["completeness"] = serde_json::json!("complete");
+        let artifact = serde_json::to_vec_pretty(&artifact).unwrap();
+        spec.artifact.sha256 = sha256_bytes(&artifact);
+        let artifact_path = fixture.path().join(&spec.artifact.file_name);
+        fs::write(&artifact_path, &artifact).unwrap();
+        let spec_path = fixture.path().join("authored-model.spec.json");
+        fs::write(&spec_path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
+        let root = fixture.path().join("bundle");
+        let mut bundle = generate_release_bundle(
+            &root,
+            &[BundleInput {
+                spec_path,
+                artifact_path,
+            }],
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        bundle.index.packs[0].loss_report = Some(ProductionLossReport {
+            exhaustive: true,
+            losses: Vec::new(),
+        });
+        rewrite_test_bundle_headers(&root, &bundle.index);
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        assert!(
+            verify_release_bundle(&root).is_ok(),
+            "audited Complete control"
+        );
+        install_release_bundle(&root, &catalog).unwrap();
+        let (_, leases) =
+            install_release_bundle_with_leases(&root, &catalog, &ReleaseCoverage::WholeRelease)
+                .unwrap();
+        catalog.release_leases(&leases).unwrap();
+
+        bundle.index.packs[0].loss_report = Some(ProductionLossReport::default());
+        rewrite_test_bundle_headers(&root, &bundle.index);
+        let release = AcquisitionReceiptRelease {
+            repository: "fixture".into(),
+            tag: "v0".into(),
+            archive_name: "fixture.tar.gz".into(),
+            archive_digest: "0".repeat(64),
+            bundle_schema_version: RELEASE_BUNDLE_SCHEMA_VERSION,
+            bundle_generator_name: current_release_generator().name,
+            bundle_generator_version: env!("CARGO_PKG_VERSION").into(),
+            semantic_schema_version: SEMANTIC_MODEL_SCHEMA_VERSION,
+            generated_cache_version: GENERATED_PRODUCTION_CACHE_VERSION,
+            client_epoch: 3,
+        };
+        let query = brokk_bifrost_analysis::analyzer::semantic_model::SemanticPackSelectorQuery {
+            verified_raw_artifacts: Vec::new(),
+            production_input_digest: None,
+            language: "typescript".into(),
+            ecosystem: "npm".into(),
+            package: Some(CatalogCoordinate {
+                name: "typescript".into(),
+                version: Some(Version::parse("5.0.0").unwrap()),
+            }),
+            module: None,
+            toolchain: Some(CatalogCoordinate {
+                name: "node".into(),
+                version: Some(Version::parse("20.0.0").unwrap()),
+            }),
+            target: None,
+            configuration: Some("es5".into()),
+            artifact_sha256: None,
+            bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+        };
+        let acquisition = AcquisitionReceiptRequest::declared(&query);
+        let fresh = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        assert!(verify_release_bundle(&root).is_err(), "verify");
+        assert!(install_release_bundle(&root, &fresh).is_err(), "install");
+        assert!(
+            install_release_bundle_with_leases(&root, &catalog, &ReleaseCoverage::WholeRelease,)
+                .is_err(),
+            "startup reuse"
+        );
+        assert!(
+            install_release_bundle_for_cache_version(
+                &root,
+                &fresh,
+                GENERATED_PRODUCTION_CACHE_VERSION,
+                Some(&release),
+            )
+            .is_err(),
+            "receipt"
+        );
+        assert!(
+            install_acquisition_bundle(&root, &fresh, &release, &acquisition).is_err(),
+            "acquisition"
+        );
     }
 
     #[test]
@@ -9637,13 +10256,29 @@ verified_raw_artifacts: (query.artifact_sha256.clone()).into_iter().map(|sha256:
             Some(generated_loss_accounting(&low))
         );
 
-        // The display is not the semantic ledger: exercise retained versus
-        // suppressed error-grade diagnostics without changing either receipt.
+        // Retained errors must be rejected even when the ledger is exhaustive.
         let mut displayed = bundle.clone();
         displayed.rejects.packs[0].rejects[0].severity = ReleaseRejectSeverity::Error;
         displayed.rejects.packs[0].suppressed_rejects = 1;
         displayed.index.generated_productions[0].rejects[0].severity = ReleaseRejectSeverity::Error;
         displayed.index.generated_productions[0].suppressed_rejects = 1;
+        fs::write(
+            root.join("rejects.json"),
+            json_bytes(&displayed.rejects).unwrap(),
+        )
+        .unwrap();
+        rewrite_test_bundle_headers(&root, &displayed.index);
+        assert!(verify_release_bundle_for_install(&root).is_err());
+        displayed.rejects.packs[0].rejects[0].severity = ReleaseRejectSeverity::Warning;
+        fs::write(
+            root.join("rejects.json"),
+            json_bytes(&displayed.rejects).unwrap(),
+        )
+        .unwrap();
+        rewrite_test_bundle_headers(&root, &displayed.index);
+        assert!(verify_release_bundle_for_install(&root).is_err());
+        displayed.index.generated_productions[0].rejects[0].severity =
+            ReleaseRejectSeverity::Warning;
         fs::write(
             root.join("rejects.json"),
             json_bytes(&displayed.rejects).unwrap(),
@@ -9910,6 +10545,12 @@ verified_raw_artifacts: (query.artifact_sha256.clone()).into_iter().map(|sha256:
         assert_eq!(curated_manifest.schema_version, 48);
         assert!(bundle.index.packs[0].loss_report.is_some());
         assert!(bundle.index.generated_productions[0].loss_report.is_some());
+        // #20684: Complete packs must pass the same audit; retain an audited
+        // positive control before replacing the two producer receipts.
+        let audited_catalog =
+            SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let installed = install_release_bundle(&root, &audited_catalog).unwrap();
+        assert_eq!(installed.len(), 2);
         let warning = ReleaseReject {
             severity: ReleaseRejectSeverity::Warning,
             code: "fixture".into(),
@@ -9935,13 +10576,15 @@ verified_raw_artifacts: (query.artifact_sha256.clone()).into_iter().map(|sha256:
             .unwrap();
             rewrite_test_bundle_headers(&root, &bundle.index);
             let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
-            let installed = install_release_bundle(&root, &catalog).unwrap();
-            assert_eq!(installed.len(), 2);
-            for item in installed {
-                let accounting = catalog
-                    .extraction_accounting(&item.manifest_digest)
-                    .unwrap()
-                    .unwrap();
+            assert!(install_release_bundle(&root, &catalog).is_err());
+            let default_report = ProductionLossReport::default();
+            for report in [
+                bundle.index.packs[0].loss_report.as_ref(),
+                bundle.index.generated_productions[0].loss_report.as_ref(),
+            ] {
+                let accounting = brokk_bifrost_analysis::analyzer::semantic_model::dependency::structured_loss_report_accounting(
+                    report.unwrap_or(&default_report), Completeness::Complete,
+                );
                 assert!(accounting.gaps.is_empty());
                 assert!(!accounting.warning_only_and_fully_accounted());
             }
@@ -12202,6 +12845,7 @@ trait RepeatedLists {
         .unwrap();
         let root = tempdir().unwrap();
         let mut indexed = Vec::new();
+        let mut hydrated = Vec::new();
         for (index, artifact) in pack.shards.iter_mut().enumerate() {
             let (wire, _) = read_shard_wire(
                 &artifact.descriptor,
@@ -12226,6 +12870,16 @@ trait RepeatedLists {
             descriptor.content_sha256 = content_digest(&artifact.bytes);
             descriptor.stored_sha256 = descriptor.content_sha256.clone();
             descriptor.semantic_sha256 = semantic_digest(&shard).unwrap();
+            hydrated.push(
+                brokk_bifrost_analysis::analyzer::semantic_model::catalog::ValidatedShard {
+                    diagnostics: Vec::new(),
+                    descriptor: descriptor.clone(),
+                    bytes: artifact.bytes.clone(),
+                    selectors: shard.activation().to_vec(),
+                    decoded: shard,
+                    census: Default::default(),
+                },
+            );
             let path = format!("shard-{index}.json");
             fs::write(root.path().join(&path), &artifact.bytes).unwrap();
             indexed.push(ReleaseShard {
@@ -12250,14 +12904,24 @@ trait RepeatedLists {
         pack.manifest.semantic_sha256 = manifest_semantic_digest(&pack.manifest).unwrap();
         pack.manifest.content_sha256 = manifest_content_digest(&pack.manifest).unwrap();
         let bytes = canonical_json(&pack.manifest).unwrap();
-        let error = read_compiled_pack_from_manifest(
+        let invariant_error = match brokk_bifrost_analysis::analyzer::semantic_model::catalog::admit_certified_hydration(&bytes, &pack.manifest, hydrated, &DecodeLimits::default()) {
+            Ok(_) => panic!("cross-shard alias cycle must fail certified hydration"), Err(error) => error,
+        };
+        assert!(
+            invariant_error
+                .to_string()
+                .contains("declaration.alias_target_cycle")
+        );
+        let error = match read_compiled_pack_from_manifest(
             root.path(),
             "test.aliases",
             pack.manifest,
             bytes,
             &indexed,
-        )
-        .unwrap_err();
+        ) {
+            Ok(_) => panic!("invalid aliases must fail"),
+            Err(error) => error,
+        };
         assert!(
             error.to_string().contains("declaration.alias_target_cycle"),
             "{error}"

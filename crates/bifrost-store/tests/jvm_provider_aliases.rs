@@ -15,6 +15,7 @@ fn projection(artifact: &str) -> JvmExternalProjection {
         semantic_sha256: artifact.into(),
         provider_id: provider.clone(),
         source_identity: "catalog".into(),
+        exhaustive: true,
         owners: vec![vec![
             Value::Text(provider),
             Value::Text("example.Owner".into()),

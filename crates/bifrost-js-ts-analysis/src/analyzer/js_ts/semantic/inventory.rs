@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 
+use brokk_bifrost_core::hash::HashSet as FastHashSet;
+
 use crate::analyzer::js_ts::semantic::syntax::*;
 
 use crate::analyzer::js_ts::semantic::*;
@@ -30,6 +32,7 @@ pub(in crate::analyzer::js_ts::semantic) struct ProcedureSpec<'tree> {
     /// closures need one representative per binding for their procedure gap;
     /// parentless procedures retain every occurrence for value-scoped gaps.
     pub(in crate::analyzer::js_ts::semantic) module_references: Box<[LexicalCaptureSpec<'tree>]>,
+    pub(in crate::analyzer::js_ts::semantic) module_const_reads: FastHashSet<usize>,
     pub(in crate::analyzer::js_ts::semantic) writes_module_binding: bool,
     pub(in crate::analyzer::js_ts::semantic) escaped_unresolved_reference: bool,
     /// This callable or a nested lexical callable may inspect/rebind locals
@@ -255,6 +258,7 @@ pub(in crate::analyzer::js_ts::semantic) fn enumerate_procedures<'tree>(
                 captures: Box::new([]),
                 omitted_captures: Box::new([]),
                 module_references: Box::new([]),
+                module_const_reads: FastHashSet::default(),
                 writes_module_binding: false,
                 escaped_unresolved_reference: false,
                 dynamic_local_observation: false,
@@ -459,6 +463,9 @@ fn populate_lexical_capture_specs<'tree>(
     inventory: &mut ProcedureInventoryBuilder<'_>,
     cancellation: &CancellationToken,
 ) -> Result<HashMap<Range, LexicalCallableTarget>, JsTsInventoryPrepassStop> {
+    let module_constants =
+        module_primitive_constants(file_root, source, lexical_bindings, inventory, cancellation)?;
+    let mut const_reads = vec![FastHashSet::default(); specs.len()];
     let mut direct_locals = HashMap::<Range, DirectLocalBinding<'tree>>::default();
     let mut binding_owners = HashMap::<Range, ProcedureId>::default();
     for spec in specs.iter() {
@@ -618,6 +625,7 @@ fn populate_lexical_capture_specs<'tree>(
         let mut module_references = Vec::<LexicalCaptureSpec<'tree>>::new();
         let mut module_reference_bindings = HashSet::<Range>::default();
         let mut pattern_targets = HashSet::<usize>::default();
+        let mut all_write_targets = HashSet::<usize>::default();
         let mut read_modify_write_targets = HashSet::<usize>::default();
         // A binding's owner class is the same for every reference occurrence in
         // this procedure, so classify each binding once instead of walking the
@@ -636,6 +644,30 @@ fn populate_lexical_capture_specs<'tree>(
                 }
                 if is_js_ts_procedure_execution_boundary(node, root, child.callable) {
                     return Ok(WalkControl::SkipChildren);
+                }
+                match node.kind() {
+                    "assignment_expression"
+                    | "augmented_assignment_expression"
+                    | "for_in_statement"
+                    | "for_of_statement" => {
+                        if let Some(left) = node.child_by_field_name("left") {
+                            all_write_targets.extend(
+                                write_target_binder_identifiers(left)
+                                    .into_iter()
+                                    .map(|n| n.id()),
+                            );
+                        }
+                    }
+                    "update_expression" => {
+                        if let Some(argument) = node.child_by_field_name("argument") {
+                            all_write_targets.extend(
+                                write_target_binder_identifiers(argument)
+                                    .into_iter()
+                                    .map(|n| n.id()),
+                            );
+                        }
+                    }
+                    _ => {}
                 }
                 // Collect destructuring assignment targets with the shared pattern
                 // binder walker, so the target set is the same binder set the
@@ -717,6 +749,7 @@ fn populate_lexical_capture_specs<'tree>(
                 }
                 let bindings =
                     lexical_bindings.binding_identifier_ranges_at(name, node.start_byte());
+                let unique_binding = bindings.len() == 1;
                 if has_escaped_identifier
                     && child.lexical_parent.is_none()
                     && (bindings.len() != 1 || binding_owners.get(&bindings[0]) != Some(&child.id))
@@ -739,6 +772,11 @@ fn populate_lexical_capture_specs<'tree>(
                     } else {
                         continue;
                     };
+                    if all_write_targets.contains(&node.id())
+                        && owner_class == CaptureOwnerClass::FileProcedure
+                    {
+                        module_writes[child.id.index()] = true;
+                    }
                     if pattern_target {
                         if owner_class == CaptureOwnerClass::FileProcedure {
                             module_writes[child.id.index()] = true;
@@ -774,9 +812,18 @@ fn populate_lexical_capture_specs<'tree>(
                         // capture; lowering gives this procedure one StaticMemory
                         // gap if it has any such reference (#17244).
                         CaptureOwnerClass::FileProcedure => {
+                            if unique_binding
+                                && !pattern_target
+                                && !all_write_targets.contains(&node.id())
+                                && module_constants.contains(&binding)
+                                && !has_unindexed_identifier_escape(source, node)
+                            {
+                                const_reads[child.id.index()].insert(node.id());
+                            }
                             // One representative per binding is enough: the gap
-                            // is procedure-scoped, and the namespace-import
-                            // exclusion is a property of the binding.
+                            // is procedure-scoped, and read exclusions are
+                            // properties of the binding. Writes are tracked
+                            // separately even if a read was seen first.
                             if child.lexical_parent.is_none()
                                 || module_reference_bindings.insert(binding)
                             {
@@ -901,6 +948,7 @@ fn populate_lexical_capture_specs<'tree>(
         spec.captures = captures.into_boxed_slice();
         spec.omitted_captures = omitted.into_boxed_slice();
         spec.module_references = module_references.into_boxed_slice();
+        spec.module_const_reads = std::mem::take(&mut const_reads[spec.id.index()]);
         spec.writes_module_binding = module_writes[spec.id.index()];
         spec.escaped_unresolved_reference = escaped_unresolved[spec.id.index()];
     }
@@ -1112,6 +1160,90 @@ fn is_indexed_binder(lexical_bindings: &JsTsLexicalBindingIndex, node: Node<'_>)
             "type_identifier" | "shorthand_property_identifier_pattern"
         ))
         && lexical_bindings.binding_scope_for_binder(node).is_some()
+}
+
+fn module_primitive_constants(
+    root: Node<'_>,
+    source: &str,
+    lexical: &JsTsLexicalBindingIndex,
+    inventory: &mut ProcedureInventoryBuilder<'_>,
+    cancellation: &CancellationToken,
+) -> Result<HashSet<Range>, JsTsInventoryPrepassStop> {
+    let mut result = HashSet::default();
+    for statement in named_children(root) {
+        charge_js_ts_inventory_prepass(inventory, cancellation)?;
+        let declaration = if statement.kind() == "export_statement" {
+            if statement.has_error() {
+                continue;
+            }
+            statement.child_by_field_name("declaration")
+        } else {
+            Some(statement)
+        };
+        let Some(declaration) = declaration else {
+            continue;
+        };
+        if declaration.kind() != "lexical_declaration"
+            || declaration.has_error()
+            || !has_child_kind(declaration, "const")
+        {
+            continue;
+        }
+        for declarator in named_children(declaration) {
+            charge_js_ts_inventory_prepass(inventory, cancellation)?;
+            if declarator.kind() != "variable_declarator" || declarator.has_error() {
+                continue;
+            }
+            let (Some(name), Some(mut value)) = (
+                declarator.child_by_field_name("name"),
+                declarator.child_by_field_name("value"),
+            ) else {
+                continue;
+            };
+            if name.kind() != "identifier" || has_unindexed_identifier_escape(source, name) {
+                continue;
+            }
+            loop {
+                charge_js_ts_inventory_prepass(inventory, cancellation)?;
+                if value.has_error() {
+                    break;
+                }
+                let next = match value.kind() {
+                    "parenthesized_expression" => {
+                        named_children(value).into_iter().find(|n| !n.is_extra())
+                    }
+                    "as_expression" | "satisfies_expression" | "type_assertion" => {
+                        ts_type_wrapper_operand(value)
+                    }
+                    _ => None,
+                };
+                match next {
+                    Some(next) => value = next,
+                    None => break,
+                }
+            }
+            let primitive = !value.has_error()
+                && match value.kind() {
+                    "string" | "number" | "true" | "false" | "null" => true,
+                    "template_string" => !named_children(value)
+                        .iter()
+                        .any(|n| n.kind() == "template_substitution"),
+                    "unary_expression" => {
+                        value
+                            .child_by_field_name("operator")
+                            .is_some_and(|op| op.kind() == "-")
+                            && value
+                                .child_by_field_name("argument")
+                                .is_some_and(|n| n.kind() == "number" && !n.has_error())
+                    }
+                    _ => false,
+                };
+            if primitive && let Some(binding) = exact_binding_range(lexical, source, name) {
+                result.insert(binding);
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn exact_binding_range(

@@ -12,6 +12,19 @@ use brokk_bifrost_store_api::{
 
 use std::path::Path;
 impl AnalyzerStoreJvmPythonApi for AnalyzerStore {
+    fn publish_jvm_external_receipted_projection(
+        &self,
+        source: JvmExternalProjection,
+    ) -> Result<bool> {
+        AnalyzerStore::publish_jvm_external_receipted_projection(self, source, || false)
+    }
+    fn jvm_external_partial_receipt(&self, provider: &str, receipt: &str) -> Result<bool> {
+        AnalyzerStore::jvm_external_partial_receipt(self, provider, receipt)
+    }
+
+    fn jvm_external_uncertified_receipts(&self, providers: &[String]) -> Result<Vec<String>> {
+        AnalyzerStore::jvm_external_uncertified_receipts(self, providers)
+    }
     fn jvm_inventory_read_clock(
         &self,
         generation: i64,
@@ -36,6 +49,17 @@ impl AnalyzerStoreJvmPythonApi for AnalyzerStore {
         active: &ResolvedActiveSemanticModels,
     ) -> Result<()> {
         AnalyzerStore::publish_jvm_external_owner_inventories_from_activation(self, active)
+    }
+    fn publish_jvm_external_owner_inventories_from_activation_with_cancellation(
+        &self,
+        active: &ResolvedActiveSemanticModels,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<()> {
+        AnalyzerStore::publish_jvm_external_owner_inventories_from_activation_with_cancellation(
+            self,
+            active,
+            cancellation,
+        )
     }
     fn publish_jvm_external_projection_with_certificate(
         &self,

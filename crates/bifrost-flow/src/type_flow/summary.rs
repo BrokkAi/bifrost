@@ -1296,8 +1296,15 @@ impl<'workspace, 'provider> ClassSetAcquisitionCuts<'workspace, 'provider> {
         Self {
             workspace,
             provider,
-            repository: state.class_set,
-            store: workspace.store().cloned(),
+            repository: if provider_behavior.is_reusable() {
+                state.class_set
+            } else {
+                TypeFlowSummaryState::new(workspace).class_set
+            },
+            store: provider_behavior
+                .is_reusable()
+                .then(|| workspace.store().cloned())
+                .flatten(),
             behavior,
             field_slots: field_slots.digest(),
             validation_work: 0,
@@ -2691,6 +2698,11 @@ impl<'plan> PreparedClassSetSummaries<'plan> {
         cuts: ClassSetCutManifest,
         active_pack: StableDigest,
     ) -> Self {
+        let state = if provider_behavior.is_reusable() {
+            state
+        } else {
+            TypeFlowSummaryState::new(workspace)
+        };
         let value_flow = plan.value_flow();
         let mut entry_carriers = value_flow.summary_entry_carriers_by_procedure();
         let behavior = class_set_behavior(provider_behavior, field_slots.digest(), active_pack);
@@ -3082,7 +3094,10 @@ impl<'plan> PreparedClassSetSummaries<'plan> {
         Self {
             state,
             workspace,
-            store: workspace.store().cloned(),
+            store: provider_behavior
+                .is_reusable()
+                .then(|| workspace.store().cloned())
+                .flatten(),
             type_plan: plan,
             plan: value_flow,
             procedures,
@@ -6530,7 +6545,10 @@ fn class_set_behavior(
         digest.push(active_pack.as_bytes());
         digest.finish()
     };
-    SummaryBehaviorKey::from_parts(derive(provider.as_bytes()), derive(provider.read_bytes()))
+    SummaryBehaviorKey::from_parts(
+        derive(provider.local_bytes()),
+        derive(provider.local_read_bytes()),
+    )
 }
 
 pub(super) fn class_set_local_structure_digest(

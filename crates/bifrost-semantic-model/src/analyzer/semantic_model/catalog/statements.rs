@@ -719,17 +719,23 @@ pub const CATALOG_TYPE_NAMES: &str = "SELECT record_id, json_extract(record_json
 
 /// Pack-scoped names for durable JVM projection. A left join retains empty
 /// indexed shards so callers can verify the whole declaration pack is read.
-/// Hierarchy-only rows use a private record-id prefix and must never escape.
+/// The private hierarchy-only record-id prefix filter and the null guard filter
+/// implement the same rule as `jvm_external_owner_is_projectable`.
+/// `complete_jvm_pack_declaration_names` rejects records without a name.
+/// Ordering by `(shard_id, record_key)`, followed by manifest shard order,
+/// selects the first record as the duplicate-name winner.
 pub const CATALOG_PACK_TYPE_NAMES: &str = r#"
-SELECT s.shard_id,t.record_id,json_extract(t.record_json,'$.name')
-FROM main.catalog_semantic_rows_indexed_shards s
-LEFT JOIN main.catalog_declaration_types t ON t.shard_key=s.shard_key AND substr(t.record_id,1,1)<>char(1)
-WHERE :source_db='durable' AND s.manifest_digest=:manifest_digest AND s.index_version=4
-UNION ALL
-SELECT s.shard_id,t.record_id,json_extract(t.record_json,'$.name')
-FROM session.catalog_semantic_rows_indexed_shards s
-LEFT JOIN session.catalog_declaration_types t ON t.shard_key=s.shard_key AND substr(t.record_id,1,1)<>char(1)
-WHERE :source_db='session' AND s.manifest_digest=:manifest_digest AND s.index_version=4
+SELECT shard_id,record_id,name FROM (
+ SELECT s.shard_id,t.record_id,json_extract(t.record_json,'$.name') AS name,t.record_key
+ FROM main.catalog_semantic_rows_indexed_shards s
+ LEFT JOIN main.catalog_declaration_types t ON t.shard_key=s.shard_key AND substr(t.record_id,1,1)<>char(1) AND json_extract(t.record_json,'$.guard') IS NULL
+ WHERE :source_db='durable' AND s.manifest_digest=:manifest_digest AND s.index_version=4
+ UNION ALL
+ SELECT s.shard_id,t.record_id,json_extract(t.record_json,'$.name') AS name,t.record_key
+ FROM session.catalog_semantic_rows_indexed_shards s
+ LEFT JOIN session.catalog_declaration_types t ON t.shard_key=s.shard_key AND substr(t.record_id,1,1)<>char(1) AND json_extract(t.record_json,'$.guard') IS NULL
+ WHERE :source_db='session' AND s.manifest_digest=:manifest_digest AND s.index_version=4
+) ORDER BY shard_id, record_key
 "#;
 
 /// One shard's additive lock projection coverage and presence.

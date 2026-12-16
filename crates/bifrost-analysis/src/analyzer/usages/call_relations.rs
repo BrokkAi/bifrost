@@ -4919,9 +4919,26 @@ pub struct PrefetchedCallTargets {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefetchTestAnswer {
+    PassThrough,
+    UnavailableSource,
+    TruncatedTargets,
+    OperationalStop,
+}
+
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static PREFETCH_HAND_BACK_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PREFETCH_TEST_ANSWER: std::cell::Cell<PrefetchTestAnswer> = const { std::cell::Cell::new(PrefetchTestAnswer::PassThrough) };
+    static SELECTED_LOOKUP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CPP_CHUNK_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn take_selected_lookup_count_for_test() -> usize {
+    SELECTED_LOOKUP_CALLS.with(|count| count.replace(0))
 }
 
 #[cfg(test)]
@@ -5369,8 +5386,8 @@ pub struct CallBindingCache {
     shared_call_targets: Option<CallTargetOutcomeCache>,
     /// The consuming capture of the cache operation in flight, by identity.
     /// Every member of one prefetched batch holds the same full receipt, and
-    /// call binding resolves each row twice, so the receipt must reach one
-    /// capture once, not once per member.
+    /// multiple members can be consumed in one capture, so the receipt must
+    /// reach that capture once, not once per member.
     consuming_capture: Option<u64>,
     /// Receipts already replayed into recently seen consuming captures, by
     /// address in a per-capture hash map: no linear scan and no strong owner.
@@ -5534,6 +5551,12 @@ impl CallBindingCache {
     ) -> Self {
         self.shared_call_targets = outcomes;
         self
+    }
+
+    /// Whether this cache is attached to a compilation-shared outcome cache.
+    #[doc(hidden)]
+    pub fn has_shared_call_targets(&self) -> bool {
+        self.shared_call_targets.is_some()
     }
 
     /// Select the one structured model overload proven applicable to this
@@ -5975,6 +5998,8 @@ impl CallBindingCache {
         selected: Option<&Arc<[Range]>>,
         cancellation: Option<&CancellationToken>,
     ) -> Option<CallTargetLookupOutcome> {
+        #[cfg(any(test, feature = "test-support"))]
+        SELECTED_LOOKUP_CALLS.with(|count| count.set(count.get() + 1));
         self.with_read_capture(analyzer, |cache| {
             let matching = !cancellation.is_some_and(CancellationToken::is_cancelled)
                 && selected.is_some_and(|selected| {
@@ -7145,6 +7170,7 @@ impl CallBindingCache {
         let semantic_model_input =
             crate::analyzer::semantic_model::SemanticModelInput::capture(analyzer);
         let mut languages = HashSet::default();
+        let mut handled_by_provider = HashSet::default();
         for (file, _) in &files {
             if languages.insert(file.language())
                 && let Some(support) =
@@ -7169,6 +7195,23 @@ impl CallBindingCache {
                     result
                 };
                 for (file, answer) in super::common::memo_store_result(analyzer, result)? {
+                    #[cfg(any(test, feature = "test-support"))]
+                    let (answer, inject_stop) = {
+                        let mut answer = answer;
+                        let mode = PREFETCH_TEST_ANSWER
+                            .with(|slot| slot.replace(PrefetchTestAnswer::PassThrough));
+                        match mode {
+                            PrefetchTestAnswer::UnavailableSource => {
+                                answer.source_available = false
+                            }
+                            PrefetchTestAnswer::TruncatedTargets => {
+                                answer.targets.pop();
+                            }
+                            PrefetchTestAnswer::PassThrough
+                            | PrefetchTestAnswer::OperationalStop => {}
+                        }
+                        (answer, mode == PrefetchTestAnswer::OperationalStop)
+                    };
                     let index = files
                         .binary_search_by(|(candidate, _)| candidate.cmp(&file))
                         .expect("worker returned an unselected file");
@@ -7185,6 +7228,7 @@ impl CallBindingCache {
                     if !answer.source_available {
                         continue;
                     }
+                    handled_by_provider.insert(index);
                     #[cfg(any(test, feature = "test-support"))]
                     if let Some(probe) = &self.target_lookup_probe {
                         probe.fetch_add(
@@ -7198,7 +7242,20 @@ impl CallBindingCache {
                     let ((_, reads), _) =
                         crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(
                             analyzer,
-                            || self.capture_entry(analyzer, |_| answer.reads.replay(analyzer)),
+                            || {
+                                self.capture_entry(analyzer, |_| {
+                                answer.reads.replay(analyzer);
+                                #[cfg(any(test, feature = "test-support"))]
+                                if inject_stop {
+                                    analyzer.record_query_incomplete(crate::analyzer::QueryReadIncomplete::ProofStopped {
+                                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
+                                            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable,
+                                        ),
+                                        scope: crate::analyzer::QueryReadIncomplete::GLOBAL_STOP,
+                                    });
+                                }
+                            })
+                            },
                         );
                     let Some(reads) = reads else {
                         continue;
@@ -7223,8 +7280,10 @@ impl CallBindingCache {
                 }
             }
         }
-        for (file, ranges) in files {
-            if !self.contains_selected_batch(&file, &ranges) {
+        for (index, (file, ranges)) in files.into_iter().enumerate() {
+            if !handled_by_provider.contains(&index)
+                && !self.contains_selected_batch(&file, &ranges)
+            {
                 self.fill_selected_batch(analyzer, &file, &ranges, cancellation);
             }
         }
@@ -10901,6 +10960,16 @@ fn expand_imported_external_callee_with_prefetched<'a>(
             outcome,
         };
     }
+    if outcome
+        .external_callee_identity
+        .as_ref()
+        .is_some_and(|identity| identity.declared_shape().is_some())
+    {
+        return ExpandedExternalCallee {
+            resolver_proven_identity: false,
+            outcome,
+        };
+    }
     if outcome.authority.owns_external_callee_proofs() {
         return ExpandedExternalCallee {
             resolver_proven_identity: outcome.exact_external_call.is_some()
@@ -11283,6 +11352,7 @@ fn apply_dispatch_outcome_with_flags(
     normalized_static_owner: Option<Box<str>>,
 ) {
     let DefinitionLookupOutcome {
+        selection_reason: _,
         selected_sites: _,
         inventory_evidence: _,
         incomplete_evidence,
@@ -13169,6 +13239,7 @@ mod tests {
             native_resolution: None,
             model_member_selection: None,
             outcome: DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -14286,6 +14357,7 @@ mod tests {
         let outcome = |status| {
             CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
                 DefinitionLookupOutcome {
+                    selection_reason: None,
                     selected_sites: Vec::new(),
                     inventory_evidence: None,
                     incomplete_evidence: None,
@@ -14452,6 +14524,7 @@ mod tests {
         let (a, b) = (range(1), range(2));
         let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -14508,6 +14581,7 @@ mod tests {
         let analyzer = MultiAnalyzer::default();
         let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -14593,6 +14667,7 @@ mod tests {
         let (a, b) = (range(1), range(2));
         let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -14662,6 +14737,7 @@ mod tests {
         let ranges = [range(1), range(2), range(3)];
         let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -14857,6 +14933,7 @@ mod tests {
         let analyzer = MultiAnalyzer::default();
         let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -14949,6 +15026,7 @@ mod tests {
         let (a, b) = (range(1), range(2));
         let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -15057,6 +15135,7 @@ mod tests {
         let (a, b) = (range(1), range(2));
         let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -15170,6 +15249,7 @@ mod tests {
         let (a, b) = (range(1), range(2));
         let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -15270,6 +15350,7 @@ mod tests {
         let (a, b) = (range(1), range(2));
         let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -15366,6 +15447,7 @@ mod tests {
         let ranges = [range(1), range(2), range(3), range(4)];
         let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -15458,6 +15540,7 @@ mod tests {
         let (a, b, c) = (range(1), range(2), range(3));
         let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -15552,6 +15635,7 @@ mod tests {
         let mut cache = CallBindingCache::default();
         let (value, reads) = cache.capture_entry(workspace.analyzer(), |_| CallTargetLookupOutcome::from_resolution(
             crate::analyzer::usages::get_definition::DefinitionResolution::from(DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -15657,6 +15741,7 @@ mod tests {
             native_resolution: None,
             model_member_selection: None,
             outcome: DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -15706,6 +15791,7 @@ mod tests {
             native_resolution: None,
             model_member_selection: None,
             outcome: DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -15805,6 +15891,7 @@ mod tests {
             apply_dispatch_outcome(
                 &mut lookup,
                 DefinitionLookupOutcome {
+                    selection_reason: None,
                     selected_sites: Vec::new(),
                     inventory_evidence: None,
                     incomplete_evidence: evidence,
@@ -15888,6 +15975,7 @@ mod tests {
             apply_dispatch_outcome(
                 &mut lookup,
                 DefinitionLookupOutcome {
+                    selection_reason: None,
                     selected_sites: Vec::new(),
                     inventory_evidence: None,
                     incomplete_evidence: evidence,
@@ -16041,6 +16129,7 @@ mod tests {
             apply_dispatch_outcome(
                 &mut lookup,
                 DefinitionLookupOutcome {
+                    selection_reason: None,
                     selected_sites: Vec::new(),
                     inventory_evidence: None,
                     incomplete_evidence: Some(evidence),
@@ -16123,6 +16212,7 @@ mod tests {
         apply_dispatch_outcome(
             &mut ambiguous,
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -16166,6 +16256,7 @@ mod tests {
         apply_dispatch_outcome(
             &mut partial_ambiguous,
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -16208,6 +16299,7 @@ mod tests {
         apply_dispatch_outcome(
             &mut empty_ambiguous,
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -16236,6 +16328,7 @@ mod tests {
         apply_dispatch_outcome(
             &mut external,
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -16269,6 +16362,7 @@ mod tests {
             apply_dispatch_outcome(
                 &mut unresolved,
                 DefinitionLookupOutcome {
+                    selection_reason: None,
                     selected_sites: Vec::new(),
                     inventory_evidence: None,
                     incomplete_evidence: None,
@@ -16312,6 +16406,7 @@ mod tests {
         apply_dispatch_outcome(
             &mut named,
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -16338,6 +16433,7 @@ mod tests {
         apply_dispatch_outcome(
             &mut unnamed,
             DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,

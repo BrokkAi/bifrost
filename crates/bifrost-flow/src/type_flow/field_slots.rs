@@ -1910,7 +1910,7 @@ fn field_slot_persistence_key(
     Some(field_slot_persistence_key_from_components(
         adapter.language(),
         StableDigest::from_array(*workspace_content.as_bytes()),
-        provider_behavior.digest(),
+        provider_behavior.digest()?,
         active_pack_digest,
         adapter_semantics,
         FieldSlotIndex::REPRESENTATION_VERSION,

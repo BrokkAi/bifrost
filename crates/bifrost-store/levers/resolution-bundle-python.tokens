@@ -29,3 +29,5 @@
 20327-future-import-not-reference-enumeration
 21178-pep526-instance-fields
 21280-python-rebound-receiver-fields
+21554-python-class-literal-attrs
+21684-python-alias-binder-panic

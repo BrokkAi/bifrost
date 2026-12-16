@@ -457,6 +457,30 @@ pub struct ExpectedReleaseInstall<'a> {
     pub shard_digests: &'a [String],
 }
 
+/// Release admission inputs bound to the validated bytes and producer audit.
+pub struct ReleaseAdmissionEvidence<'a> {
+    pub witness: &'a AdmissionValidatedPack,
+    pub report: Option<&'a crate::analyzer::semantic_model::producer::ProductionLossReport>,
+    pub diagnostic_audit: &'a PackExtractionAccounting,
+    pub error_count: u64,
+    pub suppressed_count: u64,
+}
+
+/// Read-only result of checking the exact stored release installation.
+pub struct ReleaseReuseInspection {
+    manifest: CompiledPackManifest,
+    manifest_bytes: Vec<u8>,
+    source: DurablePackSource,
+    accounting: PackExtractionAccounting,
+    witness: Option<AdmissionValidatedPack>,
+    pending_certificates: Vec<(
+        String,
+        crate::analyzer::semantic_model::validate::ValidationCensus,
+    )>,
+    decoded: usize,
+    reconciled: usize,
+}
+
 pub enum ReuseDecision<'a> {
     Reusable {
         lease: CatalogLease<'a>,
@@ -3733,7 +3757,28 @@ impl SemanticPackCatalog {
         Ok(())
     }
 
-    fn derive_typed_loss_evidence(
+    fn decide_untyped_loss_evidence(
+        &self,
+        pack: &CompiledSemanticModelPack,
+        audit: &PackExtractionAccounting,
+    ) -> Result<PackExtractionAccounting, CatalogError> {
+        Self::reject_untyped_loss_evidence(&pack.manifest)?;
+        let validated = crate::analyzer::semantic_model::catalog::validate_pack_for_admission(
+            pack,
+            &self.options.decode_limits,
+        )?;
+        crate::analyzer::semantic_model::dependency::decide_release_pack_admission(
+            &validated.validated().manifest,
+            Some(&validated),
+            None,
+            Some(audit),
+            audit.error_reject_count,
+            audit.suppressed_reject_count,
+        )
+        .map(|decision| decision.expect("decoded pack has a final admission decision"))
+    }
+
+    fn derive_local_typed_loss_evidence(
         manifest: &CompiledPackManifest,
         report: &crate::analyzer::semantic_model::producer::ProductionLossReport,
         error_count: u64,
@@ -3754,14 +3799,145 @@ impl SemanticPackCatalog {
         }
     }
 
+    fn derive_typed_loss_evidence(
+        &self,
+        pack: &CompiledSemanticModelPack,
+        report: &crate::analyzer::semantic_model::producer::ProductionLossReport,
+        error_count: u64,
+        suppressed_count: u64,
+    ) -> Result<PackExtractionAccounting, CatalogError> {
+        let validated = crate::analyzer::semantic_model::catalog::validate_pack_for_admission(
+            pack,
+            &self.options.decode_limits,
+        )?;
+        crate::analyzer::semantic_model::dependency::decide_release_pack_admission(
+            &validated.validated().manifest,
+            Some(&validated),
+            Some(report),
+            None,
+            error_count,
+            suppressed_count,
+        )
+        .map(|decision| decision.expect("decoded pack has a final admission decision"))
+    }
+
+    fn decide_validated_release(
+        &self,
+        pack: &CompiledSemanticModelPack,
+        evidence: &ReleaseAdmissionEvidence<'_>,
+    ) -> Result<PackExtractionAccounting, CatalogError> {
+        if evidence.witness.validated().manifest != pack.manifest
+            || evidence.witness.manifest_digest()
+                != crate::analyzer::semantic_model::artifact::content_digest(&pack.manifest_bytes)
+        {
+            return Err(CatalogError::Integrity(
+                "admission witness does not match pack".into(),
+            ));
+        }
+        crate::analyzer::semantic_model::artifact::decode_manifest(
+            &pack.manifest_bytes,
+            &self.options.decode_limits,
+        )
+        .map_err(CatalogError::artifact)?;
+        let validated = evidence.witness.validated();
+        if pack.shards.len() != validated.shards.len()
+            || pack
+                .shards
+                .iter()
+                .zip(&validated.shards)
+                .any(|(actual, checked)| {
+                    actual.descriptor != checked.descriptor
+                        || actual.bytes != checked.bytes
+                        || checked.census.max_text_bytes > self.options.decode_limits.max_text_bytes
+                        || checked.census.max_depth > self.options.decode_limits.max_depth
+                })
+        {
+            return Err(CatalogError::Integrity(
+                "admission shard bytes or limits mismatch".into(),
+            ));
+        }
+        crate::analyzer::semantic_model::dependency::decide_release_pack_admission(
+            &pack.manifest,
+            Some(evidence.witness),
+            evidence.report,
+            Some(evidence.diagnostic_audit),
+            evidence.error_count,
+            evidence.suppressed_count,
+        )
+        .map(|result| result.expect("validated admission must be final"))
+    }
+
+    /// Install a release using the witness obtained during bundle verification.
+    pub fn install_admitted_release(
+        &self,
+        pack: &CompiledSemanticModelPack,
+        source: &DurablePackSource,
+        evidence: &ReleaseAdmissionEvidence<'_>,
+        release: Option<&AcquisitionReceiptRelease>,
+    ) -> Result<(InstallOutcome, Option<AcquisitionReceiptSource>), CatalogError> {
+        let accounting = self.decide_validated_release(pack, evidence)?;
+        match release {
+            Some(release) => self
+                .install_release_for_receipt_inner(
+                    release,
+                    pack,
+                    source,
+                    &accounting,
+                    Some(evidence.witness.validated()),
+                )
+                .map(|(install, proof)| (install, Some(proof))),
+            None => self
+                .install_release_inner(pack, source, &accounting)
+                .map(|install| (install, None)),
+        }
+    }
+
+    /// Install a generated release using the witness obtained during bundle verification.
+    pub fn install_admitted_generated_release(
+        &self,
+        key: &GeneratedProductionKey,
+        pack: &CompiledSemanticModelPack,
+        source: &DurablePackSource,
+        evidence: &ReleaseAdmissionEvidence<'_>,
+        slots: Option<&[brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact]>,
+        release: Option<&AcquisitionReceiptRelease>,
+    ) -> Result<(GeneratedInstallOutcome, Vec<AcquisitionReceiptSource>), CatalogError> {
+        let accounting = self.decide_validated_release(pack, evidence)?;
+        match (release, slots) {
+            (Some(release), Some(slots)) => self.install_release_generated_for_receipt_inner(
+                release,
+                key,
+                pack,
+                source,
+                &accounting,
+                slots,
+                Some(evidence.witness.validated()),
+            ),
+            (Some(release), None) => self.install_legacy_release_generated_for_receipt_inner(
+                release,
+                key,
+                pack,
+                source,
+                &accounting,
+                Some(evidence.witness.validated()),
+            ),
+            (None, Some(slots)) => self
+                .install_release_generated_inner(key, pack, source, &accounting, slots)
+                .map(|install| (install, Vec::new())),
+            (None, None) => self
+                .install_legacy_release_generated_inner(key, pack, source, &accounting)
+                .map(|install| (install, Vec::new())),
+        }
+    }
+
     pub fn install_release(
         &self,
         pack: &CompiledSemanticModelPack,
         source: &DurablePackSource,
         extraction: &PackExtractionAccounting,
     ) -> Result<InstallOutcome, CatalogError> {
-        Self::reject_untyped_loss_evidence(&pack.manifest)?;
-        self.install_release_inner(pack, source, extraction)
+        let extraction = self.decide_untyped_loss_evidence(pack, extraction)?;
+        self.install_release_inner(pack, source, &extraction)
     }
 
     pub fn install_release_typed(
@@ -3773,7 +3949,7 @@ impl SemanticPackCatalog {
         suppressed_count: u64,
     ) -> Result<InstallOutcome, CatalogError> {
         let extraction =
-            Self::derive_typed_loss_evidence(&pack.manifest, report, error_count, suppressed_count);
+            self.derive_typed_loss_evidence(pack, report, error_count, suppressed_count)?;
         let extraction = &extraction;
         self.install_release_inner(pack, source, extraction)
     }
@@ -3810,12 +3986,35 @@ impl SemanticPackCatalog {
         &'a self,
         expected: &ExpectedReleaseInstall<'_>,
         source: &DurablePackSource,
-        extraction: &PackExtractionAccounting,
+        audit: &PackExtractionAccounting,
     ) -> Result<ReuseDecision<'a>, CatalogError> {
         if Self::requires_typed_loss_evidence(expected.manifest) {
             return Ok(ReuseDecision::Install);
         }
-        self.exact_release_install_reusable_inner(expected, source, extraction)
+        let decide = |pack| {
+            crate::analyzer::semantic_model::dependency::decide_release_pack_admission(
+                expected.manifest,
+                pack,
+                None,
+                Some(audit),
+                audit.error_reject_count,
+                audit.suppressed_reject_count,
+            )
+        };
+        let ordinary = decide(None)?;
+        self.exact_release_install_reusable_inner(expected, source, ordinary, |pack| {
+            Ok(
+                crate::analyzer::semantic_model::dependency::decide_release_pack_admission(
+                    expected.manifest,
+                    Some(pack),
+                    None,
+                    Some(audit),
+                    audit.error_reject_count,
+                    audit.suppressed_reject_count,
+                )?
+                .expect("decoded pack has a final admission decision"),
+            )
+        })
     }
 
     pub fn exact_release_install_reusable_typed<'a>(
@@ -3826,28 +4025,163 @@ impl SemanticPackCatalog {
         error_count: u64,
         suppressed_count: u64,
     ) -> Result<ReuseDecision<'a>, CatalogError> {
-        let extraction = Self::derive_typed_loss_evidence(
-            expected.manifest,
-            report,
-            error_count,
-            suppressed_count,
-        );
-        self.exact_release_install_reusable_inner(expected, source, &extraction)
+        let decide = |pack| {
+            crate::analyzer::semantic_model::dependency::decide_release_pack_admission(
+                expected.manifest,
+                pack,
+                Some(report),
+                None,
+                error_count,
+                suppressed_count,
+            )
+        };
+        let ordinary = decide(None)?;
+        self.exact_release_install_reusable_inner(expected, source, ordinary, |pack| {
+            Ok(
+                crate::analyzer::semantic_model::dependency::decide_release_pack_admission(
+                    expected.manifest,
+                    Some(pack),
+                    Some(report),
+                    None,
+                    error_count,
+                    suppressed_count,
+                )?
+                .expect("decoded pack has a final admission decision"),
+            )
+        })
     }
 
     fn exact_release_install_reusable_inner<'a>(
         &'a self,
         expected: &ExpectedReleaseInstall<'_>,
         source: &DurablePackSource,
-        extraction: &PackExtractionAccounting,
+        ordinary: Option<PackExtractionAccounting>,
+        decide_decoded: impl FnOnce(
+            &AdmissionValidatedPack,
+        ) -> Result<PackExtractionAccounting, CatalogError>,
     ) -> Result<ReuseDecision<'a>, CatalogError> {
+        let Some(inspection) =
+            self.inspect_release_install(expected, source, ordinary, decide_decoded)?
+        else {
+            return Ok(ReuseDecision::Install);
+        };
+        self.commit_release_reuse(&inspection)
+    }
+
+    /// Finish a prior read-only exact reuse inspection after all admissions pass.
+    pub fn finish_release_reuse<'a>(
+        &'a self,
+        inspection: &ReleaseReuseInspection,
+    ) -> Result<ReuseDecision<'a>, CatalogError> {
+        let manifest = &inspection.manifest;
+        let present = if let Some(witness) = &inspection.witness {
+            self.unchanged_release_install(
+                witness.validated(),
+                &inspection.manifest_bytes,
+                &inspection.source,
+                &inspection.accounting,
+            )?
+        } else {
+            let connection = self
+                .connection
+                .lock()
+                .expect("semantic-pack catalog connection mutex poisoned");
+            match stored_shard_selectors_on(&connection, manifest)? {
+                Some(selectors) => {
+                    let selectors = selectors.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                    self.exact_install_rows_match_on(
+                        &connection,
+                        manifest,
+                        &selectors,
+                        &inspection.manifest_bytes,
+                        &inspection.source,
+                    )? && Self::extraction_accounting_on(&connection, &manifest.content_sha256)?
+                        .as_ref()
+                        == Some(&inspection.accounting)
+                }
+                None => false,
+            }
+        };
+        if !present {
+            return Ok(ReuseDecision::Install);
+        }
+        self.commit_release_reuse(inspection)
+    }
+
+    fn commit_release_reuse<'a>(
+        &'a self,
+        inspection: &ReleaseReuseInspection,
+    ) -> Result<ReuseDecision<'a>, CatalogError> {
+        let manifest = &inspection.manifest;
+        if !inspection.pending_certificates.is_empty() {
+            let connection = self
+                .connection
+                .lock()
+                .expect("semantic-pack catalog connection mutex poisoned");
+            for (shard_id, census) in &inspection.pending_certificates {
+                record_shard_validation(&connection, &manifest.content_sha256, shard_id, *census)?;
+            }
+        }
+        if inspection.reconciled > 0 {
+            let witness = inspection
+                .witness
+                .as_ref()
+                .expect("reconciliation requires hydrated witness");
+            self.reconcile_installed_semantic_rows(witness.validated())?;
+        }
+        self.release_bootstrap_decision(manifest, inspection.decoded, inspection.reconciled)
+    }
+
+    /// Inspect exact catalog reuse without leases, repairs or other writes.
+    pub fn inspect_release_reuse(
+        &self,
+        expected: &ExpectedReleaseInstall<'_>,
+        source: &DurablePackSource,
+        report: Option<&crate::analyzer::semantic_model::producer::ProductionLossReport>,
+        audit: &PackExtractionAccounting,
+        error_count: u64,
+        suppressed_count: u64,
+    ) -> Result<Option<ReleaseReuseInspection>, CatalogError> {
+        let decide = |pack| {
+            crate::analyzer::semantic_model::dependency::decide_release_pack_admission(
+                expected.manifest,
+                pack,
+                report,
+                Some(audit),
+                error_count,
+                suppressed_count,
+            )
+        };
+        let ordinary = decide(None)?;
+        self.inspect_release_install(expected, source, ordinary, |pack| {
+            crate::analyzer::semantic_model::dependency::decide_release_pack_admission(
+                expected.manifest,
+                Some(pack),
+                report,
+                Some(audit),
+                error_count,
+                suppressed_count,
+            )
+            .map(|decision| decision.expect("decoded admission is final"))
+        })
+    }
+
+    fn inspect_release_install(
+        &self,
+        expected: &ExpectedReleaseInstall<'_>,
+        source: &DurablePackSource,
+        ordinary: Option<PackExtractionAccounting>,
+        decide_decoded: impl FnOnce(
+            &crate::analyzer::semantic_model::catalog::AdmissionValidatedPack,
+        ) -> Result<PackExtractionAccounting, CatalogError>,
+    ) -> Result<Option<ReleaseReuseInspection>, CatalogError> {
         let _scope = crate::profiling::scope("semantic_pack.release_bundle.exact_reuse");
         let manifest = expected.manifest;
         if expected.shard_digests.len() != manifest.shards.len()
             || crate::analyzer::semantic_model::csmi::sha256_hex(expected.manifest_bytes)
                 != expected.manifest_object_digest
         {
-            return Ok(ReuseDecision::Install);
+            return Ok(None);
         }
         let connection = self
             .connection
@@ -3857,7 +4191,7 @@ impl SemanticPackCatalog {
         let stored_manifest =
             read_available_manifest_on(&self.root, &connection, &manifest.content_sha256)?;
         if stored_manifest.as_deref() != Some(expected.manifest_bytes) {
-            return Ok(ReuseDecision::Install);
+            return Ok(None);
         }
         self.sql_statements.fetch_add(1, Ordering::Relaxed);
         let mut statement = connection
@@ -3883,7 +4217,7 @@ impl SemanticPackCatalog {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| CatalogError::sqlite("read stored release shards", error))?;
         if stored.len() != manifest.shards.len() {
-            return Ok(ReuseDecision::Install);
+            return Ok(None);
         }
         let mut certificates = Vec::with_capacity(stored.len());
         let mut markers = Vec::with_capacity(stored.len());
@@ -3899,7 +4233,7 @@ impl SemanticPackCatalog {
                     != &serde_json::to_vec(descriptor)
                         .map_err(|error| CatalogError::Integrity(error.to_string()))?
             {
-                return Ok(ReuseDecision::Install);
+                return Ok(None);
             }
             self.sql_statements.fetch_add(1, Ordering::Relaxed);
             let recorded: Option<(i64, i64)> = connection
@@ -3939,7 +4273,8 @@ impl SemanticPackCatalog {
             )
             .is_ok()
         });
-        if manifest.language != "python"
+        if let Some(extraction) = ordinary.as_ref()
+            && manifest.language != "python"
             && within_current_limits
             && certificates.iter().chain(&markers).all(|ok| *ok)
         {
@@ -3960,7 +4295,7 @@ impl SemanticPackCatalog {
             };
             drop(connection);
             if !present {
-                return Ok(ReuseDecision::Install);
+                return Ok(None);
             }
             if std::env::var_os("BIFROST_TIMING").is_some() {
                 eprintln!(
@@ -3970,10 +4305,20 @@ impl SemanticPackCatalog {
                         + expected.manifest_bytes.len() as u64,
                 );
             }
-            return self.release_bootstrap_decision(manifest, 0, 0);
+            return Ok(Some(ReleaseReuseInspection {
+                manifest: manifest.clone(),
+                manifest_bytes: expected.manifest_bytes.to_vec(),
+                source: source.clone(),
+                accounting: extraction.clone(),
+                witness: None,
+                pending_certificates: Vec::new(),
+                decoded: 0,
+                reconciled: 0,
+            }));
         }
         drop(connection);
         let mut shards = Vec::with_capacity(stored.len());
+        let mut pending_certificates = Vec::new();
         let mut hydrated_count = 0u64;
         let mut hydrated_bytes = 0u64;
         let mut hydrated_ns = 0u128;
@@ -3992,12 +4337,12 @@ impl SemanticPackCatalog {
                     | CatalogError::ContentDefect(_)
                     | CatalogError::StoredObjectSizeMismatch { .. },
                 ) => {
-                    return Ok(ReuseDecision::Install);
+                    return Ok(None);
                 }
                 Err(CatalogError::Io { source, .. })
                     if source.kind() == std::io::ErrorKind::NotFound =>
                 {
-                    return Ok(ReuseDecision::Install);
+                    return Ok(None);
                 }
                 Err(error) => return Err(error),
             };
@@ -4021,16 +4366,7 @@ impl SemanticPackCatalog {
                 result
             };
             if !certificates[index] {
-                let connection = self
-                    .connection
-                    .lock()
-                    .expect("semantic-pack catalog connection mutex poisoned");
-                record_shard_validation(
-                    &connection,
-                    &manifest.content_sha256,
-                    &descriptor.shard_id,
-                    census,
-                )?;
+                pending_certificates.push((descriptor.shard_id.clone(), census));
             }
             shards.push(ValidatedShard {
                 diagnostics: Vec::new(),
@@ -4044,25 +4380,28 @@ impl SemanticPackCatalog {
         // Cross-shard checks must see the whole pack, but the shards above
         // already passed individual validation or certified hydration. Reuse
         // those decoded records instead of reading each wire object twice.
-        let validated = ValidatedPack {
-            manifest: manifest.clone(),
-            shards,
-        };
-        crate::analyzer::semantic_model::catalog::validate_decoded_pack_invariants(
+        let witness = crate::analyzer::semantic_model::catalog::admit_certified_hydration(
+            expected.manifest_bytes,
             manifest,
-            &validated.shards,
+            shards,
+            &self.options.decode_limits,
         )?;
+        let validated = witness.validated();
+        let extraction = match ordinary {
+            Some(extraction) => extraction,
+            None => match decide_decoded(&witness) {
+                Ok(extraction) => extraction,
+                Err(CatalogError::Integrity(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            },
+        };
         if !self.unchanged_release_install(
-            &validated,
+            validated,
             expected.manifest_bytes,
             source,
-            extraction,
+            &extraction,
         )? {
-            return Ok(ReuseDecision::Install);
-        }
-        if markers.iter().any(|indexed| !indexed) {
-            let _scope = crate::profiling::scope("semantic_pack.release_bundle.reconcile");
-            self.reconcile_installed_semantic_rows(&validated)?;
+            return Ok(None);
         }
         if std::env::var_os("BIFROST_TIMING").is_some() {
             eprintln!(
@@ -4079,7 +4418,16 @@ impl SemanticPackCatalog {
             );
         }
         let reconciled = markers.iter().filter(|indexed| !**indexed).count();
-        self.release_bootstrap_decision(manifest, decoded_count as usize, reconciled)
+        Ok(Some(ReleaseReuseInspection {
+            manifest: manifest.clone(),
+            manifest_bytes: expected.manifest_bytes.to_vec(),
+            source: source.clone(),
+            accounting: extraction,
+            witness: Some(witness),
+            pending_certificates,
+            decoded: decoded_count as usize,
+            reconciled,
+        }))
     }
 
     fn release_bootstrap_decision<'a>(
@@ -4114,8 +4462,9 @@ impl SemanticPackCatalog {
         source: &DurablePackSource,
         extraction: &PackExtractionAccounting,
     ) -> Result<(InstallOutcome, AcquisitionReceiptSource), CatalogError> {
-        Self::reject_untyped_loss_evidence(&pack.manifest)?;
-        self.install_release_for_receipt_inner(release, pack, source, extraction)
+        let extraction = self.decide_untyped_loss_evidence(pack, extraction)?;
+        let extraction = &extraction;
+        self.install_release_for_receipt_inner(release, pack, source, extraction, None)
     }
 
     pub fn install_release_for_receipt_typed(
@@ -4128,9 +4477,9 @@ impl SemanticPackCatalog {
         suppressed_count: u64,
     ) -> Result<(InstallOutcome, AcquisitionReceiptSource), CatalogError> {
         let extraction =
-            Self::derive_typed_loss_evidence(&pack.manifest, report, error_count, suppressed_count);
+            self.derive_typed_loss_evidence(pack, report, error_count, suppressed_count)?;
         let extraction = &extraction;
-        self.install_release_for_receipt_inner(release, pack, source, extraction)
+        self.install_release_for_receipt_inner(release, pack, source, extraction, None)
     }
 
     fn install_release_for_receipt_inner(
@@ -4139,24 +4488,31 @@ impl SemanticPackCatalog {
         pack: &CompiledSemanticModelPack,
         source: &DurablePackSource,
         extraction: &PackExtractionAccounting,
+        admitted: Option<&ValidatedPack>,
     ) -> Result<(InstallOutcome, AcquisitionReceiptSource), CatalogError> {
         let release_digest = release.digest()?;
         validate_extraction_accounting(extraction)?;
-        let validated = validate_pack(pack, &self.options.decode_limits)?;
+        let owned;
+        let validated = if let Some(validated) = admitted {
+            validated
+        } else {
+            owned = validate_pack(pack, &self.options.decode_limits)?;
+            &owned
+        };
         let install = if self.unchanged_release_install(
-            &validated,
+            validated,
             &pack.manifest_bytes,
             source,
             extraction,
         )? {
-            self.reconcile_installed_semantic_rows(&validated)?;
+            self.reconcile_installed_semantic_rows(validated)?;
             InstallOutcome {
                 diagnostics: validated
                     .shards
                     .iter()
                     .flat_map(|shard| shard.diagnostics.iter().cloned())
                     .collect(),
-                manifest_digest: validated.manifest.content_sha256,
+                manifest_digest: validated.manifest.content_sha256.clone(),
                 inserted_manifest: false,
                 inserted_objects: 0,
             }
@@ -4186,7 +4542,8 @@ impl SemanticPackCatalog {
         extraction: &PackExtractionAccounting,
         slots: &[brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact],
     ) -> Result<GeneratedInstallOutcome, CatalogError> {
-        Self::reject_untyped_loss_evidence(&pack.manifest)?;
+        let extraction = self.decide_untyped_loss_evidence(pack, extraction)?;
+        let extraction = &extraction;
         self.install_release_generated_inner(key, pack, source, extraction, slots)
     }
 
@@ -4205,7 +4562,7 @@ impl SemanticPackCatalog {
         slots: &[brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact],
     ) -> Result<GeneratedInstallOutcome, CatalogError> {
         let extraction =
-            Self::derive_typed_loss_evidence(&pack.manifest, report, error_count, suppressed_count);
+            self.derive_typed_loss_evidence(pack, report, error_count, suppressed_count)?;
         let extraction = &extraction;
         self.install_release_generated_inner(key, pack, source, extraction, slots)
     }
@@ -4254,7 +4611,8 @@ impl SemanticPackCatalog {
         source: &DurablePackSource,
         extraction: &PackExtractionAccounting,
     ) -> Result<GeneratedInstallOutcome, CatalogError> {
-        Self::reject_untyped_loss_evidence(&pack.manifest)?;
+        let extraction = self.decide_untyped_loss_evidence(pack, extraction)?;
+        let extraction = &extraction;
         self.install_legacy_release_generated_inner(key, pack, source, extraction)
     }
 
@@ -4268,7 +4626,7 @@ impl SemanticPackCatalog {
         suppressed_count: u64,
     ) -> Result<GeneratedInstallOutcome, CatalogError> {
         let extraction =
-            Self::derive_typed_loss_evidence(&pack.manifest, report, error_count, suppressed_count);
+            self.derive_typed_loss_evidence(pack, report, error_count, suppressed_count)?;
         let extraction = &extraction;
         self.install_legacy_release_generated_inner(key, pack, source, extraction)
     }
@@ -4314,9 +4672,10 @@ impl SemanticPackCatalog {
         extraction: &PackExtractionAccounting,
         slots: &[brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact],
     ) -> Result<(GeneratedInstallOutcome, Vec<AcquisitionReceiptSource>), CatalogError> {
-        Self::reject_untyped_loss_evidence(&pack.manifest)?;
+        let extraction = self.decide_untyped_loss_evidence(pack, extraction)?;
+        let extraction = &extraction;
         self.install_release_generated_for_receipt_inner(
-            release, key, pack, source, extraction, slots,
+            release, key, pack, source, extraction, slots, None,
         )
     }
 
@@ -4336,13 +4695,17 @@ impl SemanticPackCatalog {
         slots: &[brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact],
     ) -> Result<(GeneratedInstallOutcome, Vec<AcquisitionReceiptSource>), CatalogError> {
         let extraction =
-            Self::derive_typed_loss_evidence(&pack.manifest, report, error_count, suppressed_count);
+            self.derive_typed_loss_evidence(pack, report, error_count, suppressed_count)?;
         let extraction = &extraction;
         self.install_release_generated_for_receipt_inner(
-            release, key, pack, source, extraction, slots,
+            release, key, pack, source, extraction, slots, None,
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "receipt installation needs verified pack and input slots"
+    )]
     fn install_release_generated_for_receipt_inner(
         &self,
         release: &AcquisitionReceiptRelease,
@@ -4351,6 +4714,7 @@ impl SemanticPackCatalog {
         source: &DurablePackSource,
         extraction: &PackExtractionAccounting,
         slots: &[brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact],
+        admitted: Option<&ValidatedPack>,
     ) -> Result<(GeneratedInstallOutcome, Vec<AcquisitionReceiptSource>), CatalogError> {
         // Check the capture boundary before taking locks or writing.
         self.outside_capture();
@@ -4362,7 +4726,13 @@ impl SemanticPackCatalog {
         let release_digest = release.digest()?;
         validate_generated_pack_identity(key, &pack.manifest)?;
         validate_extraction_accounting(extraction)?;
-        let validated = validate_pack(pack, &self.options.decode_limits)?;
+        let owned;
+        let validated = if let Some(validated) = admitted {
+            validated
+        } else {
+            owned = validate_pack(pack, &self.options.decode_limits)?;
+            &owned
+        };
         let generated_source = DurablePackSource {
             kind: DurablePackSourceKind::Generated,
             source_id: key.source_id(),
@@ -4377,13 +4747,13 @@ impl SemanticPackCatalog {
         let unchanged = !recovering
             && slots_match
             && self.unchanged_release_install(
-                &validated,
+                validated,
                 &pack.manifest_bytes,
                 source,
                 extraction,
             )?
             && self.exact_verified_install_present(
-                &validated,
+                validated,
                 &pack.manifest_bytes,
                 &generated_source,
             )?
@@ -4391,7 +4761,7 @@ impl SemanticPackCatalog {
                 production.manifest_digest == validated.manifest.content_sha256
             });
         let installation = if unchanged {
-            self.reconcile_installed_semantic_rows(&validated)?;
+            self.reconcile_installed_semantic_rows(validated)?;
             GeneratedInstallOutcome {
                 production: GeneratedProduction {
                     key: key.clone(),
@@ -4404,7 +4774,7 @@ impl SemanticPackCatalog {
                         .iter()
                         .flat_map(|shard| shard.diagnostics.iter().cloned())
                         .collect(),
-                    manifest_digest: validated.manifest.content_sha256,
+                    manifest_digest: validated.manifest.content_sha256.clone(),
                     inserted_manifest: false,
                     inserted_objects: 0,
                 },
@@ -4441,9 +4811,10 @@ impl SemanticPackCatalog {
         source: &DurablePackSource,
         extraction: &PackExtractionAccounting,
     ) -> Result<(GeneratedInstallOutcome, Vec<AcquisitionReceiptSource>), CatalogError> {
-        Self::reject_untyped_loss_evidence(&pack.manifest)?;
+        let extraction = self.decide_untyped_loss_evidence(pack, extraction)?;
+        let extraction = &extraction;
         self.install_legacy_release_generated_for_receipt_inner(
-            release, key, pack, source, extraction,
+            release, key, pack, source, extraction, None,
         )
     }
 
@@ -4462,10 +4833,10 @@ impl SemanticPackCatalog {
         suppressed_count: u64,
     ) -> Result<(GeneratedInstallOutcome, Vec<AcquisitionReceiptSource>), CatalogError> {
         let extraction =
-            Self::derive_typed_loss_evidence(&pack.manifest, report, error_count, suppressed_count);
+            self.derive_typed_loss_evidence(pack, report, error_count, suppressed_count)?;
         let extraction = &extraction;
         self.install_legacy_release_generated_for_receipt_inner(
-            release, key, pack, source, extraction,
+            release, key, pack, source, extraction, None,
         )
     }
 
@@ -4476,13 +4847,20 @@ impl SemanticPackCatalog {
         pack: &CompiledSemanticModelPack,
         source: &DurablePackSource,
         extraction: &PackExtractionAccounting,
+        admitted: Option<&ValidatedPack>,
     ) -> Result<(GeneratedInstallOutcome, Vec<AcquisitionReceiptSource>), CatalogError> {
         // Check the capture boundary before taking locks or writing.
         self.outside_capture();
         let release_digest = release.digest()?;
         validate_generated_pack_identity(key, &pack.manifest)?;
         validate_extraction_accounting(extraction)?;
-        let validated = validate_pack(pack, &self.options.decode_limits)?;
+        let owned;
+        let validated = if let Some(validated) = admitted {
+            validated
+        } else {
+            owned = validate_pack(pack, &self.options.decode_limits)?;
+            &owned
+        };
         let generated_source = DurablePackSource {
             kind: DurablePackSourceKind::Generated,
             source_id: key.source_id(),
@@ -4494,13 +4872,13 @@ impl SemanticPackCatalog {
             .contains_key(&validated.manifest.content_sha256);
         let unchanged = !recovering
             && self.unchanged_release_install(
-                &validated,
+                validated,
                 &pack.manifest_bytes,
                 source,
                 extraction,
             )?
             && self.exact_verified_install_present(
-                &validated,
+                validated,
                 &pack.manifest_bytes,
                 &generated_source,
             )?
@@ -4508,7 +4886,7 @@ impl SemanticPackCatalog {
                 production.manifest_digest == validated.manifest.content_sha256
             });
         let installation = if unchanged {
-            self.reconcile_installed_semantic_rows(&validated)?;
+            self.reconcile_installed_semantic_rows(validated)?;
             GeneratedInstallOutcome {
                 production: GeneratedProduction {
                     key: key.clone(),
@@ -4521,7 +4899,7 @@ impl SemanticPackCatalog {
                         .iter()
                         .flat_map(|shard| shard.diagnostics.iter().cloned())
                         .collect(),
-                    manifest_digest: validated.manifest.content_sha256,
+                    manifest_digest: validated.manifest.content_sha256.clone(),
                     inserted_manifest: false,
                     inserted_objects: 0,
                 },
@@ -4976,8 +5354,12 @@ impl SemanticPackCatalog {
         suppressed_count: u64,
         exact_go_source: Option<(&ExactArtifact, &[GoPinnedPackage])>,
     ) -> Result<GeneratedInstallOutcome, CatalogError> {
-        let extraction =
-            Self::derive_typed_loss_evidence(&pack.manifest, report, error_count, suppressed_count);
+        let extraction = Self::derive_local_typed_loss_evidence(
+            &pack.manifest,
+            report,
+            error_count,
+            suppressed_count,
+        );
         let extraction = &extraction;
         self.install_generated_accounted_inner(key, pack, slots, extraction, exact_go_source)
     }
@@ -16806,15 +17188,29 @@ pub(crate) mod generated_sharing_tests {
             exhaustive: true,
             losses: vec![ProductionLoss::Unscoped],
         };
-        catalog
-            .install_release_typed(&pack, &source, &report, 0, 0)
-            .unwrap();
-        let actual = catalog
-            .extraction_accounting(&pack.manifest.content_sha256)
-            .unwrap()
-            .unwrap();
+        // #20684: an unaudited Complete pack cannot be published.
+        assert!(
+            catalog
+                .install_release_typed(&pack, &source, &report, 0, 0)
+                .is_err()
+        );
+        let actual = brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::structured_loss_report_accounting(
+            &report, Completeness::Complete,
+        );
         assert!(actual.gaps.is_empty());
         assert!(!actual.warning_only_and_fully_accounted());
+        catalog
+            .install_release_typed(
+                &pack,
+                &source,
+                &ProductionLossReport {
+                    exhaustive: true,
+                    losses: Vec::new(),
+                },
+                0,
+                0,
+            )
+            .unwrap();
         let generated: bool = catalog.connection.lock().unwrap().query_row(
             "SELECT EXISTS(SELECT 1 FROM catalog_generated_productions WHERE manifest_digest = ?1)",
             [&pack.manifest.content_sha256], |row| row.get(0),

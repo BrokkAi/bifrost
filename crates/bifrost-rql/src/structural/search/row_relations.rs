@@ -972,6 +972,10 @@ pub(super) fn candidate_expansions(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     row_exhausted: &mut bool,
     mut producer_unknown: Option<&mut bool>,
+    groups: &mut pipeline::OccurrenceTargetGroups,
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+    reuse: &mut ReuseVerdict,
 ) -> Vec<PipelineExpansion> {
     let Some(traced) = traced_occurrences_for_row(
         analyzer,
@@ -983,21 +987,68 @@ pub(super) fn candidate_expansions(
         return Vec::new();
     };
     let Some(traced_row) = traced_occurrence_row(&traced, row) else {
-        if let Some(unknown) = producer_unknown.as_deref_mut()
-            && row.class == OccurrenceClass::Reference
-        {
-            *unknown = true;
+        if row.class == OccurrenceClass::Reference {
+            if let Some(unknown) = producer_unknown.as_deref_mut() {
+                *unknown = true;
+            }
+            if !pipeline::record_occurrence_gap(
+                groups,
+                memory_budget,
+                seed_cache,
+                row,
+                analyzer,
+                diagnostics,
+                reuse,
+                "candidate trace unavailable",
+                Some(DerivationExecutionCause::Provider),
+                None,
+            ) {
+                *row_exhausted = true;
+            }
         }
         return Vec::new();
     };
     let Some(trace) = &traced_row.candidates else {
-        if let Some(unknown) = producer_unknown.as_deref_mut()
-            && row.class == OccurrenceClass::Reference
-        {
-            *unknown = true;
+        if row.class == OccurrenceClass::Reference {
+            if let Some(unknown) = producer_unknown.as_deref_mut() {
+                *unknown = true;
+            }
+            if !pipeline::record_occurrence_gap(
+                groups,
+                memory_budget,
+                seed_cache,
+                row,
+                analyzer,
+                diagnostics,
+                reuse,
+                "candidate trace unavailable",
+                Some(DerivationExecutionCause::Provider),
+                None,
+            ) {
+                *row_exhausted = true;
+            }
         }
         return Vec::new();
     };
+    if let Some(selection) = &traced_row.selection_incompleteness {
+        if let Some(unknown) = producer_unknown.as_deref_mut() {
+            *unknown = true;
+        }
+        if !pipeline::record_occurrence_gap(
+            groups,
+            memory_budget,
+            seed_cache,
+            row,
+            analyzer,
+            diagnostics,
+            reuse,
+            "candidate selection incomplete",
+            selection.execution_cause,
+            selection.label,
+        ) {
+            *row_exhausted = true;
+        }
+    }
     if report_trace_read_gap(trace, diagnostics)
         && let Some(unknown) = producer_unknown.as_deref_mut()
     {

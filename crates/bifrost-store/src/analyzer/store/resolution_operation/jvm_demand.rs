@@ -1415,6 +1415,13 @@ impl JvmDemandState<'_, '_, '_> {
             .filter_map(|gap| {
                 jvm_implicit_provider_gap_root(language, gap)?;
                 let provider = gap.owner.as_deref()?;
+                // The compiler's default-name census does not enumerate a partial pack.
+                if gap.kind
+                    == brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackPackageMemberOpen
+                        .label()
+                {
+                    return None;
+                }
                 if gap.boundary_status
                     == Some(crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed)
                     && brokk_bifrost_jvm::intrinsics::default_provider_excludes_name(

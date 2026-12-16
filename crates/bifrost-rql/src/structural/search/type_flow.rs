@@ -2452,6 +2452,9 @@ impl TypeFlowQueryState {
         budget: &mut SemanticBudget,
         cancellation: &CancellationToken,
     ) -> RootProductAcquisition {
+        if !key.provider_behavior.is_reusable() {
+            return RootProductAcquisition::Solve(None);
+        }
         let Some(memo) = self.root_memo.as_ref().map(|memo| {
             memo.backend()
                 .downcast_ref::<TypeFlowRootMemoState>()
@@ -2738,7 +2741,7 @@ fn root_result_persistence_key(
         generation: ClassSetRootResultGenerationKey {
             language: adapter.language(),
             workspace_content_digest: *workspace_content.as_bytes(),
-            provider_behavior_digest: *provider_behavior.digest().as_bytes(),
+            provider_behavior_digest: *provider_behavior.digest()?.as_bytes(),
             active_pack_digest: *active_pack.as_bytes(),
             field_slots_digest: *field_slots.digest().as_bytes(),
             semantics_digest: *semantics.as_bytes(),
@@ -5530,6 +5533,189 @@ mod tests {
                 panic!("owned root: {:?}", state.take_diagnostics());
             };
             result.product
+        }
+
+        #[test]
+        #[hardwon(
+            "#21950: unattested roots must share query-local surveys without sharing workspace caches"
+        )]
+        fn unattested_query_local_type_flow_reuses_only_within_its_workspace() {
+            use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
+            use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store;
+            use brokk_bifrost_core::analyzer::project::{
+                FileSetProject, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+            };
+            use std::path::PathBuf;
+
+            const ROOTS: &str = "from callee import make\n\ndef first():\n    return make().missing\n\ndef second():\n    return make().missing\n";
+            let make_project = |class: &str| {
+                InlineTestProject::with_language(Language::Python)
+                    .file(
+                        "classes.py",
+                        "class Item:\n    pass\n\nclass Other:\n    pass\n",
+                    )
+                    .file("roots.py", ROOTS)
+                    .file("marker.js", "export const marker = 1;\n")
+                    .file(
+                        "callee.py",
+                        format!(
+                            "from classes import {class}\n\ndef make():\n    return {class}()\n"
+                        ),
+                    )
+                    .build()
+            };
+            let a = make_project("Item");
+            let b = make_project("Other");
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("shared.sqlite");
+            let store = Arc::new(ConcreteAnalyzerStore::open_persistent(&db).unwrap());
+            let workspace = |project: &BuiltInlineTestProject| {
+                let listing = Arc::new(FileSetProject::from_listing(
+                    project.root(),
+                    ["classes.py", "roots.py", "marker.js", "callee.py"]
+                        .into_iter()
+                        .map(PathBuf::from),
+                    vec![WorkspaceFileOmission {
+                        path: PathBuf::from("hidden"),
+                        reason: WorkspaceFileOmissionReason::WalkError,
+                        link_target: None,
+                        bounded: None,
+                        directory_entries: None,
+                    }],
+                ));
+                let context =
+                    store_context_from_shared_store(listing.as_ref(), store.clone(), false);
+                let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+                    listing,
+                    AnalyzerConfig::default(),
+                    context,
+                )
+                .unwrap();
+                crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+                assert!(workspace.analyzer().workspace_content_identity().is_none());
+                workspace
+            };
+            let first_workspace = workspace(&a);
+            let second_workspace = workspace(&b);
+            let value_cache = ValueFlowCache::default();
+            let partitions = brokk_bifrost_flow_lib::engine::TypeFlowSummaryPartitions::default();
+            let memo = super::super::TypeFlowRootMemo::default();
+            let new_state = || {
+                let mut state = TypeFlowQueryState::new(
+                    value_cache.clone(),
+                    partitions.clone(),
+                    CodeQueryRootAllotment::from_execution_limits(
+                        &crate::structural::CodeQueryExecutionLimits::default(),
+                    ),
+                );
+                state.set_root_memo(Some(memo.clone()));
+                state
+            };
+            let run = |workspace: &WorkspaceAnalyzer,
+                       state: &mut TypeFlowQueryState,
+                       procedure: &super::super::SemanticProcedureValue| {
+                let (result, reads) = capture_query_reads(workspace.analyzer(), || {
+                    state.solve_live(
+                        workspace,
+                        procedure,
+                        &mut SemanticBudget::default(),
+                        CodeQueryValueFlowLimits::default(),
+                        &CancellationToken::default(),
+                        SemanticModelInput::capture(workspace.analyzer()),
+                    )
+                });
+                let Some(CachedTypeFlowAnalysis::Owned(result)) = result else {
+                    panic!("owned result: {:?}", state.take_diagnostics())
+                };
+                (result.product, reads)
+            };
+            let class_names = |product: &TypeFlowRootProduct| {
+                let set = product
+                    .class_sets
+                    .iter()
+                    .find(|set| set.site.member.as_ref() == "missing")
+                    .expect("receiver observation");
+                set.classes
+                    .iter()
+                    .map(|(class, _)| class.qualified_name().to_string())
+                    .collect::<Vec<_>>()
+            };
+            let mut state = new_state();
+            let first = root(&first_workspace, &a, "first");
+            let second = root(&first_workspace, &a, "second");
+            let (first_product, _) = run(&first_workspace, &mut state, &first);
+            assert_eq!(class_names(&first_product), ["classes.Item"]);
+            assert_eq!(
+                class_names(&run(&first_workspace, &mut state, &second).0),
+                ["classes.Item"]
+            );
+            let (repeated, hit) = run(&first_workspace, &mut state, &first);
+            assert!(Arc::ptr_eq(&first_product, &repeated));
+            assert!(hit.reuse_refused());
+            assert!(first_product.channels.reuse_refused);
+            assert!(
+                first_product
+                    .reads
+                    .iter()
+                    .all(|key| hit.keys().contains(key))
+            );
+            assert!(!hit.channels().store_failed);
+            assert!(!hit.channels().has_carried_budget_refusal());
+            let work = state.work();
+            assert_eq!(
+                (
+                    work.field_slot_builds,
+                    work.field_slot_memory_hits,
+                    work.field_slot_persistence_hits
+                ),
+                (1, 0, 0)
+            );
+            assert_eq!(
+                (
+                    work.solves,
+                    work.cache_hits,
+                    work.root_result_persistence_hits,
+                    work.root_memo_hits
+                ),
+                (2, 1, 0, 0)
+            );
+            let mut other_state = new_state();
+            let other_root = root(&second_workspace, &b, "first");
+            let (other, _) = run(&second_workspace, &mut other_state, &other_root);
+            assert_eq!(class_names(&other), ["classes.Other"]);
+            let other_work = other_state.work();
+            assert_eq!(
+                (
+                    other_work.field_slot_builds,
+                    other_work.field_slot_memory_hits,
+                    other_work.field_slot_persistence_hits
+                ),
+                (1, 0, 0)
+            );
+            assert_eq!(
+                (
+                    other_work.solves,
+                    other_work.cache_hits,
+                    other_work.root_result_persistence_hits,
+                    other_work.root_memo_hits
+                ),
+                (1, 0, 0, 0)
+            );
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            for table in [
+                "class_set_summaries",
+                "class_set_finding_free_root_results",
+                "class_set_root_result_generations",
+                "class_set_procedure_surfaces",
+                "class_set_field_slot_indexes",
+            ] {
+                let count: i64 = conn
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(count, 0, "unattested query published {table}");
+            }
         }
 
         #[test]

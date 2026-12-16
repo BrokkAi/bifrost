@@ -610,3 +610,36 @@ pub fn cpp_failed_chunk_keeps_preparation_receipt() {
     );
     assert!(cache.call_dispatch_sessions.is_empty());
 }
+
+/// A delivered selected answer suppresses fallback even if its receipt rolls
+/// back; invalid source/ranges still run the serial fallback.
+pub fn provider_answer_does_not_repeat_unretained_batch() {
+    rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(|| {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let source = "fn target() {} fn run() { target(); }";
+    let fixture = crate::test_support::AnalyzerFixture::new_for_language(
+        Language::Rust,
+        &[("Cargo.toml", "[package]\nname = \"prefetch_test\"\nversion = \"0.0.0\"\nedition = \"2021\"\n"), ("src/lib.rs", source)],
+    );
+    let analyzer = fixture.analyzer.analyzer();
+    let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+    let start = source.rfind("target();").unwrap();
+    let range = Range { start_byte: start, end_byte: start + 6, start_line: 0, end_line: 0 };
+    for mode in [PrefetchTestAnswer::OperationalStop, PrefetchTestAnswer::UnavailableSource, PrefetchTestAnswer::TruncatedTargets] {
+        let _scope = AnalyzerQueryScope::for_advisory_read(analyzer);
+        let mut cache = CallBindingCache::default();
+        let probe = Arc::new(AtomicU64::new(0));
+        cache.set_target_lookup_probe_for_test(Some(Arc::clone(&probe)));
+        PREFETCH_TEST_ANSWER.with(|slot| assert_eq!(slot.replace(mode), PrefetchTestAnswer::PassThrough));
+        let result = cache.prefetch_missing_selected_call_targets(&fixture.analyzer, [(file.clone(), range)], None);
+        assert_eq!(PREFETCH_TEST_ANSWER.with(|slot| slot.replace(PrefetchTestAnswer::PassThrough)), PrefetchTestAnswer::PassThrough, "provider must return an answer for mode {mode:?}");
+        result.unwrap();
+        assert_eq!(probe.load(Ordering::Relaxed), 1, "mode={mode:?}: one worker or fallback resolution only");
+        if mode == PrefetchTestAnswer::OperationalStop {
+            assert!(cache.selected_call_batch(&file, &[range]).is_none(), "operational receipt must not be retained");
+        } else {
+            assert!(cache.selected_call_batch(&file, &[range]).is_some(), "invalid provider answer must retain the serial fallback batch: {mode:?}");
+        }
+    }
+    });
+}

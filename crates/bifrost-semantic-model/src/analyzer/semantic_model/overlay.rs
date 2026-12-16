@@ -203,7 +203,10 @@ pub fn classify_model_type_owner<'a>(
 /// activation whose every reason is an unknown target.
 /// #16723: authored same-(realm, id) owners and members join in every
 /// language, not only Python.
-pub const MODEL_COMPOSITION_VERSION: u32 = 10;
+/// #21138: a donor family or exact-return claim transfers only when donor,
+/// receiving artifact and composed provenance are effectively Complete.
+/// #21381: compare JVM artifact declarations using each provider's effective completeness claims.
+pub const MODEL_COMPOSITION_VERSION: u32 = 12;
 
 /// The caller compilation's providers, canonicalized before hashing.
 #[derive(Debug, Clone)]

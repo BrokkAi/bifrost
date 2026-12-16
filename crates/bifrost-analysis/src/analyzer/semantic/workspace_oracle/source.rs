@@ -28,6 +28,40 @@ use crate::analyzer::usages::reference_site::smallest_named_node_covering;
 use crate::analyzer::{CodeUnitType, Language, ProjectFile, Range};
 pub use brokk_bifrost_semantic::analyzer::semantic::workspace_oracle::source::*;
 use std::sync::Arc;
+
+enum SourceCallScanStop {
+    Cancelled,
+    Budget,
+}
+
+fn bounded_source_call_candidates<'a>(
+    artifact: &'a SemanticArtifact,
+    range: Range,
+    include_candidate_macro_owners: bool,
+    request: &mut SemanticRequest<'_>,
+    work: &mut SemanticWork,
+) -> Result<crate::analyzer::semantic::SourceCallCandidates<'a>, SourceCallScanStop> {
+    // Fully available production artifacts retain their established work
+    // counts. Contained inventories budget every probe before inspecting it.
+    if !artifact.has_unavailable_slots() {
+        return Ok(artifact.source_call_candidates(range, include_candidate_macro_owners));
+    }
+    artifact.source_call_candidates_bounded(range, include_candidate_macro_owners, || {
+        if request.cancellation.is_cancelled() {
+            return Err(SourceCallScanStop::Cancelled);
+        }
+        if !request.charge_execution_traversal(1) {
+            return Err(SourceCallScanStop::Budget);
+        }
+        let inspected = SemanticWork {
+            nested_entries: 1,
+            ..SemanticWork::default()
+        };
+        request.budget.charge_work(inspected);
+        *work = work.conservative_add(inspected);
+        Ok(())
+    })
+}
 /// A lazy file-window dispatch session over one immutable semantic artifact.
 ///
 /// Source ranges need not be known up front. Each range is projected only when
@@ -275,10 +309,60 @@ impl<'a> PreparedSourceDispatchSession<'a> {
         let include_candidate_macro_owners =
             crate::analyzer::languages::language_support(artifact.key().language().language())
                 .is_some_and(|support| support.publishes_candidate_macro_alternates());
-        let candidates =
-            artifact.source_call_candidate_procedures(range, include_candidate_macro_owners);
-        let mut procedures = Vec::with_capacity(candidates.len());
-        for id in candidates {
+        let candidates = match bounded_source_call_candidates(
+            &artifact,
+            range,
+            include_candidate_macro_owners,
+            request,
+            &mut work,
+        ) {
+            Ok(candidates) => candidates,
+            Err(SourceCallScanStop::Cancelled) => {
+                return Ok(SemanticOutcome::Cancelled {
+                    partial: None,
+                    work,
+                });
+            }
+            Err(SourceCallScanStop::Budget) => {
+                self.oracle
+                    .workspace
+                    .analyzer()
+                    .record_query_incomplete(crate::analyzer::QueryReadIncomplete::BudgetRefusal);
+                return Ok(SemanticOutcome::Unknown {
+                    partial: None,
+                    work,
+                });
+            }
+        };
+        let mut unavailable = false;
+        for (header, cause) in candidates.unavailable() {
+            if request.cancellation.is_cancelled() {
+                return Ok(SemanticOutcome::Cancelled {
+                    partial: None,
+                    work,
+                });
+            }
+            self.oracle.workspace.analyzer().record_query_incomplete(
+                crate::analyzer::QueryReadIncomplete::SemanticEvidenceGap(
+                    cause.source_call_evidence_gap(header).into(),
+                ),
+            );
+            unavailable = true;
+        }
+        if unavailable {
+            if request.cancellation.is_cancelled() {
+                return Ok(SemanticOutcome::Cancelled {
+                    partial: None,
+                    work,
+                });
+            }
+            return Ok(SemanticOutcome::Unknown {
+                partial: None,
+                work,
+            });
+        }
+        let mut procedures = Vec::with_capacity(candidates.procedures().len());
+        for &id in candidates.procedures() {
             let base = artifact
                 .procedure_handle(id)
                 .expect("indexed procedure exists");
@@ -315,9 +399,34 @@ impl<'a> PreparedSourceDispatchSession<'a> {
                 _ => unreachable!("selection outcome"),
             }
         }
+        // Guarded candidates can include alternate-only calls. A base handle
+        // must still be filtered by the base-only index as before.
+        let base_candidates = if include_candidate_macro_owners {
+            match bounded_source_call_candidates(&artifact, range, false, request, &mut work) {
+                Ok(candidates) => Some(candidates),
+                Err(SourceCallScanStop::Cancelled) => {
+                    return Ok(SemanticOutcome::Cancelled {
+                        partial: None,
+                        work,
+                    });
+                }
+                Err(SourceCallScanStop::Budget) => {
+                    self.oracle.workspace.analyzer().record_query_incomplete(
+                        crate::analyzer::QueryReadIncomplete::BudgetRefusal,
+                    );
+                    return Ok(SemanticOutcome::Unknown {
+                        partial: None,
+                        work,
+                    });
+                }
+            }
+        } else {
+            None
+        };
+        let indexed = base_candidates.as_ref().unwrap_or(&candidates);
         let mut staged = WorkStager::new(request);
         let projection = source_call_sites(
-            &artifact,
+            indexed,
             &procedures,
             range,
             self.oracle.limits.source_observations(),
@@ -1461,6 +1570,9 @@ pub fn procedure_dispatch_boundary_digest(boundary: &DispatchBoundary) -> Stable
             digest.push(&[u8::from(target.has_receiver())]);
             digest.push(&[u8::from(target.has_resolver_owned_call_shape())]);
             digest.push(&[u8::from(target.is_target_identity_only())]);
+            if target.is_possible_runtime_target() {
+                digest.push(b"possible-runtime-target");
+            }
             if target.language().language() == Language::Rust {
                 digest.push(&[u8::from(matches!(
                     target.rust_member_applicability(),

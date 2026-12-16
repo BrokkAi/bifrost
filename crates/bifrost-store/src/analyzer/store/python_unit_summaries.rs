@@ -336,7 +336,7 @@ impl PythonEnvironmentSnapshotInputsStoreExt for PythonEnvironmentSnapshotInputs
                         "python_retained_configuration_unavailable: path={path:?} oid={oid:?}"
                     ))
                 })?;
-                let source = String::from_utf8(bytes).map_err(|error| {
+                let source = brokk_bifrost_core::analyzer::project::decode_source_bytes(bytes).map_err(|error| {
                     StoreError::missing_required_source_facts(format!(
                         "python_retained_configuration_invalid: path={path:?} oid={oid:?}: {error}"
                     ))

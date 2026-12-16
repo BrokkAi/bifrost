@@ -250,6 +250,7 @@ pub(super) struct PythonMemberContext<'a, 'store, 'input> {
     pub blob: i64,
     pub member_values: &'a [ResolutionSlotValue],
     pub super_cursor: Option<&'a super::python_demand::super_context::SuperCursor>,
+    pub super_class_replacements: &'a [(operations::OperationRow, ResolutionCompletion)],
     pub member_observations: &'a std::cell::RefCell<Vec<HierarchyProviderObservation>>,
     pub rendered_order: &'a std::cell::Cell<bool>,
 }
@@ -279,6 +280,26 @@ impl PythonMemberContext<'_, '_, '_> {
             DemandOwnerRead::Cancelled(completion) => TypedFactReadOutcome::cancelled(completion),
         })
     }
+
+    pub(super) fn apply_super_class_replacements(
+        &self,
+        context: &MemberAccessContext<'_>,
+        owner: SemanticId,
+        target: SemanticId,
+        binding: &mut super::member_access::MemberBinding,
+        completion: &mut ResolutionCompletion,
+    ) -> Result<()> {
+        for (operation, effect) in self.super_class_replacements {
+            operations::observe_access(self, context, operation, owner, target, effect)?;
+            *binding = super::member_access::MemberBinding::Unknown;
+            *completion = completion
+                .combine(effect)
+                .combine(&ResolutionCompletion::incomplete([
+                    operations::instance_replacement_reason(operation, context.reference),
+                ]));
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct PythonMemberRoute<'a> {
@@ -287,6 +308,16 @@ pub(super) struct PythonMemberRoute<'a> {
     pub step: usize,
     pub selection: &'a DemandMemberSelection,
     pub provenance: HierarchyProvenanceView<'a>,
+}
+
+pub(super) fn receiver_world_alternative(receiver: ResolutionSlotValue) -> AccessAlternativeId {
+    AccessAlternativeId::new(
+        receiver.ty().identity(),
+        match receiver {
+            ResolutionSlotValue::Runtime { .. } => 0,
+            ResolutionSlotValue::TypeObject(_, _) => 1,
+        },
+    )
 }
 
 pub(super) enum PythonMemberRow {
@@ -865,6 +896,9 @@ pub(super) fn member_rows(
         let Some(ordinal) = definition.ordinal() else {
             // The intrinsic inventory may be complete while its callable/body
             // projection is outside this authored-method binding slice.
+            if instance_field && half.super_cursor.is_some() {
+                continue;
+            }
             for receiver in &receivers {
                 if instance_field && !matches!(receiver, ResolutionSlotValue::Runtime { .. }) {
                     continue;
@@ -905,6 +939,12 @@ pub(super) fn member_rows(
         let keyword_parameter = keyword_label
             && property.kind()
                 == brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::Field;
+        if (instance_field || missing_runtime_binding)
+            && !keyword_parameter
+            && half.super_cursor.is_some()
+        {
+            continue;
+        }
         let mut row_completion = dictionary_completion.clone();
         if missing_runtime_binding && !keyword_parameter {
             let mut digest = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
@@ -1791,11 +1831,22 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                     return Ok(AccessRowPoll::Reference(key));
                 }
                 operations::OperationProof::Instance(effect)
-                    if matches!(row.receiver, ResolutionSlotValue::Runtime { .. })
-                        && role != PythonAccessRole::Property =>
+                    if self.super_cursor.is_none()
+                        && matches!(row.receiver, ResolutionSlotValue::Runtime { .. })
+                        && (operation.replaces_class
+                            || (role != PythonAccessRole::Property
+                                && !(instance_field
+                                    && operation.form == 7
+                                    && !operation.replaces_dict))) =>
                 {
+                    // #21554 attributes form-7 writes to their receiver. #21925 tracks
+                    // distinguishing direct del self.x from value-less form-7 writes
+                    // on instance fields.
                     // The selected MRO owner can mutate this instance's dictionary,
                     // including when the receiver is an instance of a subclass.
+                    // Runtime super() instance __class__ replacements are owned at
+                    // the lookup level via `super_class_replacements`; instance-dict
+                    // writes do not shadow super().
                     // Keep class-dictionary proof independent of instance shadowing.
                     operations::receipt(self.rules, operation, false)?;
                     operations::observe_access(
@@ -1838,6 +1889,15 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                     }
                 }
             }
+        }
+        if matches!(row.receiver, ResolutionSlotValue::Runtime { .. }) {
+            self.apply_super_class_replacements(
+                context,
+                row.property.owner_definition(),
+                row.property.definition(),
+                &mut binding,
+                &mut completion,
+            )?;
         }
         let coverage = vec![row.provider.clone()];
         let unknown_binding_reason =
@@ -1907,10 +1967,14 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
         // entries) by MRO position in group 0, and instance fields in group 1.
         // Between groups, a surviving data descriptor (0) beats an instance
         // field (1), which beats a surviving non-data class entry (2).
-        // Annotation-only declarations are not class-dictionary bindings.
-        // They rank below every proven runtime binding (property 0,
-        // instance field 1, proven non-data class entry 2) at Fixed(3),
-        // while remaining incomparable with unproven Unknown rows.
+        // Annotation-only declarations are not runtime bindings. Axis 0 places
+        // every unmutated runtime binding (`Fixed(0)`) ahead of annotation-only
+        // declarations (`Fixed(1)`) so unproven descriptor roles still eliminate
+        // bare annotations without comparing Axis 1. Axis 1 orders runtime
+        // bindings by descriptor precedence: data descriptor (0), instance
+        // field (1), non-data class entry (2), or unproven (`Unknown`).
+        // Mutated class objects stay `[Unknown]` on Axis 0 because a class-dict
+        // deletion could remove the runtime binding itself.
         // Descriptor precedence depends on the proven class-dictionary role, not
         // receiver binding: e.g. an undecorated `def k(): pass` has `Unknown`
         // binding on an instance read because it lacks a receiver parameter, yet
@@ -1921,26 +1985,31 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
         // (multiple reaching bindings on one owner's class slot) must never
         // carry different comparable between-group keys, so
         // `shared_class_slot` maps every group-0 row of that owner to
-        // `AccessKey::Unknown`.
-        let between_groups = if row.annotation_only_field {
-            AccessKey::Fixed(3)
+        // `AccessKey::Unknown` on Axis 1.
+        let between_groups: Box<[AccessKey]> = if row.annotation_only_field {
+            Box::new([AccessKey::Fixed(1)])
         } else if instance_field {
-            AccessKey::Fixed(1)
+            Box::new([AccessKey::Fixed(0), AccessKey::Fixed(1)])
         } else if row.keyword_parameter
             || !matches!(row.receiver, ResolutionSlotValue::Runtime { .. })
         {
-            AccessKey::Fixed(2)
-        } else if class_object_mutated || row.shared_class_slot {
-            AccessKey::Unknown
+            Box::new([AccessKey::Fixed(0), AccessKey::Fixed(2)])
+        } else if class_object_mutated {
+            Box::new([AccessKey::Unknown])
+        } else if row.shared_class_slot {
+            Box::new([AccessKey::Fixed(0), AccessKey::Unknown])
         } else {
-            match role {
-                PythonAccessRole::Property => AccessKey::Fixed(0),
-                PythonAccessRole::Function
-                | PythonAccessRole::ClassMethod
-                | PythonAccessRole::StaticMethod => AccessKey::Fixed(2),
-                PythonAccessRole::Value if ordinary_nested_class => AccessKey::Fixed(2),
-                PythonAccessRole::Value | PythonAccessRole::Unknown => AccessKey::Unknown,
-            }
+            Box::new([
+                AccessKey::Fixed(0),
+                match role {
+                    PythonAccessRole::Property => AccessKey::Fixed(0),
+                    PythonAccessRole::Function
+                    | PythonAccessRole::ClassMethod
+                    | PythonAccessRole::StaticMethod => AccessKey::Fixed(2),
+                    PythonAccessRole::Value if ordinary_nested_class => AccessKey::Fixed(2),
+                    PythonAccessRole::Value | PythonAccessRole::Unknown => AccessKey::Unknown,
+                },
+            ])
         };
         Ok(AccessRowPoll::Ready(Read::ready(Box::new(AccessFacts {
             member_owner,
@@ -1954,7 +2023,7 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                         start_after: cursor.start_after,
                     })
             }),
-            alternative: AccessAlternativeId(root),
+            alternative: receiver_world_alternative(row.receiver),
             group: AccessGroupId(if row.annotation_only_field {
                 2
             } else if instance_field {
@@ -1963,7 +2032,7 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                 0
             }),
             within_group: Box::new([key]),
-            between_groups: Box::new([between_groups]),
+            between_groups,
             provider: row.provider.clone(),
             occurrence: row.provider.occurrence(),
             binding,

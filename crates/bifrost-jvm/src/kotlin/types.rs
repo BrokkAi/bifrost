@@ -339,22 +339,18 @@ pub fn kotlin_type_name_proof(
         // an unrelated dependency type that merely shares the simple name
         // cannot silence a real error.
         let mut matched = JvmModelDisposition::Absent;
-        let mut extraction_gap = None;
-        let decided = resolve_kotlin_type_name(raw_name, scope, |candidate| {
-            match model.qualified_name_disposition(candidate) {
-                JvmModelDisposition::Absent => {
-                    extraction_gap = model.extraction_gap(candidate);
-                    extraction_gap.is_some()
-                }
-                found => {
-                    matched = found;
-                    true
-                }
+        let decided = resolve_kotlin_type_name_fallible(raw_name, scope, |candidate| match model
+            .qualified_name_disposition(candidate)
+        {
+            JvmModelDisposition::Absent => match model.extraction_gap(candidate) {
+                Some(gap) => Err(gap),
+                None => Ok(false),
+            },
+            found => {
+                matched = found;
+                Ok(true)
             }
-        });
-        if let Some(gap) = extraction_gap {
-            return Err(gap);
-        }
+        })?;
         Ok(match decided {
             KotlinTypeName::Resolved(_) => matched,
             // Two star imports both name a modelled type: the spelling exists

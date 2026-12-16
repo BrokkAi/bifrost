@@ -666,3 +666,20 @@ pub fn attach_field_roles<'tree>(
         }
     }
 }
+
+/// Attach the grammar's operator field, or an allowed direct anonymous token.
+pub fn attach_operator_role<'tree>(
+    sink: &mut RoleSink<'_>,
+    node: Node<'tree>,
+    anonymous_kinds: &[&str],
+    derive_name: impl FnOnce(Node<'tree>) -> Option<Node<'tree>>,
+) {
+    let operator = node.child_by_field_name("operator").or_else(|| {
+        let mut cursor = node.walk();
+        node.children(&mut cursor)
+            .find(|child| anonymous_kinds.contains(&child.kind()))
+    });
+    if let Some(operator) = operator {
+        attach_role_with_derived_name(sink, Role::Operator, operator, derive_name);
+    }
+}

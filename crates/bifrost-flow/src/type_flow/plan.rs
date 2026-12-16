@@ -3606,6 +3606,10 @@ fn seed_procedure(
 ) {
     let semantics = procedure.semantics();
     let is_root = procedure.durable_key() == root_key;
+    let mut rebound_bindings =
+        crate::flow_state::rebinding_gap_bindings(semantics).collect::<Vec<_>>();
+    rebound_bindings.sort_unstable();
+    rebound_bindings.dedup();
     let receiver_values = receiver_values(procedure);
     let enclosing_class = adapter.enclosing_class(workspace, procedure);
     let is_python_iterator_method = is_root
@@ -3956,6 +3960,46 @@ fn seed_procedure(
         }
     }
     for point in semantics.points() {
+        // Seed once per binding and boundary. Later assignments kill this
+        // uncertainty using the ordinary reaching-definition rules.
+        if !rebound_bindings.is_empty()
+            && let Some(event) = point.events.iter().find(|event| match &event.effect {
+                SemanticEffect::Invoke { .. } | SemanticEffect::AsyncSuspend { .. } => true,
+                SemanticEffect::Gap { gap } => semantics.gap(*gap).is_some_and(|gap| {
+                    gap.subject == crate::analyzer::semantic::SemanticGapSubject::Point
+                        && matches!(
+                            gap.capability,
+                            SemanticCapability::Calls
+                                | SemanticCapability::GeneratorSuspension
+                                | SemanticCapability::AsyncSuspendResume
+                        )
+                }),
+                _ => false,
+            })
+            && let Some(site) = source_site(
+                workspace,
+                procedure,
+                mapping_span(procedure, event.source),
+                SourceSiteKind::Unknown,
+            )
+        {
+            let point_handle = procedure
+                .point_handle(point.id)
+                .expect("a retained boundary point is live");
+            for &binding in &rebound_bindings {
+                tables.push_source(
+                    &point_handle,
+                    ValueFlowObservationPhase::AfterEffects,
+                    ValueFlowCarrier::for_value(
+                        procedure
+                            .value_handle(binding)
+                            .expect("a rebound binding is live"),
+                    ),
+                    ClassAtom::Unknown(UnknownReason::UncertainFlow),
+                    site.clone(),
+                );
+            }
+        }
         let mut computed_results = HashSet::default();
         for event in &point.events {
             match &event.effect {
@@ -5140,6 +5184,194 @@ mod tests {
             build(&second, &mut ProcedureRefinements::default()),
             "request reuse does not change the second root plan"
         );
+    }
+
+    #[test]
+    #[hardwon("#21794: repeated reads must not create one unknown source per read")]
+    fn rebound_binding_unknown_source_count_does_not_grow_with_reads() {
+        use crate::analyzer::semantic::{SemanticRequest, type_flow_adapter};
+        use crate::analyzer::{AnalyzerConfig, Language};
+        use crate::inline_project::InlineTestProject;
+        use crate::value_flow::ValueFlowCache;
+
+        let count = |reads: usize| {
+            let copies = (0..reads)
+                .map(|i| format!(" let copy{i} = x;\n"))
+                .collect::<String>();
+            let source = format!(
+                "class A {{}}\nclass B {{}}\nfunction root() {{\n let x = new A();\n const f = () => {{ x = new B(); }};\n f();\n{copies} return x;\n}}\n"
+            );
+            let project = InlineTestProject::with_language(Language::JavaScript)
+                .file("app.js", &source)
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::test_support::ensure_test_semantic_ir(&workspace);
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = workspace
+                .materialize_program_semantics(
+                    &project.file("app.js"),
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("fixture materializes")
+                .available_value()
+                .cloned()
+                .expect("artifact");
+            let root = artifact
+                .procedures()
+                .iter()
+                .find(|procedure| {
+                    procedure
+                        .locator()
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|segment| segment.name())
+                        == Some("root")
+                })
+                .and_then(|procedure| artifact.procedure_handle(procedure.id()))
+                .expect("root");
+            assert_eq!(
+                crate::flow_state::rebinding_gap_bindings(root.semantics()).count(),
+                1
+            );
+            let adapter = type_flow_adapter(Language::JavaScript).expect("JS adapter");
+            let field_slots =
+                FieldSlotIndex::build(&workspace, adapter, &mut budget, &cancellation)
+                    .expect("field slots");
+            let provider = WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default());
+            let plan = TypeFlowPlan::build(
+                &workspace,
+                adapter,
+                &field_slots,
+                &root,
+                &provider,
+                ClosureLimits { max_procedures: 16 },
+                &mut budget,
+                &cancellation,
+                &mut ProcedureRefinements::default(),
+            )
+            .expect("type-flow plan");
+            plan.value_flow()
+                .sources()
+                .filter(|(id, spec)| {
+                    *spec.point().procedure() == root
+                        && matches!(
+                            plan.atom(*id),
+                            ClassAtom::Unknown(UnknownReason::UncertainFlow)
+                        )
+                })
+                .count()
+        };
+        let single = count(1);
+        let many = count(40);
+        assert!(single > 0, "the rebound binding seeds uncertainty");
+        assert_eq!(many, single, "more reads do not add unknown sources");
+    }
+
+    #[test]
+    #[hardwon("#21794: after-effects seeds must not scan every call during setup")]
+    fn after_effects_seed_setup_does_not_scan_call_table() {
+        use crate::analyzer::semantic::partial_flow::fixpoint::{
+            ExtraPhase, ExtraSeed, compute_partial_flows_with, with_fixpoint_test_metrics,
+        };
+        use crate::analyzer::semantic::{
+            CandidateCoverage, OracleCallContext, OracleLimits, SemanticRequest, ValueFlowEndpoint,
+            ValueFlowSnapshot,
+        };
+        use crate::analyzer::{AnalyzerConfig, Language};
+        use crate::inline_project::InlineTestProject;
+
+        let measure = |calls: usize| {
+            let invocations = " f();\n".repeat(calls);
+            let source = format!(
+                "class A {{}}\nclass B {{}}\nfunction root() {{\n let x = new A();\n const f = () => {{ x = new B(); }};\n{invocations} return x;\n}}\n"
+            );
+            let project = InlineTestProject::with_language(Language::JavaScript)
+                .file("app.js", &source)
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = workspace
+                .materialize_program_semantics(
+                    &project.file("app.js"),
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("fixture materializes")
+                .available_value()
+                .cloned()
+                .expect("artifact");
+            let root = artifact
+                .procedures()
+                .iter()
+                .find(|procedure| {
+                    procedure
+                        .locator()
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|segment| segment.name())
+                        == Some("root")
+                })
+                .and_then(|procedure| artifact.procedure_handle(procedure.id()))
+                .expect("root");
+            let bindings =
+                crate::flow_state::rebinding_gap_bindings(root.semantics()).collect::<Vec<_>>();
+            assert_eq!(bindings.len(), 1, "fixture has a rebindable binding");
+            let carrier =
+                ValueFlowEndpoint::Value(root.value_handle(bindings[0]).expect("binding exists"));
+            let sites = root.semantics().call_sites();
+            assert!(sites.len() >= calls, "fixture has the expected calls");
+            let mut seeds = sites
+                .iter()
+                .map(|site| ExtraSeed {
+                    point: site.point,
+                    phase: ExtraPhase::AfterEffects,
+                    carrier: carrier.clone(),
+                })
+                .collect::<Vec<_>>();
+            // One before-effects source exercises the lookup path, so zero
+            // measurements cannot pass merely because setup never ran.
+            seeds.push(ExtraSeed {
+                point: sites[0].point,
+                phase: ExtraPhase::BeforeEffects,
+                carrier,
+            });
+            let snapshot = ValueFlowSnapshot::new(
+                root.clone(),
+                OracleCallContext::empty(),
+                vec![],
+                CandidateCoverage::Exhaustive,
+                OracleLimits::default(),
+            )
+            .expect("snapshot");
+            let (_, metrics) = with_fixpoint_test_metrics(|| {
+                compute_partial_flows_with(
+                    &root,
+                    &snapshot,
+                    &seeds,
+                    &[],
+                    false,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+            });
+            assert_eq!(
+                metrics.extra_seed_after_effects,
+                sites.len(),
+                "all boundary seeds reached setup"
+            );
+            assert_eq!(
+                metrics.extra_seed_call_rows,
+                sites.len(),
+                "only the before-effects seed scans the call table"
+            );
+            (sites.len(), metrics.extra_seed_call_rows)
+        };
+        let (small_calls, small_work) = measure(1);
+        let (large_calls, large_work) = measure(40);
+        assert!(large_calls > small_calls);
+        assert_eq!(large_work - small_work, large_calls - small_calls);
     }
 
     /// #3430: a guard seeds an admitted narrowing source only when an input

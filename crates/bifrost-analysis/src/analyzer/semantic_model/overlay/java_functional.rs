@@ -270,6 +270,7 @@ impl CallableInventory for OverlayFunctionalInventory<'_> {
                 owner.kind,
                 SemanticModelSymbolKind::Interface | SemanticModelSymbolKind::Class
             )
+            || !symbol_exhaustion_allowed(owner)
             || !owner.callable_surface_complete
             || owner.provenance.ambiguous
         {
@@ -342,6 +343,7 @@ impl FunctionalInventory for OverlayFunctionalInventory<'_> {
         if object.language != "java"
             || object.kind != SemanticModelSymbolKind::Class
             || object.qualified_name != "java.lang.Object"
+            || !symbol_exhaustion_allowed(object)
             || !object.callable_surface_complete
             || object.provenance.ambiguous
         {

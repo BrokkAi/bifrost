@@ -1,0 +1,3 @@
+DROP INDEX resolution_rust_reverse_gap_candidates_name;
+CREATE INDEX resolution_rust_reverse_gap_candidates_name
+  ON resolution_rust_reverse_gap_candidates(blob_id, candidate_name, namespace, site);

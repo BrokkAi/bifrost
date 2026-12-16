@@ -2313,6 +2313,94 @@ pub fn durable_selector_rows_on_for_release(
     Ok(durable_rows)
 }
 
+/// A byte-bound admission witness. Its private state is created only by
+/// `validate_pack_for_admission` or `admit_certified_hydration`; neither the
+/// validated records nor their bound manifest digest can be mutated through it.
+/// Hydration accepts catalog-certified shards, rechecks completeness, descriptors,
+/// digests and whole-pack invariants, but does not re-derive facts from bytes.
+pub struct AdmissionValidatedPack {
+    pack: ValidatedPack,
+    manifest_digest: String,
+}
+impl AdmissionValidatedPack {
+    pub fn validated(&self) -> &ValidatedPack {
+        &self.pack
+    }
+    pub fn manifest_digest(&self) -> &str {
+        &self.manifest_digest
+    }
+}
+
+pub fn validate_pack_for_admission(
+    pack: &CompiledSemanticModelPack,
+    limits: &DecodeLimits,
+) -> Result<AdmissionValidatedPack, CatalogError> {
+    let validated = validate_pack(pack, limits)?;
+    Ok(AdmissionValidatedPack {
+        manifest_digest: crate::analyzer::semantic_model::artifact::content_digest(
+            &pack.manifest_bytes,
+        ),
+        pack: validated,
+    })
+}
+
+/// Admit shards produced by the catalog's certified hydration path.
+///
+/// Rechecks shard completeness, descriptor and digest agreement, and whole-pack
+/// invariants, failing closed on errors. This does not re-derive decoded facts
+/// from the shard bytes; the certified hydration path supplies that binding.
+pub fn admit_certified_hydration(
+    manifest_bytes: &[u8],
+    manifest: &CompiledPackManifest,
+    shards: Vec<ValidatedShard>,
+    limits: &DecodeLimits,
+) -> Result<AdmissionValidatedPack, CatalogError> {
+    use crate::analyzer::semantic_model::artifact::{
+        content_digest, decode_manifest, semantic_digest,
+    };
+    let decoded_manifest =
+        decode_manifest(manifest_bytes, limits).map_err(CatalogError::artifact)?;
+    if &decoded_manifest != manifest || shards.len() != manifest.shards.len() {
+        return Err(CatalogError::Integrity(
+            "admission manifest or shard inventory mismatch".into(),
+        ));
+    }
+    for (shard, descriptor) in shards.iter().zip(&manifest.shards) {
+        if &shard.descriptor != descriptor
+            || shard.bytes.len() as u64 != descriptor.stored_size
+            || content_digest(&shard.bytes) != descriptor.stored_sha256
+            || semantic_digest(&shard.decoded).map_err(CatalogError::artifact)?
+                != descriptor.semantic_sha256
+            || shard.decoded.shard_id != descriptor.shard_id
+            || shard.decoded.schema_version != manifest.schema_version
+            || shard.decoded.pack_id != manifest.pack_id
+            || shard.decoded.pack_version != manifest.version
+            || shard.decoded.producer != manifest.producer
+            || shard.decoded.language != manifest.language
+            || shard.decoded.ecosystem != manifest.ecosystem
+            || shard.decoded.compatibility != manifest.compatibility
+            || shard.decoded.provenance != manifest.provenance
+            || shard.decoded.license != manifest.license
+            || shard.decoded.completeness != manifest.completeness
+            || shard.decoded.safety != manifest.safety
+            || shard.decoded.extraction != manifest.extraction
+            || shard.selectors != shard.decoded.activation
+        {
+            return Err(CatalogError::Integrity(
+                "admission shard descriptor or digest mismatch".into(),
+            ));
+        }
+    }
+    validate_decoded_pack_invariants(manifest, &shards)?;
+    Ok(AdmissionValidatedPack {
+        manifest_digest: content_digest(manifest_bytes),
+        pack: ValidatedPack {
+            manifest: decoded_manifest,
+            shards,
+        },
+    })
+}
+
 #[doc(hidden)]
 pub fn validate_pack(
     pack: &CompiledSemanticModelPack,

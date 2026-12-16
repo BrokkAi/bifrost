@@ -121,6 +121,7 @@ pub(crate) fn python_member_outcome(
             let mut reference = site.clone();
             reference.text = symbol.qualified_name.clone();
             let outcome = DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,

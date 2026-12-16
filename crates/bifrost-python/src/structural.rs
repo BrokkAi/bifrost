@@ -5,9 +5,9 @@
 
 use brokk_bifrost_core::analyzer::common::node_source_text;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
-    CalleeSpineStep, attach_argument_role_with_derived_name, attach_role_with_derived_name,
-    attach_terminal_callee, field_name_in_parent, nearest_ancestor, node_range,
-    terminal_callee_leaf,
+    CalleeSpineStep, attach_argument_role_with_derived_name, attach_operator_role,
+    attach_role_with_derived_name, attach_terminal_callee, field_name_in_parent, nearest_ancestor,
+    node_range, terminal_callee_leaf,
 };
 use brokk_bifrost_core::analyzer::structural::callable::CallSiteContext;
 use brokk_bifrost_core::analyzer::structural::edges::{
@@ -35,7 +35,8 @@ use brokk_bifrost_core::analyzer::structural::routes::{
     CuratedExportSurface, DEEP_IDENTITY_AXES, IdentityRouteSupport, RouteHopKind,
 };
 use brokk_bifrost_core::analyzer::structural::spec::{
-    CollectionCoverage, CollectionElement, LoopChildFrequency, RoleSink, StructuralSpec,
+    CollectionCoverage, CollectionElement, ComparisonOperator, LoopChildFrequency, RoleSink,
+    StructuralSpec,
 };
 use brokk_bifrost_core::analyzer::{Language, Range};
 use brokk_bifrost_core::cancellation::CancellationToken;
@@ -706,6 +707,14 @@ pub struct PythonComparisonShape<'tree> {
     pub left: Option<Node<'tree>>,
     pub right: Option<Node<'tree>>,
     pub operator: Option<Node<'tree>>,
+}
+
+fn canonical_comparison_operator(kind: &str) -> Option<&'static str> {
+    match kind {
+        "not in" => Some("not in"),
+        "is not" => Some("is not"),
+        _ => None,
+    }
 }
 
 /// Read comparison operands and operator tokens from the grammar node. Python
@@ -1863,6 +1872,19 @@ impl StructuralSpec for PythonStructuralSpec {
         }
     }
 
+    fn supported_kind_operator_values(&self) -> &'static [(NormalizedKind, &'static str)] {
+        &[(NormalizedKind::Assignment, "=")]
+    }
+
+    fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+        // Augmented and walrus assignments are not normalized, and comparison
+        // chains have no operator-role extractor.
+        &[
+            (NormalizedKind::BinaryExpression, Role::Operator),
+            (NormalizedKind::Comparison, Role::Operator),
+        ]
+    }
+
     fn supports_kind(&self, kind: NormalizedKind) -> bool {
         brokk_bifrost_core::analyzer::structural::spec::supports_kind_from_table(
             kind,
@@ -1965,7 +1987,7 @@ impl StructuralSpec for PythonStructuralSpec {
         &self,
         node: Node<'_>,
         step: &mut dyn FnMut() -> bool,
-    ) -> Option<Vec<Span>> {
+    ) -> Option<Vec<ComparisonOperator>> {
         if !step() || node.kind() != "comparison_operator" || node.has_error() || node.is_missing()
         {
             return None;
@@ -1980,9 +2002,12 @@ impl StructuralSpec for PythonStructuralSpec {
                 if child.start_byte() >= child.end_byte() {
                     return false;
                 }
-                operators.push(Span {
-                    start_byte: child.start_byte(),
-                    end_byte: child.end_byte(),
+                operators.push(ComparisonOperator {
+                    span: Span {
+                        start_byte: child.start_byte(),
+                        end_byte: child.end_byte(),
+                    },
+                    canonical_name: canonical_comparison_operator(child.kind()),
                 });
             } else if child.is_named() && !child.is_extra() {
                 operands += 1;
@@ -2041,6 +2066,7 @@ impl StructuralSpec for PythonStructuralSpec {
                 attach_decorators(sink, node);
             }
             NormalizedKind::Assignment => {
+                attach_operator_role(sink, node, &["="], Some);
                 if let Some(left) = node.child_by_field_name("left") {
                     attach_role_with_derived_name(
                         sink,
@@ -2080,7 +2106,12 @@ impl StructuralSpec for PythonStructuralSpec {
                         );
                     }
                     if let Some(operator) = shape.operator {
-                        sink.role_named(Role::Operator, operator, operator);
+                        let canonical = canonical_comparison_operator(operator.kind());
+                        if let Some(canonical) = canonical {
+                            sink.canonical_operator_node(operator, canonical);
+                        } else {
+                            sink.role_named(Role::Operator, operator, operator);
+                        }
                     }
                 }
             }

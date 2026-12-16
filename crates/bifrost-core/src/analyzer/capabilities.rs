@@ -160,10 +160,106 @@ pub struct ImportedFileEdgeFacts {
     pub edges: ImportedFileEdgeTargets,
 }
 
+/// A durable limitation on the import edges of a single source file.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportSourceGap {
+    pub kind: ImportSourceGapKind,
+    #[serde(deserialize_with = "deserialize_required_option")]
+    pub candidates: Option<Vec<String>>,
+}
+
+// Unlike Serde's default for Option fields, this requires the key to be
+// present while still accepting an explicit null value.
+fn deserialize_required_option<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer)
+}
+
+#[cfg(test)]
+mod import_source_gap_tests {
+    use super::{ImportSourceGap, ImportSourceGapKind};
+
+    #[test]
+    fn candidates_key_is_required_but_can_be_null() {
+        assert!(serde_json::from_str::<ImportSourceGap>(r#"{"kind":"DynamicRequire"}"#).is_err());
+        let gap: ImportSourceGap =
+            serde_json::from_str(r#"{"kind":"DynamicRequire","candidates":null}"#).unwrap();
+        assert_eq!(gap.kind, ImportSourceGapKind::DynamicRequire);
+        assert_eq!(gap.candidates, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn literal_backslash_gap_path_is_not_lossily_encoded() {
+        use super::import_gap_path;
+        assert!(import_gap_path(std::path::Path::new("src\\a.ts")).is_none());
+        assert_eq!(
+            import_gap_path(std::path::Path::new("src/a.ts")).as_deref(),
+            Some("src/a.ts")
+        );
+    }
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum ImportSourceGapKind {
+    DynamicRequire,
+    LoaderIdentityUnproven,
+    ConfigIndeterminate,
+    CompetingTarget,
+}
+
+/// Whether a wire path is a canonical, lossless workspace-relative path.
+pub fn is_valid_gap_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains(['\0', '\\'])
+        && !crate::path_utils::has_drive_letter_prefix(path)
+        && crate::path_utils::normalize_relative_path_from(
+            std::path::Path::new(""),
+            std::path::Path::new(path),
+        )
+        .is_some_and(|normalized| {
+            crate::path_utils::workspace_relative_slash_path(&normalized) == path
+        })
+}
+
+/// Convert a source path without silently changing literal path characters.
+pub fn import_gap_path(path: &std::path::Path) -> Option<String> {
+    let raw = path.to_str()?;
+    if cfg!(unix) && raw.contains('\\') {
+        return None;
+    }
+    let normalized = crate::path_utils::workspace_relative_slash_path(path);
+    is_valid_gap_path(&normalized).then_some(normalized)
+}
+
+/// Validate the canonical persisted gap representation.
+pub fn validate_import_source_gaps(gaps: &[ImportSourceGap]) -> bool {
+    !gaps.is_empty()
+        && !gaps.windows(2).any(|pair| pair[0] >= pair[1])
+        && gaps.iter().all(|gap| {
+            (gap.kind != ImportSourceGapKind::DynamicRequire || gap.candidates.is_none())
+                && (gap.kind != ImportSourceGapKind::CompetingTarget
+                    || gap
+                        .candidates
+                        .as_ref()
+                        .is_some_and(|paths| paths.len() >= 2))
+                && gap.candidates.as_ref().is_none_or(|paths| {
+                    paths.iter().all(|path| is_valid_gap_path(path))
+                        && !paths.windows(2).any(|pair| pair[0] >= pair[1])
+                })
+        })
+}
+
 /// Completeness of the facts for one visited file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportFileCompleteness {
     Complete,
+    CompleteWithGaps,
     Partial,
 }
 
@@ -173,7 +269,7 @@ pub enum ImportFileCompleteness {
 /// `Incomplete` and `Failed` are reserved for real execution stops (a file
 /// whose facts could not be computed at all). A permanent per-file evidence
 /// gap is not a stop: the provider visits every file at the tier its own
-/// evidence proves and reports `Partial` instead.
+/// evidence proves and reports `CompleteWithGaps` for that file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImportEdgeFactsVisit {
     Unsupported,
@@ -460,6 +556,30 @@ pub trait ImportAnalysisProvider: Send + Sync {
             Some(()) => ImportEdgeFactsVisit::Complete,
             None => ImportEdgeFactsVisit::Unsupported,
         }
+    }
+
+    /// Visit import facts together with durable source-specific gaps.
+    #[allow(clippy::type_complexity)]
+    fn for_each_import_edge_facts_from_infos_with_gaps(
+        &self,
+        files: &[ProjectFile],
+        import_infos: Option<&HashMap<ProjectFile, Vec<ImportInfo>>>,
+        selected_ordinals: &HashMap<ProjectFile, Vec<u32>>,
+        cancellation: Option<&CancellationToken>,
+        visit: &mut dyn FnMut(
+            &ProjectFile,
+            Vec<ImportedFileEdgeFacts>,
+            Vec<ImportSourceGap>,
+            ImportFileCompleteness,
+        ) -> bool,
+    ) -> ImportEdgeFactsVisit {
+        self.for_each_import_edge_facts_from_infos(
+            files,
+            import_infos,
+            selected_ordinals,
+            cancellation,
+            &mut |file, facts, completeness| visit(file, facts, Vec::new(), completeness),
+        )
     }
 
     /// Recompute only the candidate dependencies for selected import

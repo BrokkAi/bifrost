@@ -1,3 +1,4 @@
+use crate::structural::python_unwrap_type;
 use brokk_bifrost_core::analyzer::common::node_source_text_trimmed as node_text;
 use brokk_bifrost_core::analyzer::structural::admission::{
     NoopStructuralAdmission, StructuralAdmission, try_box_str, try_insert, try_insert_set, try_push,
@@ -1201,9 +1202,9 @@ impl<'tree> PythonLexicalScopeInventory<'tree> {
                     }
                 }
                 "type_alias_statement" => {
-                    if let Some(target) = node.child_by_field_name("left")
-                        && let Some(binding) =
-                            bounded!(first_identifier_bounded(target, &mut scope_step))
+                    if let Some(binding) = node
+                        .child_by_field_name("left")
+                        .and_then(python_type_alias_binder)
                     {
                         inventory.record_local_admitted(
                             node_text(binding, source),
@@ -1996,8 +1997,9 @@ fn visit_direct_scope_bindings_bounded<'tree>(
             }
         }
         "type_alias_statement" => {
-            if let Some(target) = node.child_by_field_name("left")
-                && let Some(declaration) = first_identifier_bounded(target, &mut scope_step)?
+            if let Some(declaration) = node
+                .child_by_field_name("left")
+                .and_then(python_type_alias_binder)
             {
                 record(PythonDirectScopeBinding {
                     declaration,
@@ -2518,6 +2520,19 @@ fn collect_import_bindings_fallible<'tree, E>(
     Ok(Some(()))
 }
 
+fn python_type_alias_binder(target: Node<'_>) -> Option<Node<'_>> {
+    let target = python_unwrap_type(target);
+    let name = if target.kind() == "generic_type" {
+        let mut cursor = target.walk();
+        target
+            .named_children(&mut cursor)
+            .find(|child| !child.is_extra())?
+    } else {
+        target
+    };
+    matches!(name.kind(), "identifier" | "keyword_identifier").then_some(name)
+}
+
 fn first_identifier_bounded<'tree>(
     root: Node<'tree>,
     scope_step: &mut impl FnMut() -> bool,
@@ -2607,7 +2622,7 @@ fn collect_binding_targets_fallible<'tree, E>(
             return Ok(WalkControl::Break);
         }
         match node.kind() {
-            "attribute" | "subscript" => return Ok(WalkControl::SkipChildren),
+            "attribute" | "subscript" | "call" => return Ok(WalkControl::SkipChildren),
             "identifier" | "keyword_identifier" => {
                 let name = node_text(node, source);
                 if !name.is_empty() {

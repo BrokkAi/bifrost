@@ -613,7 +613,7 @@ impl Role {
         MAP_TARGET_ROLES
     }
 
-    /// Combinations added by #17115 require an explicit adapter capability.
+    /// Combinations whose absence needs an explicit adapter capability.
     pub fn needs_kind_capability(self, kind: NormalizedKind) -> bool {
         use NormalizedKind::*;
         matches!(
@@ -621,6 +621,10 @@ impl Role {
             (Match, Role::Test | Role::Body)
                 | (MatchArm, Role::Element | Role::Value)
                 | (CollectionEntry, Role::Key | Role::Value)
+                | (
+                    Assignment | BinaryExpression | Comparison | ComparisonChain | UnaryExpression,
+                    Role::Operator
+                )
                 | (Include, Role::Operator | Role::Operand)
                 | (Output, Role::Operator | Role::Arg)
                 | (ShellCommand, Role::Part)

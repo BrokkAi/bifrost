@@ -406,6 +406,7 @@ fn js_ts_capabilities() -> SemanticCapabilities {
     builder.build()
 }
 
+pub(super) mod constant_string_selector;
 mod constants;
 mod control;
 mod inventory;
@@ -530,6 +531,7 @@ struct LoweringContext<'tree, 'targets> {
     captured_bindings: HashMap<Range, ValueId>,
     omitted_capture_inputs: HashMap<Range, ValueId>,
     module_read_occurrences: HashSet<usize>,
+    module_const_reads: HashSet<usize>,
     parentless: bool,
     module_body: bool,
     module_member_writes: &'targets brokk_bifrost_js_ts::syntax::JsTsModuleMemberWriteMemo,

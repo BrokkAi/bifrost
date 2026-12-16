@@ -17,7 +17,7 @@ use crate::analyzer::{ProjectFile, Range};
 use crate::cancellation::CancellationToken;
 use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
 use brokk_bifrost_analysis::analyzer::structural::provider::StructuralFactProvider;
-use brokk_bifrost_core::analyzer::structural::facts::ArgumentMode;
+use brokk_bifrost_core::analyzer::structural::facts::{ArgumentMode, operator_name};
 use brokk_bifrost_core::analyzer::structural::kinds::{
     RoleCoverage, RoleCoverageGap, RoleCoverageGaps,
 };
@@ -284,6 +284,8 @@ pub(crate) struct CallableSignatureIncomplete {
     /// An unsupported kind/role cannot prove a failed role predicate.
     pub kind_role_unavailable: Cell<bool>,
     pub supported_kind_roles: Cell<&'static [(NormalizedKind, Role)]>,
+    pub supported_kind_operator_values: Cell<&'static [(NormalizedKind, &'static str)]>,
+    negated_probe: Cell<bool>,
     pub provider_language: Cell<Option<crate::analyzer::Language>>,
     /// The roles the language of the facts being matched certifies; the scan
     /// sets it for each provider it visits.
@@ -393,6 +395,8 @@ impl CallableSignatureIncomplete {
             .set(provider.structural_certified_roles());
         self.supported_kind_roles
             .set(provider.structural_supported_kind_roles());
+        self.supported_kind_operator_values
+            .set(provider.structural_supported_kind_operator_values());
         self.literal_classifier.set(
             provider
                 .structural_literal_classifier()
@@ -402,6 +406,23 @@ impl CallableSignatureIncomplete {
 
     fn kind_role_unavailable(&self, kind: NormalizedKind, role: Role) -> bool {
         !role.kind_capability_supported(kind, self.supported_kind_roles.get())
+    }
+
+    pub(crate) fn kind_role_pattern_unavailable(
+        &self,
+        kind: NormalizedKind,
+        role: Role,
+        pattern: &Pattern,
+    ) -> bool {
+        self.kind_role_unavailable(kind, role)
+            && !(role == Role::Operator
+                && !self.negated_probe.get()
+                && brokk_bifrost_rql_api::structural::capabilities::operator_pattern_supported(
+                    pattern,
+                    kind,
+                    self.supported_kind_roles.get(),
+                    self.supported_kind_operator_values.get(),
+                ))
     }
 
     fn record_fact_budget(&self, consumed: u64, limit: u64) {
@@ -448,6 +469,8 @@ impl CallableSignatureIncomplete {
             role_absence_uncertified,
             kind_role_unavailable,
             supported_kind_roles: _,
+            supported_kind_operator_values: _,
+            negated_probe: _,
             provider_language: _,
             certified_roles: _,
             literal_classifier: _,
@@ -484,12 +507,14 @@ impl CallableSignatureIncomplete {
         // Isolate this probe so an earlier incomplete candidate cannot mask
         // the same missing capability on this candidate (or a nested not).
         let before = flags.map(|flag| flag.replace(false));
+        let previous_negated = self.negated_probe.replace(true);
         let matched = if self.stop_state() == MatcherStop::Running {
             evaluate()
         } else {
             self.note_stopped_probe();
             false
         };
+        self.negated_probe.set(previous_negated);
         let unknown = flags.iter().any(|flag| flag.get());
         for (flag, previous) in flags.into_iter().zip(before) {
             flag.set(flag.get() || previous);
@@ -2356,7 +2381,10 @@ fn eval_pattern_inner_with_name(
                 if !saw_target || php_scalar_role_has_multiple_targets(fact.kind, role) {
                     mark_php_recovered_role_gap(facts, fact, role, context.incomplete);
                 }
-                if context.incomplete.kind_role_unavailable(fact.kind, role) {
+                if context
+                    .incomplete
+                    .kind_role_pattern_unavailable(fact.kind, role, sub_pattern)
+                {
                     context.incomplete.kind_role_unavailable.set(true);
                 }
                 // A fact with no edge for a role proves the role absent only
@@ -2985,7 +3013,10 @@ fn eval_target(
         name,
     } = indexed;
     let name = if target.role == Role::Operator {
-        Some(target.span.text(facts.source()))
+        Some(operator_name(
+            target.canonical_operator.as_deref(),
+            target.span.text(facts.source()),
+        ))
     } else {
         name.or_else(|| target.name.map(|name| name.text(facts.source())))
     };

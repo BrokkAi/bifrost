@@ -4663,6 +4663,43 @@ pub(crate) fn parse_cpp_readings_with_object_macro_fields<'tree>(
 
 /// A live callable observation has the exact physical declaration range already
 /// linked by the visitor. The observer may copy facts, but cannot retain nodes.
+fn cpp_body_comment(node: Node<'_>) -> bool {
+    node.kind() == "comment"
+}
+
+fn cpp_body_skip(node: Node<'_>, body: Node<'_>) -> bool {
+    cpp_body_comment(node)
+        || brokk_bifrost_core::analyzer::tree_walk::is_outer_body_brace(
+            node,
+            body,
+            cpp_body_comment,
+        )
+}
+
+fn cpp_body_atomic(node: Node<'_>) -> bool {
+    match node.kind() {
+        "string_literal" | "raw_string_literal" | "char_literal" | "number_literal" | "true"
+        | "false" | "nullptr" => true,
+        "user_defined_literal" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .find(|child| !cpp_body_comment(*child))
+                .is_some_and(cpp_body_atomic)
+        }
+        "concatenated_string" => {
+            let mut cursor = node.walk();
+            let mut children = node
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() != "comment")
+                .peekable();
+            children.peek().is_some()
+                && children
+                    .all(|child| matches!(child.kind(), "string_literal" | "raw_string_literal"))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) trait CppCallableObserver {
     fn observe(
         &self,
@@ -9110,6 +9147,23 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
         // overload, while ranges and signature metadata describe its
         // declaration/definition occurrences.
         self.add_declaration(ancestry, code_unit.clone(), node, None, None);
+        if self.active_source_context.is_none()
+            && !node.has_error()
+            && !node.is_missing()
+            && let Some(body) = node.child_by_field_name("body")
+            && !body.has_error()
+            && !body.is_missing()
+            && let Some(count) = brokk_bifrost_core::analyzer::tree_walk::count_body_tokens(
+                body,
+                self.source,
+                cpp_body_skip,
+                cpp_body_atomic,
+            )
+        {
+            self.parsed
+                .body_normalized_token_counts
+                .insert((code_unit.clone(), node_range(node)), count);
+        }
         let signature = if recovered_constraint_constructor.is_some() {
             normalize_cpp_whitespace(node_text(function_declarator, self.source))
         } else {
@@ -22823,6 +22877,111 @@ mod tests {
             ids[0], ids[1],
             "local declarations have distinct identities"
         );
+    }
+
+    #[test]
+    fn cpp_body_counts_preserve_physical_occurrences() {
+        fn counts(source: &str, name: &str) -> Vec<Option<u32>> {
+            let parsed = parse_cpp_declarations(source, "sample.cpp");
+            parsed
+                .declarations()
+                .iter()
+                .filter(|u| u.identifier() == name && u.is_callable())
+                .flat_map(|unit| {
+                    parsed
+                        .ranges
+                        .get(unit)
+                        .into_iter()
+                        .flatten()
+                        .map(|range| {
+                            parsed
+                                .body_normalized_token_counts
+                                .get(&(unit.clone(), *range))
+                                .copied()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
+        assert_eq!(
+            counts("int f(); int f() { return 1; }", "f"),
+            vec![None, Some(2)]
+        );
+        assert_eq!(
+            counts("struct C { int x; C() : x(1) {} };", "C"),
+            vec![Some(0)]
+        );
+        assert_eq!(counts("struct C { C() = default; };", "C"), vec![None]);
+        assert_eq!(counts("struct C { C() = delete; };", "C"), vec![None]);
+        assert_eq!(
+            counts("struct C { virtual void f() = 0; };", "f"),
+            vec![None]
+        );
+        assert_eq!(counts("int f() { return (1 + ); }", "f"), vec![None]);
+        assert_eq!(
+            counts("const char* f() { return \"a\" \"b\"; }", "f"),
+            vec![Some(2)]
+        );
+        for literal in ["10", "10ms", "'a'_c", "\"a\"s", "R\"(a)\"s", "\"a\" \"b\"s"] {
+            assert_eq!(
+                counts(&format!("auto f() {{ return {literal}; }}"), "f"),
+                vec![Some(2)],
+                "{literal}"
+            );
+        }
+        assert_eq!(
+            counts("template<typename T> T id(T x) { return x; }", "id"),
+            vec![Some(2)]
+        );
+        let macro_source = "const char* f() { return \"a\" MACRO \"b\"; }";
+        let macro_tree = crate::diagnostics::parse_cpp_tree(macro_source);
+        let mut nodes = vec![macro_tree.root_node()];
+        let mut concat = None;
+        while let Some(node) = nodes.pop() {
+            if node.kind() == "concatenated_string" {
+                concat = Some(node);
+                break;
+            }
+            let mut cursor = node.walk();
+            nodes.extend(node.named_children(&mut cursor));
+        }
+        assert!(!cpp_body_atomic(
+            concat.expect("macro-containing concatenation exists")
+        ));
+        let macro_count = counts("const char* f() { return \"a\" MACRO \"b\"; }", "f");
+        assert!(macro_count.first().is_some_and(|c| c.is_none_or(|n| n > 2)));
+        let macro_suffix_source = "const char* f() { return \"a\" MACRO \"b\"s; }";
+        let macro_suffix_tree = crate::diagnostics::parse_cpp_tree(macro_suffix_source);
+        let mut nodes = vec![macro_suffix_tree.root_node()];
+        let mut composite = None;
+        while let Some(node) = nodes.pop() {
+            if node.kind() == "user_defined_literal" {
+                composite = Some(node);
+                break;
+            }
+            let mut cursor = node.walk();
+            nodes.extend(node.named_children(&mut cursor));
+        }
+        assert!(!cpp_body_atomic(
+            composite.expect("macro-containing user literal")
+        ));
+        let try_count = counts("void f() { try { a(); } catch (...) { b(); } }", "f");
+        assert!(try_count.first().is_some_and(|c| c.is_some_and(|n| n > 0)));
+        // #21884: declaration projection of function-try blocks currently panics;
+        // exercise the counter directly without changing producer admission.
+        let source = "void f() try { a(); } catch (...) { b(); }";
+        let tree = crate::diagnostics::parse_cpp_tree(source);
+        let function = tree.root_node().named_child(0).unwrap();
+        let body = function.child_by_field_name("body").unwrap();
+        assert_eq!(body.kind(), "try_statement");
+        let count = brokk_bifrost_core::analyzer::tree_walk::count_body_tokens(
+            body,
+            source,
+            cpp_body_skip,
+            cpp_body_atomic,
+        )
+        .unwrap();
+        assert_eq!(count, 15);
     }
 
     fn parse_cpp_declarations(source: &str, name: &str) -> ParsedFile {

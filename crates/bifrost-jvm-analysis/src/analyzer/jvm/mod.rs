@@ -692,6 +692,18 @@ impl JvmActiveSemanticModel for JvmOverlayModel<'_> {
             })
             .count();
         match declarations {
+            0 if self.extraction_gap(fqn).is_none()
+                && overlay.active_models().is_some_and(|models| {
+                    models.shards().iter().any(|shard| {
+                        shard.is_jvm_declaration_provider()
+                            && shard.request_owned()
+                            && !shard.extraction_deferred
+                            && shard.completeness() != Completeness::Complete
+                    })
+                }) =>
+            {
+                JvmModelDisposition::Open
+            }
             0 => JvmModelDisposition::Absent,
             1 => JvmModelDisposition::Unique,
             declarations => JvmModelDisposition::Conflicting { declarations },

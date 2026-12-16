@@ -1,6 +1,6 @@
 {
   "name": "@brokk/bifrost-agent",
-  "version": "0.17.1",
+  "version": "0.17.2",
   "description": "Bifrost code intelligence tools for Pi",
   "keywords": [
     "pi-package",

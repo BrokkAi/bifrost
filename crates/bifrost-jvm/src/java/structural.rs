@@ -5,8 +5,9 @@
 
 use super::string_literal::decoded_string_literal_value;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
-    attach_decorators_under, attach_positional_argument_roles, attach_role_with_derived_name,
-    attach_terminal_callee, field_name_in_parent, first_named_child, nearest_ancestor, node_range,
+    attach_decorators_under, attach_operator_role, attach_positional_argument_roles,
+    attach_role_with_derived_name, attach_terminal_callee, field_name_in_parent, first_named_child,
+    nearest_ancestor, node_range,
 };
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     chain_name_child, linear_chain_tokens, qualified_path_chain_root, spelled_generic_arity,
@@ -965,6 +966,15 @@ impl StructuralSpec for JavaStructuralSpec {
         }
     }
 
+    fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+        &[
+            (NormalizedKind::Assignment, Role::Operator),
+            (NormalizedKind::BinaryExpression, Role::Operator),
+            (NormalizedKind::Comparison, Role::Operator),
+            (NormalizedKind::UnaryExpression, Role::Operator),
+        ]
+    }
+
     fn supports_kind(&self, kind: NormalizedKind) -> bool {
         brokk_bifrost_core::analyzer::structural::spec::supports_kind_from_table(
             kind,
@@ -1431,6 +1441,7 @@ impl StructuralSpec for JavaStructuralSpec {
             }
             NormalizedKind::Assignment => match node.kind() {
                 "variable_declarator" => {
+                    attach_operator_role(sink, node, &["="], expression_name_node);
                     if let Some(name) = node.child_by_field_name("name") {
                         sink.set_name(name);
                         sink.role_named(Role::Left, name, name);

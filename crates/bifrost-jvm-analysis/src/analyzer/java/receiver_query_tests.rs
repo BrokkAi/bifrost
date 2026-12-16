@@ -341,6 +341,7 @@ void caller() {
             one_preprocessing_step,
             BoundedResolution::Complete {
                 value: DefinitionLookupOutcome {
+                    selection_reason: None,
                     inventory_evidence: None,
                     incomplete_evidence: None,
         status: DefinitionLookupStatus::InvalidLocation,

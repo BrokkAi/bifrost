@@ -2167,7 +2167,7 @@ mod tests {
             brokk_bifrost_core::analyzer::ProjectFile::new(host.project().root(), "src/app.ts");
         let mut captures = Vec::new();
         for specifier in ["@/owner", "./owner"] {
-            let expected = js_ts_module_specifier_probed_paths(
+            let mut expected = js_ts_module_specifier_probed_paths(
                 host.project(),
                 &file,
                 specifier,
@@ -2177,6 +2177,12 @@ mod tests {
             .iter()
             .map(|path| ReadKey::path_absent(Language::TypeScript, rel_path_string(path)))
             .collect::<Vec<_>>();
+            // Mode selection also probes the nearest configuration directories.
+            expected.extend(
+                ["src/tsconfig.json", "src/jsconfig.json"]
+                    .into_iter()
+                    .map(|path| ReadKey::path_absent(Language::TypeScript, path)),
+            );
             assert!(expected.iter().any(|key| matches!(key, ReadKey::PathAbsent { rel_path, .. } if rel_path.as_ref() == "src/owner.ts")));
             for _ in 0..2 {
                 let (files, reads) = capture_query_reads(base.analyzer(), || {

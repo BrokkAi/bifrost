@@ -6,9 +6,9 @@
 //! never contribute to pruning, because "file lacks X" makes a negation
 //! *easier* to satisfy, not harder.
 //!
-//! Seed-query pruning is literal-anchor based: every exact `name` predicate (and
-//! every `kwargs` keyword) reachable through conjunctive positive pattern
-//! positions matches a span of the file's own source text, so a file whose
+//! Seed-query pruning is literal-anchor based: exact `name` predicates outside
+//! operator roles (and `kwargs` keywords) reachable through conjunctive positive
+//! pattern positions match a span of the file's own source text, so a file whose
 //! source does not contain one of those strings cannot match. A name that a
 //! call spelling derives from a different token (`attr=`, `[]`; see
 //! `CalleeSpelling`) also admits that token. Anchors are
@@ -200,7 +200,10 @@ fn collect_pattern_anchors(pattern: &Pattern, out: &mut Vec<SourceAnchorGroup>) 
         out.push(SourceAnchorGroup::new(alternatives));
     }
     for &role in Role::single_target_roles() {
-        if let Some(sub) = pattern.single_role_pattern(role) {
+        if role != Role::Operator
+            && let Some(sub) = pattern.single_role_pattern(role)
+        {
+            // Operator names may be canonical spellings absent from source.
             collect_pattern_anchors(sub, out);
         }
     }

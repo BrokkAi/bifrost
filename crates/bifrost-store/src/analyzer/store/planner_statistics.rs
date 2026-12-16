@@ -6977,6 +6977,45 @@ pub mod pinned_plans {
                 ],
             ));
         }
+        queries.extend([
+            pin(
+                "callable_candidate_availability_stable",
+                super::super::relational_query::CALLABLE_CANDIDATE_AVAILABILITY_SQL,
+                vec![
+                    text("java"),
+                    text(""),
+                    text("demo.Widget"),
+                    text("demo"),
+                    text("Widget"),
+                ],
+            ),
+            pin(
+                "callable_candidate_availability_anchored",
+                super::super::relational_query::CALLABLE_CANDIDATE_AVAILABILITY_SQL,
+                vec![
+                    text("java"),
+                    text("demo"),
+                    text("demo.Widget"),
+                    text("demo"),
+                    text("Widget"),
+                ],
+            ),
+            pin(
+                "callable_fact_blob_id",
+                super::super::relational_query::CALLABLE_BLOB_ID_SQL,
+                vec![text(OID), text("java"), Value::Blob(Vec::new())],
+            ),
+            pin(
+                "callable_fact_signatures",
+                super::super::relational_query::CALLABLE_SIGNATURE_SQL,
+                vec![integer(1), integer(0)],
+            ),
+            pin(
+                "callable_fact_metadata",
+                super::super::relational_query::callable_metadata_sql(),
+                vec![integer(1), integer(0), integer(0)],
+            ),
+        ]);
         queries
     }
 
@@ -7107,6 +7146,49 @@ pub mod tests {
 
     #[cfg(test)]
     use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+
+    #[cfg(test)]
+    #[test]
+    fn import_source_gap_read_seeks_sparse_index() {
+        for populated in [false, true] {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("INSERT INTO workspace_import_graphs VALUES('workspace',zeroblob(32),zeroblob(32),1,0); INSERT INTO workspace_import_sources(workspace_id,source_path,source_identity) VALUES('workspace','a.ts',zeroblob(32));").unwrap();
+            if populated {
+                conn.execute(
+                    "UPDATE workspace_import_sources SET incompleteness_jsonb=jsonb('[1]')",
+                    [],
+                )
+                .unwrap();
+            }
+            for state in PlannerStatisticsState::BOTH {
+                state.install(&conn);
+                let mut statement = conn.prepare("EXPLAIN QUERY PLAN SELECT source_path FROM workspace_import_sources INDEXED BY idx_workspace_import_sources_incomplete WHERE workspace_id='workspace' AND incompleteness_jsonb IS NOT NULL ORDER BY source_path").unwrap();
+                let plan = statement
+                    .query_map([], |row| row.get::<_, String>(3))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert!(
+                    plan.iter().any(|line| line.contains("SEARCH")
+                        && line.contains("idx_workspace_import_sources_incomplete")),
+                    "{state}: {plan:?}"
+                );
+                let mut forward = conn.prepare("EXPLAIN QUERY PLAN SELECT source_path FROM workspace_import_sources INDEXED BY idx_workspace_import_sources_incomplete WHERE workspace_id='workspace' AND incompleteness_jsonb IS NOT NULL AND source_path IN ('a.ts','b.ts') ORDER BY source_path").unwrap();
+                let forward_plan = forward
+                    .query_map([], |row| row.get::<_, String>(3))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert!(
+                    forward_plan.iter().any(|line| line.contains("SEARCH")
+                        && line.contains("idx_workspace_import_sources_incomplete")
+                        && line.contains("source_path")),
+                    "{state}: {forward_plan:?}"
+                );
+            }
+        }
+    }
 
     #[cfg(test)]
     use brokk_bifrost_core::cache_gc::planner_statistics_row_count;

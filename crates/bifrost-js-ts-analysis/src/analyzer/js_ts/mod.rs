@@ -37,6 +37,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for Javascrip
     }
     fn is_configuration_input_path(&self, path: &Path) -> bool {
         dependency_evidence::is_js_ts_dependency_input(path)
+            || brokk_bifrost_js_ts::tsconfig::is_workspace_config(path)
     }
 }
 
@@ -59,6 +60,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for Typescrip
     }
     fn is_configuration_input_path(&self, path: &Path) -> bool {
         dependency_evidence::is_js_ts_dependency_input(path)
+            || brokk_bifrost_js_ts::tsconfig::is_workspace_config(path)
     }
 }
 
@@ -509,18 +511,19 @@ fn js_ts_single_segment_external_owner(
 pub struct JavascriptSupport;
 
 pub(crate) fn is_js_ts_config_file(file: &ProjectFile) -> bool {
-    matches!(
-        file.rel_path().file_name().and_then(|name| name.to_str()),
-        Some(
-            "tsconfig.json"
-                | "jsconfig.json"
-                | "package.json"
-                | "package-lock.json"
-                | "npm-shrinkwrap.json"
-                | "pnpm-lock.yaml"
-                | "yarn.lock"
+    brokk_bifrost_js_ts::tsconfig::is_workspace_config(file.rel_path())
+        || matches!(
+            file.rel_path().file_name().and_then(|name| name.to_str()),
+            Some(
+                "tsconfig.json"
+                    | "jsconfig.json"
+                    | "package.json"
+                    | "package-lock.json"
+                    | "npm-shrinkwrap.json"
+                    | "pnpm-lock.yaml"
+                    | "yarn.lock"
+            )
         )
-    )
 }
 
 fn source_callable_application(
@@ -792,6 +795,23 @@ fn directory_link_config_targets(
 }
 
 impl LanguageSupport for JavascriptSupport {
+    fn has_infeasible_control_edge_candidate(
+        &self,
+        semantics: &brokk_bifrost_analysis::analyzer::semantic::ProcedureSemantics,
+    ) -> bool {
+        semantic::constant_string_selector::has_switch_case_candidate(semantics)
+    }
+
+    fn infeasible_control_edges(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        semantics: &brokk_bifrost_analysis::analyzer::semantic::ProcedureSemantics,
+    ) -> Vec<brokk_bifrost_analysis::analyzer::semantic::ControlEdgeId> {
+        semantic::constant_string_selector::infeasible_switch_edges(syntax, semantics)
+    }
+
     fn directory_link_config_targets(
         &self,
         analyzer: &dyn IAnalyzer,
@@ -1205,6 +1225,23 @@ impl LanguageSupport for JavascriptSupport {
 pub struct TypescriptSupport;
 
 impl LanguageSupport for TypescriptSupport {
+    fn has_infeasible_control_edge_candidate(
+        &self,
+        semantics: &brokk_bifrost_analysis::analyzer::semantic::ProcedureSemantics,
+    ) -> bool {
+        semantic::constant_string_selector::has_switch_case_candidate(semantics)
+    }
+
+    fn infeasible_control_edges(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        semantics: &brokk_bifrost_analysis::analyzer::semantic::ProcedureSemantics,
+    ) -> Vec<brokk_bifrost_analysis::analyzer::semantic::ControlEdgeId> {
+        semantic::constant_string_selector::infeasible_switch_edges(syntax, semantics)
+    }
+
     fn directory_link_config_targets(
         &self,
         analyzer: &dyn IAnalyzer,

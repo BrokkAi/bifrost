@@ -53,6 +53,7 @@ pub struct PersistedCallSite {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedStructuralRole {
+    pub canonical_operator: Option<String>,
     pub source_node_id: u32,
     pub ordinal: u32,
     /// `Role::code()`, decoded in `from_persisted_rows`.

@@ -1031,6 +1031,7 @@ impl RequestRowReaderSource for ActivationRowReaderSource {
         Ok(RequestRowReader {
             derivation_extension: Default::default(),
             certified_providers: Default::default(),
+            uncertified_providers: Default::default(),
             inventory_generation: None,
             inventory_clock: None,
             reader: self.reader.clone(),

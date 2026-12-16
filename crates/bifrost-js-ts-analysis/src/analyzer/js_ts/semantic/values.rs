@@ -131,16 +131,18 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
         // A namespace import is the one module binding with a real static load
         // today: its read is lowered by `emit_namespace_import_load` and needs
-        // no gap. Any other module-scope reference has no producer, and module
-        // writes are unmodeled, so the whole procedure gets one explicit
+        // no gap. A qualified module const read also has a local constant
+        // producer. Other module references and all module writes are
+        // unmodeled, so the whole procedure gets one explicit
         // StaticMemory gap. The gap is procedure-scoped rather than attached to
         // one value: assignment lowering emits no store or flow for a module
         // target, so a value-scoped gap on that target cannot be reached from
         // the assigned value or from later reads. #17244
-        if spec
-            .module_references
-            .iter()
-            .any(|reference| !self.reads_namespace_import(reference.reference))
+        if spec.writes_module_binding
+            || spec.module_references.iter().any(|reference| {
+                !self.reads_namespace_import(reference.reference)
+                    && !self.is_module_const_read(reference.reference)
+            })
         {
             self.session.add_gap_with_impacts(
                 builder,
@@ -1683,6 +1685,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         Ok(value)
     }
 
+    pub(in crate::analyzer::js_ts::semantic) fn is_module_const_read(
+        &self,
+        node: Node<'tree>,
+    ) -> bool {
+        !self.module_body
+            && !self.module_binding_is_unstable
+            && self.module_const_reads.contains(&node.id())
+    }
+
     pub(in crate::analyzer::js_ts::semantic) fn emit_lexical_input_flow(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -1690,7 +1701,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         point: ProgramPointId,
         target: ValueId,
     ) -> Result<(), TsLoweringError> {
-        let source = if node.kind() == "this" {
+        let source = if self.is_module_const_read(node) {
+            let metadata = self.value_mapping(builder, node)?;
+            let value = self.session.add_value_with_metadata(
+                builder,
+                metadata,
+                SemanticValueKind::Constant,
+            )?;
+            Some((value, ValueFlowKind::Local))
+        } else if node.kind() == "this" {
             self.captured_receiver
                 .map(|source| (source, ValueFlowKind::Local))
                 .or_else(|| {
@@ -1720,6 +1739,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 && !self.reads_namespace_import(node)
                 && !self.is_exact_module_call_read(node))
             || (self.module_read_occurrences.contains(&node.id())
+                && !self.is_module_const_read(node)
                 && !self.reads_namespace_import(node)
                 && !self.is_exact_module_call_read(node))
         {

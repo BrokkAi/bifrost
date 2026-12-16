@@ -6,9 +6,9 @@ use crate::graph::resolver::cpp_member_call_callee;
 use brokk_bifrost_core::analyzer::common::try_node_source_text as node_text;
 use brokk_bifrost_core::analyzer::statement_facts::StatementFactKind;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
-    CalleeSpineStep, attach_positional_argument_roles, attach_role_with_derived_name,
-    attach_terminal_callee, field_name_in_parent, first_named_child, terminal_callee_leaf,
-    unquoted_string_content_span,
+    CalleeSpineStep, attach_operator_role, attach_positional_argument_roles,
+    attach_role_with_derived_name, attach_terminal_callee, field_name_in_parent, first_named_child,
+    terminal_callee_leaf, unquoted_string_content_span,
 };
 use brokk_bifrost_core::analyzer::structural::callable::{
     CallKind, CallShapeCoverage, CallSiteContext, CallSiteFacts,
@@ -1767,6 +1767,10 @@ impl StructuralSpec for CppStructuralSpec {
             .any(|(_, fact_kind)| fact_kind.satisfies(kind))
     }
 
+    fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+        &[(NormalizedKind::Assignment, Role::Operator)]
+    }
+
     fn supports_role(&self, role: Role) -> bool {
         !matches!(
             role,
@@ -1982,41 +1986,49 @@ impl StructuralSpec for CppStructuralSpec {
                     sink.set_name(name);
                 }
             }
-            NormalizedKind::Assignment => match node.kind() {
-                "init_declarator" => {
-                    if let Some(declarator) = node.child_by_field_name("declarator") {
-                        attach_role_with_derived_name(
-                            sink,
-                            Role::Left,
-                            declarator,
-                            declarator_name_node,
-                        );
-                        add_cpp_init_declarator_names(sink, declarator);
+            NormalizedKind::Assignment => {
+                attach_operator_role(sink, node, &["="], Some);
+                match node.kind() {
+                    "init_declarator" => {
+                        if let Some(declarator) = node.child_by_field_name("declarator") {
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Left,
+                                declarator,
+                                declarator_name_node,
+                            );
+                            add_cpp_init_declarator_names(sink, declarator);
+                        }
+                        if let Some(value) = node.child_by_field_name("value") {
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Right,
+                                value,
+                                expression_name_node,
+                            );
+                        }
                     }
-                    if let Some(value) = node.child_by_field_name("value") {
-                        attach_role_with_derived_name(
-                            sink,
-                            Role::Right,
-                            value,
-                            expression_name_node,
-                        );
+                    "assignment_expression" => {
+                        if let Some(left) = node.child_by_field_name("left") {
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Left,
+                                left,
+                                expression_name_node,
+                            );
+                        }
+                        if let Some(right) = node.child_by_field_name("right") {
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Right,
+                                right,
+                                expression_name_node,
+                            );
+                        }
                     }
+                    _ => {}
                 }
-                "assignment_expression" => {
-                    if let Some(left) = node.child_by_field_name("left") {
-                        attach_role_with_derived_name(sink, Role::Left, left, expression_name_node);
-                    }
-                    if let Some(right) = node.child_by_field_name("right") {
-                        attach_role_with_derived_name(
-                            sink,
-                            Role::Right,
-                            right,
-                            expression_name_node,
-                        );
-                    }
-                }
-                _ => {}
-            },
+            }
             NormalizedKind::Import => {
                 if let Some(path) = node.child_by_field_name("path") {
                     if let Some(name) = unquoted_include_span(path) {

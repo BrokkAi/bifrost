@@ -18,6 +18,11 @@ pub struct Span {
     pub end_byte: usize,
 }
 
+/// The semantic operator name, preserving source text for ordinary operators.
+pub fn operator_name<'a>(canonical: Option<&'a str>, text: &'a str) -> &'a str {
+    canonical.unwrap_or(text)
+}
+
 /// Exact Python-style integer-literal information. `decimal` is retained when
 /// its canonical spelling fits the query value limit; `low_bits` always
 /// preserves the lowest 32 bits for mask predicates.
@@ -253,6 +258,7 @@ impl ArgumentMode {
 /// One role edge from a fact to a sub-node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleTarget {
+    pub canonical_operator: Option<&'static str>,
     pub role: Role,
     pub mode: ArgumentMode,
     /// For [`Role::Kwarg`]: the span of the keyword name (`shell` in

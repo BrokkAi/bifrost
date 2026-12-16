@@ -1,0 +1,4 @@
+# #20012: include durable JS/TS import-source gaps in workspace graphs
+20012-import-source-gaps
+20012-js-ts-module-resolution-modes
+21941-unresolved-external-extends-import-routing

@@ -1091,7 +1091,9 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
                 if cancellation.is_some_and(CancellationToken::is_cancelled) {
                     return Err(StructuralFactCollectorStop::Cancelled);
                 }
+                assert!(pending.canonical_operator.is_none() || pending.role == Role::Operator);
                 roles.values_mut().push(RoleTarget {
+                    canonical_operator: pending.canonical_operator,
                     role: pending.role,
                     mode: pending.mode,
                     keyword: pending.keyword,

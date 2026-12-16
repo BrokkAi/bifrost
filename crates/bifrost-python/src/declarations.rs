@@ -823,6 +823,38 @@ enum ScopeKind {
     Function,
 }
 
+fn is_python_trivia(node: Node<'_>) -> bool {
+    matches!(node.kind(), "comment" | "line_continuation")
+}
+
+fn python_body_skip(node: Node<'_>, _body: Node<'_>) -> bool {
+    is_python_trivia(node)
+        || matches!(
+            node.kind(),
+            "string_content" | "string_start" | "string_end"
+        )
+}
+
+fn python_string_has_interpolation(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .any(|child| child.kind() == "interpolation")
+}
+
+fn python_body_atomic(node: Node<'_>, parent_is_concatenated: bool) -> bool {
+    match node.kind() {
+        "string" => !parent_is_concatenated && !python_string_has_interpolation(node),
+        "concatenated_string" => {
+            let mut cursor = node.walk();
+            let interpolated = node
+                .named_children(&mut cursor)
+                .any(|child| child.kind() == "string" && python_string_has_interpolation(child));
+            !interpolated
+        }
+        _ => false,
+    }
+}
+
 pub struct PythonVisitor<'source, 'parsed, 'structural>
 where
     'source: 'structural,
@@ -851,10 +883,12 @@ where
     python_source_facts: PythonSourceFacts,
     python_callable_return_by_node: HashMap<usize, usize>,
     overload_metadata: Vec<(CodeUnit, usize, Vec<PythonOverloadDecoratorName>)>,
+    body_counts: brokk_bifrost_core::analyzer::tree_walk::ActiveBodyCounts<'structural>,
 }
 
 struct PythonFrame<'tree> {
     node: Node<'tree>,
+    parent_is_concatenated: bool,
     scope: Vec<Scope>,
     module_control_depth: usize,
     declaration: bool,
@@ -864,7 +898,7 @@ struct PythonFrame<'tree> {
 
 enum PythonWork<'tree> {
     Enter(PythonFrame<'tree>),
-    Exit,
+    Exit(Node<'tree>),
 }
 
 struct DeclarationChildren<'tree> {
@@ -885,6 +919,7 @@ where
     ) {
         let mut stack = vec![PythonWork::Enter(PythonFrame {
             node,
+            parent_is_concatenated: false,
             scope: scope.to_vec(),
             module_control_depth,
             declaration: true,
@@ -893,11 +928,22 @@ where
         })];
         while let Some(work) = stack.pop() {
             let PythonWork::Enter(frame) = work else {
+                let PythonWork::Exit(node) = work else {
+                    unreachable!()
+                };
+                self.body_counts
+                    .exit_node(node, &mut self.parsed.body_normalized_token_counts);
                 self.structural_parents
                     .pop()
                     .expect("Python structural parent stack must balance");
                 continue;
             };
+            self.body_counts.enter_node(
+                frame.node,
+                self.source,
+                python_body_skip,
+                python_body_atomic(frame.node, frame.parent_is_concatenated),
+            );
             let structural_parent = self.structural_parents.last().copied().flatten();
             let structural_id = self.admit_structural(frame.node, structural_parent);
             self.structural_parents
@@ -938,7 +984,7 @@ where
 
             let mut children = Vec::new();
             let mut cursor = frame.node.walk();
-            for child in frame.node.named_children(&mut cursor) {
+            let mut push_named = |child: Node<'structural>| {
                 let mut child_scope = frame.scope.clone();
                 let mut declaration = false;
                 let mut wrapper = None;
@@ -972,15 +1018,34 @@ where
                 }
                 children.push(PythonFrame {
                     node: child,
+                    parent_is_concatenated: frame.node.kind() == "concatenated_string",
                     scope: child_scope,
                     module_control_depth: child_depth,
                     declaration,
                     wrapper,
                     lexical_scopes,
                 });
+            };
+            if self.body_counts.has_active() {
+                for child in frame.node.children(&mut cursor) {
+                    if child.is_named() {
+                        push_named(child);
+                    } else {
+                        self.body_counts.visit_anonymous(
+                            child,
+                            self.source,
+                            python_body_skip,
+                            |node| python_body_atomic(node, false),
+                        );
+                    }
+                }
+            } else {
+                for child in frame.node.named_children(&mut cursor) {
+                    push_named(child);
+                }
             }
 
-            stack.push(PythonWork::Exit);
+            stack.push(PythonWork::Exit(frame.node));
             stack.extend(children.into_iter().rev().map(PythonWork::Enter));
         }
     }
@@ -1105,7 +1170,7 @@ where
         }
     }
 
-    fn visit_statement<'tree>(
+    fn visit_statement<'tree: 'structural>(
         &mut self,
         node: Node<'tree>,
         scope: &[Scope],
@@ -1185,7 +1250,7 @@ where
         }
     }
 
-    fn visit_definition<'tree>(
+    fn visit_definition<'tree: 'structural>(
         &mut self,
         definition: Node<'tree>,
         wrapper: Option<Node<'tree>>,
@@ -1308,7 +1373,7 @@ where
         }
     }
 
-    fn visit_function_definition<'tree>(
+    fn visit_function_definition<'tree: 'structural>(
         &mut self,
         node: Node<'tree>,
         range_node: Node<'tree>,
@@ -1427,6 +1492,24 @@ where
             } else {
                 self.parsed
                     .add_code_unit(code_unit.clone(), range_node, self.source, None, None);
+            }
+            if code_unit_type == CodeUnitType::Function
+                && !node.has_error()
+                && !node.is_missing()
+                && !range_node.has_error()
+                && let Some(body) = node.child_by_field_name("body")
+                && !body.has_error()
+                && !body.is_missing()
+                && body
+                    .named_children(&mut body.walk())
+                    .any(|child| !is_python_trivia(child))
+            {
+                self.body_counts.register(
+                    body,
+                    node,
+                    code_unit.clone(),
+                    brokk_bifrost_core::analyzer::tree_walk::node_range(range_node),
+                );
             }
             let signature = python_function_signature(node, self.source);
             let fact_index = *self
@@ -1958,6 +2041,7 @@ fn parse_python_file_with_step<'source>(
         python_source_facts: PythonSourceFacts::default(),
         python_callable_return_by_node: HashMap::default(),
         overload_metadata: Vec::new(),
+        body_counts: Default::default(),
     };
     visitor.visit_container(root, &[], 0);
     visitor.finish(root, native_step);
@@ -2597,6 +2681,87 @@ mod primary_tests {
             source,
             &tree,
         )
+    }
+
+    #[test]
+    fn body_counts_preserve_format_and_nested_local_semantics() {
+        let a = parse("def f(x):\n    return g(x)\n");
+        let b = parse("def f(long_name):\n    return g(\n        long_name, # comment\n    )\n");
+        let count = |p: &ParsedFile| {
+            let u = p
+                .declarations()
+                .iter()
+                .find(|u| u.identifier() == "f")
+                .unwrap();
+            p.body_normalized_token_counts
+                .get(&(u.clone(), p.ranges[u][0]))
+                .copied()
+        };
+        assert!(count(&a).is_some());
+        assert_eq!(count(&a), count(&b));
+        let nested = parse("def f():\n    def local():\n        return 1\n    return local()\n");
+        assert!(count(&nested).is_some());
+        assert!(
+            !nested
+                .declarations()
+                .iter()
+                .any(|u| u.identifier() == "local")
+        );
+        let tuple = parse("def f(x):\n    return (x,)\n");
+        let commented_tuple = parse("def f(x):\n    return (\n        x, # comment\n    )\n");
+        let paren = parse("def f(x):\n    return (x)\n");
+        assert_eq!(count(&tuple), count(&commented_tuple));
+        assert_eq!(count(&tuple), count(&paren));
+        let decorated = parse("@decorator\ndef f():\n    return 'short'\n");
+        let different = parse("@decorator\ndef f():\n    return \"a much longer literal\"\n");
+        assert!(count(&decorated).is_some());
+        assert_eq!(count(&decorated), count(&different));
+        let broken = parse("def f():\n    x = (1 + )\n");
+        assert_eq!(count(&broken), None);
+        let pass = parse("def f():\n    pass\n");
+        let ellipsis = parse("def f():\n    ...\n");
+        assert!(count(&pass).is_some_and(|n| n > 0));
+        assert!(count(&ellipsis).is_some_and(|n| n > 0));
+        let continued = parse("def f(x):\n    return g(\\\n        x)\n");
+        assert_eq!(count(&a), count(&continued));
+        let get = |expr: &str| count(&parse(&format!("def f():\n    return {expr}\n"))).unwrap();
+        assert_eq!(get("g(x,)"), get("g(x, \\\n)"));
+        assert_eq!(get("(x,)"), get("(x, \\\n)"));
+        assert_eq!(get("(x,)"), get("(x)"));
+        assert_eq!(get("value[index,]"), get("value[index]"));
+        assert_eq!(get("value[a, b]"), get("value[a, b,]"));
+        assert!(get("f\"{compute(a + b)}\"") > get("\"plain\""));
+        let bare = get("f\"{x}\"");
+        for expression in [
+            "f\"text{x}\"",
+            "f\"{x}text\"",
+            "f\"a\\nb{x}c\\nd\"",
+            "f'''{x}'''",
+        ] {
+            assert_eq!(bare, get(expression), "{expression}");
+        }
+        let stmt =
+            |statement: &str| count(&parse(&format!("def f():\n    {statement}\n"))).unwrap();
+        assert_eq!(stmt("(x,) = value"), stmt("(x) = value"));
+        assert_eq!(stmt("(x,) = value"), stmt("(\n x, # comment\n) = value"));
+        assert_eq!(stmt("(x, y) = value"), stmt("(x, y,) = value"));
+        assert_eq!(
+            stmt("match value:\n        case (x,): pass"),
+            stmt("match value:\n        case (x): pass")
+        );
+        assert_eq!(get("f\"prefix {x}\""), get("f\"prefix \" f\"{x}\""));
+        assert!(get("f\"{'a'}\"") > get("f\"a\""));
+        assert!(get("f\"{x:{w}}\"") > get("f\"{x}\""));
+        assert_eq!(get("x is not None and x not in ys"), 10);
+        assert_eq!(get("(x is not None and x not in ys)"), 12);
+        assert_eq!(get("(x is not None # note\n and x not in ys)"), 12);
+        assert_eq!(count(&parse("def f():\n    return f\"{x\"\n")), None);
+
+        assert_eq!(count(&parse("def f():\n")), None);
+        assert_eq!(count(&parse("def f():\n    # note\n")), None);
+        assert!(get("(x, y)") > get("(x,)"));
+        assert_eq!(get("f\"short {x}\""), get("f\"longer text {y}\""));
+        assert!(get("\"a\" f\"{compute(a + b)}\"") > get("\"a\" \"b\""));
     }
 
     fn parse_native(source: &str) -> ParsedFile {

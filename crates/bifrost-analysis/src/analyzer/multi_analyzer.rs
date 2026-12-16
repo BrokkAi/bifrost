@@ -168,6 +168,13 @@ pub struct PairedStampProducer {
     pub resolution_epoch: &'static str,
 }
 
+#[doc(hidden)]
+pub enum ImportResolutionInputsDigest {
+    NoResolutionInputs,
+    Inputs(crate::analyzer::semantic::ids::StableDigest),
+    Indeterminate,
+}
+
 pub trait LanguageAnalyzer:
     IAnalyzer + crate::analyzer::semantic::ProgramSemanticsProvider + Any + Send + Sync
 {
@@ -256,6 +263,9 @@ pub trait LanguageAnalyzer:
     /// partial crate holds non-`.rs` probes).
     fn has_probed_path(&self, _file: &ProjectFile) -> bool {
         false
+    }
+    fn import_resolution_inputs_digest(&self) -> ImportResolutionInputsDigest {
+        ImportResolutionInputsDigest::NoResolutionInputs
     }
     /// Whether this snapshot read `file` as configuration while answering
     /// queries, under a name the fixed configuration inputs do not cover (a
@@ -849,9 +859,70 @@ impl WorkspaceBuildContext {
             adjacency.dedup();
         }
         Ok(Some(crate::analyzer::PersistedImportAdjacency {
-            rows_read: read.edges.len(),
+            rows_read: read.rows_read,
             by_file,
+            gaps: read.gaps,
+            gap_charges: read.gap_charges,
             exhausted: read.exhausted,
+            retention_refused: read.retention_refused,
+            reuse: read.reuse,
+        }))
+    }
+
+    fn read_reverse_import_edges(
+        &self,
+        languages: &[String],
+        content_identity: crate::analyzer::content_identity::WorkspaceContentIdentity,
+        files: &[ProjectFile],
+        edge_limit: usize,
+    ) -> brokk_bifrost_store_api::error::Result<Option<crate::analyzer::PersistedImportAdjacency>>
+    {
+        let paths = files
+            .iter()
+            .map(crate::path_utils::rel_path_string)
+            .collect::<Vec<_>>();
+        let Ok(config) = self.import_graph_config_debug(languages) else {
+            return Ok(None);
+        };
+        let Some(read) = self
+            .store_context
+            .store
+            .read_workspace_reverse_import_edges(
+                &self.store_context.workspace_id,
+                content_identity.as_bytes(),
+                &config,
+                languages,
+                &paths,
+                edge_limit,
+            )?
+        else {
+            return Ok(None);
+        };
+        let mut by_file = files
+            .iter()
+            .cloned()
+            .map(|file| (file, Vec::new()))
+            .collect::<crate::hash::HashMap<_, _>>();
+        if let Some(root) = files.first() {
+            for (importer, target) in &read.edges {
+                by_file
+                    .entry(root.with_rel_path(std::path::PathBuf::from(target)))
+                    .or_default()
+                    .push(root.with_rel_path(std::path::PathBuf::from(importer)));
+            }
+        }
+        for entries in by_file.values_mut() {
+            entries.sort();
+            entries.dedup();
+        }
+        Ok(Some(crate::analyzer::PersistedImportAdjacency {
+            rows_read: read.rows_read,
+            by_file,
+            gaps: read.gaps,
+            gap_charges: read.gap_charges,
+            exhausted: read.exhausted,
+            retention_refused: read.retention_refused,
+            reuse: read.reuse,
         }))
     }
 
@@ -1104,6 +1175,7 @@ impl WorkspaceBuildContext {
         );
         next.store_context.membership = Some(membership);
         next.store_context.workspace_snapshot = None;
+        next.import_graph_configuration = Arc::default();
         Arc::new(next)
     }
 
@@ -5539,18 +5611,25 @@ impl IAnalyzer for MultiAnalyzer {
         let Some(context) = &self.build_context else {
             return Ok(Vec::new());
         };
-        let seed_paths = seed_files.map(|files| {
-            files
-                .iter()
-                .map(|file| {
-                    (
-                        file.language().config_label().to_owned(),
-                        crate::path_utils::rel_path_string(file),
-                    )
-                })
-                .collect::<Vec<_>>()
-        });
         context.require_import_source_selection(seed_files)?;
+        let seed_paths = seed_files
+            .map(|files| {
+                files
+                    .iter()
+                    .map(|file| {
+                        Ok((
+                            self.delegate_for_file(file)
+                                .and_then(|delegate| delegate.primary_storage_language(file))
+                                .ok_or_else(|| {
+                                    StoreError::new("missing physical import source language")
+                                })?
+                                .to_owned(),
+                            crate::path_utils::rel_path_string(file),
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, StoreError>>()
+            })
+            .transpose()?;
         let mut snapshots = brokk_bifrost_store_api::snapshot::WorkspaceSnapshots::default();
         for delegate in self.delegates.values() {
             if let Some(selected) = delegate.analyzer().selected_workspace_snapshots_for_reads() {
@@ -7066,6 +7145,17 @@ impl IAnalyzer for MultiAnalyzer {
         Option<crate::analyzer::PersistedImportAdjacency>,
         brokk_bifrost_store_api::error::StoreError,
     > {
+        if files.is_empty() {
+            return Ok(Some(crate::analyzer::PersistedImportAdjacency {
+                by_file: HashMap::default(),
+                gaps: Vec::new(),
+                gap_charges: Vec::new(),
+                rows_read: 0,
+                exhausted: false,
+                retention_refused: false,
+                reuse: crate::analyzer::reuse_verdict::ReuseVerdict::Content,
+            }));
+        }
         match &self.build_context {
             Some(context) => {
                 let languages = self
@@ -7083,6 +7173,26 @@ impl IAnalyzer for MultiAnalyzer {
             }
             None => Ok(None),
         }
+    }
+
+    fn read_persisted_reverse_import_edges(
+        &self,
+        content_identity: crate::analyzer::content_identity::WorkspaceContentIdentity,
+        files: &[ProjectFile],
+        edge_limit: usize,
+    ) -> Result<
+        Option<crate::analyzer::PersistedImportAdjacency>,
+        brokk_bifrost_store_api::error::StoreError,
+    > {
+        let Some(context) = &self.build_context else {
+            return Ok(None);
+        };
+        let languages = self
+            .delegates
+            .keys()
+            .map(|language| language.config_label().to_owned())
+            .collect::<Vec<_>>();
+        context.read_reverse_import_edges(&languages, content_identity, files, edge_limit)
     }
 
     fn persisted_import_graph_base(
@@ -7180,6 +7290,16 @@ impl IAnalyzer for MultiAnalyzer {
                 module_path_keys_by_path.insert(path, keys);
             }
         }
+        let mut resolution_inputs = HashMap::default();
+        for (language, delegate) in &self.delegates {
+            match delegate.inner.import_resolution_inputs_digest() {
+                ImportResolutionInputsDigest::NoResolutionInputs => {}
+                ImportResolutionInputsDigest::Inputs(digest) => {
+                    resolution_inputs.insert(language.config_label().to_owned(), digest);
+                }
+                ImportResolutionInputsDigest::Indeterminate => return Ok(Default::default()),
+            }
+        }
         let mut sources = Vec::with_capacity(files.len());
         for file in &files {
             let path = crate::path_utils::rel_path_string(file);
@@ -7192,10 +7312,14 @@ impl IAnalyzer for MultiAnalyzer {
             );
             for (language, blob) in blobs {
                 hasher.field(&language, blob.as_bytes());
+                if let Some(digest) = resolution_inputs.get(&language) {
+                    hasher.field("resolution-inputs", digest.as_bytes());
+                }
             }
             let module_path_keys = module_path_keys_by_path.remove(&path).unwrap_or_default();
             let complete_resolution_dependencies = complete_dependency_paths.contains(&path);
             sources.push(crate::analyzer::store::WorkspaceImportGraphSource {
+                gaps: None,
                 source_path: path,
                 source_identity: hasher.finish(),
                 module_path_keys,
@@ -7231,7 +7355,23 @@ impl IAnalyzer for MultiAnalyzer {
         // The resolver identity every attempt must agree on. `sources` carry input
         // digests and binding surfaces computed under it; a changed identity means they
         // describe another resolver, so nothing is published from them.
-        let resolver_identity = context.import_graph_resolver_identity(&languages)?;
+        let mut total_recomputed_files = 0_usize;
+        let mut total_recomputed_imports = 0_usize;
+        let mut total_recomputed_edges = 0_usize;
+        let resolver_identity = match context.import_graph_resolver_identity(&languages) {
+            Ok(identity) => identity,
+            Err(error) => {
+                return Ok(crate::analyzer::PersistedImportGraphRefreshOutcome {
+                    work: crate::analyzer::PersistedImportGraphRefresh {
+                        recomputed_files: total_recomputed_files,
+                        recomputed_imports: total_recomputed_imports,
+                        recomputed_edges: total_recomputed_edges,
+                    },
+                    error: Some(error),
+                    ..Default::default()
+                });
+            }
+        };
         // A changed identity publishes nothing. A failed recheck is a store failure: it
         // ends the attempts and reaches the outcome's error, after the work already
         // consumed, which the outcome still reports.
@@ -7240,9 +7380,6 @@ impl IAnalyzer for MultiAnalyzer {
                 .import_graph_resolver_identity(&languages)
                 .map(|identity| identity == resolver_identity)
         };
-        let mut total_recomputed_files = 0_usize;
-        let mut total_recomputed_imports = 0_usize;
-        let mut total_recomputed_edges = 0_usize;
         let mut input_digest_ns = 0_u128;
         let mut input_digest_sources = 0_usize;
         let mut surface_ns = 0_u128;
@@ -7269,6 +7406,7 @@ impl IAnalyzer for MultiAnalyzer {
                     for source in &mut sources {
                         source.input_digests = None;
                         source.binding_surface = None;
+                        source.gaps = None;
                     }
                 }
                 let plan_started = std::time::Instant::now();
@@ -7541,9 +7679,10 @@ impl IAnalyzer for MultiAnalyzer {
                 // Decide from the plan, before resolving anything: a refresh whose stale
                 // files do not fit the file allowance cannot publish, so it spends nothing
                 // and leaves the whole allowance to the caller's fallback.
-                if dirty_files.len() > max_files.saturating_sub(total_recomputed_files) {
+                let files_needed = dirty_files.len();
+                if files_needed > max_files.saturating_sub(total_recomputed_files) {
                     refused = Some(crate::analyzer::PersistedImportGraphRefusal {
-                        files: dirty_files.len(),
+                        files: files_needed,
                         base: plan.previous_identity.zip(plan.previous_resolver_identity),
                     });
                     return Ok(false);
@@ -7570,16 +7709,20 @@ impl IAnalyzer for MultiAnalyzer {
                             .map(|ordinals| (file.clone(), ordinals))
                     })
                     .collect::<HashMap<_, _>>();
-                let mut graph =
-                crate::analyzer::structural::derived_cache::RequestLocalDirectImportGraph::from_files(
-                    files.clone(),
-                );
+                let mut graph = crate::analyzer::structural::derived_cache::RequestLocalDirectImportGraph::from_files(files.clone());
+                let previous_files = graph.resolved_files();
+                let previous_imports = graph.resolved_imports();
+                let previous_edges = graph.resolved_edges();
                 let scope = cancellation.map_or_else(
                     || AnalyzerQueryScope::new(self),
                     |token| AnalyzerQueryScope::with_cancellation(self, token),
                 );
-                let remaining_files = max_files.saturating_sub(total_recomputed_files);
-                let remaining_edges = max_edges.saturating_sub(total_recomputed_edges);
+                let remaining_files = max_files
+                    .saturating_sub(total_recomputed_files)
+                    .saturating_add(previous_files);
+                let remaining_edges = max_edges
+                    .saturating_sub(total_recomputed_edges)
+                    .saturating_add(previous_edges);
                 let resolve_started = std::time::Instant::now();
                 let exhausted = graph.ensure_forward_selected(
                     self,
@@ -7606,22 +7749,42 @@ impl IAnalyzer for MultiAnalyzer {
                     || !self.workspace_content_matches(content_identity)
                 {
                     // The resolution ran; charge it even though nothing is published.
-                    total_recomputed_files =
-                        total_recomputed_files.saturating_add(graph.resolved_files());
-                    total_recomputed_imports =
-                        total_recomputed_imports.saturating_add(graph.resolved_imports());
-                    total_recomputed_edges =
-                        total_recomputed_edges.saturating_add(graph.resolved_edges());
+                    total_recomputed_files = total_recomputed_files
+                        .saturating_add(graph.resolved_files().saturating_sub(previous_files));
+                    total_recomputed_imports = total_recomputed_imports
+                        .saturating_add(graph.resolved_imports().saturating_sub(previous_imports));
+                    total_recomputed_edges = total_recomputed_edges
+                        .saturating_add(graph.resolved_edges().saturating_sub(previous_edges));
                     return Ok(false);
                 }
-                total_recomputed_files =
-                    total_recomputed_files.saturating_add(graph.resolved_files());
-                total_recomputed_imports =
-                    total_recomputed_imports.saturating_add(graph.resolved_imports());
-                total_recomputed_edges =
-                    total_recomputed_edges.saturating_add(graph.resolved_edges());
+                total_recomputed_files = total_recomputed_files
+                    .saturating_add(graph.resolved_files().saturating_sub(previous_files));
+                total_recomputed_imports = total_recomputed_imports
+                    .saturating_add(graph.resolved_imports().saturating_sub(previous_imports));
+                total_recomputed_edges = total_recomputed_edges
+                    .saturating_add(graph.resolved_edges().saturating_sub(previous_edges));
                 let edges = graph.persisted_edges();
                 let dependencies = graph.persisted_resolution_dependencies();
+                let gaps = graph
+                    .source_gaps()
+                    .map(|(file, gaps)| (crate::path_utils::rel_path_string(file), gaps.to_vec()))
+                    .collect::<HashMap<_, _>>();
+                let dirty = dirty_files
+                    .iter()
+                    .map(crate::path_utils::rel_path_string)
+                    .collect::<HashSet<_>>();
+                let selected = selected_ordinals
+                    .keys()
+                    .map(crate::path_utils::rel_path_string)
+                    .collect::<HashSet<_>>();
+                for source in &mut sources {
+                    if dirty.contains(&source.source_path)
+                        && !selected.contains(&source.source_path)
+                    {
+                        source.gaps =
+                            Some(gaps.get(&source.source_path).cloned().unwrap_or_default());
+                    }
+                }
                 let publish_started = std::time::Instant::now();
                 if !resolver_unchanged()? {
                     return Ok(false);

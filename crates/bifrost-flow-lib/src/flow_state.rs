@@ -12918,6 +12918,27 @@ impl RetainedBytes for DeadWriteCacheEntry {
     }
 }
 
+/// Local bindings that a nested callable may rebind at a call or suspension.
+pub fn rebinding_gap_bindings(
+    semantics: &brokk_bifrost_analysis::analyzer::semantic::ProcedureSemantics,
+) -> impl Iterator<Item = ValueId> + '_ {
+    semantics.gaps().iter().filter_map(|gap| match gap.subject {
+        SemanticGapSubject::Value(value)
+            if gap.capability == SemanticCapability::Captures
+                && gap.discharge == SemanticGapDischarge::RebindAtCallOrSuspension
+                && semantics.value(value).is_some_and(|value| {
+                    matches!(
+                        value.kind,
+                        SemanticValueKind::Local | SemanticValueKind::Parameter { .. }
+                    )
+                }) =>
+        {
+            Some(value)
+        }
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3528,6 +3528,9 @@ impl PipelineValue {
             (Self::ExpressionSite(value), Self::ExpressionSite(other)) => {
                 value.merge_evidence(*other);
             }
+            (Self::CallBinding(value), Self::CallBinding(other)) => {
+                value.site.possible_runtime_target |= other.site.possible_runtime_target;
+            }
             // One branch that selects the match structurally makes it a fact,
             // whichever branch came first.
             (Self::StructuralMatch(value), Self::StructuralMatch(other)) => {
@@ -6250,6 +6253,106 @@ enum ImportSourceRead {
 }
 
 impl DirectImportAccess<'_> {
+    fn gaps_for(
+        &self,
+        seeds: &[ProjectFile],
+        direction: PersistedImportDirection,
+        remaining_budget: Option<usize>,
+    ) -> (
+        Vec<(
+            String,
+            brokk_bifrost_core::analyzer::capabilities::ImportSourceGapKind,
+        )>,
+        usize,
+        bool,
+    ) {
+        use brokk_bifrost_core::analyzer::capabilities::ImportSourceGap;
+        if seeds.is_empty() {
+            return (Vec::new(), 0, false);
+        }
+        let paths = seeds
+            .iter()
+            .map(brokk_bifrost_core::path_utils::rel_path_string)
+            .collect::<std::collections::HashSet<_>>();
+        let mut selected = std::collections::BTreeSet::new();
+        let mut inspected = 0_usize;
+        let mut exceeded = false;
+        let mut visit = |source: &str, gaps: &[ImportSourceGap]| {
+            if let Some(limit) = remaining_budget {
+                inspected = inspected.saturating_add(1);
+                if inspected > limit {
+                    exceeded = true;
+                    return false;
+                }
+            }
+            for gap in gaps {
+                let relevant = match direction {
+                    PersistedImportDirection::Reverse => {
+                        gap.candidates.as_ref().is_none_or(|candidates| {
+                            candidates.iter().any(|candidate| paths.contains(candidate))
+                        })
+                    }
+                    PersistedImportDirection::Forward => paths.contains(source),
+                };
+                if relevant {
+                    selected.insert((source.to_owned(), gap.kind));
+                    if selected.len() > 16 {
+                        selected.pop_last();
+                    }
+                }
+            }
+            true
+        };
+        match self {
+            Self::RequestLocal(graph) => {
+                if direction == PersistedImportDirection::Forward {
+                    let mut seen = std::collections::HashSet::new();
+                    for file in seeds {
+                        if seen.insert(file)
+                            && let Some(gaps) = graph.source_gaps_for(file)
+                            && !visit(&brokk_bifrost_core::path_utils::rel_path_string(file), gaps)
+                        {
+                            break;
+                        }
+                    }
+                } else {
+                    for (file, gaps) in graph.source_gaps() {
+                        if !visit(&brokk_bifrost_core::path_utils::rel_path_string(file), gaps) {
+                            break;
+                        }
+                    }
+                }
+            }
+            Self::Snapshot(graph) => {
+                if direction == PersistedImportDirection::Forward {
+                    let mut seen = std::collections::HashSet::new();
+                    for file in seeds {
+                        if seen.insert(file)
+                            && let Some(gaps) = graph.source_gaps_for(file)
+                            && !visit(&brokk_bifrost_core::path_utils::rel_path_string(file), gaps)
+                        {
+                            break;
+                        }
+                    }
+                } else {
+                    for (file, gaps) in graph.source_gaps() {
+                        if !visit(&brokk_bifrost_core::path_utils::rel_path_string(file), gaps) {
+                            break;
+                        }
+                    }
+                }
+            }
+            Self::Persisted(graph) => {
+                for (source, gaps) in &graph.gaps {
+                    if !visit(source, gaps) {
+                        break;
+                    }
+                }
+            }
+        }
+        (selected.into_iter().collect(), inspected, exceeded)
+    }
+
     fn imports_of(&self, file: &ProjectFile) -> ImportSourceRead {
         match self {
             Self::RequestLocal(graph) => {

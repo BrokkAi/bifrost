@@ -13,11 +13,14 @@ use brokk_bifrost_analysis::analyzer::semantic::cfg_algorithms::ProcedureFeasibi
 use brokk_bifrost_analysis::analyzer::semantic::{
     BindingOriginIndex, CallSiteId, CaptureMode, CaptureSource, ControlContinuation, ControlEdgeId,
     GuardFact, GuardPredicate, IntegerComparison, MemoryLocationKind, ProcedureHandle, ProcedureId,
-    ProcedureSemantics, ProgramPointId, SemanticCapability, SemanticEffect, SemanticGapDischarge,
-    SemanticGapImpact, SemanticGapSubject, SemanticValueKind, TransferKind, TransferOperation,
-    ValueFlowKind, ValueId, ValuePreservation, ValueTransfer,
+    ProcedureSemantics, ProgramPointId, SemanticCapability, SemanticEffect, SemanticGapImpact,
+    SemanticGapSubject, SemanticValueKind, TransferKind, TransferOperation, ValueFlowKind, ValueId,
+    ValuePreservation, ValueTransfer,
 };
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
+use brokk_bifrost_core::cancellation::{
+    CancellationToken, is_cancelled_at_checkpoint, optional_is_cancelled,
+};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -34,6 +37,50 @@ pub use brokk_bifrost_flow_api::scalar_state::*;
 /// by losing the bound. It also caps a join of many distinct constants, such
 /// as a wide switch, at the same place.
 const POINT_JOIN_WIDENING_LIMIT: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    static SCALAR_TEST_CANCEL: std::cell::RefCell<Option<(&'static str, usize, CancellationToken)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn scalar_test_cancel(stage: &'static str) {
+    SCALAR_TEST_CANCEL.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some((wanted, remaining, _)) = slot.as_mut()
+            && *wanted == stage
+        {
+            *remaining -= 1;
+            if *remaining == 0 {
+                let (_, _, token) = slot.take().unwrap();
+                token.cancel();
+            }
+        }
+    });
+}
+
+fn scalar_checkpoint(cancellation: Option<&CancellationToken>, step: &mut usize) -> bool {
+    let cancelled = is_cancelled_at_checkpoint(cancellation, *step);
+    *step = step.wrapping_add(1);
+    cancelled
+}
+
+// Binding-origin lookup is an external graph traversal. Keep it as one
+// helper call between unconditional cancellation observations.
+fn checked_binding_origin(
+    origins: &BindingOriginIndex,
+    value: ValueId,
+    cancellation: Option<&CancellationToken>,
+) -> Option<Option<ValueId>> {
+    if optional_is_cancelled(cancellation) {
+        return None;
+    }
+    let result = origins.unique_binding_origin(value);
+    if optional_is_cancelled(cancellation) {
+        return None;
+    }
+    Some(result)
+}
 
 const SCALAR_LEAF_WIDTH: usize = 16;
 const SCALAR_BRANCH_WIDTH: usize = 32;
@@ -414,6 +461,20 @@ impl ScalarStateDerivation {
         Self::derive_with_entry_facts(procedure, call_effects, &[])
     }
 
+    pub fn try_derive_with_call_effects(
+        procedure: &ProcedureHandle,
+        call_effects: ScalarCallEffects<'_>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<Self> {
+        Self::try_derive_typed(
+            procedure,
+            call_effects,
+            &[],
+            &ScalarTyping::default(),
+            cancellation,
+        )
+    }
+
     pub fn derive_with_entry_facts(
         procedure: &ProcedureHandle,
         call_effects: ScalarCallEffects<'_>,
@@ -436,14 +497,45 @@ impl ScalarStateDerivation {
         entry_facts: &[ScalarEntryFact],
         typing: &ScalarTyping,
     ) -> Self {
+        Self::try_derive_typed(procedure, call_effects, entry_facts, typing, None)
+            .expect("uncancelled scalar state derivation completes")
+    }
+
+    pub fn try_derive_typed(
+        procedure: &ProcedureHandle,
+        call_effects: ScalarCallEffects<'_>,
+        entry_facts: &[ScalarEntryFact],
+        typing: &ScalarTyping,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<Self> {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        let mut step = 0_usize;
         let semantics = procedure.semantics();
         let value_count = semantics.values().len();
         let point_count = semantics.points().len();
-        let transfer_context = ScalarTransferContext::new(procedure, call_effects, typing);
+        let transfer_context =
+            ScalarTransferContext::try_new(procedure, call_effects, typing, cancellation)?;
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
         let mut states = vec![None::<ScalarState>; point_count];
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
         let mut incoming = vec![None::<ScalarState>; point_count];
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
         let mut entry = vec![ScalarFact::Unreachable; value_count];
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
         for value in semantics.values() {
+            if scalar_checkpoint(cancellation, &mut step) {
+                return None;
+            }
             entry[value.id.index()] = match value.kind {
                 SemanticValueKind::Parameter { .. } => ScalarFact::Unconstrained,
                 SemanticValueKind::Receiver { .. } => ScalarFact::Unknown,
@@ -452,6 +544,9 @@ impl ScalarStateDerivation {
         }
         let mut seeded = HashSet::default();
         for seed in entry_facts {
+            if scalar_checkpoint(cancellation, &mut step) {
+                return None;
+            }
             let value = semantics
                 .value(seed.target)
                 .expect("scalar entry fact belongs to its procedure");
@@ -473,11 +568,25 @@ impl ScalarStateDerivation {
             transfer_context.truth_tests == TruthTests::MutableContainers,
         ));
 
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
         let GuardRefinements {
             by_edge: guards_by_edge,
             operands: guard_operands,
-        } = guards_by_edge(procedure, typing);
+        } = guards_by_edge(
+            procedure,
+            &transfer_context.binding_origins,
+            typing,
+            cancellation,
+        )?;
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
         let feasibility = ProcedureFeasibility::new(semantics);
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
         let mut pending = VecDeque::from([semantics.entry_point()]);
         let mut queued = HashSet::default();
         let mut feasible_edges = HashSet::default();
@@ -485,6 +594,11 @@ impl ScalarStateDerivation {
         let mut joins = vec![0_usize; point_count];
         let mut updates = 0_usize;
         while let Some(point) = pending.pop_front() {
+            #[cfg(test)]
+            scalar_test_cancel("worklist");
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return None;
+            }
             queued.remove(&point);
             let Some(mut state) = incoming[point.index()].clone() else {
                 continue;
@@ -496,6 +610,9 @@ impl ScalarStateDerivation {
             states[point.index()] = Some(state.clone());
 
             for (edge_id, edge) in semantics.successor_edges(point) {
+                if scalar_checkpoint(cancellation, &mut step) {
+                    return None;
+                }
                 let Some(successor) = edge_successor_state(
                     &transfer_context,
                     call_effects,
@@ -504,6 +621,9 @@ impl ScalarStateDerivation {
                     edge_id,
                     &state,
                 ) else {
+                    if optional_is_cancelled(cancellation) {
+                        return None;
+                    }
                     continue;
                 };
                 feasible_edges.insert(edge_id);
@@ -528,12 +648,12 @@ impl ScalarStateDerivation {
             );
         }
 
-        Self {
+        Some(Self {
             procedure: procedure.id(),
             states: states.into_boxed_slice(),
             feasible_edges,
             guard_operands,
-        }
+        })
     }
 
     pub const fn procedure(&self) -> ProcedureId {
@@ -618,7 +738,7 @@ pub const NIL_ORIGIN_WORK_LIMIT: usize = 1 << 14;
 pub struct ScalarNilOrigins<'a> {
     derivation: &'a ScalarStateDerivation,
     call_effects: ScalarCallEffects<'a>,
-    context: ScalarTransferContext<'a, 'a, 'a>,
+    context: ScalarTransferContext<'a, 'a>,
     guards_by_edge: HashMap<ControlEdgeId, Vec<EdgeRefinement>>,
     feasibility: ProcedureFeasibility,
     /// The implicit edge from each call to its exceptional continuation. A
@@ -638,27 +758,62 @@ impl ScalarStateDerivation {
         call_effects: ScalarCallEffects<'a>,
         typing: &'a ScalarTyping,
     ) -> ScalarNilOrigins<'a> {
+        self.try_nil_origins(procedure, call_effects, typing, None)
+            .expect("uncancelled nil-origin setup completes")
+    }
+
+    pub fn try_nil_origins<'a>(
+        &'a self,
+        procedure: &'a ProcedureHandle,
+        call_effects: ScalarCallEffects<'a>,
+        typing: &'a ScalarTyping,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<ScalarNilOrigins<'a>> {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
         assert_eq!(
             procedure.id(),
             self.procedure,
             "nil origins query the derived procedure"
         );
+        let mut step = 0_usize;
         let semantics = procedure.semantics();
         let mut implicit_exceptional_edges = HashSet::default();
         for call in semantics.call_sites() {
+            if scalar_checkpoint(cancellation, &mut step) {
+                return None;
+            }
             if let ControlContinuation::Target(exceptional) = call.exceptional_continuation {
-                implicit_exceptional_edges.extend(
-                    semantics
-                        .successor_edges(call.point)
-                        .filter(|(_, edge)| edge.target_point == exceptional)
-                        .map(|(id, _)| id),
-                );
+                for (id, edge) in semantics.successor_edges(call.point) {
+                    if scalar_checkpoint(cancellation, &mut step) {
+                        return None;
+                    }
+                    if edge.target_point == exceptional {
+                        implicit_exceptional_edges.insert(id);
+                    }
+                }
             }
         }
-        let guards_by_edge = guards_by_edge(procedure, typing).by_edge;
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
+        let context =
+            ScalarTransferContext::try_new(procedure, call_effects, typing, cancellation)?;
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
+        let guards_by_edge =
+            guards_by_edge(procedure, &context.binding_origins, typing, cancellation)?.by_edge;
         let mut nil_test_edges = HashMap::<ValueId, Vec<ControlEdgeId>>::default();
         for (&edge, refinements) in &guards_by_edge {
+            if scalar_checkpoint(cancellation, &mut step) {
+                return None;
+            }
             for refinement in refinements {
+                if scalar_checkpoint(cancellation, &mut step) {
+                    return None;
+                }
                 if let GuardPredicate::NullComparison { null_on_true } = refinement.predicate
                     && refinement.truth == null_on_true
                 {
@@ -670,18 +825,37 @@ impl ScalarStateDerivation {
             }
         }
         for edges in nil_test_edges.values_mut() {
+            if scalar_checkpoint(cancellation, &mut step) {
+                return None;
+            }
+            if optional_is_cancelled(cancellation) {
+                return None;
+            }
             edges.sort_unstable();
+            if optional_is_cancelled(cancellation) {
+                return None;
+            }
             edges.dedup();
+            if optional_is_cancelled(cancellation) {
+                return None;
+            }
         }
-        ScalarNilOrigins {
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
+        let feasibility = ProcedureFeasibility::new(semantics);
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
+        Some(ScalarNilOrigins {
             derivation: self,
             call_effects,
-            context: ScalarTransferContext::new(procedure, call_effects, typing),
+            context,
             guards_by_edge,
-            feasibility: ProcedureFeasibility::new(semantics),
+            feasibility,
             implicit_exceptional_edges,
             nil_test_edges,
-        }
+        })
     }
 }
 
@@ -690,41 +864,86 @@ impl ScalarNilOrigins<'_> {
     /// into it, guarantees that `subject` is nil after `target` executes. `false` is the safe answer: it also
     /// covers loops, exits, and an exhausted `work` budget.
     pub fn guarantees(&self, subject: ValueId, target: ProgramPointId, work: &mut usize) -> bool {
+        self.try_guarantees(subject, target, work, None)
+            .expect("uncancellable nil-origin guarantees cannot cancel")
+    }
+
+    pub fn try_guarantees(
+        &self,
+        subject: ValueId,
+        target: ProgramPointId,
+        work: &mut usize,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<bool> {
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
+        let mut step = 0_usize;
         let semantics = self.context.procedure.semantics();
-        let binding = self
-            .context
-            .binding_origins
-            .unique_binding_origin(subject)
+        let binding = checked_binding_origin(&self.context.binding_origins, subject, cancellation)?
             .unwrap_or(subject);
         // A nil test of a binding whose value is copied into the subject's
         // binding is the same evidence: `if p == nil { .. }; q := p; *q`.
         let mut copied_from = vec![binding];
+        let mut seen = HashSet::from_iter([binding]);
         let mut pending = vec![binding];
         while let Some(target) = pending.pop() {
+            #[cfg(test)]
+            scalar_test_cancel("guarantees");
+            if is_cancelled_at_checkpoint(cancellation, step) {
+                return None;
+            }
+            step = step.wrapping_add(1);
             for value in self.context.binding_origins.value_predecessors(target) {
+                if is_cancelled_at_checkpoint(cancellation, step) {
+                    return None;
+                }
+                step = step.wrapping_add(1);
                 let Some(remaining) = work.checked_sub(1) else {
-                    return false;
+                    return Some(false);
                 };
                 *work = remaining;
-                if let Some(source) = self.context.binding_origins.unique_binding_origin(value)
-                    && !copied_from.contains(&source)
+                if let Some(source) =
+                    checked_binding_origin(&self.context.binding_origins, value, cancellation)?
+                    && seen.insert(source)
                 {
                     copied_from.push(source);
                     pending.push(source);
                 }
             }
         }
-        let mut edges = copied_from
-            .iter()
-            .filter_map(|binding| self.nil_test_edges.get(binding))
-            .flatten()
-            .copied()
-            .collect::<Vec<_>>();
+        let mut edges = Vec::new();
+        for binding in &copied_from {
+            if scalar_checkpoint(cancellation, &mut step) {
+                return None;
+            }
+            if let Some(found) = self.nil_test_edges.get(binding) {
+                for edge in found {
+                    if scalar_checkpoint(cancellation, &mut step) {
+                        return None;
+                    }
+                    edges.push(*edge);
+                }
+            }
+        }
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
         edges.sort_unstable();
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
         edges.dedup();
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
         for edge in edges {
+            if is_cancelled_at_checkpoint(cancellation, step) {
+                return None;
+            }
+            step = step.wrapping_add(1);
             let Some(remaining) = work.checked_sub(1) else {
-                return false;
+                return Some(false);
             };
             *work = remaining;
             if !self.traversable(edge) {
@@ -737,21 +956,42 @@ impl ScalarNilOrigins<'_> {
                 continue;
             };
             let Some(incoming) = self.successor_state(edge, state) else {
+                if optional_is_cancelled(cancellation) {
+                    return None;
+                }
                 continue;
             };
-            if copied_from
-                .iter()
-                .all(|binding| incoming[binding.index()] != ScalarFact::Nil)
-            {
+            let mut any_nil = false;
+            for binding in &copied_from {
+                if scalar_checkpoint(cancellation, &mut step) {
+                    return None;
+                }
+                if incoming[binding.index()] == ScalarFact::Nil {
+                    any_nil = true;
+                    break;
+                }
+            }
+            if !any_nil {
                 continue;
             }
-            match self.nil_reaches(control.target_point, incoming, subject, target, work) {
-                Some(true) => return true,
+            match self.nil_reaches(
+                control.target_point,
+                incoming,
+                subject,
+                target,
+                work,
+                cancellation,
+            ) {
+                Some(true) => return Some(true),
                 Some(false) => {}
-                None => return false,
+                None if optional_is_cancelled(cancellation) => return None,
+                None => return Some(false),
             }
         }
-        false
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
+        Some(false)
     }
 
     fn traversable(&self, edge: ControlEdgeId) -> bool {
@@ -769,14 +1009,22 @@ impl ScalarNilOrigins<'_> {
         )
     }
 
-    fn successors(&self, point: ProgramPointId) -> Vec<(ControlEdgeId, ProgramPointId)> {
-        self.context
-            .procedure
-            .semantics()
-            .successor_edges(point)
-            .filter(|(edge, _)| self.traversable(*edge))
-            .map(|(edge, control)| (edge, control.target_point))
-            .collect()
+    fn successors(
+        &self,
+        point: ProgramPointId,
+        cancellation: Option<&CancellationToken>,
+        step: &mut usize,
+    ) -> Option<Vec<(ControlEdgeId, ProgramPointId)>> {
+        let mut result = Vec::new();
+        for (edge, control) in self.context.procedure.semantics().successor_edges(point) {
+            if scalar_checkpoint(cancellation, step) {
+                return None;
+            }
+            if self.traversable(edge) {
+                result.push((edge, control.target_point));
+            }
+        }
+        Some(result)
     }
 
     /// Whether every path entering `start` with `incoming` reaches `target`
@@ -788,16 +1036,26 @@ impl ScalarNilOrigins<'_> {
         subject: ValueId,
         target: ProgramPointId,
         work: &mut usize,
+        cancellation: Option<&CancellationToken>,
     ) -> Option<bool> {
+        let mut step = 0_usize;
         // Order the region between `start` and `target` topologically with
         // an iterative three-color DFS. A back edge means a loop, whose
         // iteration count the scalar facts do not decide.
         let mut finished = HashMap::<ProgramPointId, bool>::default();
         let mut order = Vec::new();
         if start != target {
-            let mut stack = vec![(start, self.successors(start), 0_usize)];
+            let mut stack = vec![(
+                start,
+                self.successors(start, cancellation, &mut step)?,
+                0_usize,
+            )];
             finished.insert(start, false);
             while let Some(top) = stack.len().checked_sub(1) {
+                if is_cancelled_at_checkpoint(cancellation, step) {
+                    return None;
+                }
+                step = step.wrapping_add(1);
                 let (point, next) = (stack[top].0, stack[top].2);
                 let Some(&(_, child)) = stack[top].1.get(next) else {
                     finished.insert(point, true);
@@ -816,7 +1074,7 @@ impl ScalarNilOrigins<'_> {
                 }
                 *work = work.checked_sub(1)?;
                 finished.insert(child, false);
-                stack.push((child, self.successors(child), 0));
+                stack.push((child, self.successors(child, cancellation, &mut step)?, 0));
             }
         }
 
@@ -826,18 +1084,28 @@ impl ScalarNilOrigins<'_> {
         let mut arriving = HashMap::<ProgramPointId, Option<ScalarState>>::default();
         arriving.insert(start, Some(incoming));
         for point in order.into_iter().rev() {
+            if is_cancelled_at_checkpoint(cancellation, step) {
+                return None;
+            }
+            step = step.wrapping_add(1);
             let Some(Some(mut state)) = arriving.remove(&point) else {
                 continue;
             };
             *work = work.checked_sub(1)?;
             transfer_point(&self.context, point, &mut state);
-            let successors = self.successors(point);
+            let successors = self.successors(point, cancellation, &mut step)?;
             if successors.is_empty() {
                 return Some(false);
             }
             for (edge, child) in successors {
+                if is_cancelled_at_checkpoint(cancellation, step) {
+                    return None;
+                }
+                step = step.wrapping_add(1);
                 if let Some(next) = self.successor_state(edge, &state) {
                     join_into(arriving.entry(child).or_default(), &next);
+                } else if optional_is_cancelled(cancellation) {
+                    return None;
                 }
             }
         }
@@ -912,18 +1180,25 @@ struct GuardRefinements {
     operands: Box<[Option<GuardOperand>]>,
 }
 
-fn guards_by_edge(procedure: &ProcedureHandle, typing: &ScalarTyping) -> GuardRefinements {
+fn guards_by_edge(
+    procedure: &ProcedureHandle,
+    origins: &BindingOriginIndex,
+    typing: &ScalarTyping,
+    cancellation: Option<&CancellationToken>,
+) -> Option<GuardRefinements> {
     let semantics = procedure.semantics();
-    let origins = BindingOriginIndex::new(procedure);
     let mut result = HashMap::<ControlEdgeId, Vec<EdgeRefinement>>::default();
     let mut operands = Vec::with_capacity(procedure.semantics().guard_facts().len());
-    for guard in procedure.semantics().guard_facts() {
+    for (step, guard) in procedure.semantics().guard_facts().iter().enumerate() {
+        if is_cancelled_at_checkpoint(cancellation, step) {
+            return None;
+        }
         assert_eq!(guard.id.index(), operands.len(), "guard IDs are dense");
         let Some(operand) = guard_operand(guard) else {
             operands.push(None);
             continue;
         };
-        let binding = origins.unique_binding_origin(operand).unwrap_or(operand);
+        let binding = checked_binding_origin(origins, operand, cancellation)?.unwrap_or(operand);
         let guard_operand = GuardOperand {
             binding,
             static_domain: typing
@@ -943,10 +1218,10 @@ fn guards_by_edge(procedure: &ProcedureHandle, typing: &ScalarTyping) -> GuardRe
             }
         }
     }
-    GuardRefinements {
+    Some(GuardRefinements {
         by_edge: result,
         operands: operands.into_boxed_slice(),
-    }
+    })
 }
 
 // An unresolved member can borrow an addressable value. A pointer operand
@@ -981,160 +1256,258 @@ fn deferred_member_borrowed_binding(
 /// is procedure-wide: an escape keeps the cell open even before publication.
 fn closed_scalar_cells(
     procedure: &ProcedureHandle,
+    origins: &BindingOriginIndex,
     call_effects: ScalarCallEffects<'_>,
+    modeled_calls: &HashSet<CallSiteId>,
+    reference_calls: &HashSet<CallSiteId>,
     writebacks: &crate::value_flow::SelfAddressedWritebacks,
-) -> HashSet<ValueId> {
+    cancellation: Option<&CancellationToken>,
+) -> Option<HashSet<ValueId>> {
     let modeled_address_calls = call_effects.modeled_address_calls;
     let semantics = procedure.semantics();
-    let origins = BindingOriginIndex::new(procedure);
-    semantics
-        .memory_locations()
-        .iter()
-        .filter_map(|location| {
-            let MemoryLocationKind::LexicalCell { binding } = location.kind else {
-                return None;
-            };
-            if semantics.call_sites().iter().any(|call|
-                !call_effects.reference_receiver_calls.contains(&call.id)
-                    && deferred_member_borrowed_binding(procedure, call, &origins) == Some(binding))
-            {
+    let mut step = 0_usize;
+    let mut deferred_borrowed_bindings = HashSet::default();
+    for call in semantics.call_sites() {
+        if is_cancelled_at_checkpoint(cancellation, step) {
+            return None;
+        }
+        step = step.wrapping_add(1);
+        if !reference_calls.contains(&call.id) {
+            if optional_is_cancelled(cancellation) {
                 return None;
             }
-            if semantics.captures().iter().any(|capture| {
-                matches!(capture.captured, CaptureSource::Location(captured) if captured == location.id)
-                    || matches!(capture.captured, CaptureSource::Value(value) if value == binding)
-            }) {
+            let binding = deferred_member_borrowed_binding(procedure, call, origins);
+            if optional_is_cancelled(cancellation) {
                 return None;
             }
-            let aliases =
-                crate::flow_state::address_alias_values_with_writebacks(semantics, &HashSet::from_iter([binding]), writebacks);
-            let call_names_alias = |call_site| {
-                semantics.call_site(call_site).is_none_or(|call| {
-                    aliases.contains(&call.callee)
-                        || call
-                            .receiver
-                            .is_some_and(|receiver| aliases.contains(&receiver))
-                        || call
-                            .arguments
-                            .iter()
-                            .any(|argument| aliases.contains(&argument.value))
-                })
-            };
-            if semantics.gaps().iter().any(|gap| {
-                if !gap.impacts.contains(SemanticGapImpact::HeapWrite)
-                    || crate::flow_state::gap_has_exit_only_control(gap)
+            if let Some(binding) = binding {
+                deferred_borrowed_bindings.insert(binding);
+            }
+        }
+    }
+    let mut captured_locations = HashSet::default();
+    let mut captured_values = HashSet::default();
+    for capture in semantics.captures() {
+        if is_cancelled_at_checkpoint(cancellation, step) {
+            return None;
+        }
+        step = step.wrapping_add(1);
+        match capture.captured {
+            CaptureSource::Location(location) => {
+                captured_locations.insert(location);
+            }
+            CaptureSource::Value(value) => {
+                captured_values.insert(value);
+            }
+        }
+    }
+    let mut closed = HashSet::default();
+    for location in semantics.memory_locations() {
+        #[cfg(test)]
+        scalar_test_cancel("closed");
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        let binding =
+            (|| {
+                let MemoryLocationKind::LexicalCell { binding } = location.kind else {
+                    return None;
+                };
+                if deferred_borrowed_bindings.contains(&binding)
+                    || captured_locations.contains(&location.id)
+                    || captured_values.contains(&binding)
                 {
-                    return false;
+                    return None;
                 }
-                match gap.subject {
-                    SemanticGapSubject::FutureConstruction | SemanticGapSubject::FutureActivation | SemanticGapSubject::Procedure
-                    | SemanticGapSubject::Point
-                    | SemanticGapSubject::AsyncContinuation { .. } => true,
-                    SemanticGapSubject::CleanupOwners(segment) => std::iter::once(binding).chain(aliases.iter().copied()).any(|value| semantics.cleanup_chains().contains_owner(segment, value)),
-                    SemanticGapSubject::Value(value) => {
-                        value == binding || aliases.contains(&value)
-                    }
-                    SemanticGapSubject::MemoryLocation(candidate) => {
-                        candidate == location.id
-                            || semantics
-                                .memory_location(candidate)
-                                .is_none_or(|candidate| {
-                                    aliases
-                                        .iter()
-                                        .any(|alias| candidate.kind.uses_value(*alias))
-                                })
-                    }
-                    SemanticGapSubject::Capture(capture) => semantics
-                        .capture(capture)
-                        .is_none_or(|capture| match capture.captured {
-                            CaptureSource::Value(value) => {
-                                value == binding || aliases.contains(&value)
-                            }
-                            CaptureSource::Location(candidate) => candidate == location.id,
-                        }),
-                    SemanticGapSubject::CallSite(call_site) => {
-                        !modeled_address_calls.contains(&call_site) && call_names_alias(call_site)
-                    }
-                    SemanticGapSubject::CallContinuation { call_site, .. } => {
-                        !modeled_address_calls.contains(&call_site) && call_names_alias(call_site)
-                    }
+                if optional_is_cancelled(cancellation) {
+                    return None;
                 }
-            }) {
-                return None;
-            }
-            crate::flow_state::address_escape_points(semantics, &aliases, modeled_address_calls)
-                .is_empty()
-                .then_some(binding)
-        })
-        .collect()
+                let aliases = crate::flow_state::address_alias_values_with_writebacks(
+                    semantics,
+                    &HashSet::from_iter([binding]),
+                    writebacks,
+                );
+                let nested_step = std::cell::Cell::new(step);
+                let poll = || {
+                    let current = nested_step.get();
+                    nested_step.set(current.wrapping_add(1));
+                    is_cancelled_at_checkpoint(cancellation, current)
+                };
+                let call_names_alias = |call_site| {
+                    semantics.call_site(call_site).is_none_or(|call| {
+                        aliases.contains(&call.callee)
+                            || call
+                                .receiver
+                                .is_some_and(|receiver| aliases.contains(&receiver))
+                            || call
+                                .arguments
+                                .iter()
+                                .any(|argument| poll() || aliases.contains(&argument.value))
+                    })
+                };
+                if semantics.gaps().iter().any(|gap| {
+                    if poll() {
+                        return true;
+                    }
+                    if !gap.impacts.contains(SemanticGapImpact::HeapWrite)
+                        || crate::flow_state::gap_has_exit_only_control(gap)
+                    {
+                        return false;
+                    }
+                    match gap.subject {
+                        SemanticGapSubject::FutureConstruction
+                        | SemanticGapSubject::FutureActivation
+                        | SemanticGapSubject::Procedure
+                        | SemanticGapSubject::Point
+                        | SemanticGapSubject::AsyncContinuation { .. } => true,
+                        SemanticGapSubject::CleanupOwners(segment) => std::iter::once(binding)
+                            .chain(aliases.iter().copied())
+                            .any(|value| {
+                                poll() || semantics.cleanup_chains().contains_owner(segment, value)
+                            }),
+                        SemanticGapSubject::Value(value) => {
+                            value == binding || aliases.contains(&value)
+                        }
+                        SemanticGapSubject::MemoryLocation(candidate) => {
+                            candidate == location.id
+                                || semantics
+                                    .memory_location(candidate)
+                                    .is_none_or(|candidate| {
+                                        aliases.iter().any(|alias| {
+                                            poll() || candidate.kind.uses_value(*alias)
+                                        })
+                                    })
+                        }
+                        SemanticGapSubject::Capture(capture) => semantics
+                            .capture(capture)
+                            .is_none_or(|capture| match capture.captured {
+                                CaptureSource::Value(value) => {
+                                    value == binding || aliases.contains(&value)
+                                }
+                                CaptureSource::Location(candidate) => candidate == location.id,
+                            }),
+                        SemanticGapSubject::CallSite(call_site) => {
+                            !modeled_calls.contains(&call_site) && call_names_alias(call_site)
+                        }
+                        SemanticGapSubject::CallContinuation { call_site, .. } => {
+                            !modeled_calls.contains(&call_site) && call_names_alias(call_site)
+                        }
+                    }
+                }) {
+                    return None;
+                }
+                crate::flow_state::address_escape_points(semantics, &aliases, modeled_address_calls)
+                    .is_empty()
+                    .then_some(binding)
+            })();
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
+        if let Some(binding) = binding {
+            closed.insert(binding);
+        }
+    }
+    Some(closed)
 }
 
 /// Bindings whose addresses are represented in this procedure's semantic IR.
-fn address_taken_bindings(origins: &BindingOriginIndex) -> HashSet<ValueId> {
-    origins.address_taken_bindings().into_iter().collect()
+fn address_taken_bindings(
+    origins: &BindingOriginIndex,
+    cancellation: Option<&CancellationToken>,
+) -> Option<HashSet<ValueId>> {
+    if optional_is_cancelled(cancellation) {
+        return None;
+    }
+    let values = origins.address_taken_bindings();
+    if optional_is_cancelled(cancellation) {
+        return None;
+    }
+    let mut result = HashSet::default();
+    for (step, value) in values.into_iter().enumerate() {
+        if is_cancelled_at_checkpoint(cancellation, step) {
+            return None;
+        }
+        result.insert(value);
+    }
+    Some(result)
 }
 
 /// Address escape points grouped by their possible binding origins. Calls and
 /// suspensions also release every escaped binding, because a retained writer
 /// can run again there.
+type AddressEscapes = (HashSet<ValueId>, HashMap<ProgramPointId, HashSet<ValueId>>);
+
 fn address_escape_bindings(
     procedure: &ProcedureHandle,
     modeled_address_calls: &[CallSiteId],
     address_taken: &HashSet<ValueId>,
     writebacks: &crate::value_flow::SelfAddressedWritebacks,
-) -> (HashSet<ValueId>, HashMap<ProgramPointId, HashSet<ValueId>>) {
+    cancellation: Option<&CancellationToken>,
+) -> Option<AddressEscapes> {
     let semantics = procedure.semantics();
+    let mut step = 0_usize;
     let mut escaped_bindings = HashSet::default();
     let mut escapes_by_point = HashMap::<ProgramPointId, HashSet<ValueId>>::default();
     for &binding in address_taken {
+        step = step.wrapping_add(1);
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
         let aliases = crate::flow_state::address_alias_values_with_writebacks(
             semantics,
             &HashSet::from_iter([binding]),
             writebacks,
         );
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
         for point in
             crate::flow_state::address_escape_points(semantics, &aliases, modeled_address_calls)
         {
+            if scalar_checkpoint(cancellation, &mut step) {
+                return None;
+            }
             escaped_bindings.insert(binding);
             escapes_by_point.entry(point).or_default().insert(binding);
         }
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
     }
-    (escaped_bindings, escapes_by_point)
+    Some((escaped_bindings, escapes_by_point))
 }
 
 /// Bindings a closure in this procedure shares by reference rather than by
 /// copy. The closure can rebind them whenever it runs. A copying capture, such
 /// as Java's effectively final one, and a captured receiver cannot rebind the
 /// caller's binding.
-fn shared_capture_bindings(procedure: &ProcedureHandle) -> HashSet<ValueId> {
+fn shared_capture_bindings(
+    procedure: &ProcedureHandle,
+    cancellation: Option<&CancellationToken>,
+) -> Option<HashSet<ValueId>> {
     let semantics = procedure.semantics();
-    // A producer that cannot publish a nested write as a capture edge marks
-    // the rebound binding with a Captures gap instead.
-    let rebound = semantics.gaps().iter().filter_map(|gap| match gap.subject {
-        SemanticGapSubject::Value(value)
-            if gap.capability == SemanticCapability::Captures
-                && gap.discharge == SemanticGapDischarge::RebindAtCallOrSuspension
-                && semantics.value(value).is_some_and(|value| {
-                    matches!(
-                        value.kind,
-                        SemanticValueKind::Local | SemanticValueKind::Parameter { .. }
-                    )
-                }) =>
-        {
-            Some(value)
+    let mut step = 0_usize;
+    let mut result = HashSet::default();
+    for binding in crate::flow_state::rebinding_gap_bindings(semantics) {
+        if scalar_checkpoint(cancellation, &mut step) {
+            return None;
         }
-        _ => None,
-    });
-    semantics
-        .captures()
-        .iter()
-        .filter(|capture| {
-            !matches!(
-                capture.mode,
-                CaptureMode::Value | CaptureMode::Move | CaptureMode::Receiver
-            )
-        })
-        .filter_map(|capture| match capture.captured {
+        result.insert(binding);
+    }
+    for capture in semantics.captures() {
+        if scalar_checkpoint(cancellation, &mut step) {
+            return None;
+        }
+        if matches!(
+            capture.mode,
+            CaptureMode::Value | CaptureMode::Move | CaptureMode::Receiver
+        ) {
+            continue;
+        }
+        let binding = match capture.captured {
             CaptureSource::Value(value) => Some(value),
             CaptureSource::Location(location) => match semantics
                 .memory_location(location)
@@ -1143,16 +1516,19 @@ fn shared_capture_bindings(procedure: &ProcedureHandle) -> HashSet<ValueId> {
                 Some(MemoryLocationKind::LexicalCell { binding }) => Some(*binding),
                 _ => None,
             },
-        })
-        .chain(rebound)
-        .collect()
+        };
+        if let Some(binding) = binding {
+            result.insert(binding);
+        }
+    }
+    Some(result)
 }
 
-struct ScalarTransferContext<'procedure, 'calls, 'typing> {
+struct ScalarTransferContext<'procedure, 'typing> {
     procedure: &'procedure ProcedureHandle,
     binding_origins: BindingOriginIndex,
-    modeled_address_calls: &'calls [CallSiteId],
-    reference_receiver_calls: &'calls [CallSiteId],
+    modeled_address_calls: HashSet<CallSiteId>,
+    reference_receiver_calls: HashSet<CallSiteId>,
     closed_cells: HashSet<ValueId>,
     address_taken_bindings: HashSet<ValueId>,
     escaped_address_bindings: HashSet<ValueId>,
@@ -1166,61 +1542,91 @@ struct ScalarTransferContext<'procedure, 'calls, 'typing> {
     truth_tests: TruthTests,
 }
 
-impl<'procedure, 'calls, 'typing> ScalarTransferContext<'procedure, 'calls, 'typing> {
-    fn new(
+impl<'procedure, 'typing> ScalarTransferContext<'procedure, 'typing> {
+    fn try_new(
         procedure: &'procedure ProcedureHandle,
-        call_effects: ScalarCallEffects<'calls>,
+        call_effects: ScalarCallEffects<'_>,
         typing: &'typing ScalarTyping,
-    ) -> Self {
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<Self> {
         let semantics = procedure.semantics();
         let binding_origins = BindingOriginIndex::new(procedure);
-        let address_taken_bindings = address_taken_bindings(&binding_origins);
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
+        let mut modeled_calls = HashSet::default();
+        let mut reference_calls = HashSet::default();
+        let mut step = 0_usize;
+        for call in call_effects.modeled_address_calls {
+            if scalar_checkpoint(cancellation, &mut step) {
+                return None;
+            }
+            modeled_calls.insert(*call);
+        }
+        for call in call_effects.reference_receiver_calls {
+            if scalar_checkpoint(cancellation, &mut step) {
+                return None;
+            }
+            reference_calls.insert(*call);
+        }
+        let address_taken_bindings = address_taken_bindings(&binding_origins, cancellation)?;
         let writebacks = Default::default();
         let (escaped_address_bindings, address_escape_bindings_by_point) = address_escape_bindings(
             procedure,
             call_effects.modeled_address_calls,
             &address_taken_bindings,
             &writebacks,
-        );
-        Self {
+            cancellation,
+        )?;
+        let closed_cells = closed_scalar_cells(
+            procedure,
+            &binding_origins,
+            call_effects,
+            &modeled_calls,
+            &reference_calls,
+            &writebacks,
+            cancellation,
+        )?;
+        let mut pending_member_callees = HashSet::default();
+        for (step, call) in semantics.call_sites().iter().enumerate() {
+            if is_cancelled_at_checkpoint(cancellation, step) {
+                return None;
+            }
+            if call.member_selection.is_some() && !reference_calls.contains(&call.id) {
+                pending_member_callees.insert(call.callee);
+            }
+        }
+        Some(Self {
             procedure,
             binding_origins,
-            modeled_address_calls: call_effects.modeled_address_calls,
-            reference_receiver_calls: call_effects.reference_receiver_calls,
-            closed_cells: closed_scalar_cells(procedure, call_effects, &writebacks),
+            modeled_address_calls: modeled_calls,
+            reference_receiver_calls: reference_calls,
+            closed_cells,
             address_taken_bindings,
             escaped_address_bindings,
             address_escape_bindings_by_point,
-            shared_captures: shared_capture_bindings(procedure),
+            shared_captures: shared_capture_bindings(procedure, cancellation)?,
             method_receivers_may_be_autoborrowed_mutably: matches!(
                 semantics.locator().language(),
                 brokk_bifrost_core::analyzer::model::LanguageDialect::Standard(
                     brokk_bifrost_analysis::analyzer::Language::Rust
                 )
             ),
-            pending_member_callees: semantics
-                .call_sites()
-                .iter()
-                .filter(|call| {
-                    call.member_selection.is_some()
-                        && !call_effects.reference_receiver_calls.contains(&call.id)
-                })
-                .map(|call| call.callee)
-                .collect(),
+            pending_member_callees,
             typing,
             truth_tests: TruthTests::of(semantics.locator().language()),
-        }
+        })
     }
 }
 
 fn transfer_point(
-    context: &ScalarTransferContext<'_, '_, '_>,
+    context: &ScalarTransferContext<'_, '_>,
     point: ProgramPointId,
     state: &mut ScalarState,
 ) {
     let procedure = context.procedure;
     let binding_origins = &context.binding_origins;
-    let modeled_address_calls = context.modeled_address_calls;
+    let modeled_address_calls = &context.modeled_address_calls;
     let closed_cells = &context.closed_cells;
     let address_taken_bindings = &context.address_taken_bindings;
     let escaped_address_bindings = &context.escaped_address_bindings;
@@ -1474,7 +1880,7 @@ fn transfer_point(
                     if semantics
                         .value(argument.value)
                         .is_some_and(|value| matches!(value.kind, SemanticValueKind::Address))
-                        && let Some(binding) = unique_binding_origin(procedure, argument.value)
+                        && let Some(binding) = binding_origins.unique_binding_origin(argument.value)
                     {
                         state.set(binding.index(), ScalarFact::Unknown);
                     }
@@ -1579,7 +1985,7 @@ fn fact_of(semantics: &ProcedureSemantics, state: &ScalarState, value: ValueId) 
 /// The state one feasible CFG edge delivers to its target, or `None` when the
 /// edge is excluded or its guard refinement proves it infeasible from `state`.
 fn edge_successor_state(
-    context: &ScalarTransferContext<'_, '_, '_>,
+    context: &ScalarTransferContext<'_, '_>,
     call_effects: ScalarCallEffects<'_>,
     feasibility: &ProcedureFeasibility,
     guards_by_edge: &HashMap<ControlEdgeId, Vec<EdgeRefinement>>,
@@ -2220,6 +2626,155 @@ mod tests {
 
     use crate::inline_project::{BuiltInlineTestProject, InlineTestProject};
 
+    #[test]
+    #[hardwon("#21582: scalar worklist continued after the rule deadline")]
+    fn scalar_worklist_observes_cancellation_and_preserves_uncancelled_results() {
+        let fixture = Fixture::go(
+            "package main\nfunc example(p *int) int { if p != nil { return *p }; return 0 }\n",
+            "example",
+        );
+        let effects = ScalarCallEffects::default();
+        let typing = ScalarTyping::default();
+        let baseline =
+            ScalarStateDerivation::derive_typed(&fixture.procedure, effects, &[], &typing);
+        let live = CancellationToken::new();
+        let actual = ScalarStateDerivation::try_derive_typed(
+            &fixture.procedure,
+            effects,
+            &[],
+            &typing,
+            Some(&live),
+        )
+        .expect("uncancelled derivation completes");
+        assert_eq!(baseline.states, actual.states);
+        assert_eq!(baseline.feasible_edges, actual.feasible_edges);
+        assert_eq!(
+            format!("{:?}", baseline.guard_operands),
+            format!("{:?}", actual.guard_operands)
+        );
+        assert!(!fixture.procedure.semantics().memory_locations().is_empty());
+        let setup_cancelled = CancellationToken::new();
+        SCALAR_TEST_CANCEL
+            .with(|slot| *slot.borrow_mut() = Some(("closed", 1, setup_cancelled.clone())));
+        assert!(
+            closed_scalar_cells(
+                &fixture.procedure,
+                &BindingOriginIndex::new(&fixture.procedure),
+                effects,
+                &HashSet::default(),
+                &HashSet::default(),
+                &Default::default(),
+                Some(&setup_cancelled),
+            )
+            .is_none()
+        );
+        SCALAR_TEST_CANCEL.with(|slot| assert!(slot.borrow().is_none()));
+
+        let nil_setup_cancelled = CancellationToken::new();
+        SCALAR_TEST_CANCEL
+            .with(|slot| *slot.borrow_mut() = Some(("closed", 1, nil_setup_cancelled.clone())));
+        assert!(
+            baseline
+                .try_nil_origins(
+                    &fixture.procedure,
+                    effects,
+                    &typing,
+                    Some(&nil_setup_cancelled)
+                )
+                .is_none()
+        );
+        SCALAR_TEST_CANCEL.with(|slot| assert!(slot.borrow().is_none()));
+
+        let cancelled = CancellationToken::new();
+        SCALAR_TEST_CANCEL
+            .with(|slot| *slot.borrow_mut() = Some(("worklist", 2, cancelled.clone())));
+        assert!(
+            ScalarStateDerivation::try_derive_typed(
+                &fixture.procedure,
+                effects,
+                &[],
+                &typing,
+                Some(&cancelled),
+            )
+            .is_none()
+        );
+        SCALAR_TEST_CANCEL.with(|slot| assert!(slot.borrow().is_none()));
+
+        let origins = baseline.nil_origins(&fixture.procedure, effects, &typing);
+        let semantics = fixture.procedure.semantics();
+        let subject = semantics
+            .values()
+            .iter()
+            .find(|value| matches!(value.kind, SemanticValueKind::Parameter { .. }))
+            .unwrap()
+            .id;
+        let target = semantics.entry_point();
+        let cancelled = CancellationToken::new();
+        SCALAR_TEST_CANCEL
+            .with(|slot| *slot.borrow_mut() = Some(("guarantees", 1, cancelled.clone())));
+        let mut work = usize::MAX;
+        assert_eq!(
+            origins.try_guarantees(subject, target, &mut work, Some(&cancelled)),
+            None
+        );
+        SCALAR_TEST_CANCEL.with(|slot| assert!(slot.borrow().is_none()));
+    }
+
+    #[test]
+    #[hardwon("#21582: wide scalar worklists ignored cancellation")]
+    fn scalar_wide_worklist_stops_during_iteration() {
+        let source = format!(
+            "package main\ntype node struct {{ n int }}\nfunc nop() {{}}\nfunc many(p *node) {{\n{}\n}}\n",
+            "if p != nil { _ = p.n; nop() }\n".repeat(600)
+        );
+        let fixture = Fixture::go(&source, "many");
+        let semantics = fixture.procedure.semantics();
+        assert!(semantics.points().len() > 512);
+        assert!(semantics.call_sites().len() > 512);
+        assert!(semantics.guard_facts().len() > 512);
+        let field_loads = semantics
+            .points()
+            .iter()
+            .flat_map(|point| &point.events)
+            .filter(|event| {
+                matches!(
+                    event.effect,
+                    SemanticEffect::MemoryLoad {
+                        kind: brokk_bifrost_analysis::analyzer::semantic::MemoryAccessKind::Field,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(field_loads > 512, "only {field_loads} field loads");
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SCALAR_TEST_CANCEL.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let _reset = Reset;
+        let cancellation = CancellationToken::new();
+        SCALAR_TEST_CANCEL
+            .with(|slot| *slot.borrow_mut() = Some(("worklist", 300, cancellation.clone())));
+        assert!(
+            ScalarStateDerivation::try_derive_typed(
+                &fixture.procedure,
+                ScalarCallEffects::default(),
+                &[],
+                &ScalarTyping::default(),
+                Some(&cancellation)
+            )
+            .is_none()
+        );
+        SCALAR_TEST_CANCEL.with(|slot| {
+            assert!(
+                slot.borrow().is_none(),
+                "worklist did not reach the test checkpoint"
+            )
+        });
+    }
+
     fn exact_integer(value: u128) -> ScalarFact {
         ScalarFact::Integer(ScalarIntegerInterval::exact(
             ScalarIntegerValue::unsigned(value),
@@ -2426,7 +2981,11 @@ mod tests {
                 !crate::flow_state::address_escape_points(sem, &aliases, &[])
                     .contains(&capture.point)
             );
-            assert!(shared_capture_bindings(&fixture.procedure).contains(&binding));
+            assert!(
+                shared_capture_bindings(&fixture.procedure, None)
+                    .unwrap()
+                    .contains(&binding)
+            );
         }
     }
 
@@ -2832,9 +3391,10 @@ fn run() -> bool {{
             let operand = guard_operand(guard).expect("scalar guard operand");
             let origins = BindingOriginIndex::new(&fixture.procedure);
             let binding = origins.unique_binding_origin(operand).unwrap_or(operand);
-            let taken = address_taken_bindings(&origins);
+            let taken = address_taken_bindings(&origins, None).unwrap();
             let (escaped, _) =
-                address_escape_bindings(&fixture.procedure, &[], &taken, &Default::default());
+                address_escape_bindings(&fixture.procedure, &[], &taken, &Default::default(), None)
+                    .expect("uncancelled address escape analysis completes");
             assert!(
                 escaped.contains(&binding),
                 "borrow must escape into the guard: {semantics:#?}"

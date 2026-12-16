@@ -25,3 +25,5 @@
 20269-kotlin-program-point-ast-identity
 21601-jvm-native-declaration-only
 21737-kotlin-simple-template
+21797-kotlin-infeasible-if
+21827-kotlin-condition-guard-point

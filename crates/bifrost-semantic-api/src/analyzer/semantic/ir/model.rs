@@ -4455,6 +4455,9 @@ pub struct ProcedureSemanticsParts {
     pub declared_result_classes: Option<Box<[StaticTypeClass]>>,
     pub id: ProcedureId,
     pub locator: SemanticLocator,
+    /// Producer-attested full execution region, indexed into source mappings.
+    /// Transient: an absent attestation does not imply a source bound.
+    pub full_execution_region: Option<SourceMappingId>,
     /// Query-time source regions this procedure does not lower. Nested
     /// procedures can independently own source inside these holes. These
     /// in-memory ownership facts are not part of the persisted IR row format.
@@ -5023,6 +5026,7 @@ macro_rules! census_parts_schema {
             declared_result_classes: _, // annotation: procedure identity, topology or metadata; no value operand
             id: _, // annotation: procedure identity, topology or metadata; no value operand
             locator: _, // annotation: procedure identity, topology or metadata; no value operand
+            full_execution_region: _, // transient producer attestation
             source_range_holes: _, // annotation: procedure identity, topology or metadata; no value operand
             lexical_parent: _, // annotation: procedure identity, topology or metadata; no value operand
             kind: _, // annotation: procedure identity, topology or metadata; no value operand
@@ -6451,6 +6455,7 @@ impl ProcedureSemanticsParts {
             candidate_alternate: None,
             declared_result_classes: None,
             source_range_holes: Vec::new(),
+            full_execution_region: None,
             lexical_parent: None,
             kind,
             properties,
@@ -6546,6 +6551,7 @@ macro_rules! static_reference_parts_schema {
             declared_result_classes: _,
             id: _,
             locator: _,
+            full_execution_region: _,
             source_range_holes: _,
             lexical_parent: _,
             kind: _,

@@ -95,6 +95,40 @@ use crate::scala::supertypes::{
     scala_full_enum_case_owner_supertype,
 };
 
+fn scala_body_skip(node: Node<'_>, body: Node<'_>, parent_kind: Option<&str>) -> bool {
+    matches!(node.kind(), "comment" | "block_comment")
+        || brokk_bifrost_core::analyzer::tree_walk::is_outer_body_brace(node, body, |child| {
+            matches!(child.kind(), "comment" | "block_comment")
+        })
+        || (!node.is_named()
+            && node.kind() == ":"
+            && body.kind() == "template_body"
+            && node.start_byte() == body.start_byte()
+            && node.parent().is_some_and(|parent| parent.id() == body.id()))
+        || (parent_kind == Some("interpolated_string") && node.kind() != "interpolation")
+        || (parent_kind == Some("interpolated_string_expression")
+            && node.kind() != "interpolated_string")
+}
+
+fn scala_body_atomic(node: Node<'_>) -> bool {
+    match node.kind() {
+        "string" | "character_literal" | "unit" => true,
+        "interpolated_string_expression" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .find(|child| child.kind() == "interpolated_string")
+                .is_some_and(scala_body_atomic)
+        }
+        "interpolated_string" => {
+            let mut cursor = node.walk();
+            !node
+                .named_children(&mut cursor)
+                .any(|child| child.kind() == "interpolation")
+        }
+        _ => false,
+    }
+}
+
 pub fn parse_scala_file(
     file: &ProjectFile,
     source: &str,
@@ -110,6 +144,7 @@ pub fn parse_scala_file(
         scala_facts: Default::default(),
         captured_declarations: Default::default(),
         package_contexts: ScalaPackageContextIndex::new(tree.root_node(), source),
+        pending_body_counts: HashMap::default(),
     };
     let root = tree.root_node();
     let grammar = crate::scala::language::LANGUAGE.into();
@@ -136,8 +171,20 @@ pub fn parse_scala_file(
         &mut pending,
     );
     let mut imports = Vec::new();
-    let mut stack = vec![(root, None)];
-    while let Some((node, enclosing)) = stack.pop() {
+    enum Frame<'tree> {
+        Enter(Node<'tree>, Option<u32>, Option<&'static str>),
+        Exit(Node<'tree>),
+    }
+    let mut stack = vec![Frame::Enter(root, None, None)];
+    let mut body_counts = brokk_bifrost_core::analyzer::tree_walk::ActiveBodyCounts::default();
+    while let Some(frame) = stack.pop() {
+        let (node, enclosing, parent_kind) = match frame {
+            Frame::Enter(node, enclosing, parent_kind) => (node, enclosing, parent_kind),
+            Frame::Exit(node) => {
+                body_counts.exit_node(node, &mut visitor.parsed.body_normalized_token_counts);
+                continue;
+            }
+        };
         if let Some(work) = pending.remove(&node.id()) {
             let mut scheduled = Vec::new();
             for work in work {
@@ -163,6 +210,17 @@ pub fn parse_scala_file(
             }
             schedule_scala_work(scheduled, &mut pending);
         }
+        if let Some(entries) = visitor.pending_body_counts.remove(&node.id()) {
+            for (unit, range) in entries {
+                body_counts.register(node, node, unit, range);
+            }
+        }
+        body_counts.enter_node(
+            node,
+            source,
+            |child, body| scala_body_skip(child, body, parent_kind),
+            scala_body_atomic(node),
+        );
         if matches!(
             node.kind(),
             "class_definition"
@@ -246,9 +304,10 @@ pub fn parse_scala_file(
                 visitor.parsed.type_identifiers.insert(name.to_string());
             }
         }
+        stack.push(Frame::Exit(node));
         for index in (0..node.child_count()).rev() {
             if let Some(child) = node.child(index) {
-                stack.push((child, parent));
+                stack.push(Frame::Enter(child, parent, Some(node.kind())));
             }
         }
     }
@@ -417,6 +476,8 @@ struct ScalaVisitor<'a, 'source> {
     scala_facts: brokk_bifrost_core::analyzer::scala_facts::ScalaSourceFacts,
     captured_declarations: brokk_bifrost_core::hash::HashSet<SourceDeclarationId>,
     package_contexts: ScalaPackageContextIndex,
+    pending_body_counts:
+        HashMap<usize, Vec<(CodeUnit, brokk_bifrost_core::analyzer::model::Range)>>,
 }
 
 struct ScalaCompilationUnitWork<'tree> {
@@ -520,7 +581,15 @@ impl ScalaVisitor<'_, '_> {
             .package_contexts
             .prefixes_at(node.start_byte())
             .to_vec();
-        if let Some(qualifier) = crate::scala::graph::syntax::scala_access_qualifier(node) {
+        // Native resolution stops at recovery nodes and cannot publish a
+        // declaration owner underneath one. Withhold its boundary here too.
+        // Only qualified declarations publish a boundary, so the ancestor
+        // walk runs after the qualifier check.
+        if let Some(qualifier) = crate::scala::graph::syntax::scala_access_qualifier(node)
+            && !crate::recovered_name(qualifier, self.source)
+            && !std::iter::successors(Some(node), |node| node.parent())
+                .any(|ancestor| ancestor.is_error() || ancestor.is_missing())
+        {
             use brokk_bifrost_core::analyzer::source_facts::DeclarationAccessBoundary;
             let name = scala_node_text(qualifier, self.source);
             if name != "this" {
@@ -534,7 +603,8 @@ impl ScalaVisitor<'_, '_> {
                             | "trait_definition"
                             | "object_definition"
                             | "enum_definition"
-                    ) && let Some(owner_name) = scala_type_declaration_name_node(owner)
+                    ) && let Some(owner_name) = crate::scala::resolution::declaration_name(owner)
+                        && !crate::recovered_name(owner_name, self.source)
                         && scala_node_text(owner_name, self.source) == name
                     {
                         fact.access_boundary = Some(DeclarationAccessBoundary::Template(
@@ -547,9 +617,17 @@ impl ScalaVisitor<'_, '_> {
                 if fact.access_boundary.is_none() {
                     let segments = self.package_contexts.package_segments_at(node.start_byte());
                     if let Some(position) = segments.iter().rposition(|segment| segment == name) {
-                        fact.access_boundary = Some(DeclarationAccessBoundary::Package(
-                            segments[..=position].join("."),
-                        ));
+                        let package = segments[..=position].join(".");
+                        if crate::scala::resolution::scala_package_boundary_node(
+                            node,
+                            &self.package_contexts,
+                            &package,
+                        )
+                        .is_some()
+                        {
+                            fact.access_boundary =
+                                Some(DeclarationAccessBoundary::Package(package));
+                        }
                     }
                 }
             }
@@ -1517,6 +1595,34 @@ impl ScalaVisitor<'_, '_> {
         let is_constructor = raw_name == "this";
         self.parsed
             .add_code_unit(code_unit.clone(), node, self.source, parent, None);
+        if !node.has_error()
+            && !node.is_missing()
+            && let Some(body) = node.child_by_field_name("body")
+            && !body.has_error()
+            && !body.is_missing()
+        {
+            let mut body = body;
+            if body.kind() == "indented_block" {
+                let mut cursor = body.walk();
+                let mut children = body
+                    .named_children(&mut cursor)
+                    .filter(|child| !matches!(child.kind(), "comment" | "block_comment"));
+                if let (Some(inner), None) = (children.next(), children.next())
+                    && matches!(inner.kind(), "block" | "case_block")
+                    && !inner.has_error()
+                    && !inner.is_missing()
+                {
+                    body = inner;
+                }
+            }
+            self.pending_body_counts
+                .entry(body.id())
+                .or_default()
+                .push((
+                    code_unit.clone(),
+                    brokk_bifrost_core::analyzer::tree_walk::node_range(node),
+                ));
+        }
         let signature = signature.unwrap_or_else(|| scala_function_signature(node, self.source));
         let metadata = scala_function_signature_metadata(
             signature,
@@ -2473,6 +2579,131 @@ mod same_package_and_extension_tests {
             .expect("Scala parser")
             .expect("Scala syntax tree");
         parse_scala_file(&file, source, &tree)
+    }
+
+    #[test]
+    fn scala_callable_body_counts_cover_literals_and_bodies() {
+        fn count(source: &str, name: &str) -> Option<u32> {
+            let parsed = parse(source);
+            let unit = parsed
+                .declarations()
+                .iter()
+                .find(|u| u.identifier() == name && u.is_callable())?;
+            let range = *parsed.ranges.get(unit)?.first()?;
+            parsed
+                .body_normalized_token_counts
+                .get(&(unit.clone(), range))
+                .copied()
+        }
+        assert_eq!(count("object C { def f() = {} }", "f"), Some(0));
+        for (source, name) in [
+            (
+                "object C { def f: PartialFunction[Int, Int] = { case x => x } }",
+                "f",
+            ),
+            (
+                "object C:\n  def f: PartialFunction[Int, Int] =\n    case x => x\n",
+                "f",
+            ),
+            (
+                "object C:\n  def f: PartialFunction[Int, Int] =\n    { case x => x }\n",
+                "f",
+            ),
+            (
+                "object C { given g: PartialFunction[Int, Int] = { case x => x } }",
+                "g",
+            ),
+        ] {
+            assert_eq!(count(source, name), Some(4), "{source}");
+        }
+        assert_eq!(count("object C:\n  def f =\n    { 1 }\n", "f"), Some(1));
+        assert_eq!(
+            count("object C:\n  def f =\n    // note\n    {}\n", "f"),
+            Some(0)
+        );
+        assert_eq!(count("object C { def f = { { 1 } } }", "f"), Some(3));
+        assert_eq!(count("object C { def f = () }", "f"), Some(1));
+        assert_eq!(count("object C { def f = ( /* note */ ) }", "f"), Some(1));
+        assert_eq!(count("object C { def f = g() }", "f"), Some(3));
+        assert_eq!(count("object C { def f(x: Int) = (x) }", "f"), Some(3));
+        assert_eq!(count("object C { def f = '{ 1 } }", "f"), Some(4));
+        assert_eq!(count("object C { inline def f = ${ g } }", "f"), Some(3));
+
+        for literal in [r#""text""#, r#"s"text""#, r#"raw"text""#, r#"f"text""#] {
+            assert_eq!(
+                count(&format!("object C {{ def f() = {literal} }}"), "f"),
+                Some(1)
+            );
+        }
+        assert_eq!(count("object C { given g: AnyRef with {} }", "g"), Some(0));
+        assert_eq!(count("object C { given g: AnyRef {} }", "g"), Some(0));
+        let given = count("object C { given g: AnyRef { def x = 1 } }", "g");
+        assert!(given.is_some_and(|n| n > 0));
+        assert_eq!(
+            given,
+            count("object C:\n  given g: AnyRef:\n    def x = 1\n", "g")
+        );
+
+        assert!(count("object C { def f() = { val x = () => 1; x } }", "f").unwrap() > 0);
+        assert_eq!(count("object C { def f() = \"unterminated }", "f"), None);
+
+        let a = count("object C { def f(x: Int) = g(x, 1) }", "f");
+        let b = count(
+            "object C { def f(longName: Int) = g(\n longName, 123,\n) }",
+            "f",
+        );
+        assert!(a.is_some_and(|n| n > 0));
+        assert_eq!(a, b);
+        assert_eq!(
+            count("object C { def f() = \"short\" }", "f"),
+            count("object C { def f() = \"longer\" }", "f")
+        );
+        assert_eq!(
+            count("object C { def f(x: Int) = s\"short $x\" }", "f"),
+            count("object C { def f(y: Int) = s\"longer text $y\" }", "f")
+        );
+        let simple = count("object C { def f(x: Int) = s\"$x\" }", "f").unwrap();
+        assert_eq!(simple, 2);
+        assert_eq!(
+            Some(simple),
+            count("object C { def f(x: Int) = s\"prefix $x suffix\" }", "f")
+        );
+        assert_eq!(
+            Some(simple),
+            count(
+                "object C { def f(x: Int) = s\"\"\"prefix $x suffix\"\"\" }",
+                "f"
+            )
+        );
+        let constructors = parse("class C(x: Int) { def this() = this(1) }");
+        assert!(
+            constructors
+                .declarations()
+                .iter()
+                .filter(|u| u.identifier() == "C" && u.is_callable())
+                .any(|unit| {
+                    constructors
+                        .ranges
+                        .get(unit)
+                        .into_iter()
+                        .flatten()
+                        .any(|range| {
+                            constructors
+                                .body_normalized_token_counts
+                                .get(&(unit.clone(), *range))
+                                .is_some_and(|n| *n > 0)
+                        })
+                })
+        );
+
+        let complex = count("object C { def f(x: Int) = s\"prefix ${x + 1}\" }", "f").unwrap();
+        assert!(complex > simple);
+        assert_eq!(count("object C { def f() = { val x = } }", "f"), None);
+        assert_eq!(
+            count("object C { def f(x: Int) = { x + 1 } }", "f"),
+            count("object C:\n  def f(x: Int) =\n    x + 1\n", "f")
+        );
+        assert_eq!(count("trait C { def f(): Int }", "f"), None);
     }
 
     #[test]

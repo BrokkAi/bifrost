@@ -489,6 +489,15 @@ pub(crate) struct PortTable {
 }
 
 impl PortTable {
+    pub(crate) fn contains(&self, port: &PartialFlowPort) -> bool {
+        self.ids.contains_key(port)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn as_slice(&self) -> &[PartialFlowPort] {
+        &self.ports
+    }
+
     /// Intern a port. A heap port's root is interned first, so every row's
     /// root id is smaller than the row's own id.
     pub(crate) fn intern(&mut self, port: PartialFlowPort) -> PortId {

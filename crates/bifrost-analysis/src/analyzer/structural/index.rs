@@ -2492,6 +2492,7 @@ mod tests {
                 CompactRows::from_parts(
                     vec![0, 1],
                     vec![super::super::facts::RoleTarget {
+                        canonical_operator: None,
                         role: Role::Body,
                         mode: brokk_bifrost_core::analyzer::structural::facts::ArgumentMode::Plain,
                         keyword: None,
@@ -2850,6 +2851,7 @@ mod tests {
                 end_byte: source.len(),
             };
             let target = RoleTarget {
+                canonical_operator: None,
                 role: Role::Callee,
                 mode: brokk_bifrost_core::analyzer::structural::facts::ArgumentMode::Plain,
                 keyword: None,

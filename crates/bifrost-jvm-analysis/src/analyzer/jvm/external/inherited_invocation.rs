@@ -230,14 +230,17 @@ fn certified_source_erasure(
     owner: &TypeFact,
     signature: &brokk_bifrost_analysis::analyzer::semantic_model::Signature,
 ) -> bool {
-    is_exact_jdk_source_archive(
-        &declaring.provenance.producer,
-        declaring.provenance.extraction.as_ref(),
-    ) && (signature.type_parameters.is_empty()
-        || is_exact_jdk_source_archive(
-            &member.provenance.producer,
-            member.provenance.extraction.as_ref(),
-        ))
+    declaring.provenance.completeness
+        == brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelCompleteness::Complete
+        && is_exact_jdk_source_archive(
+            &declaring.provenance.producer,
+            declaring.provenance.extraction.as_ref(),
+        )
+        && (signature.type_parameters.is_empty()
+            || is_exact_jdk_source_archive(
+                &member.provenance.producer,
+                member.provenance.extraction.as_ref(),
+            ))
         && owner
             .jvm_inventory
             .as_ref()
@@ -531,11 +534,11 @@ fn owner_accounting_allows_proof(
     requires_receipt: bool,
     named_losses: bool,
 ) -> bool {
-    named_losses || (complete && !requires_receipt)
+    complete && (!requires_receipt || named_losses)
 }
 
-// Partial extraction can prove this owner only when the producer accounts
-// for every loss and none touches this declaration or queried family.
+// A complete provider must also account for every required loss receipt,
+// and no loss may touch this declaration or queried family.
 pub(super) fn owner_inventory_intact(
     surface: &JvmExternalDeclarations<'_>,
     declaring: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
@@ -898,6 +901,10 @@ fn local_constructor_invocation_inner(
         || root.qualified_name != owner_name
         || &root.provenance.pack_id != pack_id
     {
+        return None;
+    }
+    if !owner_inventory_intact(surface, &root, Some("<init>")) {
+        *affected = true;
         return None;
     }
     // Older schemas cannot contain hierarchy-only records. A selected pack
@@ -2893,15 +2900,17 @@ fn collect_invocation_family(
     let root_interface = pack_external_type(&root)?.kind == JvmExternalTypeKind::Interface;
     let root_concrete = root_fact.type_kind == TypeKind::Class && !root_fact.is_abstract;
     let root_type_parameters = root_fact.type_parameters.clone();
-    let root_bounds_certified = is_exact_jdk_source_archive(
-        &root.provenance.producer,
-        root.provenance.extraction.as_ref(),
-    ) && root_fact
-        .jvm_inventory
-        .as_ref()
-        .map_or(root_fact.callable_surface_complete, |inventory| {
-            inventory.supertypes_complete
-        });
+    let root_bounds_certified = owner_inventory_intact(surface, &root, None)
+        && is_exact_jdk_source_archive(
+            &root.provenance.producer,
+            root.provenance.extraction.as_ref(),
+        )
+        && root_fact
+            .jvm_inventory
+            .as_ref()
+            .map_or(root_fact.callable_surface_complete, |inventory| {
+                inventory.supertypes_complete
+            });
     let retained_root_fact = root_fact.clone();
     let mut invocation_complete = true;
     let mut dispatch_complete = true;
@@ -4604,6 +4613,8 @@ mod source_archive_tests {
         assert!(owner_accounting_allows_proof(true, true, true));
         assert!(owner_accounting_allows_proof(true, false, false));
         assert!(!owner_accounting_allows_proof(false, false, false));
+        assert!(!owner_accounting_allows_proof(false, true, true));
+        assert!(!owner_accounting_allows_proof(false, false, true));
     }
 }
 

@@ -363,6 +363,15 @@ pub trait StoreImportGraphApi: Send + Sync {
         paths: &[String],
         edge_limit: usize,
     ) -> Result<Option<WorkspaceImportGraphRead>>;
+    fn read_workspace_reverse_import_edges(
+        &self,
+        workspace_id: &WorkspaceId,
+        content_identity: &[u8; 32],
+        config_debug: &str,
+        languages: &[String],
+        paths: &[String],
+        edge_limit: usize,
+    ) -> Result<Option<WorkspaceImportGraphRead>>;
     fn workspace_import_graph_base(
         &self,
         workspace_id: &WorkspaceId,

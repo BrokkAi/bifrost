@@ -873,6 +873,10 @@
 # #20992: unrelated walk or owner declaration-list gaps no longer make
 # non-trait members incomplete; probe read gaps make them incomplete.
 20992-rust-non-trait-member-family-prewalk
+# #21138: JVM exhaustion requires effective pack Complete; raw class-jar identity/seal.
+21138-jvm-partial-pack-reader-trust-exhaustive
+
+21381-completeness-bit-merge
 21386-go-fortest-method-family-fail-closed
 21280-python-rebound-receiver-fields
 21121-rust-ancestors-generated-surface
@@ -881,14 +885,29 @@
 21006-open-hierarchy-assertion-uncertainty
 # #20378: Java qualified calls retain affirmative access denials when final selection is empty.
 20378-access-denial-evidence
+21554-python-class-literal-attrs
+20012-import-source-gaps
 21540-php-file-scope-initializer
 21527-trait-ancestors-fail-closed
 21563-python-mro-class-dict-group
 21606-php-closure-this-capture-gap
+21641-python-world-super-model-rank
+21684-python-alias-binder-panic
 21540-executable-file-initializer-callers
 
 # #21672: compatible StaticMemory gaps merge into one row.
 21672-shared-compatible-gap-merge
 21617-jvm-summary-bind-guard
 21619-php-backtick-shell-command
+21106-fail-closed-type-ancestors
+20012-js-ts-module-resolution-modes
 21770-java-recovered-scope-visibility
+21800-js-ts-string-switch-selector
+21879-ruby-withdraw-exact-singleton
+21794-type-flow-rebind-gaps
+21809-implicit-conversion-call-points
+21792-php-byref-rebind-gap
+21809-computed-key-and-delete-call-points
+21894-ruby-possible-singleton-targets
+4683-python-local-lambda-creation
+21941-unresolved-external-extends-import-routing

@@ -570,6 +570,8 @@ pub enum RustGeneratedSurfaceReason {
     GeneratedSurface,
     MissingProperty,
     AmbiguousDeclarationKind,
+    /// An unexpanded macro may introduce an impl anywhere in the workspace.
+    UnexpandedImplBoundary,
 }
 
 impl RustProofCompletion {

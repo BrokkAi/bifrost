@@ -39,3 +39,8 @@
 5658-r3b-type-checking-open
 21280-python-rebound-receiver-fields
 21576-binding-gaps-for-skipped-producers
+21801-python-local-dictionary-string-keys
+21802-python-closed-list-aliases-and-operands
+21799-python-dict-items-view-slots
+21684-python-alias-binder-panic
+4683-python-local-lambda-creation

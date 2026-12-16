@@ -7,8 +7,6 @@
 //! tries a wider mapping when the narrowest one has no executable observation,
 //! so a selected member name can reach its enclosing field load.
 
-use std::sync::Arc;
-
 use brokk_bifrost_core::analyzer::usages::reference_site::node_range;
 
 use brokk_bifrost_core::analyzer::model::Range;
@@ -44,8 +42,7 @@ use crate::analyzer::semantic::OracleCandidate;
 use crate::analyzer::semantic::PointsToResult;
 
 use crate::analyzer::semantic::ProcedureHandle;
-
-use crate::analyzer::semantic::SemanticArtifact;
+use crate::analyzer::semantic::SourceCallCandidates;
 
 use crate::analyzer::semantic::SemanticCallSite;
 
@@ -502,7 +499,7 @@ pub fn source_outcome_without_value<T, U>(outcome: SemanticOutcome<U>) -> Semant
 /// oracle's source-observation limit omitted an equally narrow call site.
 #[doc(hidden)]
 pub fn source_call_sites(
-    artifact: &Arc<SemanticArtifact>,
+    indexed: &SourceCallCandidates<'_>,
     procedures: &[ProcedureHandle],
     range: Range,
     limit: usize,
@@ -511,11 +508,10 @@ pub fn source_call_sites(
 ) -> Result<(Vec<CallSiteHandle>, bool), Interruption> {
     let mut best_width = None;
     let mut calls = Vec::new();
-    let indexed = artifact.procedures_with_call_source_containing(range);
     for procedure_handle in procedures {
         if procedure_handle.durable_key().2
             == crate::analyzer::semantic::ProcedureInterpretation::Base
-            && !indexed.contains(&procedure_handle.id())
+            && !indexed.procedures().contains(&procedure_handle.id())
         {
             continue;
         }

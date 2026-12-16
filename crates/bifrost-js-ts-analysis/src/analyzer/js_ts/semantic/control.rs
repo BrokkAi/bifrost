@@ -77,6 +77,7 @@ pub(in crate::analyzer::js_ts::semantic) fn lower_procedure<'tree, 'targets>(
         } else {
             HashSet::default()
         },
+        module_const_reads: spec.module_const_reads.clone(),
         parentless: spec.lexical_parent.is_none() && spec.body.kind() != "program",
         module_body: spec.body.kind() == "program",
         module_member_writes,
@@ -828,10 +829,31 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), TsLoweringError> {
-        let left = required_field(node, "left")?;
+        let original_left = required_field(node, "left")?;
+        let unwrapped = Self::unwrap_reference_target(original_left);
+        let left = if matches!(
+            unwrapped.kind(),
+            "member_expression" | "subscript_expression"
+        ) {
+            unwrapped
+        } else {
+            original_left
+        };
         let right = required_field(node, "right")?;
-        let terminal = self.point(builder, node, Vec::new())?;
         let member = matches!(left.kind(), "member_expression" | "subscript_expression");
+        if member && Self::statically_throwing_reference(left, false)? {
+            self.implicit_abort_route(builder, node, entry, scope, stack)?;
+            return self.abort_property_reference(
+                builder,
+                node,
+                left,
+                entry,
+                Some(right),
+                scope,
+                stack,
+            );
+        }
+        let terminal = self.point(builder, node, Vec::new())?;
         let store_attempt = if member {
             self.implicit_abort_route(builder, node, entry, scope, stack)?;
             self.member_store_attempt(builder, node, terminal, scope, stack)?
@@ -872,14 +894,111 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.edge(builder, terminal, next)?;
             evaluations
         };
+        let store_next = if left.kind() == "subscript_expression" {
+            self.property_key_step(
+                builder,
+                left.child_by_field_name("index"),
+                left,
+                EdgeTarget::normal(store_attempt),
+                scope,
+                stack,
+            )?
+        } else {
+            EdgeTarget::normal(store_attempt)
+        };
+        self.schedule_expressions(builder, entry, &evaluations, store_next, scope, stack)
+    }
+
+    /// A point-scoped Calls gap with no impacts marks a hidden call for type
+    /// flow, scalar state, and flow state. Heap consumers track escapes,
+    /// captures and operand uses rather than blocking the whole procedure with
+    /// point-scoped HeapWrite or ValueFlow impacts.
+    fn record_implicit_call_marker(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        detail: &str,
+    ) -> Result<(), TsLoweringError> {
+        self.add_gap(
+            builder,
+            point,
+            SemanticGapSubject::Point,
+            SemanticCapability::Calls,
+            SemanticGapKind::Unknown,
+            detail,
+        )
+    }
+
+    fn statically_throws_on_property_access(object: Node<'tree>) -> bool {
+        Self::syntactically_nullish(object)
+    }
+
+    fn statically_throwing_reference(
+        target: Node<'tree>,
+        deleting: bool,
+    ) -> Result<bool, TsLoweringError> {
+        if continuous_optional_chain(target) {
+            return Ok(false);
+        }
+        let object = required_field(target, "object")?;
+        Ok(Self::statically_throws_on_property_access(object)
+            || (deleting && object.kind() == "super"))
+    }
+
+    // Dynamic receiver checks remain covered by the existing abort routes (#19506).
+    // A statically failing reference has no normal continuation or key conversion.
+    #[allow(clippy::too_many_arguments)]
+    fn abort_property_reference(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        target: Node<'tree>,
+        entry: ProgramPointId,
+        right: Option<Node<'tree>>,
+        scope: ScopeFrameId,
+        stack: &mut Vec<Work<'tree>>,
+    ) -> Result<(), TsLoweringError> {
+        let abort = self.point(builder, node, Vec::new())?;
+        self.implicit_abort_route(builder, node, abort, scope, stack)?;
+        let mut evaluations = vec![required_field(target, "object")?];
+        if target.kind() == "subscript_expression" {
+            evaluations.push(required_field(target, "index")?);
+        }
+        evaluations.extend(right);
         self.schedule_expressions(
             builder,
             entry,
             &evaluations,
-            EdgeTarget::normal(store_attempt),
+            EdgeTarget::normal(abort),
             scope,
             stack,
         )
+    }
+
+    fn property_key_step(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        key: Option<Node<'tree>>,
+        owner: Node<'tree>,
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut Vec<Work<'tree>>,
+    ) -> Result<EdgeTarget, TsLoweringError> {
+        if !owner.has_error()
+            && !owner.is_missing()
+            && key.is_some_and(Self::expression_result_is_primitive)
+        {
+            return Ok(next);
+        }
+        let point = self.point(builder, owner, Vec::new())?;
+        self.record_implicit_call_marker(
+            builder,
+            point,
+            "computed property key conversion may invoke user code",
+        )?;
+        self.implicit_abort_route(builder, owner, point, scope, stack)?;
+        self.edge(builder, point, next)?;
+        Ok(EdgeTarget::normal(point))
     }
 
     fn member_store_attempt(
@@ -1081,7 +1200,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), TsLoweringError> {
-        let left = required_field(node, "left")?;
+        let original_left = required_field(node, "left")?;
+        let unwrapped = Self::unwrap_reference_target(original_left);
+        let left = if matches!(
+            unwrapped.kind(),
+            "member_expression" | "subscript_expression"
+        ) {
+            unwrapped
+        } else {
+            original_left
+        };
         let right = required_field(node, "right")?;
         if !matches!(
             left.kind(),
@@ -1101,6 +1229,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // failure leaves after both operands, from the coercion point below.
         if operation_can_throw_implicitly(node) {
             self.implicit_abort_route(builder, node, entry, scope, stack)?;
+        }
+        if matches!(left.kind(), "member_expression" | "subscript_expression")
+            && Self::statically_throwing_reference(left, false)?
+        {
+            return self.abort_property_reference(builder, node, left, entry, None, scope, stack);
         }
         let operator = required_field(node, "operator")?.kind();
         let arithmetic = matches!(
@@ -1231,6 +1364,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // Reads do not yet have their own exceptional edges (#19506).
         // Preserve both pre-evaluation and post-operand abort paths.
         self.implicit_abort_route(builder, node, entry, scope, stack)?;
+        let target = Self::unwrap_reference_target(argument);
+        if matches!(target.kind(), "member_expression" | "subscript_expression")
+            && Self::statically_throwing_reference(target, false)?
+        {
+            return self.abort_property_reference(builder, node, target, entry, None, scope, stack);
+        }
         let read_done = self.point(builder, node, Vec::new())?;
         self.implicit_abort_route(builder, node, read_done, scope, stack)?;
         // ToNumeric of a primitive runs no user code.
@@ -1971,6 +2110,94 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         ))
     }
 
+    // Child evaluation is lowered separately from the resulting value.
+    fn conversion_value_operand(mut operand: Node<'tree>) -> Option<Node<'tree>> {
+        loop {
+            if operand.has_error() || operand.is_missing() {
+                return None;
+            }
+            let next = match operand.kind() {
+                "parenthesized_expression" => {
+                    let children = named_children(operand)
+                        .into_iter()
+                        .filter(|child| !child.is_extra())
+                        .collect::<Vec<_>>();
+                    if children.len() != 1 {
+                        return None;
+                    }
+                    Some(children[0])
+                }
+                "as_expression"
+                | "satisfies_expression"
+                | "type_assertion"
+                | "non_null_expression" => ts_type_wrapper_operand(operand),
+                "sequence_expression" => named_children(operand)
+                    .into_iter()
+                    .rev()
+                    .find(|child| !child.is_extra()),
+                "assignment_expression" => operand.child_by_field_name("right"),
+                _ => return Some(operand),
+            };
+            operand = next?;
+        }
+    }
+
+    fn expression_result_is_primitive(operand: Node<'tree>) -> bool {
+        let Some(operand) = Self::conversion_value_operand(operand) else {
+            return false;
+        };
+        match operand.kind() {
+            "number" | "string" | "true" | "false" | "null" | "update_expression" => true,
+            "template_string" => !operand.parent().is_some_and(|p| {
+                p.kind() == "call_expression" && p.child_by_field_name("arguments") == Some(operand)
+            }),
+            "unary_expression" => operand.child_by_field_name("operator").is_some_and(|op| {
+                matches!(
+                    op.kind(),
+                    "+" | "-" | "~" | "!" | "typeof" | "void" | "delete"
+                )
+            }),
+            "binary_expression" => operand.child_by_field_name("operator").is_some_and(|op| {
+                matches!(
+                    op.kind(),
+                    "+" | "-"
+                        | "*"
+                        | "/"
+                        | "%"
+                        | "**"
+                        | "<<"
+                        | ">>"
+                        | ">>>"
+                        | "&"
+                        | "|"
+                        | "^"
+                        | "<"
+                        | "<="
+                        | ">"
+                        | ">="
+                        | "=="
+                        | "!="
+                        | "==="
+                        | "!=="
+                        | "in"
+                        | "instanceof"
+                )
+            }),
+            _ => false,
+        }
+    }
+
+    fn syntactically_nullish(operand: Node<'tree>) -> bool {
+        let Some(operand) = Self::conversion_value_operand(operand) else {
+            return false;
+        };
+        operand.kind() == "null"
+            || (operand.kind() == "unary_expression"
+                && operand
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "void"))
+    }
+
     /// Whether the binding the identifier `target` reads holds only
     /// primitive values, so converting it runs no `valueOf` or
     /// `Symbol.toPrimitive` code. The binding must be a procedure-local
@@ -2537,6 +2764,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             || self.is_bound_undefined(node)
         {
             self.emit_lexical_input_flow(builder, node, entry, result)?;
+            if self.is_module_const_read(node) {
+                self.implicit_abort_route(builder, node, entry, scope, stack)?;
+            }
         }
         match node.kind() {
             "new_expression"
@@ -2759,6 +2989,23 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     Ok(())
                 }
             }
+            "method_definition"
+                if node.parent().is_some_and(|p| p.kind() == "object")
+                    && node
+                        .child_by_field_name("name")
+                        .is_some_and(|n| n.kind() == "computed_property_name") =>
+            {
+                let name = required_field(node, "name")?;
+                let creation = self.point(builder, node, Vec::new())?;
+                self.callable_expression(builder, node, creation, next)?;
+                stack.push(Work::Expression {
+                    node: name,
+                    entry,
+                    next: EdgeTarget::normal(creation),
+                    scope,
+                });
+                Ok(())
+            }
             kind if is_callable_kind(kind) => self.callable_expression(builder, node, entry, next),
             "parenthesized_expression" => {
                 let value = node
@@ -2853,6 +3100,17 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             "member_expression" | "subscript_expression" => {
                 self.member_expression(builder, node, entry, next, scope, chain_skip, stack)
             }
+            "unary_expression"
+                if node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "delete")
+                    && node.child_by_field_name("argument").is_some_and(|arg| {
+                        let target = Self::unwrap_reference_target(arg);
+                        matches!(target.kind(), "member_expression" | "subscript_expression")
+                    }) =>
+            {
+                self.delete_member_expression(builder, node, entry, next, scope, stack)
+            }
             "unary_expression" | "binary_expression" => {
                 if operation_can_throw_implicitly(node) {
                     self.implicit_abort_route(builder, node, entry, scope, stack)?;
@@ -2887,6 +3145,42 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 let operation = if operation_can_throw_implicitly(node) {
                     let point = self.point(builder, node, Vec::new())?;
                     self.implicit_abort_route(builder, node, point, scope, stack)?;
+                    let op = node.child_by_field_name("operator").map(|op| op.kind());
+                    let may_call = node.has_error()
+                        || node.is_missing()
+                        || match op {
+                            Some("in") => !children
+                                .first()
+                                .is_some_and(|left| left.kind() == "private_property_identifier"),
+                            Some("instanceof") => !children
+                                .get(1)
+                                .is_some_and(|right| Self::expression_result_is_primitive(*right)),
+                            Some("==" | "!=") => {
+                                !children
+                                    .iter()
+                                    .any(|child| Self::syntactically_nullish(*child))
+                                    && children
+                                        .iter()
+                                        .any(|child| !Self::expression_result_is_primitive(*child))
+                            }
+                            Some(
+                                "+" | "-" | "~" | "*" | "/" | "%" | "**" | "<<" | ">>" | ">>>"
+                                | "&" | "|" | "^" | "<" | "<=" | ">" | ">=",
+                            ) => children
+                                .iter()
+                                .any(|child| !Self::expression_result_is_primitive(*child)),
+                            _ => false,
+                        };
+                    if may_call {
+                        self.add_gap(
+                            builder,
+                            point,
+                            SemanticGapSubject::Point,
+                            SemanticCapability::Calls,
+                            SemanticGapKind::Unknown,
+                            "operator coercion may invoke user code and change state",
+                        )?;
+                    }
                     self.edge(builder, point, EdgeTarget::normal(terminal))?;
                     point
                 } else {
@@ -3036,6 +3330,26 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         for operand in operands.iter().rev() {
                             let conversion = self.point(builder, *operand, Vec::new())?;
                             self.implicit_abort_route(builder, node, conversion, scope, stack)?;
+                            let values = named_children(*operand)
+                                .into_iter()
+                                .filter(|child| !child.is_extra())
+                                .collect::<Vec<_>>();
+                            if operand.has_error()
+                                || operand.is_missing()
+                                || node.has_error()
+                                || node.is_missing()
+                                || values.len() != 1
+                                || !Self::expression_result_is_primitive(values[0])
+                            {
+                                self.add_gap(
+                                    builder,
+                                    conversion,
+                                    SemanticGapSubject::Point,
+                                    SemanticCapability::Calls,
+                                    SemanticGapKind::Unknown,
+                                    "template substitution conversion may invoke user code",
+                                )?;
+                            }
                             self.edge(builder, conversion, EdgeTarget::normal(next_operand))?;
                             let operand_entry = self.point(builder, *operand, Vec::new())?;
                             stack.push(Work::Expression {
@@ -3090,9 +3404,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     self.expression_children(builder, node, entry, next, scope, stack)
                 }
             }
+            "computed_property_name" => {
+                let children = named_children(node)
+                    .into_iter()
+                    .filter(|child| !child.is_extra())
+                    .collect::<Vec<_>>();
+                let key = if children.len() == 1 {
+                    Some(children[0])
+                } else {
+                    None
+                };
+                let conversion = self.property_key_step(builder, key, node, next, scope, stack)?;
+                self.schedule_expressions(builder, entry, &children, conversion, scope, stack)
+            }
             "pair"
             | "spread_element"
-            | "computed_property_name"
             | "jsx_expression"
             | "jsx_attribute"
             | "jsx_opening_element"
@@ -3111,7 +3437,25 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     SemanticGapKind::Unsupported,
                     "JSX runtime construction depends on the configured JSX transform",
                 )?;
-                self.expression_children(builder, node, entry, next, scope, stack)
+                let construction = self.point(builder, node, Vec::new())?;
+                self.add_gap(
+                    builder,
+                    construction,
+                    SemanticGapSubject::Point,
+                    SemanticCapability::Calls,
+                    SemanticGapKind::Unsupported,
+                    "JSX runtime construction depends on the configured JSX transform",
+                )?;
+                self.implicit_abort_route(builder, node, construction, scope, stack)?;
+                self.edge(builder, construction, next)?;
+                self.expression_children(
+                    builder,
+                    node,
+                    entry,
+                    EdgeTarget::normal(construction),
+                    scope,
+                    stack,
+                )
             }
             kind if is_runtime_leaf(kind) => self.edge(builder, entry, next),
             _ => self.unhandled_control_syntax(builder, node, entry, next),
@@ -3184,6 +3528,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), TsLoweringError> {
         let object = required_field(node, "object")?;
+        if Self::statically_throwing_reference(node, false)? {
+            return self.abort_property_reference(builder, node, node, entry, None, scope, stack);
+        }
         let access = self.point(builder, node, Vec::new())?;
         // A field read on an established plain object local resolves to a
         // data property of the local literal: no accessor, proxy trap, or
@@ -3201,66 +3548,80 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 .is_some_and(|field| field.as_ref() != "property_identifier:__proto__");
         let established_array_base =
             index.is_some_and(|index| self.established_array_base(node, object, index));
-        if !established_plain_base && !established_array_base && !established_array_element {
+        let established_switch_string_index = index.is_some()
+            && super::constant_string_selector::switch_selector_string_value(
+                node,
+                self.prepared.source(),
+            )
+            .is_some();
+        if !established_plain_base
+            && !established_array_base
+            && !established_array_element
+            && !established_switch_string_index
+        {
             self.implicit_exception_gap(builder, access, scope, node)?;
         }
         if node.kind() == "subscript_expression" {
             let index = index.expect("subscript expressions have an index field");
-            let base = self.node_value(builder, object)?;
-            let index_value = self.index_value(builder, index)?;
-            let result = self.node_value(builder, node)?;
-            let runtime_key = brokk_bifrost_js_ts::syntax::static_runtime_keyed_access(
-                node,
-                self.lexical_bindings,
-                self.prepared.source(),
-            );
-            let location_kind = match runtime_key.as_ref() {
-                Some(brokk_bifrost_js_ts::syntax::JsTsRuntimeAccessKey::Property(key)) => {
-                    MemoryLocationKind::Property {
-                        base,
-                        key: key.clone(),
+            if !established_switch_string_index {
+                let base = self.node_value(builder, object)?;
+                let index_value = self.index_value(builder, index)?;
+                let result = self.node_value(builder, node)?;
+                let runtime_key = brokk_bifrost_js_ts::syntax::static_runtime_keyed_access(
+                    node,
+                    self.lexical_bindings,
+                    self.prepared.source(),
+                );
+                let location_kind = match runtime_key.as_ref() {
+                    Some(brokk_bifrost_js_ts::syntax::JsTsRuntimeAccessKey::Property(key)) => {
+                        MemoryLocationKind::Property {
+                            base,
+                            key: key.clone(),
+                        }
                     }
-                }
-                Some(brokk_bifrost_js_ts::syntax::JsTsRuntimeAccessKey::Index(index)) => {
-                    MemoryLocationKind::Index {
+                    Some(brokk_bifrost_js_ts::syntax::JsTsRuntimeAccessKey::Index(index)) => {
+                        MemoryLocationKind::Index {
+                            base,
+                            index: Some(index_value),
+                            constant_index: Some(u128::from(*index)),
+                            identity: brokk_bifrost_analysis::analyzer::semantic::IndexedLocationIdentity::Element,
+                        }
+                    }
+                    None => MemoryLocationKind::Index {
                         base,
                         index: Some(index_value),
-                        constant_index: Some(u128::from(*index)),
+                        constant_index: None,
                         identity: brokk_bifrost_analysis::analyzer::semantic::IndexedLocationIdentity::Element,
-                    }
-                }
-                None => MemoryLocationKind::Index {
-                    base,
-                    index: Some(index_value),
-                    constant_index: None,
-                    identity: brokk_bifrost_analysis::analyzer::semantic::IndexedLocationIdentity::Element,
-                },
-                Some(brokk_bifrost_js_ts::syntax::JsTsRuntimeAccessKey::Dynamic)
-                | Some(brokk_bifrost_js_ts::syntax::JsTsRuntimeAccessKey::Unsupported) => {
-                    unreachable!("runtime keyed access helper only returns static keys")
-                }
-            };
-            let property_access = matches!(&location_kind, MemoryLocationKind::Property { .. });
-            let location = self
-                .session
-                .add_memory_location(builder, access, location_kind)?;
-            self.append_effect(
-                builder,
-                access,
-                SemanticEffect::MemoryLoad {
-                    kind: if property_access {
-                        MemoryAccessKind::Property
-                    } else {
-                        MemoryAccessKind::Index
                     },
-                    location,
-                    result,
-                },
-            )?;
-            if property_access {
-                self.add_field_identity_gap(builder, access, location)?;
-            } else if !established_array_base {
-                self.add_index_identity_gap(builder, access, location)?;
+                    Some(brokk_bifrost_js_ts::syntax::JsTsRuntimeAccessKey::Dynamic)
+                    | Some(brokk_bifrost_js_ts::syntax::JsTsRuntimeAccessKey::Unsupported) => {
+                        unreachable!("runtime keyed access helper only returns static keys")
+                    }
+                };
+                let property_access = matches!(&location_kind, MemoryLocationKind::Property { .. });
+                let location = self
+                    .session
+                    .add_memory_location(builder, access, location_kind)?;
+                self.append_effect(
+                    builder,
+                    access,
+                    SemanticEffect::MemoryLoad {
+                        kind: if property_access {
+                            MemoryAccessKind::Property
+                        } else {
+                            MemoryAccessKind::Index
+                        },
+                        location,
+                        result,
+                    },
+                )?;
+                if property_access {
+                    self.add_field_identity_gap(builder, access, location)?;
+                } else if !established_array_base {
+                    self.add_index_identity_gap(builder, access, location)?;
+                }
+            } else {
+                self.node_value(builder, node)?;
             }
         } else {
             let property = required_field(node, "property")?;
@@ -3318,6 +3679,18 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )?;
         }
         self.edge(builder, access, next)?;
+        let access_next = if let Some(index) = index {
+            self.property_key_step(
+                builder,
+                Some(index),
+                node,
+                EdgeTarget::normal(access),
+                scope,
+                stack,
+            )?
+        } else {
+            EdgeTarget::normal(access)
+        };
 
         let after_object = if node.child_by_field_name("optional_chain").is_some()
             || has_child_kind(node, "optional_chain")
@@ -3331,7 +3704,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 stack.push(Work::Expression {
                     node: index,
                     entry: index_entry,
-                    next: EdgeTarget::normal(access),
+                    next: access_next,
                     scope,
                 });
             } else {
@@ -3343,7 +3716,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             stack.push(Work::Expression {
                 node: index,
                 entry: index_entry,
-                next: EdgeTarget::normal(access),
+                next: access_next,
                 scope,
             });
             index_entry
@@ -3360,6 +3733,101 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             EdgeTarget::normal(after_object),
             scope,
             chain_skip,
+        );
+        Ok(())
+    }
+
+    fn unwrap_reference_target(mut target: Node<'tree>) -> Node<'tree> {
+        loop {
+            let unwrapped = ts_unwrap_expression(target).unwrap_or(target);
+            if let Some(inner) = ts_type_wrapper_operand(unwrapped) {
+                target = inner;
+            } else {
+                return unwrapped;
+            }
+        }
+    }
+
+    fn delete_member_expression(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut Vec<Work<'tree>>,
+    ) -> Result<(), TsLoweringError> {
+        self.implicit_abort_route(builder, node, entry, scope, stack)?;
+        let argument = required_field(node, "argument")?;
+        let target = Self::unwrap_reference_target(argument);
+        let object = required_field(target, "object")?;
+        if Self::statically_throwing_reference(target, true)? {
+            return self.abort_property_reference(builder, node, target, entry, None, scope, stack);
+        }
+        let delete = self.point(builder, node, Vec::new())?;
+        self.record_implicit_call_marker(
+            builder,
+            delete,
+            "property deletion may invoke user code",
+        )?;
+        self.implicit_abort_route(builder, node, delete, scope, stack)?;
+        let delete_write = self.point(builder, node, Vec::new())?;
+        self.session.add_gap_with_impacts(
+            builder,
+            delete_write,
+            SemanticGapSubject::Point,
+            if target.kind() == "subscript_expression" {
+                SemanticCapability::IndexMemory
+            } else {
+                SemanticCapability::FieldMemory
+            },
+            SemanticGapImpacts::single(SemanticGapImpact::HeapRead)
+                .with(SemanticGapImpact::HeapWrite)
+                .with(SemanticGapImpact::Aliasing),
+            SemanticGapKind::Unsupported,
+            "property deletion memory mutation is not yet lowered",
+        )?;
+        self.implicit_abort_route(builder, node, delete_write, scope, stack)?;
+        self.edge(builder, delete, EdgeTarget::normal(delete_write))?;
+        self.edge(builder, delete_write, next)?;
+        let operation = if target.kind() == "subscript_expression" {
+            let index = required_field(target, "index")?;
+            let conversion = self.property_key_step(
+                builder,
+                Some(index),
+                target,
+                EdgeTarget::normal(delete),
+                scope,
+                stack,
+            )?;
+            let index_entry = self.point(builder, index, Vec::new())?;
+            stack.push(Work::Expression {
+                node: index,
+                entry: index_entry,
+                next: conversion,
+                scope,
+            });
+            index_entry
+        } else {
+            delete
+        };
+        let after_object = if target.child_by_field_name("optional_chain").is_some()
+            || has_child_kind(target, "optional_chain")
+        {
+            let decision = self.point(builder, target, Vec::new())?;
+            self.edge(builder, decision, EdgeTarget::conditional_false(next.point))?;
+            self.edge(builder, decision, EdgeTarget::conditional_true(operation))?;
+            decision
+        } else {
+            operation
+        };
+        self.push_chain_expression(
+            stack,
+            object,
+            entry,
+            EdgeTarget::normal(after_object),
+            scope,
+            Some(next),
         );
         Ok(())
     }

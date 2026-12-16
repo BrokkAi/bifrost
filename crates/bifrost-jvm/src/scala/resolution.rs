@@ -639,7 +639,7 @@ pub(super) fn extract_scala_resolution<'source>(
     builder.finish_generic_formals();
     // Companion relations and projected aliases must exist before regions are
     // copied from their canonical source declarations.
-    builder.finish_access_boundaries(root, source_declarations);
+    builder.finish_access_boundaries(root, source_declarations, package_contexts);
     builder.repair_value_reference_owners();
     // The shared lowering contracts are checked against the finished fact set,
     // so each repair runs after every pass that can publish a row.
@@ -1457,8 +1457,9 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
 
     fn finish_access_boundaries(
         &mut self,
-        root: Node<'source>,
+        _root: Node<'source>,
         source: &brokk_bifrost_core::analyzer::scala_facts::ScalaSourceFacts,
+        package_contexts: &crate::scala::graph::syntax::ScalaPackageContextIndex,
     ) {
         use brokk_bifrost_core::analyzer::source_facts::DeclarationAccessBoundary;
         let template_sites = self
@@ -1553,7 +1554,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                         };
                         self.facts.add_route_gap(site, classified_route);
                     };
-                    if !publish_reference {
+                    if !publish_reference || crate::recovered_name(qualifier, self.source) {
                         continue;
                     }
                     let reference =
@@ -1607,7 +1608,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                 brokk_bifrost_core::analyzer::resolution_facts::ResolutionDeclarationAccessBoundaryFact { declaration: site, boundary: boundary.clone() }
             );
             if publish_reference {
-                pending.push((site, qualifier, scope, boundary));
+                pending.push((site, modifier_owner, qualifier, scope, boundary));
             }
         }
         // Every native projection of one source declaration shares its region.
@@ -1697,42 +1698,16 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             });
         }
         let mut package_targets = HashMap::default();
-        for (owner, qualifier, scope, boundary) in pending {
+        for (owner, modifier_owner, qualifier, scope, boundary) in pending {
             let target = match boundary {
                 DeclarationAccessBoundary::Template(target) => target,
                 DeclarationAccessBoundary::Package(package) => {
-                    if let Some(&target) = package_targets.get(&package) {
+                    let segment = scala_package_boundary_node(modifier_owner, package_contexts, &package)
+                        .expect("canonical Scala package boundary uses the same modifier owner and AST selection");
+                    let key = (segment.start_byte(), segment.end_byte());
+                    if let Some(&target) = package_targets.get(&key) {
                         target
                     } else {
-                        // Recover the already selected package owner from AST
-                        // package segments. No import/type namespace participates.
-                        let mut clauses = root
-                            .named_children(&mut root.walk())
-                            .filter(|node| {
-                                node.kind() == "package_clause"
-                                    && node.child_by_field_name("body").is_none()
-                                    && node.start_byte() <= qualifier.start_byte()
-                            })
-                            .collect::<Vec<_>>();
-                        let node = self.declaration_nodes[&owner];
-                        clauses.extend(package_ancestor_nodes(node));
-                        clauses.sort_unstable_by_key(Node::start_byte);
-                        clauses.dedup_by_key(|node| node.id());
-                        let mut path = Vec::new();
-                        let mut selected = None;
-                        for clause in clauses {
-                            if let Some(name) = clause.child_by_field_name("name") {
-                                for segment in package_name_nodes(name) {
-                                    path.push(node_text(segment, self.source));
-                                    if path.join(".") == package {
-                                        selected = Some(segment);
-                                    }
-                                }
-                            }
-                        }
-                        let segment = selected.expect(
-                            "a source-selected package boundary has an AST package segment",
-                        );
                         let target = self.add_site_distinct(
                             segment,
                             ResolutionSiteKind::PackageDeclaration,
@@ -1751,7 +1726,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                             declaration,
                             DeclarationKind::BlockLocalItem,
                         );
-                        package_targets.insert(package, target);
+                        package_targets.insert(key, target);
                         target
                     }
                 }
@@ -8724,7 +8699,7 @@ impl<'collector, 'source> crate::closed_world::ClosedWorldAudit<'source>
     }
 }
 
-fn declaration_name(node: Node<'_>) -> Option<Node<'_>> {
+pub(super) fn declaration_name(node: Node<'_>) -> Option<Node<'_>> {
     node.child_by_field_name("name")
         .or_else(|| match node.kind() {
             "class_definition" | "trait_definition" | "object_definition" | "enum_definition"
@@ -9357,6 +9332,22 @@ fn has_package_scope_ancestor(node: Node<'_>) -> bool {
         current = parent.parent();
     }
     false
+}
+
+/// Resolve a canonical package region to its authored segment. Recovered
+/// paths that cannot be represented by the same segments are unavailable.
+pub(super) fn scala_package_boundary_node<'tree>(
+    node: Node<'tree>,
+    package_contexts: &crate::scala::graph::syntax::ScalaPackageContextIndex,
+    package: &str,
+) -> Option<Node<'tree>> {
+    let mut root = node;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let (start, end) = package_contexts.package_boundary_at(node.start_byte(), package)?;
+    let segment = root.named_descendant_for_byte_range(start, end)?;
+    (segment.start_byte() == start && segment.end_byte() == end).then_some(segment)
 }
 
 fn package_ancestor_nodes<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
@@ -11576,6 +11567,188 @@ mod tests {
             assert_eq!(
                 facts.type_slots[inputs[0].index()].role,
                 ResolutionTypeSlotRole::TargetTypeIdentity
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#21789: package qualifier navigation reused a different enclosing package site")]
+    fn repeated_package_blocks_target_their_own_segment() {
+        let source = "package a { package b; private[b] class C1 }\npackage a { package b; private[b] class C2 }";
+        let parsed = parse(source);
+        let facts = &parsed.resolution_facts;
+        let packages: Vec<_> = source
+            .match_indices("package b")
+            .map(|(i, _)| i + "package ".len())
+            .collect();
+        let qualifiers: Vec<_> = source
+            .match_indices("private[b]")
+            .map(|(i, _)| i + "private[".len())
+            .collect();
+        for (qualifier, package) in qualifiers.into_iter().zip(packages) {
+            let row = facts
+                .lexical_owner_references
+                .iter()
+                .find(|row| facts.sites[row.reference.index()].start_byte == qualifier)
+                .expect("qualifier reference");
+            let site = &facts.sites[row.declaration.expect("package target").index()];
+            assert_eq!((site.start_byte, site.end_byte), (package, package + 1));
+        }
+    }
+
+    #[test]
+    fn nested_sequential_package_boundaries_are_published() {
+        use brokk_bifrost_core::analyzer::source_facts::DeclarationAccessBoundary;
+        for source in [
+            "package a { package b; private[b] class C }",
+            "package a { package b; package c { private[b] class D } }",
+        ] {
+            let parsed = parse(source);
+            assert!(
+                parsed
+                    .resolution_facts
+                    .declaration_access_boundaries
+                    .iter()
+                    .any(|fact| {
+                        fact.boundary == DeclarationAccessBoundary::Package("a.b".to_string())
+                    }),
+                "{source}: {:?}",
+                parsed.resolution_facts.declaration_access_boundaries
+            );
+        }
+    }
+
+    #[test]
+    fn recovered_empty_qualifiers_do_not_publish_orphan_references() {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&crate::scala::language::LANGUAGE.into())
+            .expect("Scala grammar");
+        for (source, has_qualifier) in [
+            ("private[] class C", true),
+            ("private[ class C", false),
+            ("protected[] def f = 1", true),
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            eprintln!("{source}: {}", tree.root_node().to_sexp());
+            let parsed = parse(source);
+            let facts = &parsed.resolution_facts;
+            if has_qualifier {
+                assert!(
+                    facts.gaps.iter().any(|gap| matches!(
+                        gap.route(),
+                        Some(ResolutionRouteGap::UnknownAlias {
+                            owner: ResolutionRouteOwner::DeclarationAccess(_),
+                            ..
+                        })
+                    )),
+                    "{source}: {:?}",
+                    facts.gaps
+                );
+            }
+            for owner in &facts.reference_owners {
+                assert!(
+                    facts
+                        .identifiers
+                        .iter()
+                        .any(|id| id.site == owner.reference),
+                    "{source}: {owner:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovered_package_qualifiers_withhold_boundary_and_record_gap() {
+        use brokk_bifrost_core::analyzer::resolution_facts::{
+            ResolutionRouteGap, ResolutionRouteOwner,
+        };
+        for source in [
+            "package ${package}.x\nprivate[x] class W",
+            "package ${package}.x\nclass W private[x] (v: Int)",
+        ] {
+            let parsed = parse(source);
+            let facts = &parsed.resolution_facts;
+            assert!(
+                facts.declaration_access_boundaries.is_empty(),
+                "{source}: {:?}",
+                facts.declaration_access_boundaries
+            );
+            assert!(
+                facts.gaps.iter().any(|gap| matches!(
+                    gap.route(),
+                    Some(ResolutionRouteGap::UnknownAlias {
+                        owner: ResolutionRouteOwner::DeclarationAccess(_),
+                        ..
+                    })
+                )),
+                "{source}: {:?}",
+                facts.gaps
+            );
+        }
+    }
+
+    #[test]
+    fn recovered_inner_package_preserves_only_valid_outer_boundary() {
+        use brokk_bifrost_core::analyzer::source_facts::DeclarationAccessBoundary;
+        let mut parser = Parser::new();
+        parser
+            .set_language(&crate::scala::language::LANGUAGE.into())
+            .expect("Scala grammar");
+        for (qualifier, expected) in [("a", true), ("b", false)] {
+            let source = format!("package a {{ package b. {{ private[{qualifier}] class C }} }}");
+            let tree = parser.parse(&source, None).expect("Scala tree");
+            assert!(
+                tree.root_node().has_error(),
+                "{}",
+                tree.root_node().to_sexp()
+            );
+            let parsed = parse(&source);
+            let canonical = parsed
+                .source_facts
+                .as_ref()
+                .expect("source facts")
+                .scala
+                .as_ref()
+                .expect("Scala facts");
+            let has_canonical = canonical.declarations.iter().any(|fact| {
+                fact.access_boundary.as_ref().is_some_and(|boundary| {
+                    matches!(boundary, DeclarationAccessBoundary::Package(_))
+                })
+            });
+            let native = &parsed.resolution_facts;
+            let has_native = native
+                .declaration_access_boundaries
+                .iter()
+                .any(|fact| matches!(fact.boundary, DeclarationAccessBoundary::Package(_)));
+            assert_eq!(
+                has_canonical, expected,
+                "{source}: {:?}",
+                canonical.declarations
+            );
+            assert_eq!(
+                has_native, expected,
+                "{source}: {:?}",
+                native.declaration_access_boundaries
+            );
+            if expected {
+                assert!(
+                    canonical
+                        .declarations
+                        .iter()
+                        .any(|fact| fact.access_boundary
+                            == Some(DeclarationAccessBoundary::Package("a".to_string())))
+                );
+                assert!(native.declaration_access_boundaries.iter().any(
+                    |fact| fact.boundary == DeclarationAccessBoundary::Package("a".to_string())
+                ));
+            }
+            assert!(
+                native
+                    .reference_enumeration_gaps
+                    .iter()
+                    .any(|gap| gap.kind == ResolutionGapKind::MalformedSyntax),
+                "{source}"
             );
         }
     }

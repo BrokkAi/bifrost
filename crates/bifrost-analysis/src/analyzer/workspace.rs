@@ -10113,7 +10113,17 @@ impl WorkspaceAnalyzer {
             let (flows, admissions) = crate::analyzer::i_analyzer::QueryReadReceipt::capture(
                 self.analyzer(),
                 || {
-                    if let Some(flows) = self.stored_partial_flows(base)?.filter(|flows| flows.outcome != crate::analyzer::semantic::partial_flow::fixpoint::PartialFlowOutcome::ExceededBudget || base.interpretation() != crate::analyzer::semantic::ProcedureInterpretation::Base || base.artifact().stored_producer_exceeded_partial_flow(base.id())) {
+                    let stored = self.stored_partial_flows(base)?;
+                    if stored.is_none()
+                        && base.interpretation()
+                            == crate::analyzer::semantic::ProcedureInterpretation::Base
+                        && base
+                            .artifact()
+                            .stored_producer_exceeded_partial_flow(base.id())
+                    {
+                        return Ok(Some(crate::analyzer::semantic::partial_flow::fixpoint::ProcedurePartialFlows::without_flows(crate::analyzer::semantic::partial_flow::fixpoint::PartialFlowOutcome::ExceededBudget)));
+                    }
+                    if let Some(flows) = stored.filter(|flows| flows.outcome != crate::analyzer::semantic::partial_flow::fixpoint::PartialFlowOutcome::ExceededBudget || base.interpretation() != crate::analyzer::semantic::ProcedureInterpretation::Base || base.artifact().stored_producer_exceeded_partial_flow(base.id())) {
                         return Ok(Some(flows));
                     }
                     let projected =

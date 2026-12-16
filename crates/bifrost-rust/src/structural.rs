@@ -645,8 +645,9 @@ fn embedded_forest_refuses_format_parser_scratch_and_releases_prior_charges() {
 
 use brokk_bifrost_core::analyzer::model::AmbientUseRole;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
-    CalleeSpineStep, attach_role_with_derived_name, attach_terminal_callee, field_name_in_parent,
-    first_named_child, is_field_of, nearest_ancestor, node_range, terminal_callee_leaf,
+    CalleeSpineStep, attach_operator_role, attach_role_with_derived_name, attach_terminal_callee,
+    field_name_in_parent, first_named_child, is_field_of, nearest_ancestor, node_range,
+    terminal_callee_leaf,
 };
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     linear_chain_tokens, qualified_path_chain_root, spelled_generic_arity,
@@ -3112,6 +3113,10 @@ impl StructuralSpec for RustStructuralSpec {
         }
     }
 
+    fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+        &[(NormalizedKind::Assignment, Role::Operator)]
+    }
+
     fn should_extract(&self, node: Node<'_>, kind: NormalizedKind) -> bool {
         if kind == NormalizedKind::NumericLiteral {
             if node.kind() == "unary_expression" {
@@ -3634,6 +3639,7 @@ impl StructuralSpec for RustStructuralSpec {
             }
             NormalizedKind::Assignment => match node.kind() {
                 "const_item" | "static_item" => {
+                    attach_operator_role(sink, node, &["="], Some);
                     attach_outer_attribute_decorators(sink, node);
                     if let Some(name) = node.child_by_field_name("name") {
                         sink.role_named(Role::Left, name, name);
@@ -3644,6 +3650,7 @@ impl StructuralSpec for RustStructuralSpec {
                     }
                 }
                 "let_declaration" => {
+                    attach_operator_role(sink, node, &["="], Some);
                     if let Some(pattern) = node.child_by_field_name("pattern") {
                         attach_rust_role(sink, Role::Left, pattern, expression_name_node);
                         add_rust_let_pattern_names(sink, pattern);
@@ -3661,13 +3668,7 @@ impl StructuralSpec for RustStructuralSpec {
                     }
                     // A compound assignment names its operator; a plain one
                     // spells `=` as an anonymous token.
-                    let operator = node.child_by_field_name("operator").or_else(|| {
-                        let mut cursor = node.walk();
-                        node.children(&mut cursor).find(|child| child.kind() == "=")
-                    });
-                    if let Some(operator) = operator {
-                        sink.role_named(Role::Operator, operator, operator);
-                    }
+                    attach_operator_role(sink, node, &["="], Some);
                 }
                 _ => {}
             },

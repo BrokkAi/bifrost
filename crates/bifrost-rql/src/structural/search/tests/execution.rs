@@ -107,6 +107,175 @@ fn occurrence_target_diagnostics_are_grouped_per_file() {
 }
 
 #[test]
+#[hardwon("#21805: candidates-of returned a silent empty answer for an open member selection")]
+fn candidate_trace_read_gap_only_has_no_selection_gap() {
+    use crate::analyzer::structural::occurrence_rows::{
+        OccurrenceDerivationOptions, occurrences_for_file_with_options,
+    };
+    use crate::analyzer::usages::get_definition::test_support::with_navigation_gap;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = ProjectFile::new(root.clone(), "main.py");
+    let source = "value = 1
+result = value
+";
+    file.write(source).unwrap();
+    let analyzer = PythonAnalyzer::from_project(TestProject::new(root, Language::Python));
+    let offset = source.rfind("value").unwrap();
+    let rows = with_navigation_gap(offset, || {
+        occurrences_for_file_with_options(
+            &analyzer,
+            &file,
+            OccurrenceDerivationOptions::WITH_CANDIDATES,
+            &CancellationToken::default(),
+        )
+        .unwrap()
+    });
+    let row = rows
+        .rows
+        .iter()
+        .find(|row| row.range.start_byte == offset)
+        .unwrap();
+    assert!(row.candidates.is_some());
+    assert!(row.resolution_incompleteness.is_some());
+    assert!(row.selection_incompleteness.is_none(), "{row:#?}");
+}
+
+#[test]
+#[hardwon("#21805: candidates-of returned a silent empty answer for an open member selection")]
+fn candidate_selection_gap_refuses_exhausted_memory_budget() {
+    use crate::analyzer::structural::occurrence_rows::occurrences_for_file;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = ProjectFile::new(root.clone(), "main.py");
+    file.write("object.member()\n").unwrap();
+    let analyzer = PythonAnalyzer::from_project(TestProject::new(root, Language::Python));
+    let row = occurrences_for_file(&analyzer, &file, &CancellationToken::default())
+        .unwrap()
+        .rows
+        .into_iter()
+        .next()
+        .unwrap();
+    // Inline selection classes add no heap to candidate rows or trace copies.
+    let candidate = Arc::new(
+        crate::analyzer::usages::get_definition::TraceCandidate::selected(
+            crate::analyzer::usages::get_definition::TraceCandidateRef::Intrinsic {
+                name: "member".into(),
+            },
+            None,
+        ),
+    );
+    let make_candidate =
+        |row: crate::analyzer::structural::occurrence_rows::OccurrenceRow| CandidateValue {
+            occurrence: Arc::new(row),
+            candidate: Arc::clone(&candidate),
+            ordinal: 0,
+            completeness: crate::analyzer::usages::get_definition::TraceCompleteness::SelectionOnly,
+        };
+    let plain = make_candidate(row.clone());
+    let mut open_row = row.clone();
+    open_row.selection_incompleteness = Some(
+        crate::analyzer::structural::occurrence_rows::SelectionIncompleteness {
+            label: None,
+            execution_cause: None,
+        },
+    );
+    assert_eq!(
+        std::mem::size_of_val(&row),
+        std::mem::size_of_val(&open_row)
+    );
+    let open = make_candidate(open_row);
+    let ordinary = memory_accounting::pipeline_value_heap_bytes(
+        &PipelineValue::ResolutionCandidate(Box::new(plain.clone())),
+    );
+    let charged = memory_accounting::pipeline_value_heap_bytes(
+        &PipelineValue::ResolutionCandidate(Box::new(open.clone())),
+    );
+    assert_eq!(charged, ordinary);
+    assert_eq!(
+        memory_accounting::pipeline_trace_value_heap_bytes(
+            &PipelineTraceValue::ResolutionCandidate(Box::new(open))
+        ) - memory_accounting::pipeline_trace_value_heap_bytes(
+            &PipelineTraceValue::ResolutionCandidate(Box::new(plain))
+        ),
+        charged - ordinary,
+    );
+
+    let mut groups = pipeline::OccurrenceTargetGroups::new();
+    let budget = ExecutionMemoryBudget::new(1, None);
+    let mut seed_cache = SeedMemo::default();
+    let mut diagnostics = Vec::new();
+    let mut reuse = ReuseVerdict::Content;
+    assert!(!pipeline::record_occurrence_gap(
+        &mut groups,
+        &budget,
+        &mut seed_cache,
+        &row,
+        &analyzer,
+        &mut diagnostics,
+        &mut reuse,
+        "candidate selection incomplete",
+        None,
+        None,
+    ));
+    assert!(groups.is_empty());
+    assert_eq!(reuse, EXECUTION_DEPENDENT);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted),
+        "{diagnostics:#?}"
+    );
+
+    // A later row arriving first must not determine the primary site. Both
+    // locations are recorded while one charged group holds the summary.
+    let mut first = row.clone();
+    first.range.start_byte = 1;
+    first.range.end_byte = 2;
+    first.range.start_line = 1;
+    first.range.end_line = 1;
+    first.start_column = 2;
+    first.end_column = 3;
+    let mut later = first.clone();
+    later.range.start_byte = 4;
+    later.range.end_byte = 5;
+    later.start_column = 5;
+    later.end_column = 6;
+    let mut groups = pipeline::OccurrenceTargetGroups::new();
+    let bytes = pipeline::occurrence_target_group_bytes(&groups, &file);
+    let budget = ExecutionMemoryBudget::new(bytes, None);
+    let mut diagnostics = Vec::new();
+    let mut reuse = ReuseVerdict::Content;
+    let capture = GapSiteCapture::enter();
+    for row in [&later, &first] {
+        assert!(pipeline::record_occurrence_gap(
+            &mut groups,
+            &budget,
+            &mut seed_cache,
+            row,
+            &analyzer,
+            &mut diagnostics,
+            &mut reuse,
+            "candidate selection incomplete",
+            None,
+            None,
+        ));
+        assert_eq!(budget.local_live_bytes(), bytes);
+    }
+    pipeline::flush_occurrence_target_sites(&mut groups, &analyzer, &mut diagnostics, &mut reuse);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].source.as_ref().unwrap().start_byte, 1);
+    assert!(
+        diagnostics[0]
+            .message
+            .contains("candidate selection is incomplete (content; 2 observations)")
+    );
+    let (sites, omitted) = capture.finish().select(10);
+    assert_eq!(sites.len(), 2);
+    assert_eq!(omitted, 0);
+}
+
+#[test]
 #[hardwon("#21117: operational occurrence-target gaps must retain global attribution")]
 fn occurrence_target_operational_gap_is_global() {
     let temp = tempfile::tempdir().unwrap();
@@ -6375,6 +6544,8 @@ func parenthesizedRead() int { var c *int; return *(c) }
 func parenthesizedStore() { var c *int; *(c) = 1 }
 type counter struct{ n int }
 func nilFieldReadModifyWrite() { var c *counter; c.n += 1 }
+type callbackHolder struct{ callback func() }
+func functionField(c *callbackHolder, p *int) { c.callback(); _ = *p }
 "#,
         )
         .build();
@@ -6387,6 +6558,7 @@ func nilFieldReadModifyWrite() { var c *counter; c.n += 1 }
         ("parenthesizedRead", 1, "nil", "exact", "exhaustive"),
         ("parenthesizedStore", 1, "nil", "exact", "exhaustive"),
         ("nilFieldReadModifyWrite", 1, "nil", "exact", "exhaustive"),
+        ("functionField", 1, "unknown", "unknown", "open"),
     ] {
         let query = CodeQuery::from_json(&json!({
             "languages": ["go"],
@@ -6422,6 +6594,112 @@ func nilFieldReadModifyWrite() { var c *counter; c.n += 1 }
                 && value.coverage == expected_coverage),
             "{name}: {result:#?}"
         );
+    }
+}
+
+#[test]
+#[hardwon("#21582: cancellation inside nilness operations must stop before returning partial rows")]
+fn nilness_operations_cancelled_in_pipeline_is_incomplete() {
+    let project = InlineTestProject::with_language(Language::Go)
+        .file(
+            "main.go",
+            "package main\nfunc dereference(p *int) int { return *p }\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["go"], "match": {"kind": "function", "name": "dereference"},
+        "steps": [{"op": "procedure_of"}, {"op": "nilness_operations"}]
+    }))
+    .unwrap();
+    let live = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    assert!(
+        !live.results.is_empty(),
+        "the nilness producer must run: {live:#?}"
+    );
+    struct CancelNilnessGuard;
+    impl Drop for CancelNilnessGuard {
+        fn drop(&mut self) {
+            effects::CANCEL_NILNESS_FOR_TEST.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    let cancellation = CancellationToken::new();
+    let _guard = CancelNilnessGuard;
+    effects::CANCEL_NILNESS_FOR_TEST.with(|slot| *slot.borrow_mut() = Some(cancellation.clone()));
+    let stopped = execute_workspace_request_with_cancellation(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        &cancellation,
+    );
+    effects::CANCEL_NILNESS_FOR_TEST
+        .with(|slot| assert!(slot.borrow().is_none(), "nilness producer was not entered"));
+    let stopped = stopped.result().expect("results mode");
+    assert_eq!(
+        stopped.completion(),
+        CodeQueryCompletion::Cancelled,
+        "{stopped:#?}"
+    );
+}
+
+#[test]
+#[hardwon("#21582: wide nilness scans kept running after cancellation")]
+fn nilness_wide_discovery_and_rows_stop_without_partial_results() {
+    let source = format!(
+        "package main\nfunc many(p *int) {{\n{}\n}}\n",
+        "_ = *p\n".repeat(600)
+    );
+    let project = InlineTestProject::with_language(Language::Go)
+        .file("main.go", &source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["go"], "match": {"kind": "function", "name": "many"},
+        "steps": [{"op": "procedure_of"}, {"op": "nilness_operations"}], "limit": 2000
+    }))
+    .unwrap();
+    let live = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    assert!(
+        live.results.len() > 512,
+        "wide producer must emit rows: {}",
+        live.results.len()
+    );
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            effects::CANCEL_NILNESS_STAGE_FOR_TEST.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    for stage in ["discovery", "rows"] {
+        let cancellation = CancellationToken::new();
+        let _reset = Reset;
+        effects::CANCEL_NILNESS_STAGE_FOR_TEST
+            .with(|slot| *slot.borrow_mut() = Some((stage, 300, cancellation.clone())));
+        let stopped = execute_workspace_request_with_cancellation(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            &cancellation,
+        );
+        effects::CANCEL_NILNESS_STAGE_FOR_TEST
+            .with(|slot| assert!(slot.borrow().is_none(), "stage {stage} was not reached"));
+        let stopped = stopped.result().expect("results mode");
+        assert_eq!(
+            stopped.completion(),
+            CodeQueryCompletion::Cancelled,
+            "{stage}: {stopped:#?}"
+        );
+        assert!(stopped.results.is_empty(), "{stage} returned partial rows");
     }
 }
 
@@ -15927,4 +16205,67 @@ fn containment_memo_keeps_module_after_many_function_ancestors() {
         "{}",
         result.work.fact_nodes
     );
+}
+
+#[test]
+#[hardwon("#21805: a long location truncated the declared selection reason")]
+fn candidate_selection_label_survives_bounding_and_primary_ties() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let analyzer = PythonAnalyzer::from_project(TestProject::new(root.clone(), Language::Python));
+    let long_spelling = "s".repeat(6000);
+    let range = CodeQueryRange {
+        start_line: 1,
+        start_column: 1,
+        end_line: 1,
+        end_column: 2,
+    };
+    let run = |reverse: bool, long: bool| {
+        let file = ProjectFile::new(
+            root.clone(),
+            if long {
+                format!("{}.py", "x".repeat(6000))
+            } else {
+                "short.py".to_owned()
+            },
+        );
+        let spelling = if long { long_spelling.as_str() } else { "same" };
+        let mut groups = pipeline::OccurrenceTargetGroups::new();
+        let group = groups
+            .entry((
+                file.clone(),
+                "candidate selection incomplete",
+                Some(DerivationExecutionCause::Provider),
+            ))
+            .or_insert_with(pipeline::OccurrenceTargetSummary::with_capacity);
+        let mut rows = vec![
+            (4, "late", Some("late")),
+            (0, spelling, Some("z")),
+            (0, spelling, Some("public_module_inventory_unavailable")),
+        ];
+        if reverse {
+            rows.reverse();
+        }
+        for (start, spelling, label) in rows {
+            group.record_with_label(Some((start, start + 1, range)), spelling, label);
+        }
+        let mut diagnostics = Vec::new();
+        let mut reuse = ReuseVerdict::Content;
+        pipeline::flush_occurrence_target_sites(
+            &mut groups,
+            &analyzer,
+            &mut diagnostics,
+            &mut reuse,
+        );
+        diagnostics.remove(0).message.to_string()
+    };
+    let first = run(false, false);
+    assert_eq!(first, run(true, false));
+    assert_eq!(first, run(false, true));
+    assert_eq!(first, run(true, true));
+    assert_eq!(
+        first,
+        "candidate selection is incomplete: public_module_inventory_unavailable (operational:provider; 3 observations)"
+    );
+    assert!(first.len() <= brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES);
 }

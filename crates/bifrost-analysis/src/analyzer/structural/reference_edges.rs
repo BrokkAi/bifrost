@@ -559,8 +559,8 @@ fn access_disposition(
             _ => shared,
         },
         Language::Go => match (kind, role) {
-            // Go assignment facts do not publish the operator. The write is
-            // certain, while a compound-assignment read remains undecided.
+            // The write is certain; without operator-specific classification,
+            // a compound-assignment read remains undecided.
             (NormalizedKind::Assignment, Role::Left) => WriteReadUndecided,
             (NormalizedKind::Call | NormalizedKind::ConcurrentSpawn, Role::Arg) => Read,
             _ => shared,

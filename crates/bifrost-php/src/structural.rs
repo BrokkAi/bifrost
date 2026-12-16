@@ -5,8 +5,9 @@ use brokk_bifrost_core::analyzer::tree_walk::{has_recovery_ancestor, has_recover
 use crate::graph_support::php_is_constructor_name;
 use brokk_bifrost_core::analyzer::common::try_node_source_text as node_text;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
-    CalleeSpineStep, attach_role_with_derived_name, attach_terminal_callee, field_name_in_parent,
-    first_named_child, is_spread_argument_node, nearest_ancestor, terminal_callee_leaf,
+    CalleeSpineStep, attach_operator_role, attach_role_with_derived_name, attach_terminal_callee,
+    field_name_in_parent, first_named_child, is_spread_argument_node, nearest_ancestor,
+    terminal_callee_leaf,
 };
 use brokk_bifrost_core::analyzer::structural::callable::CallSiteContext;
 use brokk_bifrost_core::analyzer::structural::edges::{
@@ -1268,7 +1269,19 @@ fn php_named_children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
 fn php_role(sink: &mut RoleSink<'_>, role: Role, node: Option<Node<'_>>) {
     if let Some(node) = node.filter(|n| !n.is_missing() && !n.is_error() && !n.is_extra()) {
         if role == Role::Operator {
-            sink.role_named(role, node, node);
+            let kind = node.kind();
+            let text = &sink.source()[node.byte_range()];
+            if !node.is_named()
+                && kind
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+                && kind != text
+                && kind.eq_ignore_ascii_case(text)
+            {
+                sink.canonical_operator_node(node, kind);
+            } else {
+                sink.role_named(role, node, node);
+            }
             return;
         }
         let mut node = node;
@@ -1604,6 +1617,10 @@ impl StructuralSpec for PhpStructuralSpec {
     fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
         use NormalizedKind::*;
         &[
+            (Assignment, Role::Operator),
+            (BinaryExpression, Role::Operator),
+            (Comparison, Role::Operator),
+            (UnaryExpression, Role::Operator),
             (Match, Role::Test),
             (Match, Role::Body),
             (MatchArm, Role::Element),
@@ -1971,57 +1988,90 @@ impl StructuralSpec for PhpStructuralSpec {
                 }
                 _ => {}
             },
-            NormalizedKind::Assignment => match node.kind() {
-                "property_element" => {
-                    if let Some(name) = node.child_by_field_name("name") {
-                        attach_role_with_derived_name(sink, Role::Left, name, expression_name_node);
-                        if let Some(name) = expression_name_node(name) {
+            NormalizedKind::Assignment => {
+                if node.kind() == "reference_assignment_expression" {
+                    let mut tokens =
+                        children_iter(node).filter(|child| !child.is_named() && !child.is_extra());
+                    let first = tokens.next();
+                    let second = tokens.next();
+                    if let (Some(first), Some(second), None) = (first, second, tokens.next())
+                        && first.kind() == "="
+                        && second.kind() == "&"
+                        && !first.is_missing()
+                        && !first.is_error()
+                        && !second.is_missing()
+                        && !second.is_error()
+                    {
+                        sink.canonical_operator(
+                            brokk_bifrost_core::analyzer::common::span_from_nodes(first, second),
+                            "=&",
+                        );
+                    }
+                } else {
+                    attach_operator_role(sink, node, &["="], Some);
+                }
+                match node.kind() {
+                    "property_element" => {
+                        if let Some(name) = node.child_by_field_name("name") {
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Left,
+                                name,
+                                expression_name_node,
+                            );
+                            if let Some(name) = expression_name_node(name) {
+                                sink.set_name(name);
+                            }
+                        }
+                        if let Some(value) = node.child_by_field_name("default_value") {
+                            let value = expression_target_node(value);
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Right,
+                                value,
+                                expression_name_node,
+                            );
+                        }
+                        attach_decorators(sink, node);
+                    }
+                    "const_element" => {
+                        if let Some(name) = first_child_named_kind(node, "name") {
+                            sink.role_named(Role::Left, name, name);
                             sink.set_name(name);
                         }
+                        if let Some(value) = const_element_value(node) {
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Right,
+                                value,
+                                expression_name_node,
+                            );
+                        }
+                        attach_decorators(sink, node);
                     }
-                    if let Some(value) = node.child_by_field_name("default_value") {
-                        let value = expression_target_node(value);
-                        attach_role_with_derived_name(
-                            sink,
-                            Role::Right,
-                            value,
-                            expression_name_node,
-                        );
-                    }
-                    attach_decorators(sink, node);
-                }
-                "const_element" => {
-                    if let Some(name) = first_child_named_kind(node, "name") {
-                        sink.role_named(Role::Left, name, name);
-                        sink.set_name(name);
-                    }
-                    if let Some(value) = const_element_value(node) {
-                        attach_role_with_derived_name(
-                            sink,
-                            Role::Right,
-                            value,
-                            expression_name_node,
-                        );
-                    }
-                    attach_decorators(sink, node);
-                }
-                _ => {
-                    if let Some(left) = node.child_by_field_name("left") {
-                        let left = expression_target_node(left);
-                        attach_role_with_derived_name(sink, Role::Left, left, expression_name_node);
-                        add_php_assignment_names(sink, left);
-                    }
-                    if let Some(right) = node.child_by_field_name("right") {
-                        let right = expression_target_node(right);
-                        attach_role_with_derived_name(
-                            sink,
-                            Role::Right,
-                            right,
-                            expression_name_node,
-                        );
+                    _ => {
+                        if let Some(left) = node.child_by_field_name("left") {
+                            let left = expression_target_node(left);
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Left,
+                                left,
+                                expression_name_node,
+                            );
+                            add_php_assignment_names(sink, left);
+                        }
+                        if let Some(right) = node.child_by_field_name("right") {
+                            let right = expression_target_node(right);
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Right,
+                                right,
+                                expression_name_node,
+                            );
+                        }
                     }
                 }
-            },
+            }
             NormalizedKind::Import => attach_import_modules(sink, node),
             NormalizedKind::Decorator => {
                 if let Some(name) = first_named_child(node) {

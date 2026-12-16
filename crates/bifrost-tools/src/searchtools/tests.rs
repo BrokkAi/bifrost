@@ -440,6 +440,7 @@ fn definition_outcome_key_reuses_declaration_context() {
         .next()
         .expect("target declaration");
     let outcome = DefinitionLookupOutcome {
+        selection_reason: None,
         selected_sites: Vec::new(),
         inventory_evidence: None,
         incomplete_evidence: None,

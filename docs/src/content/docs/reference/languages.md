@@ -378,7 +378,7 @@ kinds.
 | `kwargs` | `call`, `concurrent_spawn`, `decorator` | `go`, `cpp`, `javascript`, `typescript` |
 | `left` | `assignment` | none |
 | `right` | `assignment` | none |
-| `operator` | `assignment` | none |
+| `operator` | `assignment`, `binary_expression`, `comparison`, `comparison_chain`, `unary_expression` | `assignment`: `python`, `scala`; `binary_expression` and `comparison`: every label except `java`, `php`, `csharp`, and `python`; `comparison_chain`: every label; `unary_expression`: every label except `java`, `php`, and `csharp` |
 | `module` | `import`, `declaration` | none |
 | `decorators` | `function`, `method`, `constructor`, `lambda`, `callable`, `class`, `parameter`, `declaration` | `go`, `cpp`, `ruby` |
 | `object` | `field_access` | none |
@@ -391,6 +391,11 @@ kinds.
 | `value` | `jsx_attribute`, `jsx_spread_attribute`, `object_property`, `computed_property`, `spread_element`, `return`, `throw` | every label except `python` for `return` and `throw`; the JSX and property kinds exist only in `javascript` and `typescript` |
 | `key` | `object_property` | none; the kind exists only in `javascript` and `typescript` |
 | `test` | `assertion`, `if` | every label except `python` |
+
+Python `assignment` operator queries are unsupported because Python augmented
+assignment is not selectable as `assignment` (#21677). Scala `assignment`
+operator queries are unsupported because Scala `+=` parses as an infix call
+(#21742).
 
 The pattern field `boolean_value`, which matches the exact value of a
 `boolean_literal`, is supported by every label except `php`.

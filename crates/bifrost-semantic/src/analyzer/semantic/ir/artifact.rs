@@ -840,6 +840,10 @@ pub struct ProcedureHeader {
     pub lexical_parent: Option<ProcedureId>,
     pub kind: ProcedureKind,
     pub properties: ProcedureProperties,
+    /// Independently certified upper bound for every call in this slot.
+    pub call_coverage_bound: Option<crate::analyzer::semantic::SourceSpan>,
+    /// Producer holes independently checked against every base and alternate call.
+    pub call_coverage_holes: Box<[crate::analyzer::semantic::SourceSpan]>,
 }
 
 /// The first failure of a procedure or of its capture dependency.
@@ -847,6 +851,28 @@ pub struct ProcedureHeader {
 pub struct ProcedureUnavailable {
     pub failure: Arc<SemanticIrError>,
     pub via: Option<ProcedureId>,
+}
+
+impl ProcedureUnavailable {
+    /// Stable, bounded content reason for an unavailable source-call owner.
+    pub fn source_call_evidence_gap(&self, header: &ProcedureHeader) -> String {
+        use brokk_bifrost_core::bounded_output::BoundedProse;
+        let locator = BoundedProse::format_reserving(3072, format_args!("{:?}", header.locator));
+        let origin = BoundedProse::format_reserving(
+            3072,
+            format_args!("{:?}", self.failure.source_locator()),
+        );
+        let detail =
+            BoundedProse::format_reserving(3072, format_args!("{}", self.failure.detail()));
+        format!(
+            "unavailable procedure {}; origin {}; kind {}; via {:?}; detail {}",
+            locator,
+            origin,
+            self.failure.kind().label(),
+            self.via,
+            detail,
+        )
+    }
 }
 
 /// Dense artifact slot; its position is the procedure ID even if unavailable.
@@ -875,6 +901,39 @@ pub enum ProcedureLookup<'a> {
 /// Convert it to a `SemanticArtifact` only after checking every slot.
 #[derive(Debug)]
 pub struct ContainedSemanticArtifact(SemanticArtifact);
+
+/// Parts admitted from fresh lowering, never from stored rows. Production has
+/// no minting path until the publication gate is lifted in #13314 PR 3.
+pub struct FreshProcedureParts(Vec<ProcedureSemanticsParts>);
+
+/// One indexed source-call candidate set, including unavailable owners.
+pub struct SourceCallCandidates<'a> {
+    artifact: &'a SemanticArtifact,
+    procedures: Vec<ProcedureId>,
+    unavailable_work: SemanticWork,
+}
+
+impl SourceCallCandidates<'_> {
+    pub fn procedures(&self) -> &[ProcedureId] {
+        &self.procedures
+    }
+
+    pub fn unavailable(&self) -> impl Iterator<Item = (&ProcedureHeader, &ProcedureUnavailable)> {
+        self.artifact
+            .unavailable_source_call_candidates(&self.procedures)
+    }
+
+    pub fn unavailable_work(&self) -> SemanticWork {
+        self.unavailable_work
+    }
+}
+
+#[cfg(test)]
+impl FreshProcedureParts {
+    fn fixture(parts: Vec<ProcedureSemanticsParts>) -> Self {
+        Self(parts)
+    }
+}
 
 /// Borrowed lookup cannot expose a publishable artifact through a handle.
 pub enum ContainedProcedureLookup<'a> {
@@ -3037,6 +3096,8 @@ pub struct ArtifactBase {
     /// Built once so a range lookup examines only procedures that can own a
     /// call site containing the range.
     call_source_extents: Box<[CallSourceExtent]>,
+    /// Unavailable slots without a certified bound, kept outside the prefix index.
+    filewide_call_owners: Box<[ProcedureId]>,
     /// The sealed `row_digest` of the stored publication these rows were
     /// decoded from in one snapshot. `None` when the rows were lowered from
     /// source or built by a test: such a base is never reused for a child.
@@ -3113,11 +3174,20 @@ impl ArtifactBase {
     }
 
     pub(crate) fn call_source_extents_retained_bytes(&self) -> u64 {
-        brokk_bifrost_core::allocation_size::conservative_heap_bytes(
+        let extents = brokk_bifrost_core::allocation_size::conservative_heap_bytes(
             self.call_source_extents
                 .len()
                 .saturating_mul(size_of::<CallSourceExtent>()),
-        ) as u64
+        ) as u64;
+        extents.saturating_add(if self.filewide_call_owners.is_empty() {
+            0
+        } else {
+            brokk_bifrost_core::allocation_size::conservative_heap_bytes(
+                self.filewide_call_owners
+                    .len()
+                    .saturating_mul(size_of::<ProcedureId>()),
+            ) as u64
+        })
     }
 }
 
@@ -4076,6 +4146,7 @@ impl SemanticArtifact {
                 procedures_by_locator,
                 lexical_children,
                 call_source_extents,
+                filewide_call_owners: Box::default(),
                 publication: None,
                 exceeded_partial_flow_procedures: Box::default(),
                 pin: std::sync::OnceLock::new(),
@@ -4096,11 +4167,20 @@ impl SemanticArtifact {
     pub fn try_new_contained_with_budget(
         key: SemanticArtifactKey,
         capabilities: SemanticCapabilities,
-        procedure_parts: Vec<ProcedureSemanticsParts>,
+        procedure_parts: FreshProcedureParts,
         budget: &mut SemanticBudget,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> Result<ContainedSemanticArtifact, SemanticArtifactBuildError> {
+        let FreshProcedureParts(procedure_parts) = procedure_parts;
         let (scratch_bytes, index_bytes) = Self::validation_memory_bounds(&key, &procedure_parts);
+        let lowering = budget
+            .lowering_memory()
+            .expect("semantic budget has lowering memory")
+            .clone();
+        let baseline = lowering
+            .lock()
+            .expect("lowering memory poisoned")
+            .held_parts_bytes();
         let mut scratch = budget.construction_reservation();
         let mut indexes = budget.construction_reservation();
         scratch.reserve(scratch_bytes)?;
@@ -4110,10 +4190,35 @@ impl SemanticArtifact {
             usize::try_from(super::validation::containment_scratch_bytes(work))
                 .unwrap_or(usize::MAX),
         )?;
-        indexes.reserve(index_bytes)?;
+        let retained_holes = procedure_parts.iter().fold(0_u64, |total, part| {
+            if part.source_range_holes.is_empty() {
+                total
+            } else {
+                total.saturating_add(crate::analyzer::semantic::retained_weight::heap(
+                    part.source_range_holes
+                        .len()
+                        .saturating_mul(size_of::<crate::analyzer::semantic::SourceSpan>()),
+                ))
+            }
+        });
+        let filewide_owners = crate::analyzer::semantic::construction_memory::capacity_bytes(
+            size_of::<ProcedureId>(),
+            procedure_parts.len(),
+        );
+        indexes.reserve(index_bytes.saturating_add(
+            usize::try_from(retained_holes.saturating_add(filewide_owners)).unwrap_or(usize::MAX),
+        ))?;
         let artifact =
             Self::freeze_contained(key, capabilities, procedure_parts, budget, cancellation)?;
         indexes.hand_over(budget);
+        let owned = lowering
+            .lock()
+            .expect("lowering memory poisoned")
+            .take_parts_since(baseline);
+        *artifact
+            .construction_reservation
+            .lock()
+            .expect("construction reservation poisoned") = Some(owned);
         Ok(ContainedSemanticArtifact(artifact))
     }
 
@@ -4148,15 +4253,19 @@ impl SemanticArtifact {
         let mut headers: Vec<_> = parts
             .iter()
             .map(|part| {
-                Some(ProcedureHeader {
+                let (call_coverage_bound, call_coverage_holes) =
+                    certified_call_coverage(&key, part, &mut charged, cancellation)?;
+                Ok(Some(ProcedureHeader {
                     id: part.id,
                     locator: part.locator.clone(),
                     lexical_parent: part.lexical_parent,
                     kind: part.kind,
                     properties: part.properties,
-                })
+                    call_coverage_bound,
+                    call_coverage_holes,
+                }))
             })
-            .collect();
+            .collect::<Result<_, SemanticArtifactBuildError>>()?;
         let mut by_locator = HashMap::default();
         let mut lexical_children: HashMap<ProcedureId, Vec<ProcedureId>> = HashMap::default();
         for header in headers.iter().flatten() {
@@ -4276,7 +4385,7 @@ impl SemanticArtifact {
         work = work.saturating_sub(removed);
         // Keep the full raw-row admission. It conservatively covers failed
         // bodies without splitting their residency and artifact-window grant.
-        let extents = index_call_source_extents(
+        let mut extents = index_call_source_extents(
             slots
                 .iter()
                 .filter_map(|slot| match slot {
@@ -4289,7 +4398,27 @@ impl SemanticArtifact {
                             .map(|(alternate, _)| (alternate, true)),
                     )
                 }),
-        );
+        )
+        .into_vec();
+        let mut filewide_call_owners = Vec::new();
+        for slot in &slots {
+            if let ProcedureSlot::Unavailable(unavailable) = slot {
+                let Some(span) = unavailable.header.call_coverage_bound else {
+                    filewide_call_owners.push(unavailable.header.id);
+                    continue;
+                };
+                let (start_byte, end_byte) = (span.start_byte() as usize, span.end_byte() as usize);
+                extents.push(CallSourceExtent {
+                    procedure: unavailable.header.id,
+                    start_byte,
+                    end_byte,
+                    max_end_byte: end_byte,
+                    candidate_macro_alternate: false,
+                });
+            }
+        }
+        sort_call_source_extents(&mut extents);
+        let extents = extents.into_boxed_slice();
         let materialization_id =
             compute_slot_materialization_id(&key, &capabilities, &slots, &assumptions);
         let artifact = Self {
@@ -4313,6 +4442,7 @@ impl SemanticArtifact {
                 procedures_by_locator: by_locator,
                 lexical_children,
                 call_source_extents: extents,
+                filewide_call_owners: filewide_call_owners.into_boxed_slice(),
                 publication: None,
                 exceeded_partial_flow_procedures: Box::default(),
                 pin: std::sync::OnceLock::new(),
@@ -4848,6 +4978,11 @@ impl SemanticArtifact {
         self.slot_base().procedures.len()
     }
 
+    /// The gated partial-inventory path must budget every index probe.
+    pub fn has_unavailable_slots(&self) -> bool {
+        self.slot_base().base_work.procedures < self.slot_base().procedures.len()
+    }
+
     fn slot_base(&self) -> &ArtifactBase {
         let mut artifact = self;
         while let Some(view) = &artifact.ownership_projection {
@@ -4880,6 +5015,21 @@ impl SemanticArtifact {
                     Some((&unavailable.header, &unavailable.cause))
                 }
                 ProcedureSlot::Available(_) => None,
+            })
+    }
+
+    /// Unavailable owners among the indexed candidates for one source range.
+    /// Callers must inspect these before selecting or reusing body indexes.
+    #[doc(hidden)]
+    pub fn unavailable_source_call_candidates<'a>(
+        &'a self,
+        candidates: &'a [ProcedureId],
+    ) -> impl Iterator<Item = (&'a ProcedureHeader, &'a ProcedureUnavailable)> + 'a {
+        candidates
+            .iter()
+            .filter_map(|id| match self.slot_base().procedures.get(id.index()) {
+                Some(ProcedureSlot::Unavailable(slot)) => Some((&slot.header, &slot.cause)),
+                _ => None,
             })
     }
 
@@ -4934,16 +5084,6 @@ impl SemanticArtifact {
         self.base().lexical_children_index_retained_bytes()
     }
 
-    /// Procedures, in procedure-table order, that own a call site whose source
-    /// mapping can contain `range`. Each procedure is filtered by the hull of
-    /// its call-site mappings, not by its own anchor: a Ruby procedure anchors
-    /// only its `def` header, so its body call sites lie outside the anchor.
-    /// Every returned procedure is a candidate; the caller still checks each
-    /// call site's own mapping.
-    pub(crate) fn procedures_with_call_source_containing(&self, range: Range) -> Vec<ProcedureId> {
-        self.source_call_candidate_procedures(range, false)
-    }
-
     /// Procedures in table order that can own a call covering this range in
     /// either the base or, when requested, a candidate macro interpretation.
     /// Persisted base IR can omit guarded bodies. Rust's opaque base calls
@@ -4955,33 +5095,128 @@ impl SemanticArtifact {
         range: Range,
         include_candidate_macro_owners: bool,
     ) -> Vec<ProcedureId> {
+        self.source_call_candidate_procedures_with_work(range, include_candidate_macro_owners)
+            .0
+    }
+
+    fn source_call_candidate_procedures_with_work(
+        &self,
+        range: Range,
+        include_candidate_macro_owners: bool,
+    ) -> (Vec<ProcedureId>, SemanticWork) {
+        self.scan_source_call_candidates(range, include_candidate_macro_owners, &mut || {
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .expect("an unbounded source-call scan cannot stop")
+    }
+
+    fn scan_source_call_candidates<E>(
+        &self,
+        range: Range,
+        include_candidate_macro_owners: bool,
+        visit: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(Vec<ProcedureId>, SemanticWork), E> {
         if let Some(view) = &self.ownership_projection {
-            return view
-                .base
-                .source_call_candidate_procedures(range, include_candidate_macro_owners);
+            return view.base.scan_source_call_candidates(
+                range,
+                include_candidate_macro_owners,
+                visit,
+            );
         }
         let mut found = Vec::new();
-        let mut scan = |extents: &[CallSourceExtent]| {
-            let candidates =
-                extents.partition_point(|extent| extent.start_byte <= range.start_byte);
+        let mut unavailable_work = SemanticWork::default();
+        for id in &self.base().filewide_call_owners {
+            visit()?;
+            unavailable_work.procedures = unavailable_work.procedures.saturating_add(1);
+            found.push(*id);
+        }
+        let mut scan = |extents: &[CallSourceExtent]| -> Result<(), E> {
+            let mut left = 0;
+            let mut right = extents.len();
+            while left < right {
+                visit()?;
+                let middle = left + (right - left) / 2;
+                if extents[middle].start_byte <= range.start_byte {
+                    left = middle + 1;
+                } else {
+                    right = middle;
+                }
+            }
+            let candidates = left;
             for extent in extents[..candidates].iter().rev() {
+                visit()?;
                 if extent.max_end_byte < range.end_byte {
                     break;
                 }
                 if extent.end_byte >= range.end_byte
                     && (include_candidate_macro_owners || !extent.candidate_macro_alternate)
                 {
+                    if let Some(ProcedureSlot::Unavailable(unavailable)) =
+                        self.slot_base().procedures.get(extent.procedure.index())
+                    {
+                        unavailable_work.procedures = unavailable_work.procedures.saturating_add(1);
+                        let mut excluded = false;
+                        for hole in &unavailable.header.call_coverage_holes {
+                            visit()?;
+                            unavailable_work.nested_entries =
+                                unavailable_work.nested_entries.saturating_add(1);
+                            if hole.start_byte() as usize <= range.start_byte
+                                && range.end_byte <= hole.end_byte() as usize
+                            {
+                                excluded = true;
+                                break;
+                            }
+                        }
+                        if excluded {
+                            continue;
+                        }
+                    }
                     found.push(extent.procedure);
                 }
             }
+            Ok(())
         };
-        scan(&self.base().call_source_extents);
+        scan(&self.base().call_source_extents)?;
         if include_candidate_macro_owners {
-            scan(&self.alternate_extents);
+            scan(&self.alternate_extents)?;
         }
         found.sort_unstable();
         found.dedup();
-        found
+        Ok((found, unavailable_work))
+    }
+
+    /// Shared indexed selection before consumers acquire or reuse body indexes.
+    #[doc(hidden)]
+    pub fn source_call_candidates(
+        &self,
+        range: Range,
+        include_candidate_macro_owners: bool,
+    ) -> SourceCallCandidates<'_> {
+        let (procedures, unavailable_work) =
+            self.source_call_candidate_procedures_with_work(range, include_candidate_macro_owners);
+        SourceCallCandidates {
+            artifact: self,
+            procedures,
+            unavailable_work,
+        }
+    }
+
+    /// Visit and charge every index probe, extent, file-wide owner and hole
+    /// before inspecting it. A stopped scan never returns partial candidates.
+    #[doc(hidden)]
+    pub fn source_call_candidates_bounded<E>(
+        &self,
+        range: Range,
+        include_candidate_macro_owners: bool,
+        mut visit: impl FnMut() -> Result<(), E>,
+    ) -> Result<SourceCallCandidates<'_>, E> {
+        let (procedures, unavailable_work) =
+            self.scan_source_call_candidates(range, include_candidate_macro_owners, &mut visit)?;
+        Ok(SourceCallCandidates {
+            artifact: self,
+            procedures,
+            unavailable_work,
+        })
     }
 
     /// Conservative heap storage retained by the call-source extent index.
@@ -5060,6 +5295,114 @@ fn alternate_extent_index(guarded: &[ProcedureSemantics]) -> Box<[CallSourceExte
     }))
 }
 
+// Independently inspect raw call mappings: a failed body cannot vouch for its
+// own indexes. An absent or invalid producer attestation stays file-wide.
+fn certified_call_coverage(
+    key: &SemanticArtifactKey,
+    part: &ProcedureSemanticsParts,
+    budget: &mut SemanticBudget,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> Result<
+    (
+        Option<crate::analyzer::semantic::SourceSpan>,
+        Box<[crate::analyzer::semantic::SourceSpan]>,
+    ),
+    SemanticArtifactBuildError,
+> {
+    if cancellation.is_cancelled() {
+        return Err(SemanticArtifactBuildError::Cancelled);
+    }
+    let Some(id) = part.full_execution_region else {
+        return Ok((None, Box::new([])));
+    };
+    let Some(mapping) = part.source_mappings.get(id.index()) else {
+        return Ok((None, Box::new([])));
+    };
+    let valid_mapping = |mapping: &SourceMapping, index: SourceMappingId| {
+        mapping.id == index
+            && mapping.locator.mount() == key.mount()
+            && mapping.locator.path() == key.path()
+            && mapping.locator.language() == key.language()
+            && mapping.locator.declaration() == part.locator.declaration()
+            && mapping
+                .ast_identity
+                .is_none_or(|identity| identity.content() == key.revision().content())
+    };
+    if !valid_mapping(mapping, id)
+        || mapping.kind != SourceMappingKind::Exact
+        || mapping.locator.role() != crate::analyzer::semantic::SemanticRole::SourceMapping
+    {
+        return Ok((None, Box::new([])));
+    }
+    let bound = mapping.locator.anchor().span();
+    let alternate = part.candidate_macro_alternate_parts().map(|(body, _)| body);
+    let mut spans = if part.source_range_holes.is_empty() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(
+            part.call_sites
+                .len()
+                .saturating_add(alternate.map_or(0, |body| body.call_sites.len())),
+        )
+    };
+    for body in std::iter::once(part).chain(alternate) {
+        for call in &body.call_sites {
+            if cancellation.is_cancelled() {
+                return Err(SemanticArtifactBuildError::Cancelled);
+            }
+            budget.charge_work(SemanticWork {
+                call_sites: 1,
+                source_mappings: 1,
+                ..SemanticWork::default()
+            });
+            let Some(mapping) = body.source_mappings.get(call.source.index()) else {
+                return Ok((None, Box::new([])));
+            };
+            let span = mapping.locator.anchor().span();
+            if !valid_mapping(mapping, call.source)
+                || mapping.kind != SourceMappingKind::Exact
+                || span.start_byte() < bound.start_byte()
+                || span.end_byte() > bound.end_byte()
+            {
+                return Ok((None, Box::new([])));
+            }
+            if !part.source_range_holes.is_empty() {
+                spans.push((span.start_byte(), span.end_byte()));
+            }
+        }
+    }
+    spans.sort_unstable_by_key(|span| span.0);
+    let mut max_end = 0;
+    for span in &mut spans {
+        max_end = max_end.max(span.1);
+        span.1 = max_end;
+    }
+    let mut holes = Vec::with_capacity(part.source_range_holes.len());
+    let owner_span = part.locator.anchor().span();
+    for hole in &part.source_range_holes {
+        if cancellation.is_cancelled() {
+            return Err(SemanticArtifactBuildError::Cancelled);
+        }
+        budget.charge_work(SemanticWork {
+            nested_entries: 1,
+            ..SemanticWork::default()
+        });
+        if hole.start_byte() < bound.start_byte()
+            || hole.end_byte() > bound.end_byte()
+            || hole.start_byte() < owner_span.start_byte()
+            || hole.end_byte() > owner_span.end_byte()
+        {
+            continue;
+        }
+        let end = spans.partition_point(|span| span.0 <= hole.end_byte());
+        let clear = end == 0 || spans[end - 1].1 < hole.start_byte();
+        if clear {
+            holes.push(*hole);
+        }
+    }
+    Ok((Some(bound), holes.into_boxed_slice()))
+}
+
 fn index_call_source_extents<'a>(
     bodies: impl Iterator<Item = (&'a ProcedureSemantics, bool)>,
 ) -> Box<[CallSourceExtent]> {
@@ -5088,13 +5431,17 @@ fn index_call_source_extents<'a>(
             });
         }
     }
+    sort_call_source_extents(&mut extents);
+    extents.into_boxed_slice()
+}
+
+fn sort_call_source_extents(extents: &mut [CallSourceExtent]) {
     extents.sort_unstable_by_key(|extent| extent.start_byte);
     let mut running_max = 0;
-    for extent in &mut extents {
+    for extent in extents {
         running_max = running_max.max(extent.end_byte);
         extent.max_end_byte = running_max;
     }
-    extents.into_boxed_slice()
 }
 
 fn compute_slot_materialization_id(
@@ -5149,6 +5496,8 @@ fn compute_slot_materialization_id(
                 header.lexical_parent.hash(&mut digest);
                 header.kind.hash(&mut digest);
                 header.properties.hash(&mut digest);
+                header.call_coverage_bound.hash(&mut digest);
+                header.call_coverage_holes.hash(&mut digest);
                 cause.failure.kind().hash(&mut digest);
                 cause.failure.procedure_id().hash(&mut digest);
                 cause.failure.source_locator().hash(&mut digest);
@@ -6023,6 +6372,502 @@ mod tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#13314: a file-wide unavailable owner must not unbound source-call index scans"
+    )]
+    fn filewide_owner_keeps_source_call_scans_bounded_and_stoppable() {
+        use crate::analyzer::semantic::workspace_oracle::dispatch::{
+            ProcedureLookupProgress, ProcedureRangeLookupStatus,
+        };
+        let (key, mut parts) =
+            containment_fixture(brokk_bifrost_core::analyzer::model::Language::Rust);
+        parts[2].lexical_parent = None;
+        parts[2].memory_locations.clear();
+        let mut budget = SemanticBudget::producer();
+        let mut contained = SemanticArtifact::try_new_contained_with_budget(
+            key,
+            crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+            FreshProcedureParts::fixture(parts),
+            &mut budget,
+            &Default::default(),
+        )
+        .unwrap();
+        let base = Arc::get_mut(contained.0.base.as_mut().unwrap()).unwrap();
+        assert_eq!(base.filewide_call_owners.len(), 1);
+        let mut extents = (0..10_000)
+            .map(|index| CallSourceExtent {
+                procedure: ProcedureId::new(0),
+                start_byte: index * 4,
+                end_byte: index * 4 + 1,
+                max_end_byte: 0,
+                candidate_macro_alternate: false,
+            })
+            .collect::<Vec<_>>();
+        sort_call_source_extents(&mut extents);
+        base.call_source_extents = extents.into_boxed_slice();
+        let range = Range {
+            start_byte: 39_996,
+            end_byte: 39_997,
+            start_line: 0,
+            end_line: 0,
+        };
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+        let mut progress = ProcedureLookupProgress::new(100, &cancellation);
+        let candidates = contained
+            .0
+            .source_call_candidates_bounded(range, false, || progress.examine())
+            .unwrap();
+        assert_eq!(candidates.unavailable().count(), 1);
+        assert!(
+            progress.examined < 32,
+            "visited {} entries",
+            progress.examined
+        );
+        let mut none = ProcedureLookupProgress::new(0, &cancellation);
+        assert!(matches!(
+            contained
+                .0
+                .source_call_candidates_bounded(range, false, || none.examine()),
+            Err(ProcedureRangeLookupStatus::BudgetExhausted)
+        ));
+        assert_eq!(none.examined, 0);
+        let mut one = ProcedureLookupProgress::new(1, &cancellation);
+        assert!(matches!(
+            contained
+                .0
+                .source_call_candidates_bounded(range, false, || one.examine()),
+            Err(ProcedureRangeLookupStatus::BudgetExhausted)
+        ));
+        assert_eq!(one.examined, 1);
+        // A bounded unavailable slot with many nonmatching holes must stop
+        // while inspecting the holes, not after scanning the whole list.
+        let base = Arc::get_mut(contained.0.base.as_mut().unwrap()).unwrap();
+        base.filewide_call_owners = Box::default();
+        let ProcedureSlot::Unavailable(unavailable) = &mut base.procedures[1] else {
+            panic!("fixture must be unavailable")
+        };
+        let empty = crate::analyzer::semantic::SourceSpan::new(
+            crate::analyzer::semantic::SourcePosition::new(0, 0, 0),
+            crate::analyzer::semantic::SourcePosition::new(0, 0, 0),
+        )
+        .unwrap();
+        unavailable.header.call_coverage_holes = vec![empty; 100].into_boxed_slice();
+        base.call_source_extents = Box::new([CallSourceExtent {
+            procedure: ProcedureId::new(1),
+            start_byte: 0,
+            end_byte: 10,
+            max_end_byte: 10,
+            candidate_macro_alternate: false,
+        }]);
+        let hole_range = Range {
+            start_byte: 1,
+            end_byte: 2,
+            start_line: 0,
+            end_line: 0,
+        };
+        let mut hole_limit = ProcedureLookupProgress::new(4, &cancellation);
+        assert!(matches!(
+            contained
+                .0
+                .source_call_candidates_bounded(hole_range, false, || hole_limit.examine()),
+            Err(ProcedureRangeLookupStatus::BudgetExhausted)
+        ));
+        assert_eq!(hole_limit.examined, 4);
+        cancellation.cancel();
+        let mut cancelled = ProcedureLookupProgress::new(100, &cancellation);
+        assert!(matches!(
+            contained
+                .0
+                .source_call_candidates_bounded(range, false, || cancelled.examine()),
+            Err(ProcedureRangeLookupStatus::Cancelled)
+        ));
+        assert_eq!(cancelled.examined, 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13314: a contained header must retain the execution reservation for its holes"
+    )]
+    fn contained_hole_reservation_lives_with_artifact() {
+        use crate::analyzer::semantic::*;
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let (key, mut parts) =
+            containment_fixture(brokk_bifrost_core::analyzer::model::Language::Ruby);
+        let failed = &mut parts[1];
+        let locator = &failed.locator;
+        failed.source_mappings.push(SourceMapping {
+            id: SourceMappingId::new(1),
+            locator: SemanticLocator::new(
+                locator.mount(),
+                locator.path().clone(),
+                locator.language(),
+                locator.declaration().clone(),
+                SemanticRole::SourceMapping,
+                locator.anchor(),
+            ),
+            kind: SourceMappingKind::Exact,
+            ast_identity: None,
+        });
+        failed.full_execution_region = Some(SourceMappingId::new(1));
+        failed.source_range_holes.push(locator.anchor().span());
+        let mut without_holes = parts.clone();
+        without_holes[1].source_range_holes.clear();
+        let reference_memory = ExecutionMemoryBudget::new(usize::MAX, None);
+        let mut reference_budget =
+            SemanticBudget::producer().with_execution_memory(reference_memory.clone());
+        let reference = SemanticArtifact::try_new_contained_with_budget(
+            key.clone(),
+            tree_sitter_adapter_capabilities().build(),
+            FreshProcedureParts::fixture(without_holes),
+            &mut reference_budget,
+            &Default::default(),
+        )
+        .unwrap();
+        let reference_held = reference
+            .0
+            .construction_reservation
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .bytes();
+        drop(reference);
+        assert_eq!(reference_memory.local_live_bytes(), 0);
+        let memory = ExecutionMemoryBudget::new(usize::MAX, None);
+        let mut budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let artifact = SemanticArtifact::try_new_contained_with_budget(
+            key,
+            tree_sitter_adapter_capabilities().build(),
+            FreshProcedureParts::fixture(parts),
+            &mut budget,
+            &Default::default(),
+        )
+        .unwrap();
+        let ContainedProcedureLookup::Unavailable(header, _) = artifact.lookup(ProcedureId::new(1))
+        else {
+            panic!("fixture must retain an unavailable header")
+        };
+        assert_eq!(header.call_coverage_holes.len(), 1);
+        let reservation = artifact.0.construction_reservation.lock().unwrap();
+        let held = reservation.as_ref().unwrap().bytes();
+        assert!(held >= reference_held + size_of_val(header.call_coverage_holes.as_ref()));
+        assert!(memory.local_live_bytes() >= held);
+        drop(reservation);
+        drop(artifact);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13303: a duplicate gap must not give unrelated calls a false owner"
+    )]
+    fn failed_slot_bounds_require_explicit_call_coverage() {
+        use crate::analyzer::semantic::*;
+        use brokk_bifrost_core::analyzer::model::Language;
+        let (key, mut parts) = containment_fixture(Language::Ruby);
+        let failed = &mut parts[1];
+        let locator = &failed.locator;
+        let full = SemanticLocator::new(
+            locator.mount(),
+            locator.path().clone(),
+            locator.language(),
+            locator.declaration().clone(),
+            SemanticRole::SourceMapping,
+            locator.anchor(),
+        );
+        failed.source_mappings.push(SourceMapping {
+            id: SourceMappingId::new(1),
+            locator: full,
+            kind: SourceMappingKind::Exact,
+            ast_identity: None,
+        });
+        failed.full_execution_region = Some(SourceMappingId::new(1));
+        let mut budget = SemanticBudget::producer();
+        let contained = SemanticArtifact::try_new_contained_with_budget(
+            key,
+            tree_sitter_adapter_capabilities().build(),
+            FreshProcedureParts::fixture(parts),
+            &mut budget,
+            &Default::default(),
+        )
+        .unwrap();
+        let inside = Range {
+            start_byte: 0,
+            end_byte: 1,
+            start_line: 0,
+            end_line: 0,
+        };
+        let outside = Range {
+            start_byte: 2,
+            end_byte: 3,
+            start_line: 0,
+            end_line: 0,
+        };
+        let candidates = |range| contained.0.source_call_candidate_procedures(range, false);
+        assert!(candidates(inside).contains(&ProcedureId::new(1)));
+        assert!(!candidates(outside).contains(&ProcedureId::new(1)));
+        // The failed capture child has no attestation and remains file-wide.
+        assert!(candidates(outside).contains(&ProcedureId::new(2)));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13303: a failed procedure must not make overlapping source calls look complete"
+    )]
+    fn measured_source_call_owner_candidates() {
+        use crate::analyzer::semantic::*;
+        use brokk_bifrost_core::analyzer::model::Language;
+
+        fn span(start: u32, end: u32) -> SourceSpan {
+            SourceSpan::new(
+                SourcePosition::new(start, 0, start),
+                SourcePosition::new(end, 0, end),
+            )
+            .unwrap()
+        }
+        fn locator_at(
+            original: &SemanticLocator,
+            role: SemanticRole,
+            start: u32,
+            end: u32,
+        ) -> SemanticLocator {
+            SemanticLocator::new(
+                original.mount(),
+                original.path().clone(),
+                original.language(),
+                original.declaration().clone(),
+                role,
+                SourceAnchor::new(span(start, end), 0),
+            )
+        }
+        fn query(start: usize, end: usize) -> Range {
+            Range {
+                start_byte: start,
+                end_byte: end,
+                start_line: 0,
+                end_line: 0,
+            }
+        }
+        let queries = [query(0, 1), query(3, 4), query(20, 21)];
+        for (
+            language,
+            attested,
+            hole,
+            contradictory,
+            alternate_outside,
+            bridge,
+            malformed_hole,
+            expected_unknown,
+        ) in [
+            (Language::Ruby, true, false, false, false, false, false, 2),
+            (Language::Ruby, true, true, false, false, false, false, 1),
+            (Language::Rust, false, false, false, false, false, false, 3),
+            (Language::Ruby, true, false, true, false, false, false, 2),
+            (Language::Ruby, true, false, true, true, false, false, 3),
+            (Language::Ruby, true, true, true, false, true, false, 2),
+            (Language::Ruby, true, true, false, false, false, true, 2),
+        ] {
+            let (key, mut parts) = containment_fixture(language);
+            // Two healthy closures own equal-span calls, without capturing
+            // their failed lexical parent. The sibling call is disjoint.
+            let child_locator = parts[2].locator.clone();
+            let mut child = parts[3].clone();
+            child.id = ProcedureId::new(2);
+            child.locator = child_locator.clone();
+            child.lexical_parent = Some(ProcedureId::new(1));
+            child.source_mappings[0].locator =
+                locator_at(&child_locator, SemanticRole::Procedure, 3, 4);
+            parts[2] = child.clone();
+            let declaration = DeclarationLocator::new(vec![
+                DeclarationSegment::named(
+                    DeclarationSegmentKind::Function,
+                    "second_child",
+                    child_locator.anchor(),
+                    0,
+                )
+                .unwrap(),
+            ])
+            .unwrap();
+            child.id = ProcedureId::new(4);
+            child.locator = SemanticLocator::new(
+                key.mount(),
+                key.path().clone(),
+                key.language(),
+                declaration,
+                SemanticRole::Procedure,
+                child_locator.anchor(),
+            );
+            child.source_mappings[0].locator =
+                locator_at(&child.locator, SemanticRole::Procedure, 3, 4);
+            parts.push(child);
+            parts[3].source_mappings[0].locator =
+                locator_at(&parts[3].locator, SemanticRole::Procedure, 20, 21);
+            if contradictory {
+                let mut outer = parts[3].clone();
+                outer.id = ProcedureId::new(1);
+                outer.locator = parts[1].locator.clone();
+                outer.source_mappings[0].locator = outer.locator.clone();
+                let mut gap = parts[1].gaps[0].clone();
+                gap.subject = SemanticGapSubject::CallSite(CallSiteId::new(0));
+                gap.capability = SemanticCapability::Calls;
+                gap.impacts = SemanticGapImpacts::for_gap_with_discharge(
+                    gap.capability,
+                    gap.subject,
+                    gap.discharge,
+                );
+                outer.gaps = vec![gap];
+                parts[1] = outer;
+            }
+            let failed = &mut parts[1];
+            if attested {
+                if hole && !malformed_hole {
+                    failed.locator = locator_at(&failed.locator, SemanticRole::Procedure, 0, 10);
+                    failed.source_mappings[0].locator = failed.locator.clone();
+                }
+                failed.source_mappings.push(SourceMapping {
+                    id: SourceMappingId::new(1),
+                    locator: locator_at(&failed.locator, SemanticRole::SourceMapping, 0, 10),
+                    kind: SourceMappingKind::Exact,
+                    ast_identity: None,
+                });
+                failed.full_execution_region = Some(SourceMappingId::new(1));
+                if hole {
+                    failed
+                        .source_range_holes
+                        .push(if bridge { span(0, 1) } else { span(3, 4) });
+                }
+                if alternate_outside {
+                    let mut alternate = failed.clone();
+                    alternate.gaps.clear();
+                    alternate.source_mappings.push(SourceMapping {
+                        id: SourceMappingId::new(2),
+                        locator: locator_at(&alternate.locator, SemanticRole::ProgramPoint, 20, 21),
+                        kind: SourceMappingKind::Exact,
+                        ast_identity: None,
+                    });
+                    let mut extra = alternate.call_sites[0].clone();
+                    extra.id = CallSiteId::new(1);
+                    extra.source = SourceMappingId::new(2);
+                    alternate.call_sites.push(extra);
+                    let candidate = CandidateRecord::same_call(failed, CallSiteId::new(0));
+                    failed
+                        .try_attach_candidate_macro_alternate(alternate, Box::new([candidate]))
+                        .unwrap();
+                }
+            }
+            let mut budget = SemanticBudget::producer();
+            let artifact = SemanticArtifact::try_new_contained_with_budget(
+                key,
+                tree_sitter_adapter_capabilities().build(),
+                FreshProcedureParts::fixture(parts),
+                &mut budget,
+                &Default::default(),
+            )
+            .unwrap();
+            let ContainedProcedureLookup::Unavailable(header, cause) =
+                artifact.lookup(ProcedureId::new(1))
+            else {
+                panic!("the injected defect must make the outer procedure unavailable");
+            };
+            assert_eq!(
+                cause.failure.kind(),
+                if malformed_hole {
+                    SemanticIrErrorKind::SourceScope
+                } else {
+                    SemanticIrErrorKind::GapContract
+                }
+            );
+            assert!(
+                cause.failure.detail().contains(if malformed_hole {
+                    "extend outside"
+                } else if contradictory {
+                    "contradicts"
+                } else {
+                    "duplicates"
+                }),
+                "{}",
+                cause.failure.detail()
+            );
+            let reason = brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::SemanticEvidenceGap(
+                cause.source_call_evidence_gap(header).into(),
+            );
+            let replay = reason
+                .stable_replay_reason()
+                .expect("content cause must replay");
+            assert!(
+                replay.starts_with("gap\0")
+                    && replay.contains(if malformed_hole {
+                        "source_scope"
+                    } else {
+                        "gap_contract"
+                    })
+                    && replay.contains("origin")
+                    && replay.contains("via")
+            );
+            for id in [2, 3, 4] {
+                assert!(matches!(
+                    artifact.lookup(ProcedureId::new(id)),
+                    ContainedProcedureLookup::Available(_)
+                ));
+            }
+            let tied = artifact.0.source_call_candidates(query(3, 4), false);
+            assert!(
+                tied.procedures().contains(&ProcedureId::new(2))
+                    && tied.procedures().contains(&ProcedureId::new(4))
+            );
+            assert!(tied.unavailable_work().procedures > 0);
+            if hole && !malformed_hole {
+                assert!(tied.unavailable_work().nested_entries > 0 || bridge);
+            }
+            assert!(
+                artifact
+                    .0
+                    .source_call_candidates(query(20, 21), false)
+                    .procedures()
+                    .contains(&ProcedureId::new(3))
+            );
+            let unknown = queries
+                .iter()
+                .filter(|&&range| {
+                    artifact
+                        .0
+                        .source_call_candidates(range, false)
+                        .unavailable()
+                        .next()
+                        .is_some()
+                })
+                .count();
+            assert_eq!(
+                unknown, expected_unknown,
+                "language={language:?} hole={hole} contradictory={contradictory} alternate={alternate_outside} bridge={bridge} malformed_hole={malformed_hole}"
+            );
+            let raw = Arc::new(artifact.0);
+            let procedures = [
+                raw.procedure_handle(ProcedureId::new(2)).unwrap(),
+                raw.procedure_handle(ProcedureId::new(4)).unwrap(),
+            ];
+            let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+            let mut query_budget = SemanticBudget::producer();
+            let request = SemanticRequest::new(&mut query_budget, &cancellation);
+            let mut staged =
+                crate::analyzer::semantic::workspace_oracle::common::WorkStager::new(&request);
+            let indexed = raw.source_call_candidates(query(3, 4), false);
+            let (tied_calls, truncated) =
+                crate::analyzer::semantic::workspace_oracle::source::source_call_sites(
+                    &indexed,
+                    &procedures,
+                    query(3, 4),
+                    10,
+                    &mut staged,
+                    &cancellation,
+                )
+                .unwrap();
+            assert_eq!(tied_calls.len(), 2);
+            assert!(!truncated);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#13303: one procedure's duplicate capture gap invalidated every procedure in the file"
     )]
     fn contained_capture_failure_keeps_unrelated_bodies() {
@@ -6041,7 +6886,7 @@ mod tests {
             let clean = SemanticArtifact::try_new_contained_with_budget(
                 key.clone(),
                 capabilities.clone(),
-                vec![parts[0].clone()],
+                FreshProcedureParts::fixture(vec![parts[0].clone()]),
                 &mut clean_budget,
                 &Default::default(),
             )
@@ -6060,7 +6905,7 @@ mod tests {
             let artifact = SemanticArtifact::try_new_contained_with_budget(
                 key,
                 capabilities,
-                parts,
+                FreshProcedureParts::fixture(parts),
                 &mut budget,
                 &Default::default(),
             )
@@ -6126,7 +6971,7 @@ mod tests {
         let result = SemanticArtifact::try_new_contained_with_budget(
             key,
             crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
-            vec![parts],
+            FreshProcedureParts::fixture(vec![parts]),
             &mut budget,
             &Default::default(),
         );
@@ -6141,7 +6986,7 @@ mod tests {
         let unavailable = SemanticArtifact::try_new_contained_with_budget(
             key,
             crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
-            vec![failed],
+            FreshProcedureParts::fixture(vec![failed]),
             &mut budget,
             &Default::default(),
         )
@@ -6175,7 +7020,7 @@ mod tests {
         let contained = SemanticArtifact::try_new_contained_with_budget(
             key,
             crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
-            parts,
+            FreshProcedureParts::fixture(parts),
             &mut contained_budget,
             &Default::default(),
         );
@@ -6194,7 +7039,7 @@ mod tests {
             SemanticArtifact::try_new_contained_with_budget(
                 key.clone(),
                 crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
-                parts,
+                FreshProcedureParts::fixture(parts),
                 &mut budget,
                 &Default::default(),
             )
@@ -6224,7 +7069,7 @@ mod tests {
         let error = SemanticArtifact::try_new_contained_with_budget(
             key,
             crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
-            parts,
+            FreshProcedureParts::fixture(parts),
             &mut budget,
             &Default::default(),
         )

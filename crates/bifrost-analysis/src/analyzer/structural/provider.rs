@@ -347,6 +347,12 @@ pub trait StructuralFactProvider: Send + Sync {
         &[]
     }
 
+    fn structural_supported_kind_operator_values(
+        &self,
+    ) -> &'static [(NormalizedKind, &'static str)] {
+        &[]
+    }
+
     /// Roles whose absence this provider's facts prove; see
     /// `StructuralSpec::certified_roles`.
     fn structural_certified_roles(&self) -> &'static [Role] {
@@ -2087,6 +2093,14 @@ impl StructuralFactProvider for TreeSitterAnalyzerCore {
             .map_or(&[], |spec| spec.supported_kind_roles())
     }
 
+    fn structural_supported_kind_operator_values(
+        &self,
+    ) -> &'static [(NormalizedKind, &'static str)] {
+        self.adapter()
+            .structural_spec()
+            .map_or(&[], |spec| spec.supported_kind_operator_values())
+    }
+
     fn structural_certified_roles(&self) -> &'static [Role] {
         self.adapter()
             .structural_spec()
@@ -2352,6 +2366,11 @@ impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
     }
     fn structural_supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
         <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supported_kind_roles(&**self)
+    }
+    fn structural_supported_kind_operator_values(
+        &self,
+    ) -> &'static [(NormalizedKind, &'static str)] {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supported_kind_operator_values(&**self)
     }
     fn structural_certified_roles(&self) -> &'static [Role] {
         <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_certified_roles(&**self)

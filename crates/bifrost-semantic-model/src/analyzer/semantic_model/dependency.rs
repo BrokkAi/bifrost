@@ -1444,6 +1444,72 @@ pub fn loss_report_accounting(
     }
 }
 
+/// Decide admission from the validated manifest and every decoded shard.
+/// The returned accounting is the exact receipt that must be installed.
+pub fn decide_release_pack_admission(
+    manifest: &crate::analyzer::semantic_model::CompiledPackManifest,
+    pack: Option<&crate::analyzer::semantic_model::catalog::AdmissionValidatedPack>,
+    report: Option<&crate::analyzer::semantic_model::producer::ProductionLossReport>,
+    diagnostic_audit: Option<&crate::analyzer::semantic_model::PackExtractionAccounting>,
+    error_count: u64,
+    suppressed_count: u64,
+) -> Result<
+    Option<crate::analyzer::semantic_model::PackExtractionAccounting>,
+    crate::analyzer::semantic_model::catalog::CatalogError,
+> {
+    use crate::analyzer::semantic_model::catalog::CatalogError;
+    if pack.is_some_and(|witness| &witness.validated().manifest != manifest) {
+        return Err(CatalogError::Integrity(
+            "admission witness manifest mismatch".into(),
+        ));
+    }
+    if error_count != 0 {
+        return Err(CatalogError::Integrity(
+            "pack has error-grade rejects".into(),
+        ));
+    }
+    let requires_typed = manifest.extraction.is_some()
+        && crate::analyzer::semantic_model::producer::generated_requires_loss_receipt(
+            &manifest.language,
+            manifest.schema_version,
+        );
+    let accounting = if requires_typed {
+        let report = report.ok_or_else(|| {
+            CatalogError::Integrity(
+                "pack is not activation-ready: requires typed loss evidence".into(),
+            )
+        })?;
+        structured_loss_report_accounting(report, manifest.completeness)
+    } else if let Some(report) = report.filter(|_| manifest.schema_version >= 48) {
+        loss_report_accounting(report, error_count, suppressed_count, manifest.completeness)
+    } else {
+        diagnostic_audit
+            .cloned()
+            .ok_or_else(|| CatalogError::Integrity("pack claim lacks diagnostic audit".into()))?
+    };
+    crate::analyzer::semantic_model::catalog::validate_extraction_accounting(&accounting)?;
+    if accounting.warning_only_and_fully_accounted() {
+        // Only a complete pack with an exhaustive empty ledger proves zero loss.
+        let conclusive_empty = manifest.completeness == Completeness::Complete
+            && report.is_some_and(|report| report.exhaustive && report.losses.is_empty());
+        return if pack.is_some() || accounting.reject_count != 0 || conclusive_empty {
+            Ok(Some(accounting))
+        } else {
+            Ok(None)
+        };
+    }
+    if pack.is_none() {
+        return Ok(None);
+    }
+    Err(CatalogError::Integrity(format!(
+        "pack is not activation-ready: incomplete loss accounting (reject_count={}, suppressed_reject_count={}, declaration_gaps={}, source_entries={})",
+        accounting.reject_count,
+        accounting.suppressed_reject_count,
+        accounting.gaps.len(),
+        accounting.source_entries.len()
+    )))
+}
+
 #[cfg(test)]
 mod generated_loss_receipt_tests {
     use super::*;

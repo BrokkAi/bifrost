@@ -2,6 +2,78 @@ use super::*;
 use brokk_bifrost_test_macros::hardwon;
 
 #[test]
+fn import_gap_scans_debit_unrelated_rows_in_both_in_memory_modes() {
+    use crate::analyzer::{AnalyzerQueryScope, QueryScope};
+    use brokk_bifrost_analysis::analyzer::structural::derived_cache::{
+        DerivedLayer, DerivedLayerBuildOutcome,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for (path, contents) in [
+        (
+            "package.json",
+            r##"{"imports":{"#x":["./first.vue","./fallback.ts"]}}"##,
+        ),
+        ("first.vue", "asset"),
+        ("fallback.ts", "export const target = 1;"),
+        ("a.ts", "import '#x';"),
+        ("b.ts", "import '#x';"),
+        ("other.ts", "export const other = 1;"),
+    ] {
+        ProjectFile::new(root.clone(), path)
+            .write(contents)
+            .unwrap();
+    }
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        Arc::new(TestProject::new(root.clone(), Language::TypeScript)),
+        AnalyzerConfig::default(),
+    )
+    .unwrap();
+    let analyzer = workspace.analyzer();
+    let scope = AnalyzerQueryScope::new(analyzer);
+    let mut local = RequestLocalDirectImportGraph::new(analyzer);
+    assert!(!local.ensure_complete(analyzer, scope.token(), 100, 100, None));
+    let built = build_direct_import_topology(
+        analyzer,
+        scope.token(),
+        &CancellationToken::default(),
+        DirectImportTopologyLimits {
+            max_files: 100,
+            max_edges: 100,
+            construction_limit_bytes: 16 * 1024 * 1024,
+        },
+    );
+    let DerivedLayerBuildOutcome::Complete {
+        layer: DerivedLayer::DirectImportTopology(snapshot),
+        ..
+    } = built.outcome
+    else {
+        panic!("topology unavailable");
+    };
+    let seed = ProjectFile::new(root, "other.ts");
+    for access in [
+        DirectImportAccess::RequestLocal(&local),
+        DirectImportAccess::Snapshot(&snapshot),
+    ] {
+        for _ in 0..2 {
+            let (gaps, inspected, exceeded) = access.gaps_for(
+                std::slice::from_ref(&seed),
+                PersistedImportDirection::Reverse,
+                Some(1),
+            );
+            assert!(gaps.is_empty());
+            assert_eq!(inspected, 2);
+            assert!(exceeded);
+        }
+        let (gaps, inspected, exceeded) =
+            access.gaps_for(&[], PersistedImportDirection::Reverse, Some(0));
+        assert!(gaps.is_empty());
+        assert_eq!(inspected, 0);
+        assert!(!exceeded);
+    }
+}
+
+#[test]
 #[hardwon("e386d5c8ca59: an unavailable Rust import source was reported as unsupported")]
 fn pending_rust_import_source_is_not_unsupported() {
     let root = tempfile::tempdir().unwrap();

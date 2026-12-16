@@ -17,6 +17,7 @@ use brokk_bifrost_analysis::analyzer::structural::branch_relations::ReferencePro
 use brokk_bifrost_analysis::analyzer::structural::identity::{
     ComparisonContext, IdentityVerdict, StandardIdentityBudget, compare_trees,
 };
+use brokk_bifrost_core::analyzer::structural::facts::operator_name;
 use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
 use brokk_bifrost_core::analyzer::structural::resolution::BindingKind;
 use brokk_bifrost_core::cancellation::CancellationToken;
@@ -395,7 +396,12 @@ fn ast_comparison<'tree>(
         );
         return None;
     };
-    Some((ast_comparison, left, right, operator.to_owned()))
+    Some((
+        ast_comparison,
+        left,
+        right,
+        operator_name(operator_role.canonical_operator.as_deref(), operator).to_owned(),
+    ))
 }
 
 fn exact_ast_node<'tree>(root: Node<'tree>, start: usize, end: usize) -> Option<Node<'tree>> {

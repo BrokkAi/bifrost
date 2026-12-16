@@ -593,6 +593,10 @@ struct PythonQualifiedInputs {
     super_context: Option<super_context::SuperContext>,
     references: super::member_access::QualifiedReferenceInputs,
     super_cursor: Option<super_context::SuperCursor>,
+    super_class_replacements: Vec<(
+        super::python_members::operations::OperationRow,
+        ResolutionCompletion,
+    )>,
     requires_class: bool,
     implicit_protocol: bool,
     none_absence: bool,
@@ -621,6 +625,7 @@ impl PythonQualifiedInputs {
             blob: self.blob,
             member_values: &self.values,
             super_cursor: self.super_cursor.as_ref(),
+            super_class_replacements: &self.super_class_replacements,
             member_observations: &self.observations,
             rendered_order: &self.rendered_order,
         }
@@ -1068,6 +1073,7 @@ impl crate::analyzer::resolution::QualifiedMemberProvider for PythonRules<'_, '_
                 none_absence,
                 references,
                 super_cursor: None,
+                super_class_replacements: Vec::new(),
                 observations: RefCell::new(Vec::new()),
                 rendered_order: std::cell::Cell::new(false),
             };
@@ -1294,6 +1300,51 @@ impl crate::analyzer::resolution::QualifiedMemberProvider for PythonRules<'_, '_
             .qualified_members
             .remove(&id)
             .expect("prepared typed Python slot");
+        if matches!(resume, crate::analyzer::resolution::CloseResume::Start)
+            && slot.context.super_cursor.as_ref().is_some_and(|cursor| {
+                matches!(cursor.receiver, ResolutionSlotValue::Runtime { .. })
+            })
+        {
+            let reference = slot.access.input.reference.reference;
+            match super::python_members::operations::super_class_replacements(
+                self,
+                reference,
+                &slot.context.query_obligations,
+                slot.context.lookup.spelling(),
+                &selection.owners,
+            )? {
+                Read::Ready { value, completion } => {
+                    slot.access.input.completion =
+                        slot.access.input.completion.combine(&completion);
+                    for (operation, effect) in &value {
+                        super::python_members::operations::receipt(self, operation, false)?;
+                        slot.access.input.completion =
+                            slot.access.input.completion.combine(effect).combine(
+                                &ResolutionCompletion::incomplete([
+                                    super::python_members::operations::instance_replacement_reason(
+                                        operation, reference,
+                                    ),
+                                ]),
+                            );
+                    }
+                    slot.context.super_class_replacements = value;
+                }
+                Read::Cancelled(completion) => {
+                    let completion = slot.access.input.completion.combine(&completion);
+                    self.qualified_members.insert(id, slot);
+                    return Ok(crate::analyzer::resolution::CloseProgress::Cancelled(
+                        completion,
+                    ));
+                }
+                Read::Unavailable { reason, completion } => {
+                    let completion = slot.access.input.completion.combine(&completion);
+                    self.qualified_members.insert(id, slot);
+                    return Ok(crate::analyzer::resolution::CloseProgress::Ready(
+                        Read::Unavailable { reason, completion },
+                    ));
+                }
+            }
+        }
         let input = slot.access.input.clone();
         let reference = input.reference.reference;
         let reads = super::demand_closure::PollDemandReadsCell(RefCell::new(_reads));
@@ -5248,6 +5299,7 @@ impl PythonHalf<'_, '_, '_> {
             blob: self.blob,
             member_values: &[],
             super_cursor: None,
+            super_class_replacements: &[],
             member_observations: &self.member_observations,
             rendered_order: &self.rendered_order,
         }

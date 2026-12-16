@@ -314,6 +314,16 @@ const POST_BASELINE_MIGRATIONS: &[CacheMigration] = &[
         sql: include_str!("../migrations/cache/0603-unit-range-body-normalized-token-count.sql"),
         foreign_key_precheck: None,
     },
+    CacheMigration {
+        version: 604,
+        sql: include_str!("../migrations/cache/0604-blob-leading-rust-gap-candidate-name-index.sql"),
+        foreign_key_precheck: None,
+    },
+    CacheMigration {
+        version: 605,
+        sql: include_str!("../migrations/cache/0605-workspace-import-graph-gaps.sql"),
+        foreign_key_precheck: None,
+    },
 ];
 
 static CACHE_DB_FILE_NAME: Lazy<String> =
@@ -339,8 +349,8 @@ static CURRENT_SCHEMA_OBJECTS: Lazy<Vec<(String, String, String)>> = Lazy::new(|
 // in-memory database on every process start. The regression test below derives
 // the value through SQLite and forces this constant to move with a migration.
 pub(crate) const CURRENT_SCHEMA_OBJECTS_SHA256: [u8; 32] = [
-    106, 6, 159, 157, 41, 5, 6, 48, 8, 131, 198, 102, 104, 148, 154, 143, 27, 139, 102, 50, 41,
-    178, 251, 78, 183, 2, 255, 24, 149, 126, 218, 174,
+    5, 30, 0, 45, 46, 155, 207, 15, 250, 186, 41, 227, 130, 183, 219, 105, 146, 106, 107, 205, 81,
+    147, 33, 123, 222, 71, 138, 30, 137, 152, 23, 190,
 ];
 pub const SQLITE_MIN_VERSION: (u32, u32, u32) = (3, 43, 0);
 // One primary-repository cache is intentionally shared by every linked worktree.
@@ -8351,6 +8361,37 @@ mod tests {
             ],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    #[test]
+    fn import_source_gaps_upgrade_preserves_populated_graph() {
+        let mut conn = test_connection_through_migration(602);
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             INSERT INTO workspace_import_graphs VALUES('workspace',zeroblob(32),zeroblob(32),2,1);
+             INSERT INTO workspace_import_sources(workspace_id,source_path,source_identity)
+               VALUES('workspace','a.ts',zeroblob(32)),('workspace','b.ts',zeroblob(32));
+             INSERT INTO workspace_import_edges(workspace_id,importer_path,target_path)
+               VALUES('workspace','a.ts','b.ts');",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        verify_upgraded_store(&conn, Path::new("import-source-gaps-0605")).unwrap();
+        let rows: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM workspace_import_sources),
+                        (SELECT count(*) FROM workspace_import_edges),
+                        (SELECT count(*) FROM workspace_import_sources WHERE incompleteness_jsonb IS NULL)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(rows, (2, 1, 2));
+        let index: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_workspace_import_sources_incomplete')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(index);
     }
 
     #[test]

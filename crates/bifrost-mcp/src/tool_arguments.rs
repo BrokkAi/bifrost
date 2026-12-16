@@ -31,7 +31,7 @@ pub(crate) fn normalize_query_arguments_for_project(
             Ok(None)
         }
     })?;
-    normalize_workspace_file_field(&mut arguments, "query_file", root)?;
+    normalize_workspace_file_field_lexically(&mut arguments, "query_file", root)?;
     Ok(arguments)
 }
 
@@ -823,10 +823,44 @@ fn normalize_optional_string_field(
     })
 }
 
+/// Normalize the `query_file` field. An absolute path resolves against the
+/// canonical workspace root like every other literal MCP path field, so an
+/// 8.3 short-name or symlinked root spelling is admitted when it lands inside
+/// the workspace and an escaping symlink is still refused (#21929).
 fn normalize_workspace_file_field(
     arguments: &mut Value,
     field: &str,
     workspace_root: &Path,
+) -> Result<(), String> {
+    normalize_workspace_file_field_with(
+        arguments,
+        field,
+        workspace_root,
+        normalize_absolute_literal_path,
+    )
+}
+
+/// Tree-backed projects have a synthetic root. Strip an absolute query path
+/// lexically against the host root instead of probing the live checkout
+/// (#16342 M3a).
+fn normalize_workspace_file_field_lexically(
+    arguments: &mut Value,
+    field: &str,
+    workspace_root: &Path,
+) -> Result<(), String> {
+    normalize_workspace_file_field_with(
+        arguments,
+        field,
+        workspace_root,
+        normalize_absolute_path_lexically,
+    )
+}
+
+fn normalize_workspace_file_field_with(
+    arguments: &mut Value,
+    field: &str,
+    workspace_root: &Path,
+    normalize_absolute: impl FnOnce(&str, &Path) -> Result<String, String>,
 ) -> Result<(), String> {
     let Some(value) = arguments.get_mut(field) else {
         return Ok(());
@@ -834,23 +868,20 @@ fn normalize_workspace_file_field(
     let Some(raw) = value.as_str() else {
         return Ok(());
     };
-    *value = Value::String(normalize_workspace_file_path(raw, workspace_root)?);
-    Ok(())
-}
-
-fn normalize_workspace_file_path(raw: &str, workspace_root: &Path) -> Result<String, String> {
     let trimmed = raw.trim();
     crate::mcp_common::admit_windows_path(trimmed, workspace_root)?;
     if trimmed.is_empty() {
         return Err("query file path must not be empty".to_string());
     }
 
-    if looks_like_absolute_path(trimmed) {
-        return normalize_absolute_path_lexically(trimmed, workspace_root);
-    }
-
-    normalize_relative_slash_path(&slash_string(trimmed))
-        .map_err(|_| "query file path escapes active workspace".to_string())
+    let normalized = if looks_like_absolute_path(trimmed) {
+        normalize_absolute(trimmed, workspace_root)?
+    } else {
+        normalize_relative_slash_path(&slash_string(trimmed))
+            .map_err(|_| "query file path escapes active workspace".to_string())?
+    };
+    *value = Value::String(normalized);
+    Ok(())
 }
 
 fn normalize_object_array_string_field(
@@ -1071,17 +1102,29 @@ mod tests {
             std::os::unix::fs::symlink(host.path().parent().unwrap(), host_root.join("src"))
                 .unwrap();
             let arguments = normalize_query_arguments_for_project(
-                serde_json::json!({"where": [host_root.join("app.rs").to_string_lossy(), host_root.join("src/*.rs").to_string_lossy()]}),
+                serde_json::json!({
+                    "where": [host_root.join("app.rs").to_string_lossy(), host_root.join("src/*.rs").to_string_lossy()],
+                    "query_file": host_root.join("app.rs").to_string_lossy(),
+                }),
                 &project,
             ).unwrap();
             assert_eq!(
                 arguments["where"],
                 serde_json::json!(["app.rs", "src/*.rs"])
             );
+            assert_eq!(arguments["query_file"], "app.rs");
             assert!(
                 normalize_tool_arguments(
                     "query_code",
                     serde_json::json!({"where": [host_root.join("app.rs").to_string_lossy()]}),
+                    &host_root
+                )
+                .is_err()
+            );
+            assert!(
+                normalize_tool_arguments(
+                    "query_code",
+                    serde_json::json!({"query_file": host_root.join("app.rs").to_string_lossy()}),
                     &host_root
                 )
                 .is_err()
@@ -1274,6 +1317,43 @@ mod tests {
         )
         .expect("aliased root");
         assert_eq!(normalized["file_paths"][0], "inside.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#21929: absolute query_file paths under a non-canonical root spelling were rejected"
+    )]
+    fn absolute_query_file_accepts_canonical_root_aliases_and_rejects_escapes() {
+        use std::os::unix::fs::symlink;
+        let root = TempDir::new().expect("workspace");
+        let canonical_root = root.path().canonicalize().expect("canonical root");
+        let outside = TempDir::new().expect("outside");
+        fs::write(canonical_root.join("query.rql"), "(symbols)").expect("query file");
+        fs::write(outside.path().join("outside.rql"), "(symbols)").expect("outside query");
+        let alias = outside.path().join("workspace-alias");
+        symlink(&canonical_root, &alias).expect("workspace alias");
+
+        let normalized = normalize_tool_arguments(
+            "query_code",
+            json!({"query_file": alias.join("query.rql").to_string_lossy()}),
+            &canonical_root,
+        )
+        .expect("absolute query path through an aliased root spelling");
+        assert_eq!(normalized["query_file"], "query.rql");
+
+        symlink(
+            outside.path().join("outside.rql"),
+            canonical_root.join("escape.rql"),
+        )
+        .expect("escaping query link");
+        let error = normalize_tool_arguments(
+            "query_code",
+            json!({"query_file": alias.join("escape.rql").to_string_lossy()}),
+            &canonical_root,
+        )
+        .expect_err("escaping query link");
+        assert!(error.contains("outside active workspace"), "{error}");
     }
 
     #[test]

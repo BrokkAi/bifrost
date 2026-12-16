@@ -9265,12 +9265,14 @@ fn the_memo_keeps_name_answers_and_yields_file_indexes_at_a_file_change() {
     assert!(!run.rows.is_empty());
 }
 
+// A primitive literal index keeps the JS value hammock pure; a non-primitive
+// computed key carries an implicit conversion call and is not a pure hammock.
 #[test]
 fn value_hammock_later_guard_has_two_arms() {
     let result = run(
         Language::JavaScript,
         "src/f.js",
-        "function f(t, k) { let v = has(t, k) ? t[k] : 0; if (v !== 0) { if (!v) { hit(); } } }",
+        "function f(t, k) { let v = has(t, k) ? t[0] : 0; if (v !== 0) { if (!v) { hit(); } } }",
         "(guarded-paths :event call :depth 0 (call :name \"hit\"))",
     );
     let row = one_row_for(&result, "hit");
@@ -9291,11 +9293,11 @@ fn value_hammock_later_guard_has_two_arms() {
 fn value_hammock_only_promotes_for_a_skeleton_guard() {
     for (source, expected_alternatives) in [
         (
-            "function f(t, k) { let v = has(t, k) ? t[k] : 0; hit(); }",
+            "function f(t, k) { let v = has(t, k) ? t[0] : 0; hit(); }",
             0,
         ),
         (
-            "function f(t, k, c) { let v = has(t, k) ? t[k] : 0; if (c) { if (v) { foo(); } } else { bar(); } hit(); }",
+            "function f(t, k, c) { let v = has(t, k) ? t[0] : 0; if (c) { if (v) { foo(); } } else { bar(); } hit(); }",
             0,
         ),
         (
@@ -9336,7 +9338,7 @@ fn rust_value_hammock_later_guard_has_two_arms() {
 #[test]
 fn value_hammock_memo_and_target_order_keep_path_ids() {
     let source =
-        "function f(t, k) { let v = has(t, k) ? t[k] : 0; before(); if (v !== 0) { t1(); t2(); } }";
+        "function f(t, k) { let v = has(t, k) ? t[0] : 0; before(); if (v !== 0) { t1(); t2(); } }";
     let query = "(guarded-paths :event call :depth 0 (procedure-of (function :name \"f\")))";
     let baseline = run(Language::JavaScript, "src/f.js", source, query);
     for reverse in [false, true] {
@@ -9366,7 +9368,7 @@ fn value_hammock_memo_and_target_order_keep_path_ids() {
 
 #[test]
 fn value_hammock_guard_inside_later_fold_is_not_promoted() {
-    let source = "function f(t, k, c, o) { let v = has(t, k) ? t[k] : 0; if (c) { if (v) { o.n = 1; } else { o.n = 2; } } else { o.n = 3; } hit(); }";
+    let source = "function f(t, k, c, o) { let v = has(t, k) ? t[0] : 0; if (c) { if (v) { o.n = 1; } else { o.n = 2; } } else { o.n = 3; } hit(); }";
     let result = run(
         Language::JavaScript,
         "src/f.js",
@@ -9399,7 +9401,7 @@ fn value_hammock_unused_matches_prechange_golden() {
     let result = run(
         Language::JavaScript,
         "src/f.js",
-        "function f(t, k) { let v = has(t, k) ? t[k] : 0; hit(); }",
+        "function f(t, k) { let v = has(t, k) ? t[0] : 0; hit(); }",
         "(guarded-paths :event call :depth 0 (call :name \"hit\"))",
     );
     let mut row = one_row_for(&result, "hit").clone();
@@ -9506,7 +9508,7 @@ fn value_hammock_reaches_guard_through_binding_alias() {
         ("let w = v; w = 1;", 1),
     ] {
         let source = format!(
-            "function f(t, k) {{ let v = has(t, k) ? t[k] : 0; {body} if (w !== 0) {{ hit(); }} }}"
+            "function f(t, k) {{ let v = has(t, k) ? t[0] : 0; {body} if (w !== 0) {{ hit(); }} }}"
         );
         let result = run(
             Language::JavaScript,

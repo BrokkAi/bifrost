@@ -841,6 +841,7 @@ fn weigh_artifact_base(base: &crate::analyzer::semantic::ArtifactBase) -> u64 {
                 rows = rows.saturating_add(
                     retained_weight::locator(&header.locator, &mut shared).shared(),
                 );
+                rows = rows.saturating_add(retained_weight::array(&header.call_coverage_holes));
                 shared.begin_body();
                 rows = rows.saturating_add(
                     retained_weight::semantic_error(&cause.failure, &mut shared).shared(),

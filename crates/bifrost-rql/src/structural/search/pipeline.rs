@@ -22,6 +22,7 @@ const MAX_OCCURRENCE_SPELLING_BYTES: usize = 256;
 pub(super) struct OccurrenceTargetSummary {
     primary: Option<(usize, usize, CodeQueryRange)>,
     spelling: String,
+    label: Option<&'static str>,
     observations: usize,
     unplaced_observations: usize,
     retained_charge: Option<(MemoryReservation, Arc<ExecutionMemoryBudget>)>,
@@ -50,6 +51,7 @@ impl OccurrenceTargetSummary {
         Self {
             primary: None,
             spelling: String::with_capacity(MAX_OCCURRENCE_SPELLING_BYTES),
+            label: None,
             observations: 0,
             unplaced_observations: 0,
             retained_charge: None,
@@ -63,32 +65,46 @@ impl OccurrenceTargetSummary {
         Self {
             primary: None,
             spelling: String::with_capacity(MAX_OCCURRENCE_SPELLING_BYTES),
+            label: None,
             observations: 0,
             unplaced_observations: 0,
             retained_charge: Some((reservation, memory_budget)),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn record(&mut self, span: Option<(usize, usize, CodeQueryRange)>, spelling: &str) {
+        self.record_with_label(span, spelling, None);
+    }
+
+    pub(super) fn record_with_label(
+        &mut self,
+        span: Option<(usize, usize, CodeQueryRange)>,
+        spelling: &str,
+        label: Option<&'static str>,
+    ) {
         self.observations = self.observations.saturating_add(1);
         if let Some((start, end, range)) = span {
             match self.primary {
                 None => {
                     self.primary = Some((start, end, range));
                     write_bounded_spelling(&mut self.spelling, spelling);
+                    self.label = label;
                 }
                 Some((current_start, current_end, _))
                     if (start, end) < (current_start, current_end) =>
                 {
                     self.primary = Some((start, end, range));
                     write_bounded_spelling(&mut self.spelling, spelling);
+                    self.label = label;
                 }
                 Some((current_start, current_end, _))
                     if (start, end) == (current_start, current_end) =>
                 {
                     let candidate = bounded_spelling(spelling);
-                    if candidate < self.spelling {
+                    if (&candidate, label) < (&self.spelling, self.label) {
                         self.spelling = candidate;
+                        self.label = label;
                     }
                 }
                 Some(_) => {}
@@ -98,10 +114,12 @@ impl OccurrenceTargetSummary {
             if self.primary.is_none() {
                 if self.unplaced_observations == 1 {
                     write_bounded_spelling(&mut self.spelling, spelling);
+                    self.label = label;
                 } else {
                     let candidate = bounded_spelling(spelling);
-                    if candidate < self.spelling {
+                    if (&candidate, label) < (&self.spelling, self.label) {
                         self.spelling = candidate;
+                        self.label = label;
                     }
                 }
             }
@@ -162,9 +180,35 @@ pub(super) fn record_occurrence_target_undecided(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     reuse: &mut ReuseVerdict,
 ) -> bool {
+    record_occurrence_gap(
+        groups,
+        memory_budget,
+        seed_cache,
+        row,
+        analyzer,
+        diagnostics,
+        reuse,
+        occurrences::target_status_label(&row.target),
+        occurrence_target_execution_cause(row),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_occurrence_gap(
+    groups: &mut OccurrenceTargetGroups,
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+    row: &OccurrenceRow,
+    analyzer: &dyn IAnalyzer,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    reuse: &mut ReuseVerdict,
+    status: &'static str,
+    cause: Option<DerivationExecutionCause>,
+    label: Option<&'static str>,
+) -> bool {
     let file = &row.file;
     let range = &row.range;
-    let status = occurrences::target_status_label(&row.target);
     let spelling = row.effective_spelling();
     let path = WorkspaceRelativePath::try_from_path(file.rel_path()).ok();
     let valid_span = range.start_byte < range.end_byte
@@ -181,7 +225,11 @@ pub(super) fn record_occurrence_target_undecided(
         end_column: row.end_column,
     });
     GapCapture::record_gap_site(
-        CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+        if status == "candidate selection incomplete" || status == "candidate trace unavailable" {
+            CodeQueryDiagnosticCode::ResolutionTraceIncomplete
+        } else {
+            CodeQueryDiagnosticCode::SemanticAnalysisPartial
+        },
         exact_range.as_ref().and_then(|exact| {
             occurrence_target_gap_site(
                 file,
@@ -193,7 +241,7 @@ pub(super) fn record_occurrence_target_undecided(
             )
         }),
     );
-    let key = (file.clone(), status, occurrence_target_execution_cause(row));
+    let key = (file.clone(), status, cause);
     let group = if let Some(group) = groups.get_mut(&key) {
         group
     } else {
@@ -215,9 +263,10 @@ pub(super) fn record_occurrence_target_undecided(
             OccurrenceTargetSummary::with_reservation(reservation, memory_budget.clone())
         })
     };
-    group.record(
+    group.record_with_label(
         exact_range.map(|exact| (range.start_byte, range.end_byte, exact)),
         spelling,
+        label,
     );
     true
 }
@@ -294,6 +343,51 @@ pub(super) fn flush_occurrence_target_sites(
                 }
             }
         };
+        let message = if status == "candidate selection incomplete" {
+            let class = match cause {
+                None => "content",
+                Some(DerivationExecutionCause::Cancelled) => "operational:cancelled",
+                Some(DerivationExecutionCause::Budget) => "operational:budget",
+                Some(DerivationExecutionCause::Snapshot) => "operational:snapshot",
+                Some(DerivationExecutionCause::Provider) => "operational:provider",
+            };
+            // Only bounded labels, class and counts enter the message. The
+            // primary location is retained in the diagnostic's source span.
+            if let Some(label) = group.label {
+                let counts = if group.observations == 1 {
+                    String::new()
+                } else if group.unplaced_observations == 0 {
+                    format!("; {} observations", group.observations)
+                } else {
+                    format!(
+                        "; {} observations, {} unplaced",
+                        group.observations, group.unplaced_observations
+                    )
+                };
+                brokk_bifrost_core::bounded_prose!(
+                    "candidate selection is incomplete: {label} ({class}{counts})"
+                )
+            } else if group.observations == 1 {
+                brokk_bifrost_core::bounded_prose!("candidate selection is incomplete ({class})")
+            } else if group.unplaced_observations == 0 {
+                brokk_bifrost_core::bounded_prose!(
+                    "candidate selection is incomplete ({class}; {} observations)",
+                    group.observations
+                )
+            } else {
+                brokk_bifrost_core::bounded_prose!(
+                    "candidate selection is incomplete ({class}; {} observations, {} unplaced)",
+                    group.observations,
+                    group.unplaced_observations
+                )
+            }
+        } else if status == "candidate trace unavailable" {
+            brokk_bifrost_core::bounded_prose!(
+                "resolution candidate trace unavailable for occurrence; {message}"
+            )
+        } else {
+            message
+        };
         let mut diagnostic = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
             origin_paths: if cause.is_none() {
                 DiagnosticOriginPaths::single_file(&file)
@@ -309,10 +403,22 @@ pub(super) fn flush_occurrence_target_sites(
             incompleteness: cause.map_or(Incompleteness::Content, Incompleteness::Operational),
             related: Vec::new(),
             source: None,
-            code: CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+            code: if status == "candidate selection incomplete"
+                || status == "candidate trace unavailable"
+            {
+                CodeQueryDiagnosticCode::ResolutionTraceIncomplete
+            } else {
+                CodeQueryDiagnosticCode::SemanticAnalysisPartial
+            },
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
-            language: "workspace",
+            language: if status == "candidate selection incomplete"
+                || status == "candidate trace unavailable"
+            {
+                crate::analyzer::common::language_for_file(&file).config_label()
+            } else {
+                "workspace"
+            },
             message,
             exhausted_roots: Vec::new(),
             withheld_rows_path: None,
@@ -3283,6 +3389,7 @@ pub(super) fn apply_plan_step(
                             .import_edges_resolved
                             .saturating_add(adjacency.rows_read);
                         persisted_imports_exhausted = adjacency.exhausted;
+                        state.reuse.join_in(adjacency.reuse);
                         persisted_import_content = Some(content_identity);
                         use_persisted_imports = true;
                         if let Some(profile) = &mut state.cache_profile {
@@ -3384,6 +3491,7 @@ pub(super) fn apply_plan_step(
                                             .import_edges_resolved
                                             .saturating_add(adjacency.rows_read);
                                         persisted_imports_exhausted = adjacency.exhausted;
+                                        state.reuse.join_in(adjacency.reuse);
                                         persisted_import_content = Some(content_identity);
                                         use_persisted_imports = true;
                                         if let Some(profile) = &mut state.cache_profile {
@@ -3458,6 +3566,14 @@ pub(super) fn apply_plan_step(
         }
 
         if use_snapshot_imports {
+            if brokk_bifrost_analysis::analyzer::read_attribution_records_reads(|| {
+                state.analyzer.read_ledger_attached()
+            }) {
+                let languages = state.analyzer.languages().into_iter().collect::<Vec<_>>();
+                state
+                    .analyzer
+                    .record_read(state.analyzer.workspace_scope_read_key(&languages));
+            }
             import_relation_incomplete = !snapshot_relation_complete;
             let topology = state
                 .direct_import_layer
@@ -3880,6 +3996,7 @@ pub(super) fn apply_plan_step(
             }
             if graph_exhausted {
                 truncated = true;
+                import_relation_incomplete = true;
                 push_import_graph_budget_diagnostic(
                     diagnostics,
                     graph.resolved_files(),
@@ -3891,15 +4008,35 @@ pub(super) fn apply_plan_step(
         }
         if persisted_imports_exhausted {
             truncated = true;
-            push_import_graph_budget_diagnostic(
-                diagnostics,
-                0,
-                persisted_import_adjacency
-                    .as_ref()
-                    .map_or(0, |adjacency| adjacency.rows_read),
-                None,
-                Some((state.budget.import_edges_resolved, limits.max_pipeline_rows)),
-            );
+            import_relation_incomplete = true;
+            if let Some(adjacency) = persisted_import_adjacency
+                .as_ref()
+                .filter(|adjacency| adjacency.retention_refused)
+            {
+                state.reuse.join_in(adjacency.reuse);
+                // dual-write: state.reuse
+                brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+                import_relation_incomplete = true;
+                diagnostics.push(incomplete_diagnostic(
+                    CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                    Incompleteness::Operational(DerivationExecutionCause::Provider),
+                    "workspace",
+                    brokk_bifrost_core::bounded_prose!(
+                        "persisted import graph retention was refused"
+                    ),
+                    Vec::new(),
+                ));
+            } else {
+                push_import_graph_budget_diagnostic(
+                    diagnostics,
+                    0,
+                    persisted_import_adjacency
+                        .as_ref()
+                        .map_or(0, |adjacency| adjacency.rows_read),
+                    None,
+                    Some((state.budget.import_edges_resolved, limits.max_pipeline_rows)),
+                );
+            }
         }
     }
     let max_step_outputs = match step_output_cap {
@@ -3922,6 +4059,79 @@ pub(super) fn apply_plan_step(
             .as_ref()
             .map(DirectImportAccess::RequestLocal)
     };
+    if let Some(graph) = &import_access
+        && matches!(step, QueryStep::ImportsOf | QueryStep::ImportersOf)
+    {
+        let seeds = rows
+            .iter()
+            .filter_map(|row| match &row.value {
+                PipelineValue::File(file) => Some(file.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let direction = if step == &QueryStep::ImportersOf {
+            PersistedImportDirection::Reverse
+        } else {
+            PersistedImportDirection::Forward
+        };
+        let remaining = (!use_persisted_imports).then(|| {
+            limits
+                .max_pipeline_rows
+                .saturating_sub(state.budget.import_edges_resolved)
+        });
+        let (gaps, gap_sources, gap_budget_exceeded) = graph.gaps_for(&seeds, direction, remaining);
+        import_relation_incomplete |= !gaps.is_empty();
+        if let Some(remaining) = remaining {
+            state.budget.import_edges_resolved = state
+                .budget
+                .import_edges_resolved
+                .saturating_add(gap_sources.min(remaining));
+            if gap_budget_exceeded {
+                truncated = true;
+                import_relation_incomplete = true;
+                push_import_graph_budget_diagnostic(
+                    diagnostics,
+                    0,
+                    state.budget.import_edges_resolved,
+                    None,
+                    Some((state.budget.import_edges_resolved, limits.max_pipeline_rows)),
+                );
+            }
+        }
+        if let Some(root) = seeds.first() {
+            for (path, kind) in gaps {
+                let file = root.with_rel_path(std::path::PathBuf::from(&path));
+                let language = crate::analyzer::common::language_for_file(&file);
+                push_diagnostic_with(diagnostics, || {
+                    CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                        origin_paths: DiagnosticOriginPaths::single_file(&file),
+                        ambiguity_sites: Vec::new(),
+                        has_non_utf8_refusal: false,
+                        refusal_sites: Default::default(),
+                        call_relation_facts: None,
+                        undecided_call_sites: Default::default(),
+                        uses_omissions: Vec::new(),
+                        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+                        related: Vec::new(),
+                        source: None,
+                        code: if matches!(kind, brokk_bifrost_core::analyzer::capabilities::ImportSourceGapKind::DynamicRequire) { CodeQueryDiagnosticCode::DynamicImportTarget } else { CodeQueryDiagnosticCode::SemanticAnalysisPartial },
+                        impact: CodeQueryDiagnosticImpact::Incomplete,
+                        branch: Vec::new(),
+                        language: language.config_label(),
+                        message: brokk_bifrost_core::bounded_prose!(
+                            "import resolution for `{path}` is incomplete: {kind:?}"
+                        ),
+                        exhausted_roots: Vec::new(),
+                        withheld_rows_path: None,
+                        step_index: None,
+                        step_op: None,
+                        no_rows_reason: None,
+                        cause_codes: Vec::new(),
+                    })
+                });
+            }
+        }
+    }
     let selected_layer_content = if use_persisted_imports {
         persisted_import_content
     } else if use_snapshot_imports {
@@ -6457,173 +6667,210 @@ fn apply_call_bindings_pipeline_step_with_receipts(
     });
     drop(sort_scratch);
 
-    // Count files before building any hash table. Sorting references avoids
-    // depending on hash iteration order, without cloning file backing.
-    let (selected_count, selected_bytes) = if semantic.is_some() {
-        let mut file_census_reservation = MemoryReservation::new(memory_budget.clone());
-        if let Err(exceeded) = reserve_query_bytes(
-            seed_cache,
-            &mut file_census_reservation,
-            rows.len()
-                .saturating_mul(std::mem::size_of::<(&ProjectFile, bool)>()),
-        ) {
-            push_memory_budget_diagnostic(diagnostics, exceeded, "call_bindings_selection");
-            // dual-write: reuse
-            analyzer.mark_execution_dependent();
-            reuse.join_in(EXECUTION_DEPENDENT);
-            return (Vec::new(), MemoryReservation::empty(), true, true);
-        }
-        let mut file_census = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let PipelineValue::CallShape(value) = &row.value else {
-                unreachable!("call_bindings accepts only call-shape rows");
-            };
-            file_census.push((
-                &value.report.outcome.file,
-                value.report.outcome.callee_range.is_some(),
-            ));
-        }
-        file_census.sort_unstable_by(|left, right| left.0.cmp(right.0));
-        let (mut selected_count, mut selected_bytes) = (0_usize, 0_usize);
-        for group in file_census.chunk_by(|left, right| left.0 == right.0) {
-            let bytes = group[0].0.retained_heap_bytes();
-            if group.iter().any(|entry| entry.1) {
-                selected_count = selected_count.saturating_add(1);
-                selected_bytes = selected_bytes.saturating_add(bytes);
-            }
-        }
-        drop(file_census);
-        drop(file_census_reservation);
-        (selected_count, selected_bytes)
-    } else {
-        (0, 0)
-    };
+    #[cfg(any(test, feature = "test-support"))]
+    if call_cache.binding_candidate_probe.is_some() {
+        crate::analyzer::usages::call_relations::take_selected_lookup_count_for_test();
+    }
 
-    // Conservative: each Arc-backed file key keeps a charge even while its
-    // backing may also be charged by an input row or another live map.
-    let mut selection_reservation = MemoryReservation::new(memory_budget.clone());
-    let mut selected_callees = HashMap::<ProjectFile, Vec<crate::analyzer::Range>>::default();
-    if semantic.is_some() {
-        #[cfg(test)]
-        let _pressure = e1a_pressure("call_bindings_selection", memory_budget);
-        if let Err(exceeded) = reserve_final_map(
-            &mut selected_callees,
-            seed_cache,
-            &mut selection_reservation,
-            selected_count,
-            selected_bytes,
-        ) {
-            push_memory_budget_diagnostic(diagnostics, exceeded, "call_bindings_selection");
-            // dual-write: reuse
-            analyzer.mark_execution_dependent();
-            reuse.join_in(EXECUTION_DEPENDENT);
-            return (Vec::new(), MemoryReservation::empty(), true, true);
-        }
-    }
-    if semantic.is_some() {
-        for row in &rows {
-            let PipelineValue::CallShape(value) = &row.value else {
-                unreachable!("call_bindings accepts only call-shape rows");
-            };
-            if let Some(range) = value.report.outcome.callee_range {
-                let file = &value.report.outcome.file;
-                selected_callees.entry(file.clone()).or_default();
-                let ranges = selected_callees.get_mut(file).expect("inserted file");
-                if ranges.len() == ranges.capacity() {
-                    let old = ranges.capacity();
-                    let next = old.saturating_mul(2).max(4);
-                    let item_bytes = std::mem::size_of::<crate::analyzer::Range>();
-                    if let Err(exceeded) = reserve_query_bytes(
-                        seed_cache,
-                        &mut selection_reservation,
-                        next.saturating_mul(item_bytes),
-                    ) {
-                        push_memory_budget_diagnostic(
-                            diagnostics,
-                            exceeded,
-                            "call_bindings_selection",
-                        );
-                        // dual-write: reuse
-                        analyzer.mark_execution_dependent();
-                        reuse.join_in(EXECUTION_DEPENDENT);
-                        return (Vec::new(), MemoryReservation::empty(), true, true);
-                    }
-                    ranges.reserve_exact(next - ranges.len());
-                    assert!(ranges.capacity() <= next, "unexpected range buffer growth");
-                    selection_reservation.release(old.saturating_mul(item_bytes));
-                }
-                ranges.push(range);
-            }
-        }
-        for ranges in selected_callees.values_mut() {
-            ranges.sort_unstable();
-            ranges.dedup();
-        }
-    }
-    if let Some(service) = semantic.as_ref() {
-        let candidates = selected_callees
-            .iter()
-            .flat_map(|(file, ranges)| ranges.iter().map(|range| (file.clone(), *range)));
-        if let Some(receipts) = receipts.as_deref_mut() {
-            *receipts = call_cache
-                .bindings
-                .read_mut(&memo_attribution(analyzer), |memo| {
-                    service.prefetch_call_bindings_with_receipts(memo, candidates)
-                });
-            if receipts.is_none() {
-                return (Vec::new(), MemoryReservation::empty(), true, false);
-            }
-        } else if let Err(error) = call_cache
+    /// Small ordinary terminal Rust pages (`limit <= 31`, so `cap <= 32`
+    /// including lookahead) with more candidates than the cap and no attached
+    /// shared target cache resolve reached rows on demand instead of
+    /// speculatively prefetching the full candidate set. This is a bounded
+    /// performance shortcut for small interactive Rust pages, not a general
+    /// cardinality proof (#21935 tracks general demand-driven resolution):
+    /// larger limits, split receipts, shared-cache consumers (including policy
+    /// compilation), `Budget` caps, and non-Rust or mixed-language inputs keep
+    /// the original full-set batched prefetch path unchanged.
+    const SMALL_AUTHORED_RUST_DEMAND_CAP: usize = 32;
+    let skip_speculative_prefetch = receipts.is_none()
+        && !call_cache
             .bindings
-            .read_mut(&memo_attribution(analyzer), |memo| {
-                service.prefetch_call_bindings(memo, candidates)
+            .read(&memo_attribution(analyzer), |memo| {
+                memo.has_shared_call_targets()
             })
-        {
-            report_call_target_prefetch_failure(diagnostics, &error);
-            return (Vec::new(), MemoryReservation::empty(), true, false);
-        }
-    }
+        && matches!(
+            max_step_outputs,
+            PipelineOutputLimit::Authored(cap)
+                if cap <= SMALL_AUTHORED_RUST_DEMAND_CAP && cap < rows.len()
+        )
+        && rows.iter().all(|row| {
+            let PipelineValue::CallShape(value) = &row.value else {
+                unreachable!("call_bindings accepts only call-shape rows")
+            };
+            value.report.outcome.file.language() == Language::Rust
+        });
+    let (selected_batches, _selection_reservation) = if skip_speculative_prefetch {
+        (HashMap::default(), MemoryReservation::empty())
+    } else {
+        // Count files before building any hash table. Sorting references avoids
+        // depending on hash iteration order, without cloning file backing.
+        let (selected_count, selected_bytes) = if semantic.is_some() {
+            let mut file_census_reservation = MemoryReservation::new(memory_budget.clone());
+            if let Err(exceeded) = reserve_query_bytes(
+                seed_cache,
+                &mut file_census_reservation,
+                rows.len()
+                    .saturating_mul(std::mem::size_of::<(&ProjectFile, bool)>()),
+            ) {
+                push_memory_budget_diagnostic(diagnostics, exceeded, "call_bindings_selection");
+                // dual-write: reuse
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), MemoryReservation::empty(), true, true);
+            }
+            let mut file_census = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let PipelineValue::CallShape(value) = &row.value else {
+                    unreachable!("call_bindings accepts only call-shape rows");
+                };
+                file_census.push((
+                    &value.report.outcome.file,
+                    value.report.outcome.callee_range.is_some(),
+                ));
+            }
+            file_census.sort_unstable_by(|left, right| left.0.cmp(right.0));
+            let (mut selected_count, mut selected_bytes) = (0_usize, 0_usize);
+            for group in file_census.chunk_by(|left, right| left.0 == right.0) {
+                let bytes = group[0].0.retained_heap_bytes();
+                if group.iter().any(|entry| entry.1) {
+                    selected_count = selected_count.saturating_add(1);
+                    selected_bytes = selected_bytes.saturating_add(bytes);
+                }
+            }
+            drop(file_census);
+            drop(file_census_reservation);
+            (selected_count, selected_bytes)
+        } else {
+            (0, 0)
+        };
 
-    let selected_batches = call_cache
-        .bindings
-        .read_mut(&memo_attribution(analyzer), |memo| {
-            let (batch_count, batch_bytes) = selected_callees.iter().fold(
-                (0_usize, 0_usize),
-                |(count, bytes), (file, ranges)| {
-                    if memo.selected_call_batch(file, ranges).is_some() {
-                        (
-                            count.saturating_add(1),
-                            bytes.saturating_add(file.retained_heap_bytes()),
-                        )
-                    } else {
-                        (count, bytes)
-                    }
-                },
-            );
-            let mut batches = HashMap::default();
-            reserve_final_map(
-                &mut batches,
+        // Conservative: each Arc-backed file key keeps a charge even while its
+        // backing may also be charged by an input row or another live map.
+        let mut selection_reservation = MemoryReservation::new(memory_budget.clone());
+        let mut selected_callees = HashMap::<ProjectFile, Vec<crate::analyzer::Range>>::default();
+        if semantic.is_some() {
+            #[cfg(test)]
+            let _pressure = e1a_pressure("call_bindings_selection", memory_budget);
+            if let Err(exceeded) = reserve_final_map(
+                &mut selected_callees,
                 seed_cache,
                 &mut selection_reservation,
-                batch_count,
-                batch_bytes,
-            )?;
-            for (file, ranges) in &selected_callees {
-                if let Some(batch) = memo.selected_call_batch(file, ranges) {
-                    batches.insert(file.clone(), batch);
+                selected_count,
+                selected_bytes,
+            ) {
+                push_memory_budget_diagnostic(diagnostics, exceeded, "call_bindings_selection");
+                // dual-write: reuse
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), MemoryReservation::empty(), true, true);
+            }
+        }
+        if semantic.is_some() {
+            for row in &rows {
+                let PipelineValue::CallShape(value) = &row.value else {
+                    unreachable!("call_bindings accepts only call-shape rows");
+                };
+                if let Some(range) = value.report.outcome.callee_range {
+                    let file = &value.report.outcome.file;
+                    selected_callees.entry(file.clone()).or_default();
+                    let ranges = selected_callees.get_mut(file).expect("inserted file");
+                    if ranges.len() == ranges.capacity() {
+                        let old = ranges.capacity();
+                        let next = old.saturating_mul(2).max(4);
+                        let item_bytes = std::mem::size_of::<crate::analyzer::Range>();
+                        if let Err(exceeded) = reserve_query_bytes(
+                            seed_cache,
+                            &mut selection_reservation,
+                            next.saturating_mul(item_bytes),
+                        ) {
+                            push_memory_budget_diagnostic(
+                                diagnostics,
+                                exceeded,
+                                "call_bindings_selection",
+                            );
+                            // dual-write: reuse
+                            analyzer.mark_execution_dependent();
+                            reuse.join_in(EXECUTION_DEPENDENT);
+                            return (Vec::new(), MemoryReservation::empty(), true, true);
+                        }
+                        ranges.reserve_exact(next - ranges.len());
+                        assert!(ranges.capacity() <= next, "unexpected range buffer growth");
+                        selection_reservation.release(old.saturating_mul(item_bytes));
+                    }
+                    ranges.push(range);
                 }
             }
-            Ok::<_, MemoryBudgetExceeded>(batches)
-        });
-    let selected_batches = match selected_batches {
-        Ok(batches) => batches,
-        Err(exceeded) => {
-            push_memory_budget_diagnostic(diagnostics, exceeded, "call_bindings_selection");
-            // dual-write: reuse
-            analyzer.mark_execution_dependent();
-            reuse.join_in(EXECUTION_DEPENDENT);
-            return (Vec::new(), MemoryReservation::empty(), true, true);
+            for ranges in selected_callees.values_mut() {
+                ranges.sort_unstable();
+                ranges.dedup();
+            }
         }
+        if let Some(service) = semantic.as_ref() {
+            let candidates = selected_callees
+                .iter()
+                .flat_map(|(file, ranges)| ranges.iter().map(|range| (file.clone(), *range)));
+            if let Some(receipts) = receipts.as_deref_mut() {
+                *receipts = call_cache
+                    .bindings
+                    .read_mut(&memo_attribution(analyzer), |memo| {
+                        service.prefetch_call_bindings_with_receipts(memo, candidates)
+                    });
+                if receipts.is_none() {
+                    return (Vec::new(), MemoryReservation::empty(), true, false);
+                }
+            } else if let Err(error) = call_cache
+                .bindings
+                .read_mut(&memo_attribution(analyzer), |memo| {
+                    service.prefetch_call_bindings(memo, candidates)
+                })
+            {
+                report_call_target_prefetch_failure(diagnostics, &error);
+                return (Vec::new(), MemoryReservation::empty(), true, false);
+            }
+        }
+
+        let selected_batches = call_cache
+            .bindings
+            .read_mut(&memo_attribution(analyzer), |memo| {
+                let (batch_count, batch_bytes) = selected_callees.iter().fold(
+                    (0_usize, 0_usize),
+                    |(count, bytes), (file, ranges)| {
+                        if memo.selected_call_batch(file, ranges).is_some() {
+                            (
+                                count.saturating_add(1),
+                                bytes.saturating_add(file.retained_heap_bytes()),
+                            )
+                        } else {
+                            (count, bytes)
+                        }
+                    },
+                );
+                let mut batches = HashMap::default();
+                reserve_final_map(
+                    &mut batches,
+                    seed_cache,
+                    &mut selection_reservation,
+                    batch_count,
+                    batch_bytes,
+                )?;
+                for (file, ranges) in &selected_callees {
+                    if let Some(batch) = memo.selected_call_batch(file, ranges) {
+                        batches.insert(file.clone(), batch);
+                    }
+                }
+                Ok::<_, MemoryBudgetExceeded>(batches)
+            });
+        let selected_batches = match selected_batches {
+            Ok(batches) => batches,
+            Err(exceeded) => {
+                push_memory_budget_diagnostic(diagnostics, exceeded, "call_bindings_selection");
+                // dual-write: reuse
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), MemoryReservation::empty(), true, true);
+            }
+        };
+        (selected_batches, selection_reservation)
     };
     let execute = || {
         let max_pipeline_rows = limits.max_pipeline_rows;
@@ -11423,6 +11670,10 @@ fn apply_pipeline_step_general<'a>(
                     diagnostics,
                     &mut row_exhausted,
                     producer_unknown.as_deref_mut(),
+                    &mut occurrence_target_groups,
+                    memory_budget,
+                    seed_cache,
+                    reuse,
                 )
             }
             (PipelineValue::Occurrence(value), QueryStep::CandidateHierarchy) => {
@@ -11650,7 +11901,7 @@ fn apply_pipeline_step_general<'a>(
                 PipelineValue::Semantic(SemanticPipelineValue::Procedure(procedure)),
                 QueryStep::NilnessOperations,
             ) => {
-                let facts = match receiver::receiver_facts_for_pipeline_row(
+                let receiver_facts = receiver::receiver_facts_for_pipeline_row(
                     analyzer,
                     &row.traces,
                     procedure.file(),
@@ -11660,7 +11911,8 @@ fn apply_pipeline_step_general<'a>(
                     cancellation,
                     diagnostics,
                     cache_profile,
-                ) {
+                );
+                let facts = match receiver_facts {
                     receiver::PipelineReceiverFacts::Available(facts, _) => Some(facts),
                     receiver::PipelineReceiverFacts::Unavailable => None,
                     receiver::PipelineReceiverFacts::Halted => {
@@ -11668,24 +11920,41 @@ fn apply_pipeline_step_general<'a>(
                         None
                     }
                 };
-                call_cache
-                    .effects
-                    .read_mut(&memo_attribution(analyzer), |memo| {
-                        effects::nilness_operation_expansions(
-                            analyzer,
-                            workspace.expect("nilness operations require a semantic workspace"),
-                            semantic
-                                .as_mut()
-                                .expect("semantic context exists for nilness operations"),
-                            memo,
-                            flow_state_cache,
-                            limits,
-                            cancellation,
-                            diagnostics,
-                            procedure,
-                            facts.as_deref(),
-                        )
-                    })
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    row_exhausted = true;
+                    push_cancelled_diagnostic(diagnostics);
+                }
+                if row_exhausted {
+                    Vec::new()
+                } else {
+                    let expansions =
+                        call_cache
+                            .effects
+                            .read_mut(&memo_attribution(analyzer), |memo| {
+                                effects::nilness_operation_expansions(
+                                    analyzer,
+                                    workspace
+                                        .expect("nilness operations require a semantic workspace"),
+                                    semantic
+                                        .as_mut()
+                                        .expect("semantic context exists for nilness operations"),
+                                    memo,
+                                    flow_state_cache,
+                                    limits,
+                                    cancellation,
+                                    diagnostics,
+                                    procedure,
+                                    facts.as_deref(),
+                                )
+                            });
+                    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                        row_exhausted = true;
+                        push_cancelled_diagnostic(diagnostics);
+                        Vec::new()
+                    } else {
+                        expansions
+                    }
+                }
             }
             (
                 PipelineValue::Semantic(SemanticPipelineValue::Procedure(procedure)),
@@ -13204,6 +13473,10 @@ fn apply_pipeline_step_general<'a>(
                 for (language, mut paths) in by_language {
                     paths.sort_unstable();
                     paths.dedup();
+                    let Some(language) = crate::analyzer::store::structural_vocabulary::structural_format_language_for_storage(&language) else {
+                        access_failure.get_or_insert_with(|| "unrecognized dynamic import storage language".to_string());
+                        continue;
+                    };
                     push_diagnostic_with(diagnostics, || {
                         CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                             origin_paths: DiagnosticOriginPaths::Global,
@@ -13219,9 +13492,7 @@ fn apply_pipeline_step_general<'a>(
                             code: CodeQueryDiagnosticCode::DynamicImportTarget,
                             impact: CodeQueryDiagnosticImpact::Incomplete,
                             branch: Vec::new(),
-                            language: Language::from_config_label(&language)
-                                .expect("workspace language labels map to diagnostic languages")
-                                .config_label(),
+                            language: language.config_label(),
                             message: brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
                                 format_args!(
                                     "dynamic include/require targets in workspace files {:?} were omitted from import traversal",

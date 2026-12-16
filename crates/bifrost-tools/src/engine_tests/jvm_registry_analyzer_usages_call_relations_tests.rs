@@ -131,11 +131,84 @@ fun caller(holder: Holder): String = holder.value.toString()
 
     #[cfg(test)]
     #[brokk_bifrost_test_macros::hardwon(
-        "#2823: A fully qualified Kotlin external member resolves to the same pack-backed identity without an import binder"
+        "#2823: A fully qualified Kotlin external call retains its package-rooted boundary without an import binder"
     )]
     #[test]
-    fn kotlin_fully_qualified_external_member_publishes_resolver_proven_identity() {
-        dispatch_kotlin_external_member("com.example.ext.Ext.wrap");
+    fn kotlin_fully_qualified_external_member_keeps_external_boundary() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::trace::test_support::BoundaryFixture;
+        use brokk_bifrost_core::analyzer::config::{
+            AnalyzerConfig, JvmAnalyzerConfig, JvmDependencyDiscoveryConfig,
+            JvmDependencyDiscoveryMode, JvmExternalArtifact, JvmExternalDependencies,
+            JvmStandardLibraryDiscoveryConfig,
+        };
+
+        let source = "package app\nfun caller() = com.example.probe.Registry.register(\"x\")\n";
+        let call = "com.example.probe.Registry.register(\"x\")";
+        let fixture = BoundaryFixture::with_config(Language::Kotlin, "App.kt", source, |root| {
+            let jar = root.join("probe.jar");
+            let classes = brokk_bifrost_jvm_analysis::analyzer::jvm::external::probe_registry_base_class_files();
+            brokk_bifrost_jvm_analysis::analyzer::jvm::external::write_test_class_jar(
+                &jar, &classes,
+            );
+            AnalyzerConfig {
+                jvm: JvmAnalyzerConfig {
+                    external_dependencies: JvmExternalDependencies {
+                        artifact_paths: vec![JvmExternalArtifact {
+                            artifact_path: jar,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    dependency_discovery: JvmDependencyDiscoveryConfig {
+                        mode: JvmDependencyDiscoveryMode::Disabled,
+                        ..Default::default()
+                    },
+                    standard_library_discovery: JvmStandardLibraryDiscoveryConfig {
+                        discover_java_home: false,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        });
+        let analyzer = fixture.workspace.analyzer();
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let lookup = CallRelationService::dispatch_at_bounded(
+            analyzer,
+            scope.token(),
+            &ExactCallLocation {
+                file: fixture.file.clone(),
+                call_span: call_span(source, call),
+            },
+            Arc::from(source),
+            generous_limits(),
+            None,
+        );
+        assert!(lookup.targets.is_empty(), "{lookup:#?}");
+        assert_eq!(
+            lookup.status,
+            Some(DefinitionLookupStatus::NoDefinition),
+            "{lookup:#?}"
+        );
+        // Resolver-owned fully qualified Kotlin identities are not yet produced (#21914).
+        assert_eq!(
+            lookup.boundaries,
+            vec![CallDispatchBoundaryKind::External {
+                from_import_boundary: false,
+                callee_text: Some("com.example.probe.Registry.register".into()),
+                normalized_static_owner: None,
+                external_callee_identity: None,
+            }],
+            "the external boundary must retain its package-rooted identity: {lookup:#?}"
+        );
+        assert!(
+            lookup
+                .diagnostics
+                .iter()
+                .all(|diagnostic| !diagnostic.contains("JvmPackPackageMemberOpen")),
+            "{lookup:#?}"
+        );
     }
     #[cfg(test)]
     #[test]

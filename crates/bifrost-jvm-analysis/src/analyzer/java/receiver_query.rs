@@ -809,6 +809,7 @@ fn java_definition_at(
         budget,
         cancellation,
         DefinitionLookupOutcome {
+            selection_reason: None,
             selected_sites: Vec::new(),
             inventory_evidence: None,
             incomplete_evidence: None,

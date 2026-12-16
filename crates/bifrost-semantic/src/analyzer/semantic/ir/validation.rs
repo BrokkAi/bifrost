@@ -561,6 +561,11 @@ pub(super) fn containment_scratch_bytes(work: SemanticWork) -> u64 {
     use crate::analyzer::semantic::construction_memory::{capacity_bytes, hash_growth_bytes};
     use std::mem::size_of;
     0_u64
+        .saturating_add(capacity_bytes(size_of::<(u32, u32)>(), work.call_sites))
+        .saturating_add(capacity_bytes(
+            size_of::<crate::analyzer::semantic::SourceSpan>(),
+            work.nested_entries,
+        ))
         .saturating_add(capacity_bytes(
             size_of::<CaptureInterfaceFact>(),
             work.captures

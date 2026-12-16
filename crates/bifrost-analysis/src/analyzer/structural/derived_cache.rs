@@ -604,6 +604,10 @@ impl CarriesReuseVerdict for DirectImportTopologyBuild {
 pub struct DirectImportTopology {
     graph: CompactDirectedGraph<ProjectFile>,
     supported_sources: Box<[bool]>,
+    gaps: Vec<(
+        u32,
+        Vec<brokk_bifrost_core::analyzer::capabilities::ImportSourceGap>,
+    )>,
     resolved_files: usize,
     /// Raw: compared with `construction_limit_bytes`, unchanged until the R follow-up.
     retained_bytes: u64,
@@ -643,6 +647,30 @@ fn sorted_languages_for_files<'a>(files: impl Iterator<Item = &'a ProjectFile>) 
 }
 
 impl DirectImportTopology {
+    pub fn source_gaps_for(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<&[brokk_bifrost_core::analyzer::capabilities::ImportSourceGap]> {
+        let node = self.graph.node_id(file)?;
+        self.gaps
+            .binary_search_by_key(&node, |(id, _)| *id)
+            .ok()
+            .map(|index| self.gaps[index].1.as_slice())
+    }
+
+    pub fn source_gaps(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &ProjectFile,
+            &[brokk_bifrost_core::analyzer::capabilities::ImportSourceGap],
+        ),
+    > {
+        self.gaps
+            .iter()
+            .map(|(node, gaps)| (&self.graph.nodes()[*node as usize], gaps.as_slice()))
+    }
+
     pub fn imports_of(&self, file: &ProjectFile) -> Option<Vec<ProjectFile>> {
         let source = self.graph.node_id(file)?;
         if !self.supported_sources[source as usize] {
@@ -859,6 +887,7 @@ pub fn build_direct_import_topology(
                 .saturating_sub(size_of::<CompactDirectedGraph<ProjectFile>>()) as u64)
                 .saturating_add(graph.estimated_bytes())
                 .saturating_add(request_graph.all_files.len() as u64)
+                .saturating_add(request_graph.gap_retained_bytes())
         })
         .expect("complete import graph was frozen");
     metrics.elapsed_ns = elapsed_ns(started);
@@ -903,6 +932,8 @@ pub struct RequestLocalDirectImportGraph {
     refused_file_charge: Option<(usize, usize)>,
     refused_edge_charge: Option<(usize, usize)>,
     forward: HashMap<ProjectFile, ForwardImportFile>,
+    gap_sources:
+        BTreeMap<ProjectFile, Vec<brokk_bifrost_core::analyzer::capabilities::ImportSourceGap>>,
     persisted_import_edges: Vec<crate::analyzer::PersistedImportEdge>,
     resolution_dependencies: HashMap<ProjectFile, crate::analyzer::ImportResolutionDependencies>,
     compact: Option<CompactDirectedGraph<ProjectFile>>,
@@ -918,6 +949,7 @@ pub struct RequestLocalDirectImportGraph {
     provenance_bytes: u64,
     resolution_dependency_bytes: u64,
     forward_target_capacity: usize,
+    gap_retained_bytes: u64,
     complete: bool,
 }
 
@@ -965,6 +997,86 @@ struct RequestImportResolutionLimits<'a> {
 }
 
 impl RequestLocalDirectImportGraph {
+    pub fn source_gaps_for(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<&[brokk_bifrost_core::analyzer::capabilities::ImportSourceGap]> {
+        self.gap_sources.get(file).map(Vec::as_slice)
+    }
+
+    pub fn source_gaps(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &ProjectFile,
+            &[brokk_bifrost_core::analyzer::capabilities::ImportSourceGap],
+        ),
+    > {
+        self.gap_sources
+            .iter()
+            .map(|(file, gaps)| (file, gaps.as_slice()))
+    }
+
+    fn gap_retained_bytes(&self) -> u64 {
+        self.gap_retained_bytes
+    }
+
+    fn retained_gap_bytes(
+        gaps: &[brokk_bifrost_core::analyzer::capabilities::ImportSourceGap],
+        capacity: usize,
+    ) -> u64 {
+        if gaps.is_empty() {
+            return 0;
+        }
+        (size_of::<(
+            u32,
+            Vec<brokk_bifrost_core::analyzer::capabilities::ImportSourceGap>,
+        )>() as u64)
+            .saturating_add(
+                (capacity
+                    * size_of::<brokk_bifrost_core::analyzer::capabilities::ImportSourceGap>())
+                    as u64,
+            )
+            .saturating_add(gaps.iter().filter_map(|gap| gap.candidates.as_ref()).fold(
+                0u64,
+                |n, candidates| {
+                    n.saturating_add((candidates.capacity() * size_of::<String>()) as u64)
+                        .saturating_add(candidates.iter().fold(0u64, |sum, candidate| {
+                            sum.saturating_add(candidate.capacity() as u64)
+                        }))
+                },
+            ))
+    }
+
+    fn gap_allocated_bytes(&self) -> u64 {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use brokk_bifrost_core::analyzer::capabilities::ImportSourceGap;
+        let entries = self.gap_sources.values();
+        let count = entries.clone().count();
+        entries.fold(
+            allocation_size(count.saturating_mul(size_of::<(u32, Vec<ImportSourceGap>)>())) as u64,
+            |total, entry| {
+                let total = total.saturating_add(allocation_size(
+                    entry
+                        .capacity()
+                        .saturating_mul(size_of::<ImportSourceGap>()),
+                ) as u64);
+                entry.iter().filter_map(|gap| gap.candidates.as_ref()).fold(
+                    total,
+                    |total, paths| {
+                        paths.iter().fold(
+                            total.saturating_add(allocation_size(
+                                paths.capacity().saturating_mul(size_of::<String>()),
+                            ) as u64),
+                            |total, path| {
+                                total.saturating_add(allocation_size(path.capacity()) as u64)
+                            },
+                        )
+                    },
+                )
+            },
+        )
+    }
     /// The attempted charge and cap that refused import-file work.
     pub fn refused_file_charge(&self) -> Option<(usize, usize)> {
         self.refused_file_charge
@@ -1025,6 +1137,11 @@ impl RequestLocalDirectImportGraph {
             )
             .saturating_add(self.provenance_bytes)
             .saturating_add(self.resolution_dependency_bytes)
+            .saturating_add(self.gap_retained_bytes())
+            .saturating_add(
+                (self.gap_sources.len() as u64)
+                    .saturating_mul((size_of::<ProjectFile>() + 128) as u64),
+            )
             .saturating_add(
                 (self.persisted_import_edges.capacity() as u64)
                     .saturating_mul(size_of::<crate::analyzer::PersistedImportEdge>() as u64),
@@ -1053,6 +1170,7 @@ impl RequestLocalDirectImportGraph {
             .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
                 self.all_files.len(),
             ) as u64)
+            .saturating_add(self.gap_allocated_bytes())
     }
 
     /// Raw: compared with `construction_limit_bytes`, unchanged until the R follow-up.
@@ -1067,6 +1185,7 @@ impl RequestLocalDirectImportGraph {
                 ),
             )
             .saturating_add(self.all_files.len() as u64)
+            .saturating_add(self.gap_retained_bytes())
     }
 
     fn into_topology(mut self, retained_bytes: u64, allocated_bytes: u64) -> DirectImportTopology {
@@ -1080,9 +1199,18 @@ impl RequestLocalDirectImportGraph {
             .map(|file| !self.unsupported.contains(file))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let mut gaps = Vec::with_capacity(self.gap_sources.len());
+        for (file, entries) in self.gap_sources {
+            let node = graph
+                .node_id(&file)
+                .expect("gap source belongs to the graph");
+            gaps.push((node, entries));
+        }
+        gaps.sort_unstable_by_key(|(node, _)| *node);
         DirectImportTopology {
             graph,
             supported_sources,
+            gaps,
             resolved_files: self.attempted_files,
             retained_bytes,
             allocated_bytes,
@@ -1184,7 +1312,7 @@ impl RequestLocalDirectImportGraph {
     }
 
     pub fn forward_relation_complete(&self, files: &[ProjectFile]) -> bool {
-        files.iter().all(|file| self.forward.get(file).is_some_and(|entry| entry.completeness == brokk_bifrost_core::analyzer::capabilities::ImportFileCompleteness::Complete) && !self.unsupported.contains(file))
+        files.iter().all(|file| self.forward.get(file).is_some_and(|entry| entry.completeness != brokk_bifrost_core::analyzer::capabilities::ImportFileCompleteness::Partial) && !self.unsupported.contains(file))
     }
 
     pub fn has_cached_forward(&self, file: &ProjectFile) -> bool {
@@ -1217,7 +1345,7 @@ impl RequestLocalDirectImportGraph {
     fn coverage_complete(&self) -> bool {
         self.all_files.iter().all(|file| {
             self.unsupported.contains(file)
-                || self.forward_relation_complete(std::slice::from_ref(file))
+                || self.forward.get(file).is_some_and(|entry| entry.completeness != brokk_bifrost_core::analyzer::capabilities::ImportFileCompleteness::Partial)
         })
     }
 
@@ -1562,7 +1690,7 @@ impl RequestLocalDirectImportGraph {
             // refusals join through this cell.
             let byte_budget_reuse = Cell::new(ReuseVerdict::Content);
             let mut visit_facts =
-                |file: &ProjectFile, facts: Vec<crate::analyzer::ImportedFileEdgeFacts>, completeness: brokk_bifrost_core::analyzer::capabilities::ImportFileCompleteness| {
+                |file: &ProjectFile, facts: Vec<crate::analyzer::ImportedFileEdgeFacts>, gaps: Vec<brokk_bifrost_core::analyzer::capabilities::ImportSourceGap>, completeness: brokk_bifrost_core::analyzer::capabilities::ImportFileCompleteness| {
                     let file_index = visited_files.get();
                     assert_eq!(
                         grouped_files.get(file_index),
@@ -1668,6 +1796,13 @@ impl RequestLocalDirectImportGraph {
                     self.forward_target_capacity = self
                         .forward_target_capacity
                         .saturating_add(targets.capacity());
+                    if let Some(previous) = self.gap_sources.remove(file) {
+                        self.gap_retained_bytes = self.gap_retained_bytes.saturating_sub(Self::retained_gap_bytes(&previous, previous.capacity()));
+                    }
+                    if !gaps.is_empty() {
+                        self.gap_retained_bytes = self.gap_retained_bytes.saturating_add(Self::retained_gap_bytes(&gaps, gaps.capacity()));
+                        self.gap_sources.insert(file.clone(), gaps);
+                    }
                     self.forward.insert(file.clone(), ForwardImportFile { targets, completeness });
                     self.compact = None;
                     if maximum_working_bytes
@@ -1679,7 +1814,7 @@ impl RequestLocalDirectImportGraph {
                     }
                     true
                 };
-            let streamed = provider.for_each_import_edge_facts_from_infos(
+            let streamed = provider.for_each_import_edge_facts_from_infos_with_gaps(
                 grouped_files,
                 bulk_infos.as_ref(),
                 &selected_for_group,
@@ -1825,6 +1960,7 @@ impl RequestLocalDirectImportGraph {
                                 import_ordinal: u32::MAX,
                                 edges: imported_edges,
                             }],
+                            Vec::new(),
                             brokk_bifrost_core::analyzer::capabilities::ImportFileCompleteness::Complete,
                         ) {
                             reuse.join_in(byte_budget_reuse.get());
@@ -1915,6 +2051,7 @@ mod tests {
             layer: DerivedLayer::DirectImportTopology(DirectImportTopology {
                 graph,
                 supported_sources: vec![true].into_boxed_slice(),
+                gaps: Vec::new(),
                 resolved_files: 1,
                 retained_bytes,
                 allocated_bytes: retained_bytes,

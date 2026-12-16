@@ -836,9 +836,12 @@ mod context_path_tests {
             "signature":{"parameters":[]}, "callable_family_complete":true,
             "locator":{"kind":"artifact","path":"fixture.jar","symbol":"<init>()V"}
         }])).unwrap();
+        let projection = brokk_bifrost_analysis::analyzer::store::jvm_external_inventory::jvm_external_projection(
+            "hidden-coverage".into(), "fixture".into(), &types, &members, true, &Default::default(),
+        ).unwrap();
         fixture
             .store
-            .publish_jvm_external_inventory_facts("hidden-coverage".into(), &types, &members, true)
+            .publish_jvm_external_projection(|| Ok(Some(projection)), || false)
             .unwrap();
         let provider =
             brokk_bifrost_analysis::analyzer::store::model_catalog::jvm_external_provider_id(
@@ -891,6 +894,9 @@ mod context_path_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21138: uncertified provider rows cannot close intrinsic-shadowing hierarchy coverage"
+    )]
     fn java_compiler_parent_names_are_not_declarations_or_closed_hierarchy() {
         use brokk_bifrost_analysis::native_resolution_test_support::{
             ExternalOwnerIdentity, TypedFactRequest,
@@ -974,8 +980,10 @@ mod context_path_tests {
                         .unwrap();
                     assert_eq!(acquired.len(), 1);
                     let coverage = acquired[0].row().external_coverage().unwrap();
+                    // These fixture rows are explicitly uncertified: even a
+                    // set owner bit cannot close their supertype inventory.
                     assert!(
-                        coverage.supertypes_complete && !coverage.member_names_only,
+                        !coverage.supertypes_complete && !coverage.member_names_only,
                         "{coverage:?}"
                     );
                 }

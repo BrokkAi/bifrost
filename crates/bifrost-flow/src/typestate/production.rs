@@ -375,6 +375,7 @@ pub use brokk_bifrost_flow_lib::engine::TypestateSummaryRepositoryLimits;
 /// a reader or a query's recording destination.
 #[derive(Debug)]
 pub(crate) struct ProductionTypestateSummaryStorage {
+    limits: TypestateSummaryRepositoryLimits,
     state: Mutex<ProductionTypestateSummaryRepositoryState>,
     semantic_summaries: Arc<crate::dataflow::ProductionSemanticSummaryStorage>,
     /// Counters live behind their own lock rather than inside `state` so a
@@ -517,6 +518,7 @@ impl ProductionTypestateSummaryStorage {
         semantic_summaries: Arc<crate::dataflow::ProductionSemanticSummaryStorage>,
     ) -> Self {
         Self {
+            limits,
             state: Mutex::new(ProductionTypestateSummaryRepositoryState {
                 protocol: super::summary::CompleteProtocolSummaryStorage::with_limits(
                     limits.protocol,
@@ -557,6 +559,10 @@ impl ProductionTypestateSummaryRepository {
         attribution: crate::analyzer::workspace_authority::OwnedMemoCapability,
     ) -> Self {
         Arc::new(ProductionTypestateSummaryStorage::with_limits(limits)).reader(attribution)
+    }
+
+    pub(crate) fn isolated(&self) -> Self {
+        Self::with_limits(self.storage.limits, self.attribution.clone())
     }
 
     pub fn counters(&self) -> ProductionSummaryLifecycleCounters {
@@ -1045,15 +1051,20 @@ where
     ProjectionProvider: IcfgProvider + ?Sized,
 {
     let repository = repository.typestate_repository();
+    let provider_behavior_id = provider.behavior_identity();
+    let projection_behavior_id = projection_provider.behavior_identity();
+    let private_repository = (!provider_behavior_id.is_reusable()
+        || !projection_behavior_id.is_reusable())
+    .then(|| repository.isolated());
+    let repository = private_repository.as_ref().unwrap_or(repository);
 
     let mut lifecycle = ProductionSummaryLifecycleCounters::default();
     // A leader may finish without publishing, so followers retry without recursion.
     let (solver_work_before, execution_before, projection_behavior, result_key, _flight_leader) = loop {
         let solver_work_before = request.budget.used();
         let execution_before = execution_context.snapshot();
-        let provider_behavior = production_icfg_behavior(provider.behavior_identity());
-        let projection_behavior =
-            production_summary_behavior(projection_provider.behavior_identity());
+        let provider_behavior = production_icfg_behavior(provider_behavior_id);
+        let projection_behavior = production_summary_behavior(projection_behavior_id);
         let result_key = production_result_key(
             summary_identity(root, projection_behavior),
             root.artifact(),
@@ -2676,7 +2687,10 @@ fn production_icfg_behavior(provider: IcfgProviderBehaviorIdentity) -> SummaryBe
         bytes.extend_from_slice(identity);
         crate::analyzer::semantic::ids::StableDigest::sha256(bytes)
     };
-    SummaryBehaviorKey::from_parts(derive(provider.as_bytes()), derive(provider.read_bytes()))
+    SummaryBehaviorKey::from_parts(
+        derive(provider.local_bytes()),
+        derive(provider.local_read_bytes()),
+    )
 }
 
 /// The two behaviors a production summary can be keyed by.

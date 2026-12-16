@@ -68,10 +68,57 @@ enum StructuralPublication {
     },
 }
 
+fn is_js_ts_comment(node: Node<'_>) -> bool {
+    matches!(node.kind(), "comment" | "html_comment")
+}
+
+fn js_ts_body_skip(node: Node<'_>, body: Node<'_>, parent_kind: Option<&str>) -> bool {
+    if is_js_ts_comment(node) {
+        return true;
+    }
+    if body.kind() == "statement_block"
+        && matches!(node.kind(), "{" | "}")
+        && (node.start_byte() == body.start_byte() || node.end_byte() == body.end_byte())
+    {
+        return true;
+    }
+    if matches!(node.kind(), "string_fragment" | "escape_sequence" | "`")
+        && matches!(
+            parent_kind,
+            Some("template_string" | "template_literal_type")
+        )
+    {
+        return true;
+    }
+    if node.kind() == "jsx_expression" && !node.has_error() {
+        let mut cursor = node.walk();
+        if !node
+            .named_children(&mut cursor)
+            .any(|child| !child.is_extra() && !is_js_ts_comment(child))
+        {
+            return true;
+        }
+    }
+    false
+}
+fn js_ts_body_atomic(node: Node<'_>) -> bool {
+    match node.kind() {
+        "string" | "regex" => true,
+        "template_string" | "template_literal_type" => {
+            let mut cursor = node.walk();
+            !node
+                .named_children(&mut cursor)
+                .any(|child| matches!(child.kind(), "template_substitution" | "template_type"))
+        }
+        _ => false,
+    }
+}
+
 /// Declaration admission receives the live syntax handle before it creates a
 /// display projection. Structural extraction borrows this same arena.
 pub(crate) struct JsTsParsedFile<'source> {
     parsed: ParsedFile,
+    pending_body_counts: HashMap<usize, Vec<(CodeUnit, Range)>>,
     source_text: &'source str,
     pub source: PrimarySourceFactCollector<'source>,
     structural_publications: Vec<StructuralPublication>,
@@ -95,6 +142,7 @@ impl<'source> JsTsParsedFile<'source> {
     ) -> Self {
         Self {
             parsed: ParsedFile::new(String::new()),
+            pending_body_counts: HashMap::default(),
             source_text: source,
             source: PrimarySourceFactCollector::new(source),
             structural_publications: Vec::new(),
@@ -386,6 +434,7 @@ impl<'source> JsTsParsedFile<'source> {
         {
             self.code_unit_by_node.insert(parent.id(), unit.clone());
         }
+        self.queue_callable_body(&unit, node, declaration_node, name);
         self.capture_declaration(&unit, node, name);
         self.structural_publications
             .push(StructuralPublication::Declaration {
@@ -394,6 +443,63 @@ impl<'source> JsTsParsedFile<'source> {
                 owner,
                 top_level,
             });
+    }
+
+    fn queue_callable_body(
+        &mut self,
+        unit: &CodeUnit,
+        range_node: Node<'_>,
+        declaration: Node<'_>,
+        name: Option<Node<'_>>,
+    ) {
+        if !unit.is_callable() || range_node.has_error() || range_node.is_missing() {
+            return;
+        }
+        let candidate = if crate::syntax::is_function_like(declaration.kind()) {
+            Some(declaration)
+        } else {
+            declaration
+                .child_by_field_name("value")
+                .or_else(|| declaration.child_by_field_name("declaration"))
+                .or_else(|| declaration.child_by_field_name("right"))
+                .or_else(|| {
+                    name.and_then(|n| n.parent())
+                        .filter(|p| p.kind() == "variable_declarator")
+                        .and_then(|p| p.child_by_field_name("value"))
+                })
+        };
+        let Some(mut callable) = candidate else {
+            return;
+        };
+        while callable.kind() == "parenthesized_expression" {
+            let mut cursor = callable.walk();
+            let Some(inner) = callable
+                .named_children(&mut cursor)
+                .find(|child| child.kind() != "comment")
+            else {
+                return;
+            };
+            callable = inner;
+        }
+        if !crate::syntax::is_function_like(callable.kind())
+            || callable.has_error()
+            || callable.is_missing()
+        {
+            return;
+        }
+        let Some(body) = callable.child_by_field_name("body") else {
+            return;
+        };
+        if body.has_error() || body.is_missing() || !body.is_named() {
+            return;
+        }
+        self.pending_body_counts
+            .entry(body.id())
+            .or_default()
+            .push((
+                unit.clone(),
+                brokk_bifrost_core::analyzer::tree_walk::node_range(range_node),
+            ));
     }
 
     pub fn add_definition_lookup_unit(&mut self, unit: CodeUnit, node: Node<'_>, _source: &str) {
@@ -907,9 +1013,21 @@ pub(crate) fn parse_primary_with_lexical_bindings<'source>(
     }
     let mut stack = vec![Frame::Enter(root, None, 0, None)];
     let mut cursor = root.walk();
+    let mut body_counts = brokk_bifrost_core::analyzer::tree_walk::ActiveBodyCounts::default();
     while let Some(frame) = stack.pop() {
         match frame {
             Frame::Enter(node, parent_kind, depth, parent) => {
+                if let Some(entries) = parsed.pending_body_counts.remove(&node.id()) {
+                    for (unit, range) in entries {
+                        body_counts.register(node, node, unit, range);
+                    }
+                }
+                body_counts.enter_node(
+                    node,
+                    source,
+                    |child, body| js_ts_body_skip(child, body, parent_kind),
+                    js_ts_body_atomic(node),
+                );
                 parsed.js_ts.file_is_external_module |=
                     crate::syntax::external_module_evidence(node, source);
                 parsed.js_ts.file_is_esm |=
@@ -987,12 +1105,49 @@ pub(crate) fn parse_primary_with_lexical_bindings<'source>(
                 );
                 stack.push(Frame::Exit(node));
                 let start = stack.len();
-                stack.extend(node.named_children(&mut cursor).map(|child| {
-                    Frame::Enter(child, Some(node.kind()), depth + 1, fact.or(parent))
-                }));
+                if body_counts.has_active() {
+                    let mut seen_significant_child = false;
+                    for child in node.children(&mut cursor) {
+                        let leading = !seen_significant_child
+                            && matches!(
+                                (node.kind(), child.kind()),
+                                ("union_type", "|") | ("intersection_type", "&")
+                            );
+                        if !child.is_extra() && !is_js_ts_comment(child) {
+                            seen_significant_child = true;
+                        }
+                        if child.is_named() {
+                            stack.push(Frame::Enter(
+                                child,
+                                Some(node.kind()),
+                                depth + 1,
+                                fact.or(parent),
+                            ));
+                        } else {
+                            body_counts.visit_anonymous(
+                                child,
+                                source,
+                                |n, body| {
+                                    let parent = if n.id() == child.id() {
+                                        Some(node.kind())
+                                    } else {
+                                        n.parent().map(|parent| parent.kind())
+                                    };
+                                    leading || js_ts_body_skip(n, body, parent)
+                                },
+                                js_ts_body_atomic,
+                            );
+                        }
+                    }
+                } else {
+                    stack.extend(node.named_children(&mut cursor).map(|child| {
+                        Frame::Enter(child, Some(node.kind()), depth + 1, fact.or(parent))
+                    }));
+                }
                 stack[start..].reverse();
             }
             Frame::Exit(node) => {
+                body_counts.exit_node(node, &mut parsed.parsed.body_normalized_token_counts);
                 event(&mut parsed, PrimaryEvent::Exit { node });
             }
         }

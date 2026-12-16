@@ -39,8 +39,8 @@
 
 use brokk_bifrost_core::analyzer::semantic_diagnostics::contains_node as contains;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
-    attach_argument_role_with_derived_name, attach_decorators_under, attach_role_with_derived_name,
-    attach_terminal_callee, first_named_child,
+    attach_argument_role_with_derived_name, attach_decorators_under, attach_operator_role,
+    attach_role_with_derived_name, attach_terminal_callee, first_named_child,
 };
 use brokk_bifrost_core::analyzer::structural::callable::CallSiteContext;
 use brokk_bifrost_core::analyzer::structural::edges::{
@@ -730,6 +730,10 @@ impl StructuralSpec for KotlinStructuralSpec {
         )
     }
 
+    fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+        &[(NormalizedKind::Assignment, Role::Operator)]
+    }
+
     fn supports_role(&self, role: Role) -> bool {
         // #2647: not yet extracted by this adapter.
         role != Role::Block
@@ -824,44 +828,52 @@ impl StructuralSpec for KotlinStructuralSpec {
                 }
                 attach_decorators(sink, node);
             }
-            NormalizedKind::Assignment => match node.kind() {
-                "property_declaration" => {
-                    if let Some(binding) = kotlin_binding_node(node) {
-                        let source = sink.source();
-                        attach_role_with_derived_name(sink, Role::Left, binding, |binding| {
-                            kotlin_binding_name_nodes(binding)
-                                .into_iter()
-                                .find(|name| !is_kotlin_wildcard(*name, source))
-                        });
-                        add_kotlin_binding_names(sink, binding);
+            NormalizedKind::Assignment => {
+                attach_operator_role(sink, node, &["=", "+=", "-=", "*=", "/=", "%="], Some);
+                match node.kind() {
+                    "property_declaration" => {
+                        if let Some(binding) = kotlin_binding_node(node) {
+                            let source = sink.source();
+                            attach_role_with_derived_name(sink, Role::Left, binding, |binding| {
+                                kotlin_binding_name_nodes(binding)
+                                    .into_iter()
+                                    .find(|name| !is_kotlin_wildcard(*name, source))
+                            });
+                            add_kotlin_binding_names(sink, binding);
+                        }
+                        if let Some(value) = property_value_node(node) {
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Right,
+                                value,
+                                expression_name_node,
+                            );
+                        }
+                        attach_decorators(sink, node);
                     }
-                    if let Some(value) = property_value_node(node) {
-                        attach_role_with_derived_name(
-                            sink,
-                            Role::Right,
-                            value,
-                            expression_name_node,
-                        );
-                    }
-                    attach_decorators(sink, node);
-                }
-                _ => {
-                    if let Some(left) = first_named_child(node) {
-                        attach_role_with_derived_name(sink, Role::Left, left, expression_name_node);
-                        if let Some(name) = expression_name_node(left) {
-                            sink.set_name(name);
+                    _ => {
+                        if let Some(left) = first_named_child(node) {
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Left,
+                                left,
+                                expression_name_node,
+                            );
+                            if let Some(name) = expression_name_node(left) {
+                                sink.set_name(name);
+                            }
+                        }
+                        if let Some(right) = assignment_value_node(node) {
+                            attach_role_with_derived_name(
+                                sink,
+                                Role::Right,
+                                right,
+                                expression_name_node,
+                            );
                         }
                     }
-                    if let Some(right) = assignment_value_node(node) {
-                        attach_role_with_derived_name(
-                            sink,
-                            Role::Right,
-                            right,
-                            expression_name_node,
-                        );
-                    }
                 }
-            },
+            }
             NormalizedKind::Import => attach_import_modules(sink, node),
             NormalizedKind::Decorator => {
                 if let Some(name) = expression_name_node(node) {

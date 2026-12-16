@@ -1254,6 +1254,7 @@ fn java_default_import_intrinsic(
     }
     let canonical = entry.identity_spelling.to_owned();
     let outcome = DefinitionLookupOutcome {
+        selection_reason: None,
         selected_sites: Vec::new(),
         inventory_evidence: None,
         incomplete_evidence: None,

@@ -1663,6 +1663,7 @@ fn project_selector_binding(
         "each ordinary actual has either a conversion proof or typed unknown"
     );
     SelectorCallBindingFacts {
+        possible_runtime_target: value.site.possible_runtime_target,
         has_source_target: value.site.target.is_some(),
         workspace_declaration_proven: value.site.workspace_declaration_proven,
         id: row.id.clone(),

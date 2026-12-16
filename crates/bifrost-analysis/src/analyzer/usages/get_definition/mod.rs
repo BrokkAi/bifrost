@@ -486,6 +486,8 @@ impl DefinitionLookupRequest {
 
 #[derive(Debug, Clone)]
 pub struct DefinitionLookupOutcome {
+    /// Producer-declared reason that selection remains open.
+    pub selection_reason: Option<&'static str>,
     /// Physical sites supplied by the resolver; nominal units remain grouped.
     pub selected_sites: Vec<NavigationTarget>,
     pub inventory_evidence:
@@ -500,6 +502,16 @@ pub struct DefinitionLookupOutcome {
     pub definitions: Vec<CodeUnit>,
     pub lexical_definition: Option<LexicalDefinition>,
     pub diagnostics: Vec<DefinitionLookupDiagnostic>,
+}
+
+/// Missing proof fails closed as an operational provider stop.
+pub fn incomplete_lookup_execution_cause(
+    evidence: Option<&DefinitionLookupEvidence>,
+) -> Option<crate::analyzer::read_ledger::DerivationExecutionCause> {
+    evidence.map_or(
+        Some(crate::analyzer::read_ledger::DerivationExecutionCause::Provider),
+        DefinitionLookupEvidence::execution_cause,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -568,6 +580,7 @@ impl DefinitionLookupOutcome {
                 }
             };
         let Self {
+            selection_reason: _,
             selected_sites,
             inventory_evidence,
             incomplete_evidence,
@@ -2295,26 +2308,14 @@ impl ExactExternalCallProof {
         Self::bound_external_member(owner, member, parameter_count)
     }
 
-    /// A call written as `Owner::Path.member(...)` whose owner path an
-    /// activated pack publishes.
-    ///
-    /// Ruby writes the receiver as a constant path and the written value is
-    /// the owner's constant itself, so the member is bound to the receiver it
-    /// names. Ruby permits reopening a class at runtime, so the reviewed pack
-    /// proves the selected declaration, not that the language has a closed
-    /// dispatch universe.
+    /// A modeled Ruby instance member whose receiver type is external.
+    /// The selected declaration does not close Ruby's dynamic dispatch universe.
+    /// Caller must first prove the workspace neither declares nor shadows the owner.
     #[doc(hidden)]
     #[track_caller]
-    /// Caller must first prove with Ruby's owner-absence check that the
-    /// workspace neither declares nor shadows this external owner.
-    pub fn for_ruby_unshadowed_external(
-        owner: &str,
-        member: &str,
-        parameter_count: u32,
-        is_static: bool,
-    ) -> Self {
+    pub fn for_ruby_unshadowed_external(owner: &str, member: &str, parameter_count: u32) -> Self {
         let mut proof = Self::bound_external_member(owner, member, parameter_count);
-        proof.ruby_is_static = Some(is_static);
+        proof.ruby_is_static = Some(false);
         proof
     }
 
@@ -3333,6 +3334,7 @@ pub fn hold_rust_answer_to_its_proof(
     }
     let carried = format!("{:?}", outcome.diagnostics);
     outcome.status = DefinitionLookupStatus::Incomplete;
+    outcome.selection_reason = Some(UNPROVED_CLOSED_WORLD_DIAGNOSTIC_KIND);
     outcome.add_incomplete_reason(DefinitionLookupReason::UnprovedClosedWorld);
     outcome.diagnostics.push(DefinitionLookupDiagnostic {
         claim: None,
@@ -6629,6 +6631,7 @@ fn resolve_generic_call_target_with_context<'a>(
             unproven_link_unit: navigation.unproven_link_unit,
             truncated: navigation.truncated,
             outcome: DefinitionLookupOutcome {
+                selection_reason: None,
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
                 incomplete_evidence: None,
@@ -7201,16 +7204,16 @@ fn resolve_one_mode<'a, M: DefinitionMode>(
                     crate::analyzer::lexical_definitions::LexicalBindingUnproven::NonLexicalFocus,
                 ) => None,
                 Err(_) => {
-                    return finish_lookup_outcome(
-                        diagnostic_outcome(
-                            DefinitionLookupStatus::Incomplete,
-                            "lexical_binding_unproven",
-                            "the lexical binding is unavailable from the source syntax",
-                        )
-                        .with_incomplete_reason(DefinitionLookupReason::LexicalBindingUnproven),
-                        site,
+                    let mut outcome = diagnostic_outcome(
+                        DefinitionLookupStatus::Incomplete,
+                        "lexical_binding_unproven",
+                        "the lexical binding is unavailable from the source syntax",
                     )
-                    .into();
+                    .with_incomplete_reason(DefinitionLookupReason::LexicalBindingUnproven);
+                    if matches!(language, Language::Python | Language::Rust) {
+                        outcome.selection_reason = Some("lexical_binding_unproven");
+                    }
+                    return finish_lookup_outcome(outcome, site).into();
                 }
             }
             .or_else(|| {
@@ -7571,6 +7574,7 @@ pub fn candidates_outcome(mut candidates: Vec<CodeUnit>) -> DefinitionLookupOutc
         ),
     };
     let outcome = DefinitionLookupOutcome {
+        selection_reason: None,
         selected_sites: Vec::new(),
         inventory_evidence: None,
         incomplete_evidence: None,
@@ -7660,6 +7664,7 @@ pub fn navigation_lookup_outcome(
         outcome, evidence, ..
     } = resolution;
     let DefinitionLookupOutcome {
+        selection_reason: _,
         mut selected_sites,
         inventory_evidence: _,
         incomplete_evidence: _,
@@ -7938,6 +7943,7 @@ pub fn ambiguous_candidates_outcome_of_kind(
         return no_definition("no_indexed_definition", message);
     }
     DefinitionLookupOutcome {
+        selection_reason: None,
         selected_sites: Vec::new(),
         inventory_evidence: None,
         incomplete_evidence: None,
@@ -7957,6 +7963,7 @@ pub fn ambiguous_candidates_outcome_of_kind(
 #[doc(hidden)]
 pub fn lexical_definition_outcome(definition: LexicalDefinition) -> DefinitionLookupOutcome {
     let outcome = DefinitionLookupOutcome {
+        selection_reason: None,
         selected_sites: Vec::new(),
         inventory_evidence: None,
         incomplete_evidence: None,
@@ -8162,6 +8169,7 @@ pub fn cancelled(message: impl Into<String>) -> DefinitionLookupOutcome {
 #[doc(hidden)]
 pub fn ambiguous_without_candidates(message: impl Into<String>) -> DefinitionLookupOutcome {
     DefinitionLookupOutcome {
+        selection_reason: None,
         selected_sites: Vec::new(),
         inventory_evidence: None,
         incomplete_evidence: None,
@@ -8206,6 +8214,7 @@ fn diagnostic_outcome_with_claim(
         "ambiguity is emitted by `ambiguous_candidates_outcome` or `ambiguous_without_candidates`"
     );
     DefinitionLookupOutcome {
+        selection_reason: None,
         selected_sites: Vec::new(),
         inventory_evidence: None,
         incomplete_evidence: None,
@@ -8288,6 +8297,7 @@ mod tests {
         let shapes = Vec::<NativeInvocationShape>::with_capacity(7);
         let shape_slots = shapes.capacity() * std::mem::size_of::<NativeInvocationShape>();
         let outcome = DefinitionLookupOutcome {
+            selection_reason: None,
             selected_sites: Vec::new(),
             inventory_evidence: None,
             incomplete_evidence: None,
@@ -9370,6 +9380,7 @@ mod native_point_identity {
     );
     fields!(
         DefinitionLookupOutcome,
+        selection_reason,
         selected_sites,
         inventory_evidence,
         incomplete_evidence,

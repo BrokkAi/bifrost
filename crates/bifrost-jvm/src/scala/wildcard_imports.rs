@@ -440,13 +440,55 @@ pub fn scala_import_path(info: &ImportInfo) -> Option<String> {
         .map(|path| path.segments.join("."))
 }
 
+type ScalaPackageContext = (Vec<String>, Vec<String>, Vec<(usize, usize)>);
+
 pub(crate) fn scala_package_context_at(
     root: Node<'_>,
     source: &str,
     reference_byte: usize,
-) -> (Vec<String>, Vec<String>) {
-    scala_package_scope_at_impl(root, source, reference_byte, None)
-        .expect("unbounded Scala package traversal cannot stop")
+) -> ScalaPackageContext {
+    let mut locations = Vec::new();
+    let mut valid_prefix = true;
+    let (prefixes, segments) =
+        scala_package_scope_at_impl(root, source, reference_byte, None, |child| {
+            let body = child.child_by_field_name("body");
+            let applies = body.is_none() && child.kind() == "package_clause"
+                || body.is_some_and(|body| {
+                    body.start_byte() <= reference_byte && reference_byte < body.end_byte()
+                });
+            if !applies {
+                return;
+            }
+            let Some(name) = child.child_by_field_name("name") else {
+                valid_prefix = false;
+                return;
+            };
+            let mut clause_locations = Vec::new();
+            let mut children = child.walk();
+            let mut valid = !name.has_error()
+                && !name.is_missing()
+                && !child
+                    .children(&mut children)
+                    .any(|part| Some(part) != body && (part.is_error() || part.is_missing()));
+            let clause_segments = crate::scala::supertypes::scala_type_lookup_segments_with(
+                name,
+                source,
+                |part, source| {
+                    valid &= !crate::recovered_name(part, source);
+                    clause_locations.push((part.start_byte(), part.end_byte()));
+                    crate::scala::syntax::node_text(part, source).to_string()
+                },
+                || true,
+            )
+            .unwrap_or_default();
+            if !valid || clause_segments.len() != clause_locations.len() {
+                valid_prefix = false;
+            } else if valid_prefix {
+                locations.extend(clause_locations);
+            }
+        })
+        .expect("unbounded Scala package traversal cannot stop");
+    (prefixes, segments, locations)
 }
 
 pub fn scala_package_prefixes_at(
@@ -454,7 +496,7 @@ pub fn scala_package_prefixes_at(
     source: &str,
     reference_byte: usize,
 ) -> Vec<String> {
-    scala_package_scope_at_impl(root, source, reference_byte, None)
+    scala_package_scope_at_impl(root, source, reference_byte, None, |_| {})
         .expect("unbounded Scala package traversal cannot stop")
         .0
 }
@@ -465,7 +507,7 @@ pub fn scala_package_prefixes_at_checked(
     reference_byte: usize,
     inspect: &mut dyn FnMut(Node<'_>) -> bool,
 ) -> Option<Vec<String>> {
-    scala_package_scope_at_impl(root, source, reference_byte, Some(inspect))
+    scala_package_scope_at_impl(root, source, reference_byte, Some(inspect), |_| {})
         .map(|(prefixes, _)| prefixes)
 }
 
@@ -479,7 +521,7 @@ pub fn scala_enclosing_package_segments_at(
     source: &str,
     reference_byte: usize,
 ) -> Vec<String> {
-    scala_package_scope_at_impl(root, source, reference_byte, None)
+    scala_package_scope_at_impl(root, source, reference_byte, None, |_| {})
         .map(|(_, segments)| segments)
         .expect("unbounded Scala package traversal cannot stop")
 }
@@ -489,6 +531,7 @@ fn scala_package_scope_at_impl(
     source: &str,
     reference_byte: usize,
     mut inspect: Option<&mut dyn FnMut(Node<'_>) -> bool>,
+    mut visit_clause: impl FnMut(Node<'_>),
 ) -> Option<(Vec<String>, Vec<String>)> {
     let mut prefixes = Vec::new();
     let mut segments = Vec::new();
@@ -513,6 +556,7 @@ fn scala_package_scope_at_impl(
             if !matches!(child.kind(), "package_clause" | "package_object") {
                 continue;
             }
+            visit_clause(child);
             let Some(name) = child.child_by_field_name("name") else {
                 continue;
             };
@@ -580,6 +624,30 @@ mod tests {
     use crate::scala::declarations::parse_scala_file;
     use crate::scala::imports::scala_lexical_scope_path_at;
     use brokk_bifrost_core::analyzer::model::ProjectFile;
+
+    #[test]
+    fn package_prefix_budget_steps_match_master() {
+        let source = "package a /* outer */ { package b /* nested */; package c /* inner */ { package d; class C } }";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&crate::scala::language::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let mut steps = 0;
+        let prefixes = scala_package_prefixes_at_checked(
+            tree.root_node(),
+            source,
+            source.find("class C").unwrap(),
+            &mut |_| {
+                steps += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(prefixes.last().map(String::as_str), Some("a.b.c.d"));
+        assert_eq!(steps, 17, "master step count");
+    }
 
     #[test]
     fn enclosing_import_remains_visible_inside_package_object() {

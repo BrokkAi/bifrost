@@ -614,17 +614,16 @@ impl DispatchFamilyEvidence {
 /// Structured identity supplied by a language resolver for an external
 /// callee whose body is outside the indexed workspace.
 ///
-/// This is deliberately not a semantic procedure target: it carries only the
-/// language, owner, and member that the resolver proved. Call-shape facts
-/// such as effective arity and receiver binding remain in the resolver's exact
-/// external-call proof and are required before an unmaterialized semantic
-/// locator can be minted.
+/// This is deliberately not a semantic procedure target. An exact resolver
+/// proof supplies its call shape separately; a possible modeled declaration
+/// may instead carry its declared shape, without proving runtime dispatch.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResolverOwnedExternalCalleeIdentity {
     language: Language,
     owner_fqn: Box<str>,
     member: Box<str>,
     ruby_is_static: Option<bool>,
+    declared_shape: Option<(u32, bool)>,
 }
 
 impl std::fmt::Debug for ResolverOwnedExternalCalleeIdentity {
@@ -636,6 +635,9 @@ impl std::fmt::Debug for ResolverOwnedExternalCalleeIdentity {
             .field("member", &self.member);
         if let Some(domain) = self.ruby_is_static {
             debug.field("ruby_is_static", &domain);
+        }
+        if let Some(shape) = self.declared_shape {
+            debug.field("declared_shape", &shape);
         }
         debug.finish()
     }
@@ -650,6 +652,7 @@ impl ResolverOwnedExternalCalleeIdentity {
             owner_fqn,
             member,
             ruby_is_static: _,
+            declared_shape: _,
         } = self;
         brokk_bifrost_core::allocation_size::allocation_size(owner_fqn.len())
             + brokk_bifrost_core::allocation_size::allocation_size(member.len())
@@ -674,7 +677,17 @@ impl ResolverOwnedExternalCalleeIdentity {
             owner_fqn,
             member,
             ruby_is_static: None,
+            declared_shape: None,
         }
+    }
+
+    pub fn with_declared_shape(mut self, arity: u32, has_receiver: bool) -> Self {
+        self.declared_shape = Some((arity, has_receiver));
+        self
+    }
+
+    pub fn declared_shape(&self) -> Option<(u32, bool)> {
+        self.declared_shape
     }
 
     pub fn with_ruby_member_domain(mut self, is_static: bool) -> Self {
@@ -708,7 +721,10 @@ impl ResolverOwnedExternalCalleeIdentity {
         let exact_callee = self.language == target.language().language()
             && self.owner_fqn.as_ref() == target.owner_fqn()
             && self.member.as_ref() == target.member()
-            && self.ruby_is_static == target.ruby_is_static;
+            && self.ruby_is_static == target.ruby_is_static
+            && self
+                .declared_shape
+                .is_none_or(|shape| shape == (target.arity(), target.has_receiver()));
         let python_constructor = self.language == Language::Python
             && target.language().language() == Language::Python
             && target.has_resolver_owned_call_shape()
@@ -1070,6 +1086,13 @@ impl DispatchBoundary {
                             // receiver written at the call. Ordinary synthetic
                             // targets still have to match the lowered shape.
                             target.has_resolver_owned_call_shape()
+                                || (target.is_target_identity_only()
+                                    && self.external_callee_identity.as_ref().is_some_and(
+                                        |identity| {
+                                            identity.declared_shape()
+                                                == Some((target.arity(), target.has_receiver()))
+                                        },
+                                    ))
                                 || call_receiver_admits_target(
                                     normalized_external_has_receiver(
                                         row.receiver.is_some(),

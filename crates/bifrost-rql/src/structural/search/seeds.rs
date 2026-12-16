@@ -11,6 +11,8 @@ pub(super) use brokk_bifrost_analysis::analyzer::selected_source_gaps::{
 };
 use brokk_bifrost_analysis::analyzer::structural::provider::StructuralRecoveredInventoryOutcome;
 use brokk_bifrost_analysis::analyzer::structural::provider::StructuralUnreadItemPoint;
+use brokk_bifrost_core::analyzer::structural::facts::operator_name;
+use brokk_bifrost_core::analyzer::structural::spec::ComparisonOperator;
 
 pub(super) enum SeedFileScanStatus {
     Scanned,
@@ -1798,7 +1800,7 @@ fn push_recovered_syntax_diagnostic(
 /// singular role is synthesized by this negative proof (#5964).
 pub(super) struct ComparisonChainOperators {
     source: crate::analyzer::semantic::ContentIdentity,
-    domains: Option<HashMap<(usize, usize), Vec<Span>>>,
+    domains: Option<HashMap<(usize, usize), Vec<ComparisonOperator>>>,
 }
 
 pub(super) fn collect_comparison_chain_operators(
@@ -1806,7 +1808,7 @@ pub(super) fn collect_comparison_chain_operators(
     prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
     spec: &dyn brokk_bifrost_core::analyzer::structural::spec::StructuralSpec,
     step: &mut dyn FnMut() -> bool,
-) -> Option<HashMap<(usize, usize), Vec<Span>>> {
+) -> Option<HashMap<(usize, usize), Vec<ComparisonOperator>>> {
     use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, try_walk_named_tree_preorder};
 
     if !step() || prepared.source() != facts.source() || prepared.tree().root_node().has_error() {
@@ -1839,6 +1841,7 @@ pub(super) fn collect_comparison_chain_operators(
             }
             let mut previous_end = range.0;
             for operator in &operators {
+                let operator = &operator.span;
                 if !step()
                     || operator.start_byte < previous_end
                     || operator.start_byte >= operator.end_byte
@@ -2046,8 +2049,9 @@ fn push_comparison_chain_roles_diagnostic(
                 if !step() {
                     return stop;
                 }
-                let text = operator.text(facts.source());
-                if demand.name_text_matches(Some(text), text) {
+                let text = operator.span.text(facts.source());
+                let name = operator_name(operator.canonical_name, text);
+                if demand.name_text_matches(Some(name), text) {
                     impossible = false;
                     break;
                 }

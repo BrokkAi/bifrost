@@ -941,10 +941,9 @@ impl RustAnalyzer {
                 ))
             }
         };
-        if !capture.captured_read_incompleteness().is_empty() && answer.open.is_empty() {
-            answer.open.push(HierarchyOpenReason::MemberFamily(
-                MemberFamilyReason::HierarchyTruncated,
-            ));
+        let truncated = HierarchyOpenReason::MemberFamily(MemberFamilyReason::HierarchyTruncated);
+        if !capture.captured_read_incompleteness().is_empty() && !answer.open.contains(&truncated) {
+            answer.open.push(truncated);
         }
         Ok(answer)
     }
@@ -1261,7 +1260,9 @@ mod tests {
 
     #[test]
     fn open_proof_reads_retain_hierarchy_and_usage_positives() {
-        use brokk_bifrost_rust::graph_support::{RustFactSource, RustProofCompletion};
+        use brokk_bifrost_rust::graph_support::{
+            RustFactSource, RustGeneratedSurfaceReason, RustProofCause, RustProofCompletion,
+        };
         use brokk_bifrost_rust::hierarchy::{
             rust_direct_ancestors_answer, rust_direct_descendants,
         };
@@ -1289,9 +1290,11 @@ mod tests {
         let scope = AnalyzerQueryScope::new(&analyzer);
         let ancestors =
             rust_direct_ancestors_answer(&analyzer, scope.token(), &subject, &|| true).unwrap();
-        assert!(!matches!(
-            ancestors.completion,
-            RustProofCompletion::Complete
+        assert!(matches!(
+            &ancestors.completion,
+            RustProofCompletion::Open { first, rest } if
+                first == &RustProofCause::GeneratedSurface(RustGeneratedSurfaceReason::GeneratedSurface)
+                || rest.contains(&RustProofCause::GeneratedSurface(RustGeneratedSurfaceReason::GeneratedSurface))
         ));
         assert!(ancestors.value.value.contains(&owner));
         let descendants =
@@ -4341,7 +4344,9 @@ mod local {
                 &fresh,
             );
         outer_token.cancel();
-        assert!(!analyzer.get_direct_ancestors(&worker).open.is_empty());
+        assert!(analyzer.get_direct_ancestors(&worker).open.contains(
+            &HierarchyOpenReason::MemberFamily(MemberFamilyReason::HierarchyTruncated)
+        ));
         assert!(!analyzer.get_direct_descendants(&runnable).open.is_empty());
         assert!(
             !analyzer
@@ -4351,11 +4356,13 @@ mod local {
                 .is_empty()
         );
         assert!(
-            !analyzer
+            analyzer
                 .get_direct_ancestors_within(&worker, &scoped)
                 .unwrap()
                 .open
-                .is_empty()
+                .contains(&HierarchyOpenReason::MemberFamily(
+                    MemberFamilyReason::HierarchyTruncated
+                ))
         );
         fresh.cancel();
         assert!(matches!(
@@ -4390,7 +4397,9 @@ mod local {
         token.cancel();
         let provider = analyzer.type_hierarchy_provider().unwrap();
         assert!(!provider.get_direct_descendants(&runnable).open.is_empty());
-        assert!(!provider.get_direct_ancestors(&worker).open.is_empty());
+        assert!(provider.get_direct_ancestors(&worker).open.contains(
+            &HierarchyOpenReason::MemberFamily(MemberFamilyReason::HierarchyTruncated)
+        ));
     }
 
     #[test]
@@ -4653,6 +4662,7 @@ mod local {
         let cancellation = CancellationToken::default();
         let scope = AnalyzerQueryScope::with_cancellation(&analyzer, &cancellation);
         let resolved = DefinitionLookupOutcome {
+            selection_reason: None,
             selected_sites: Vec::new(),
             inventory_evidence: None,
             incomplete_evidence: None,
@@ -4754,8 +4764,26 @@ mod local {
             descendants.definite().contains(&worker),
             "known descendants must survive: {descendants:?}"
         );
+        let ancestor_capture = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
         let ancestors = analyzer.get_direct_ancestors(&worker);
+        assert!(
+            !ancestor_capture.captured_read_incompleteness().is_empty(),
+            "inventory incompleteness must be recorded for the ancestor query"
+        );
+        drop(ancestor_capture);
         assert!(!ancestors.open.is_empty(), "{ancestors:?}");
+        assert!(
+            ancestors.open.contains(&HierarchyOpenReason::MemberFamily(
+                MemberFamilyReason::HierarchyTruncated
+            )),
+            "{ancestors:?}"
+        );
+        assert!(
+            ancestors.open.contains(&HierarchyOpenReason::MemberFamily(
+                MemberFamilyReason::CoverageIncomplete
+            )),
+            "{ancestors:?}"
+        );
         assert!(
             ancestors.definite().contains(&runnable),
             "known ancestors must survive: {ancestors:?}"
@@ -7537,12 +7565,20 @@ impl Counted for Thing {
                 answer.edges.is_empty(),
                 "raw macro impls are uncertainty only"
             );
-            assert!(
-                analyzer
-                    .direct_ancestors(&definition(&analyzer, "Item"))
-                    .unwrap()
-                    .is_empty()
+            let item = definition(&analyzer, "Item");
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let proof =
+                rust_direct_ancestors_answer(&analyzer, scope.token(), &item, &|| true).unwrap();
+            let boundary = brokk_bifrost_rust::graph_support::RustProofCause::GeneratedSurface(
+                brokk_bifrost_rust::graph_support::RustGeneratedSurfaceReason::UnexpandedImplBoundary,
             );
+            match proof.completion {
+                brokk_bifrost_rust::graph_support::RustProofCompletion::Open { first, rest } => {
+                    assert!(first == boundary || rest.contains(&boundary))
+                }
+                _ => panic!("expected open ancestor proof"),
+            }
+            assert!(proof.value.value.is_empty());
         }
     }
     #[test]
@@ -7623,19 +7659,36 @@ mini_op!(Abs);
         let member = member_in_impl(&analyzer, "math.Real.name", "impl MiniOp for Real");
         assert!(!analyzer.member_family(&member, None).is_proven());
     }
-    fn assert_generated_type_ancestors(attribute: &str, expected_open: bool) {
+    fn assert_generated_type_ancestors(attribute: &str, expected_generated: bool) {
+        use brokk_bifrost_rust::graph_support::{
+            RustGeneratedSurfaceReason, RustProofCause, RustProofCompletion,
+        };
         let source =
             format!("pub trait Trait {{}}\n{attribute} pub struct X;\nimpl Trait for X {{}}\n");
         let (_fixture, analyzer) =
             analyzer_with_files(&[("src/lib.rs", "pub mod cls;"), ("src/cls.rs", &source)]);
         let x = definition(&analyzer, "cls.X");
         let known = definition(&analyzer, "cls.Trait");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let proof = rust_direct_ancestors_answer(&analyzer, scope.token(), &x, &|| true).unwrap();
+        let RustProofCompletion::Open { first, rest } = proof.completion else {
+            panic!("{attribute}: expected an open proof");
+        };
+        let mut causes = vec![first];
+        causes.extend(rest);
+        causes.sort();
+        let mut expected = vec![RustProofCause::GeneratedSurface(
+            RustGeneratedSurfaceReason::UnexpandedImplBoundary,
+        )];
+        if expected_generated {
+            expected.push(RustProofCause::GeneratedSurface(
+                RustGeneratedSurfaceReason::GeneratedSurface,
+            ));
+        }
+        expected.sort();
+        assert_eq!(causes, expected, "{attribute}");
         let answer = analyzer.get_direct_ancestors(&x);
-        assert_eq!(
-            !answer.open.is_empty(),
-            expected_open,
-            "{attribute}: {answer:?}"
-        );
+        assert!(!answer.open.is_empty(), "{attribute}: {answer:?}");
         assert!(answer.edges.contains(&known), "{attribute}: {answer:?}");
     }
 
@@ -7658,21 +7711,67 @@ mini_op!(Abs);
     }
 
     #[test]
-    #[hardwon("#21121: built-in-only derives retain the existing ancestor answer")]
-    fn builtin_derives_keep_complete_ancestors() {
+    #[hardwon("#21121: built-in-only derives retain known ancestors")]
+    fn builtin_derives_keep_known_ancestors() {
         assert_generated_type_ancestors("#[derive(Clone, Debug)]", false);
     }
 
     #[test]
-    #[hardwon("#21121: an ordinary type retains complete ancestors")]
-    fn ordinary_type_keeps_complete_ancestors() {
+    #[hardwon("#21121: an ordinary type retains known ancestors")]
+    fn ordinary_type_keeps_known_ancestors() {
         assert_generated_type_ancestors("", false);
+    }
+
+    #[test]
+    #[hardwon("#21106: a macro_rules-generated impl left a struct's ancestors wrong-Complete")]
+    fn macro_generated_impl_opens_type_ancestors() {
+        use brokk_bifrost_rust::graph_support::{
+            RustGeneratedSurfaceReason, RustProofCause, RustProofCompletion,
+        };
+        let source = r#"
+            pub trait Known {}
+            pub trait Generated {}
+            pub struct Subject;
+            pub type Alias = Subject;
+            impl Known for Subject {}
+            macro_rules! emit { () => { impl Generated for Subject {} } }
+            emit!();
+        "#;
+        let (_fixture, analyzer) = analyzer_with_files(&[("src/lib.rs", source)]);
+        let subject = definition(&analyzer, "Subject");
+        let alias = definition(&analyzer, "Alias");
+        let known = definition(&analyzer, "Known");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        for unit in [&subject, &alias] {
+            let proof =
+                rust_direct_ancestors_answer(&analyzer, scope.token(), unit, &|| true).unwrap();
+            let RustProofCompletion::Open { first, rest } = proof.completion else {
+                panic!("expected open proof for {unit:?}");
+            };
+            let boundary = RustProofCause::GeneratedSurface(
+                RustGeneratedSurfaceReason::UnexpandedImplBoundary,
+            );
+            assert!(first == boundary || rest.contains(&boundary));
+            let answer = analyzer.get_direct_ancestors(unit);
+            assert!(
+                answer.open.contains(&HierarchyOpenReason::MemberFamily(
+                    MemberFamilyReason::CoverageIncomplete,
+                )),
+                "{answer:?}"
+            );
+        }
+        let answer = analyzer.get_direct_ancestors(&subject);
+        assert!(answer.edges.contains(&known), "{answer:?}");
+        let trait_answer = analyzer.get_direct_ancestors(&known);
+        assert!(trait_answer.open.is_empty(), "{trait_answer:?}");
     }
 
     #[test]
     #[hardwon("#21121: a generated union can gain a workspace trait implementation")]
     fn generated_and_plain_union_ancestors_stay_open() {
-        use brokk_bifrost_rust::graph_support::{RustProofCause, RustProofCompletion};
+        use brokk_bifrost_rust::graph_support::{
+            RustGeneratedSurfaceReason, RustProofCause, RustProofCompletion,
+        };
         use brokk_bifrost_rust::hierarchy::{rust_direct_ancestors, rust_direct_ancestors_answer};
         for attribute in ["#[derive(Custom)]", ""] {
             let source = format!(
@@ -7695,6 +7794,16 @@ mini_op!(Abs);
                 "{attribute}: {proof:?}"
             );
             assert!(proof.value.value.contains(&known), "{attribute}: {proof:?}");
+            let RustProofCompletion::Open { rest, .. } = &proof.completion else {
+                unreachable!()
+            };
+            assert_eq!(
+                rest.contains(&RustProofCause::GeneratedSurface(
+                    RustGeneratedSurfaceReason::GeneratedSurface
+                )),
+                !attribute.is_empty(),
+                "{attribute}: {proof:?}"
+            );
             assert!(rust_direct_ancestors(&analyzer, scope.token(), &unit, &|| true).is_err());
             let answer = analyzer.get_direct_ancestors(&unit);
             assert!(!answer.open.is_empty(), "{attribute}: {answer:?}");
@@ -7708,7 +7817,21 @@ mini_op!(Abs);
         let source =
             "trait Trait {} union U { value: u32 } type A = U; type B = A; impl Trait for B {}";
         let (_fixture, analyzer) = analyzer_with_files(&[("src/lib.rs", source)]);
-        let answer = analyzer.get_direct_ancestors(&definition(&analyzer, "U"));
+        let unit = definition(&analyzer, "U");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let proof =
+            rust_direct_ancestors_answer(&analyzer, scope.token(), &unit, &|| true).unwrap();
+        assert!(
+            matches!(
+                proof.completion,
+                brokk_bifrost_rust::graph_support::RustProofCompletion::Open {
+                    first: brokk_bifrost_rust::graph_support::RustProofCause::UnsupportedUnionRoot,
+                    ..
+                }
+            ),
+            "{proof:?}"
+        );
+        let answer = analyzer.get_direct_ancestors(&unit);
         assert!(!answer.open.is_empty(), "{answer:?}");
     }
 
@@ -7735,11 +7858,13 @@ mini_op!(Abs);
             rust_direct_ancestors_answer(&analyzer, scope.token(), &unit, &|| true).unwrap();
         assert!(
             matches!(
-                proof.completion,
+                &proof.completion,
                 RustProofCompletion::Open {
                     first: RustProofCause::UnsupportedUnionRoot,
-                    ..
-                }
+                    rest
+                } if rest.contains(&RustProofCause::GeneratedSurface(
+                    brokk_bifrost_rust::graph_support::RustGeneratedSurfaceReason::AmbiguousDeclarationKind
+                ))
             ),
             "{proof:?}"
         );
@@ -7749,6 +7874,9 @@ mini_op!(Abs);
     #[test]
     #[hardwon("#21121: struct and enum cfg alternatives have ambiguous ancestor eligibility")]
     fn mixed_struct_enum_alternatives_open_ancestors() {
+        use brokk_bifrost_rust::graph_support::{
+            RustGeneratedSurfaceReason, RustProofCause, RustProofCompletion,
+        };
         let source =
             "#[cfg(feature = \"one\")] struct X; #[cfg(not(feature = \"one\"))] enum X { V }";
         let (_fixture, analyzer) = analyzer_with_files(&[("src/lib.rs", source)]);
@@ -7759,6 +7887,14 @@ mini_op!(Abs);
         let rows = properties.get(&x.physical_declaration_key()).unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| !row.generated_surface));
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let proof = rust_direct_ancestors_answer(&analyzer, scope.token(), &x, &|| true).unwrap();
+        let cause =
+            RustProofCause::GeneratedSurface(RustGeneratedSurfaceReason::AmbiguousDeclarationKind);
+        assert!(
+            matches!(&proof.completion, RustProofCompletion::Open { first, rest } if first == &cause || rest.contains(&cause)),
+            "{proof:?}"
+        );
         let answer = analyzer.get_direct_ancestors(&x);
         assert!(!answer.open.is_empty(), "{answer:?}");
     }
@@ -7794,10 +7930,36 @@ mini_op!(Abs);
                 open
             );
             let answer = analyzer.get_direct_ancestors(&x);
-            assert_eq!(!answer.open.is_empty(), open, "{answer:?}");
+            assert!(!answer.open.is_empty(), "{answer:?}");
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let proof =
+                rust_direct_ancestors_answer(&analyzer, scope.token(), &x, &|| true).unwrap();
+            let boundary = brokk_bifrost_rust::graph_support::RustProofCause::GeneratedSurface(
+                RustGeneratedSurfaceReason::UnexpandedImplBoundary,
+            );
+            match proof.completion {
+                brokk_bifrost_rust::graph_support::RustProofCompletion::Open { first, rest } => {
+                    assert!(first == boundary || rest.contains(&boundary));
+                    let generated =
+                        brokk_bifrost_rust::graph_support::RustProofCause::GeneratedSurface(
+                            RustGeneratedSurfaceReason::GeneratedSurface,
+                        );
+                    assert_eq!(first == generated || rest.contains(&generated), open);
+                }
+                _ => panic!("expected open ancestor proof"),
+            }
             assert_eq!(answer.edges, vec![definition(&analyzer, "cls.Trait")]);
             let other = definition(&analyzer, "other.Choice");
             assert!(!analyzer.get_direct_ancestors(&other).open.is_empty());
+            let other_proof =
+                rust_direct_ancestors_answer(&analyzer, scope.token(), &other, &|| true).unwrap();
+            let generated = brokk_bifrost_rust::graph_support::RustProofCause::GeneratedSurface(
+                RustGeneratedSurfaceReason::GeneratedSurface,
+            );
+            assert!(
+                matches!(&other_proof.completion, brokk_bifrost_rust::graph_support::RustProofCompletion::Open { first, rest } if first == &generated || rest.contains(&generated)),
+                "{other_proof:?}"
+            );
         }
     }
 
@@ -7819,6 +7981,23 @@ mini_op!(Abs);
             );
             let answer = analyzer.get_direct_ancestors(&x);
             assert!(!answer.open.is_empty(), "{alternative}: {answer:?}");
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let proof =
+                rust_direct_ancestors_answer(&analyzer, scope.token(), &x, &|| true).unwrap();
+            let cause = brokk_bifrost_rust::graph_support::RustProofCause::GeneratedSurface(
+                RustGeneratedSurfaceReason::AmbiguousDeclarationKind,
+            );
+            assert!(
+                matches!(&proof.completion, brokk_bifrost_rust::graph_support::RustProofCompletion::Open { first, rest } if first == &cause || rest.contains(&cause)),
+                "{alternative}: {proof:?}"
+            );
+            let generated = brokk_bifrost_rust::graph_support::RustProofCause::GeneratedSurface(
+                RustGeneratedSurfaceReason::GeneratedSurface,
+            );
+            assert!(
+                matches!(&proof.completion, brokk_bifrost_rust::graph_support::RustProofCompletion::Open { first, rest } if first == &generated || rest.contains(&generated)),
+                "{alternative}: {proof:?}"
+            );
         }
     }
 

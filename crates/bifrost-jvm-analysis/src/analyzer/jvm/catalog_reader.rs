@@ -17,7 +17,9 @@ use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
 use brokk_bifrost_analysis::analyzer::semantic_model::{Completeness, MemberFact, TypeFact};
 use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
 use brokk_bifrost_analysis::analyzer::store::StoreError;
+#[cfg(test)]
 use brokk_bifrost_analysis::analyzer::store::jvm_external_inventory::jvm_external_projection;
+use brokk_bifrost_analysis::analyzer::store::jvm_external_inventory::manifest_jvm_completeness;
 use brokk_bifrost_analysis::analyzer::store::jvm_external_publication::JvmExternalCertificate;
 use brokk_bifrost_analysis::analyzer::store::jvm_external_publication::{
     JvmExternalProjection, JvmExternalPublication,
@@ -963,6 +965,11 @@ impl JvmRequestRowReaderSource {
                 let certified = handle.certified_providers();
                 certificates.retain(|certificate| certified.contains(&certificate.provider_id));
                 hash_provider_certificates(&mut hash, certificates);
+                let mut receipts: Vec<_> = handle.uncertified_providers().into_iter().collect();
+                receipts.sort_unstable();
+                for provider in receipts {
+                    hash.field("uncertified_provider", provider.as_bytes());
+                }
                 // ProjectViewStamp contains a process-local view ID. This binding is an
                 // in-memory request key and never enters a persisted read receipt.
                 ReaderBinding(hash.finish())
@@ -1001,7 +1008,10 @@ impl JvmRequestRowReaderSource {
                 .clone();
             let inventory_generation = self
                 .store
-                .jvm_external_certified_generation(certificates.clone())
+                .jvm_external_certified_generation(
+                    certificates.clone(),
+                    handle.uncertified_providers().into_iter().collect(),
+                )
                 .map_err(|error| reader_failure_open(store_failure(error)))?
                 .ok_or_else(|| {
                     ReaderRefusal::new(
@@ -1050,6 +1060,7 @@ impl JvmRequestRowReaderSource {
             Ok(RequestRowReader {
                 derivation_extension: Default::default(),
                 certified_providers,
+                uncertified_providers: handle.uncertified_providers(),
                 inventory_generation: Some(inventory_generation),
                 inventory_clock: Some(clock),
                 reader,
@@ -1247,6 +1258,7 @@ fn store_failure(error: StoreError) -> JvmCatalogReaderError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderPublication {
     Certified,
+    Uncertified,
     Unavailable,
     MissingProductionDigest {
         manifest_digest: String,
@@ -1315,6 +1327,20 @@ impl JvmCatalogReaderHandle {
             .collect()
     }
 
+    pub fn uncertified_providers(&self) -> std::collections::HashSet<String> {
+        let outcomes = self.provider_outcomes().unwrap_or_default();
+        self.reader
+            .membership
+            .iter()
+            .filter(|row| outcomes.contains(&(row.ordinal, ProviderPublication::Uncertified)))
+            .filter_map(|row| {
+                row.manifest
+                    .as_ref()
+                    .map(|manifest| jvm_external_provider_id(&manifest.semantic_sha256))
+            })
+            .collect()
+    }
+
     pub fn key(&self) -> &JvmCatalogReaderKey {
         &self.key
     }
@@ -1367,6 +1393,7 @@ impl JvmCatalogReaderHandle {
                 Ok((
                     match status {
                         JvmExternalPublication::Available => ProviderPublication::Certified,
+                        JvmExternalPublication::Uncertified => ProviderPublication::Uncertified,
                         JvmExternalPublication::Unavailable => ProviderPublication::Unavailable,
                         JvmExternalPublication::Conflict => ProviderPublication::Conflict,
                     },
@@ -1473,6 +1500,7 @@ impl ProviderProjections<'_> {
                 )
             })
             .collect::<HashMap<_, _>>();
+        let mut receipts: Option<std::collections::HashSet<String>> = None;
         let mut outcomes = Vec::new();
         let mut offset = 0;
         while offset < self.reader.membership.len() {
@@ -1527,6 +1555,7 @@ impl ProviderProjections<'_> {
                         .semantic_sha256,
                 ),
                 source_identity: format!("generated:{manifest_digest}:{production_digest}"),
+                exhaustive: true,
                 owners: Vec::new(),
                 members: Vec::new(),
                 supertypes: Vec::new(),
@@ -1548,18 +1577,46 @@ impl ProviderProjections<'_> {
                 outcomes.push((ordinal, ProviderPublication::Certified));
                 continue;
             }
+            if receipts.is_none() {
+                receipts = Some(
+                    store
+                        .jvm_external_uncertified_receipts(&providers)
+                        .map_err(store_failure)?
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            if receipts
+                .as_ref()
+                .expect("receipt lookup initialized")
+                .contains(&combined.provider_id)
+            {
+                outcomes.push((ordinal, ProviderPublication::Uncertified));
+                continue;
+            }
             let catalog_names = self.catalog_declaration_names(first, cancellation)?;
+            let mut owner_names = std::collections::HashSet::new();
             for row in rows {
                 assert_eq!(row.manifest_digest.as_ref(), Some(manifest_digest));
                 let shard = self
                     .external_projection(row, cancellation, &catalog_names)?
                     .expect("present shard projects");
                 assert_eq!(shard.provider_id, combined.provider_id);
-                combined.owners.extend(shard.owners);
-                combined.members.extend(shard.members);
-                combined.supertypes.extend(shard.supertypes);
+                combined.extend_projection(shard, &mut owner_names);
             }
             let (outcome, certificate) = visit(combined)?;
+            if outcome == ProviderPublication::Uncertified {
+                receipts
+                    .as_mut()
+                    .expect("receipt lookup initialized")
+                    .insert(jvm_external_provider_id(
+                        &first
+                            .manifest
+                            .as_ref()
+                            .expect("present manifest")
+                            .semantic_sha256,
+                    ));
+            }
             if let Some(certificate) = certificate {
                 // Later expectations can name this production again. Reuse the
                 // certificate just published in this pass as well as batch hits.
@@ -1576,7 +1633,7 @@ impl ProviderProjections<'_> {
         }
         // Curated registrations can name the same semantic provider more than once.
         // Project its declaration shards once, in the manifest's declared order.
-        let mut providers = std::collections::HashSet::new();
+        let mut visited_providers = std::collections::HashSet::new();
         for first in &self.reader.membership {
             if !matches!(
                 first.kind,
@@ -1590,7 +1647,7 @@ impl ProviderProjections<'_> {
                 continue;
             };
             if !manifest.shards.iter().any(|shard| shard.payload_kind == brokk_bifrost_analysis::analyzer::semantic_model::artifact::PayloadKind::DeclarationFacts) { continue; }
-            if !providers.insert(manifest.semantic_sha256.clone()) {
+            if !visited_providers.insert(manifest.semantic_sha256.clone()) {
                 continue;
             }
             let mut combined = JvmExternalProjection {
@@ -1604,6 +1661,7 @@ impl ProviderProjections<'_> {
                         .as_ref()
                         .expect("present manifest digest")
                 ),
+                exhaustive: true,
                 owners: Vec::new(),
                 members: Vec::new(),
                 supertypes: Vec::new(),
@@ -1673,20 +1731,37 @@ impl ProviderProjections<'_> {
                         retain_certificate(certificate);
                         ProviderPublication::Certified
                     } else {
-                        let catalog_names = self.catalog_declaration_names(first, cancellation)?;
-                        for row in selected_rows {
-                            let shard = self
-                                .external_projection(row, cancellation, &catalog_names)?
-                                .expect("present shard projects");
-                            combined.owners.extend(shard.owners);
-                            combined.members.extend(shard.members);
-                            combined.supertypes.extend(shard.supertypes);
+                        if receipts.is_none() {
+                            receipts = Some(
+                                store
+                                    .jvm_external_uncertified_receipts(&providers)
+                                    .map_err(store_failure)?
+                                    .into_iter()
+                                    .collect(),
+                            );
                         }
-                        let (outcome, certificate) = visit(combined)?;
-                        if let Some(certificate) = certificate {
-                            retain_certificate(certificate);
+                        if receipts
+                            .as_ref()
+                            .expect("receipt lookup initialized")
+                            .contains(&combined.provider_id)
+                        {
+                            ProviderPublication::Uncertified
+                        } else {
+                            let catalog_names =
+                                self.catalog_declaration_names(first, cancellation)?;
+                            let mut owner_names = std::collections::HashSet::new();
+                            for row in selected_rows {
+                                let shard = self
+                                    .external_projection(row, cancellation, &catalog_names)?
+                                    .expect("present shard projects");
+                                combined.extend_projection(shard, &mut owner_names);
+                            }
+                            let (outcome, certificate) = visit(combined)?;
+                            if let Some(certificate) = certificate {
+                                retain_certificate(certificate);
+                            }
+                            outcome
                         }
-                        outcome
                     }
                 }
             };
@@ -1747,6 +1822,7 @@ impl ProviderProjections<'_> {
                     })?;
             let outcome = match status {
                     JvmExternalPublication::Available => ProviderPublication::Certified,
+                    JvmExternalPublication::Uncertified => ProviderPublication::Uncertified,
                     JvmExternalPublication::Unavailable => ProviderPublication::Unavailable,
                     JvmExternalPublication::Conflict => ProviderPublication::Conflict,
                 };
@@ -1823,12 +1899,12 @@ impl ProviderProjections<'_> {
             shard_id
         );
         Ok(Some(
-            jvm_external_projection(
+            brokk_bifrost_analysis::analyzer::store::jvm_external_inventory::jvm_external_projection_for_pack(
                 manifest.semantic_sha256.clone(),
                 source_identity,
-                types.iter().filter(|owner| owner.guard.is_none()),
+                types.iter(),
                 members.iter(),
-                manifest.completeness == Completeness::Complete,
+                manifest_jvm_completeness(manifest) == Completeness::Complete,
                 catalog_names,
             )
             .map_err(|error| JvmCatalogReaderError::InvalidProjection(error.to_string()))?,
@@ -2435,16 +2511,18 @@ pub fn jvm_catalog_reader_for_request(
                 .expect("initialized outcomes")
                 .iter()
                 .any(|(ordinal, outcome)| {
-                    *outcome != ProviderPublication::Certified
-                        && handle.reader.membership.iter().any(|row| {
-                            row.ordinal == *ordinal
-                                && matches!(
-                                    row.kind,
-                                    CatalogPackSourceKind::Installed
-                                        | CatalogPackSourceKind::PreShipped
-                                        | CatalogPackSourceKind::Embedded
-                                )
-                        })
+                    !matches!(
+                        outcome,
+                        ProviderPublication::Certified | ProviderPublication::Uncertified
+                    ) && handle.reader.membership.iter().any(|row| {
+                        row.ordinal == *ordinal
+                            && matches!(
+                                row.kind,
+                                CatalogPackSourceKind::Installed
+                                    | CatalogPackSourceKind::PreShipped
+                                    | CatalogPackSourceKind::Embedded
+                            )
+                    })
                 })
         {
             brokk_bifrost_core::profiling::note_with(|| {
@@ -2481,8 +2559,13 @@ pub fn jvm_catalog_reader_for_request(
                     );
                     unavailable = true;
                 }
+                ProviderPublication::Uncertified => {}
                 ProviderPublication::Unavailable => unavailable = true,
-                _ => {}
+                ProviderPublication::Certified
+                | ProviderPublication::Conflict
+                | ProviderPublication::Missing
+                | ProviderPublication::Quarantined
+                | ProviderPublication::Stale => {}
             }
         }
         if unavailable {
@@ -2560,6 +2643,1073 @@ mod tests {
             tx.commit()?;
             Ok(())
         }).unwrap();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "327a185c358a: workspace and installed JVM seals must agree on hidden ancestors"
+    )]
+    fn workspace_and_installed_hidden_ancestor_seals_match_in_both_orders() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            DurablePackSource, DurablePackSourceKind, ExpectedCatalogEntry, SessionPackSource,
+            SessionPackSourceKind,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            SemanticModelActivationEvidence, SemanticModelActivationRequest,
+            SemanticModelResolutionOutcome, SemanticModelRuntimeLimits,
+            resolve_active_semantic_models,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            AuthoredSemanticModelPack, CompilerOptions, compile_pack,
+        };
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        use serde_json::{Value, json};
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../bifrost-analysis/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        source["schema_version"] = json!(48);
+        source["compatibility"] = json!({});
+        source["shards"][0]["activation"] = json!([{}]);
+        let payload = &mut source["shards"][0]["payload"];
+        let mut hidden = payload["types"][0].clone();
+        hidden["id"] = json!("type.hidden");
+        hidden["name"] = json!("com.acme.Hidden");
+        hidden["visibility"] = json!("private");
+        hidden["aliases"] = json!([]);
+        hidden["extension_surfaces"] = json!([]);
+        hidden["hierarchy"] = json!([]);
+        hidden["jvm_hierarchy_only"] = json!({"module":"java.base","package":"com.acme","enclosing":[],"declaration":"type.hidden"});
+        let owner = &mut payload["types"][0];
+        owner["hierarchy"] =
+            json!([{"hierarchy_kind":"extends","target":{"kind":"declared","id":"type.hidden"}}]);
+        owner["jvm_inventory"] = json!({"callables_complete":true,"values_complete":true,"types_complete":true,"supertypes_complete":true,"supertypes":owner["hierarchy"].clone(),"nested_types":[{"name":"Hidden","owner_fqn":"com.acme.Hidden","visibility":"public","is_static":true}],"additional_members":[]});
+        payload["types"].as_array_mut().unwrap().push(hidden);
+        let pack = compile_pack(
+            &serde_json::from_value::<AuthoredSemanticModelPack>(source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let workspace = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        workspace
+            .register_compiled_pack(
+                &pack,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::Embedded,
+                    source_id: "workspace-fixture".into(),
+                },
+            )
+            .unwrap();
+        let request = SemanticModelActivationRequest { release_selection: Default::default(), host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(), bifrost_version: semver::Version::new(0,15,1), approximate_standard_libraries: Vec::new(), evidence: vec![SemanticModelActivationEvidence { authored_block: None, language: "java".into(), ecosystem: "maven".into(), package: None, module: None, toolchain: None, target: None, configuration: None, production_input_digest: None, verified_raw_artifacts: Vec::new() }], controls: Vec::new(), limits: SemanticModelRuntimeLimits::default() };
+        let SemanticModelResolutionOutcome::Ready(mut active) =
+            resolve_active_semantic_models(&workspace, &request, &CancellationToken::new())
+        else {
+            panic!("workspace activation")
+        };
+        assert_eq!(active.shards.len(), 1);
+        let shard = Arc::get_mut(&mut active.shards[0]).unwrap();
+        Arc::make_mut(&mut shard.metadata).source_kind = CatalogPackSourceKind::WorkspaceProduced;
+        let root = tempfile::tempdir().unwrap();
+        let catalog = SemanticPackCatalog::open(
+            root.path(),
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        catalog
+            .install(
+                &pack,
+                &DurablePackSource {
+                    kind: DurablePackSourceKind::Installed,
+                    source_id: "installed-fixture".into(),
+                },
+            )
+            .unwrap();
+        let reader = catalog
+            .pinned_catalog_source(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                ),
+            )
+            .pinned_jvm_reader(
+                &[ExpectedCatalogEntry::Shard {
+                    kind: CatalogPackSourceKind::Installed,
+                    manifest_digest: pack.manifest.content_sha256.clone(),
+                    shard_id: pack.manifest.shards[0].shard_id.clone(),
+                }],
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let projections = ProviderProjections {
+            reader: &reader,
+            projection_calls: &calls,
+        };
+        let token = CancellationToken::new();
+        let first = AnalyzerStore::open_ephemeral().unwrap();
+        first
+            .publish_jvm_external_owner_inventories_from_activation(&active)
+            .unwrap();
+        let generation = first.jvm_external_inventory_generation().unwrap();
+        assert_eq!(
+            projections
+                .publish_providers(&first, &token, |_| {})
+                .unwrap(),
+            vec![(0, ProviderPublication::Certified)]
+        );
+        assert_eq!(
+            generation,
+            first.jvm_external_inventory_generation().unwrap()
+        );
+        let second = AnalyzerStore::open_ephemeral().unwrap();
+        assert_eq!(
+            projections
+                .publish_providers(&second, &token, |_| {})
+                .unwrap(),
+            vec![(0, ProviderPublication::Certified)]
+        );
+        let generation = second.jvm_external_inventory_generation().unwrap();
+        second
+            .publish_jvm_external_owner_inventories_from_activation(&active)
+            .unwrap();
+        assert_eq!(
+            generation,
+            second.jvm_external_inventory_generation().unwrap()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21486: guarded owner omitted from a Complete seal; warm Installed seal gave definite absence while fresh stayed open"
+    )]
+    fn non_exhaustive_projection_never_seals_dropped_positive_records() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution::registry_vocabulary::ModeledExternalPackageIdentity;
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            DurablePackSource, DurablePackSourceKind, ExpectedCatalogEntry, SessionPackSource,
+            SessionPackSourceKind,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::{
+            ModelOwnerAnswer, ModelProviderSelection, ModelSymbolRef, ModelTypeOwnerAnswer,
+            ModelTypeOwnerUnknown, SemanticModelOverlayBuildError, SemanticModelSymbol,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            SemanticModelActivationEvidence, SemanticModelActivationRequest,
+            SemanticModelResolutionOutcome, SemanticModelRuntimeLimits,
+            resolve_active_semantic_models,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            AuthoredSemanticModelPack, CompilerOptions, MemberFact, ResolvedActiveSemanticModels,
+            TypeFact, TypeRef, compile_pack,
+        };
+        use brokk_bifrost_analysis::analyzer::store::resolution_selection::selection_test_support::SelectionFixture;
+        use brokk_bifrost_analysis::native_resolution_test_support::ExternalOwnerIdentity;
+        use brokk_bifrost_core::analyzer::project::TestProject;
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::{
+            SelectedAnalyzerServices, SelectedModelAuthority, SelectedResolutionOperationInput,
+            SelectedResolutionOperationOpenOutcome,
+        };
+        use serde_json::json;
+
+        struct Authority {
+            active: Arc<ResolvedActiveSemanticModels>,
+        }
+
+        impl SelectedModelAuthority for Authority {
+            fn model_declared_types_named(
+                &self,
+                _language: &str,
+                _names: &[&str],
+            ) -> std::result::Result<
+                Arc<std::collections::HashSet<(String, String)>>,
+                SemanticModelOverlayBuildError,
+            > {
+                Ok(Arc::default())
+            }
+
+            fn active_models(&self) -> Option<Arc<ResolvedActiveSemanticModels>> {
+                Some(Arc::clone(&self.active))
+            }
+
+            fn model_selected_groups(
+                &self,
+                _language: &str,
+                _reference: &TypeRef,
+                _selection: &ModelProviderSelection,
+                _cancellation: &CancellationToken,
+            ) -> std::result::Result<Vec<Vec<SemanticModelSymbol>>, SemanticModelOverlayBuildError>
+            {
+                Ok(Vec::new())
+            }
+
+            fn model_type_owner(
+                &self,
+                _language: &str,
+                _nominal: &TypeRef,
+                _selection: &ModelProviderSelection,
+                _cancellation: &CancellationToken,
+            ) -> std::result::Result<
+                ModelTypeOwnerAnswer<SemanticModelSymbol>,
+                SemanticModelOverlayBuildError,
+            > {
+                Ok(ModelTypeOwnerAnswer::Unknown {
+                    reason: ModelTypeOwnerUnknown::NoDeclaringProvider,
+                })
+            }
+
+            fn model_member_declarations(
+                &self,
+                _owner: &ModelSymbolRef,
+                _selection: &ModelProviderSelection,
+                _cancellation: &CancellationToken,
+            ) -> std::result::Result<Option<ModelOwnerAnswer>, SemanticModelOverlayBuildError>
+            {
+                Ok(None)
+            }
+
+            fn model_callable_results(
+                &self,
+                _callable: &ModelSymbolRef,
+                _selection: &ModelProviderSelection,
+                _cancellation: &CancellationToken,
+            ) -> std::result::Result<Option<Vec<Option<TypeRef>>>, SemanticModelOverlayBuildError>
+            {
+                Ok(None)
+            }
+
+            fn modeled_external_package_identity(
+                &self,
+                _language: Language,
+                _import_path: &str,
+            ) -> Option<ModeledExternalPackageIdentity> {
+                None
+            }
+
+            fn declares_jvm_type(&self, _fqn: &str) -> bool {
+                false
+            }
+
+            fn declared_jvm_owner(&self, _fqn: &str) -> Option<ExternalOwnerIdentity> {
+                None
+            }
+
+            fn active_model_set_hash(&self) -> &str {
+                self.active.active_model_set_hash()
+            }
+        }
+
+        struct Services {
+            active: Arc<ResolvedActiveSemanticModels>,
+            authority: Arc<dyn SelectedModelAuthority + Send + Sync>,
+            provider: String,
+        }
+
+        impl brokk_bifrost_core::analyzer::memo_attribution::ReadReuseRefusal for Services {
+            fn refuse_read_reuse(&self) {}
+        }
+
+        impl SelectedAnalyzerServices for Services {
+            fn selected_read_recorder(
+                &self,
+            ) -> Option<brokk_bifrost_resolution::operation::selected_read::SelectedReadRecorder<'_>>
+            {
+                None
+            }
+
+            fn record_selected_dependency(
+                &self,
+                _dependency: &brokk_bifrost_resolution::operation::selected_read::SelectedDependency,
+            ) -> brokk_bifrost_analysis::analyzer::store::Result<()> {
+                Ok(())
+            }
+
+            fn declarations_named(
+                &self,
+                _file: &brokk_bifrost_core::analyzer::ProjectFile,
+                _name: &str,
+            ) -> Vec<brokk_bifrost_core::analyzer::CodeUnit> {
+                Vec::new()
+            }
+
+            fn verified_declaration(
+                &self,
+                _expected: &brokk_bifrost_core::analyzer::CodeUnit,
+            ) -> Option<brokk_bifrost_core::analyzer::CodeUnit> {
+                None
+            }
+
+            fn external_inventory_providers(
+                &self,
+                _models: &ResolvedActiveSemanticModels,
+            ) -> std::result::Result<
+                Vec<String>,
+                brokk_bifrost_resolution::operation::services::ExternalInventoryStop,
+            > {
+                Ok(vec![self.provider.clone()])
+            }
+
+            fn active_models(&self) -> Option<Arc<ResolvedActiveSemanticModels>> {
+                Some(Arc::clone(&self.active))
+            }
+
+            fn model_authority(&self) -> Option<Arc<dyn SelectedModelAuthority + Send + Sync>> {
+                Some(Arc::clone(&self.authority))
+            }
+        }
+
+        struct CatalogSource {
+            reader: Arc<
+                dyn brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogRowReader
+                    + Send
+                    + Sync,
+            >,
+            provider: String,
+            generation: i64,
+            certified: bool,
+        }
+
+        impl std::fmt::Debug for CatalogSource {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter
+                    .debug_struct("CatalogSource")
+                    .field("provider", &self.provider)
+                    .field("generation", &self.generation)
+                    .field("certified", &self.certified)
+                    .finish_non_exhaustive()
+            }
+        }
+
+        impl brokk_bifrost_analysis::analyzer::store::model_catalog::RequestRowReaderSource
+            for CatalogSource
+        {
+            fn jvm_reader(
+                &self,
+                _activation: &ResolvedActiveSemanticModels,
+            ) -> std::result::Result<
+                brokk_bifrost_analysis::analyzer::store::model_catalog::RequestRowReader,
+                brokk_bifrost_analysis::analyzer::semantic_model::FamilyOpen,
+            > {
+                Ok(
+                    brokk_bifrost_analysis::analyzer::store::model_catalog::RequestRowReader {
+                        derivation_extension: Default::default(),
+                        certified_providers: self
+                            .certified
+                            .then(|| self.provider.clone())
+                            .into_iter()
+                            .collect(),
+                        uncertified_providers: (!self.certified)
+                            .then(|| self.provider.clone())
+                            .into_iter()
+                            .collect(),
+                        inventory_generation: Some(self.generation),
+                        inventory_clock: None,
+                        reader: Arc::clone(&self.reader),
+                        binding:
+                            brokk_bifrost_analysis::analyzer::store::model_catalog::ReaderBinding(
+                                [7; 32],
+                            ),
+                    },
+                )
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Variant {
+            Control,
+            GuardedOwner,
+            GuardedMember,
+            DuplicateOwner,
+            MultiShard,
+        }
+
+        fn fixture(
+            variant: Variant,
+        ) -> brokk_bifrost_analysis::analyzer::semantic_model::CompiledSemanticModelPack {
+            let mut source = json!({
+                "schema_version": 48,
+                "pack_id": "bifrost.test.synthetic-inventory",
+                "version": "1.0.0",
+                "producer": { "name": "test", "version": "1.0.0" },
+                "language": "kotlin", "ecosystem": "maven",
+                "compatibility": {},
+                "provenance": { "source": "synthetic test", "revision": "1" },
+                "license": "MIT", "completeness": "complete",
+                "safety": { "generated_code_only": false, "review_required": false },
+                "shards": [{
+                    "id": "declarations.kotlin-package-members", "activation": [{}],
+                    "payload": {
+                        "kind": "declaration_facts",
+                        "types": [{
+                            "id": "package.demo.same", "name": "demo.same",
+                            "type_kind": "module", "visibility": "public",
+                            "jvm_inventory": {
+                                "callables_complete": true, "values_complete": true,
+                                "types_complete": true, "supertypes_complete": true,
+                                "supertypes": [], "nested_types": [], "additional_members": []
+                            },
+                            "locator": { "kind": "artifact", "path": "demo/same/Library.kt", "symbol": "demo.same" }
+                        }],
+                        "members": [{
+                            "id": "member.clash", "owner": "package.demo.same", "name": "clash",
+                            "member_kind": "function", "visibility": "public", "is_static": true,
+                            "callable_family_complete": true,
+                            "signature": { "parameters": [], "returns": { "kind": "named", "name": "demo.Value" } },
+                            "locator": { "kind": "artifact", "path": "demo/same/Library.kt", "symbol": "clash()" }
+                        }],
+                        "relations": []
+                    }
+                }]
+            });
+            let payload = &mut source["shards"][0]["payload"];
+            let module = payload["types"][0].clone();
+            let clash = payload["members"][0].clone();
+            let mut second_shard = None;
+            match variant {
+                Variant::Control => {}
+                Variant::GuardedOwner => {
+                    let mut guarded = module;
+                    guarded["id"] = json!("type.demo.same.guarded");
+                    guarded["name"] = json!("demo.same.Guarded");
+                    guarded["type_kind"] = json!("class");
+                    guarded["guard"] = json!({"required_targets": ["windows"]});
+                    guarded["locator"] = json!({"kind": "artifact", "path": "demo/same/Guarded.kt", "symbol": "demo.same.Guarded"});
+                    payload["types"].as_array_mut().unwrap().push(guarded);
+                    payload["types"][0]["jvm_inventory"]["supertypes"] = json!([{ "hierarchy_kind": "extends", "target": { "kind": "declared", "id": "type.demo.same.guarded" } }]);
+                    payload["members"][0]["signature"]["returns"] =
+                        json!({"kind": "declared", "id": "type.demo.same.guarded"});
+                }
+                Variant::GuardedMember => {
+                    let mut guarded = clash;
+                    guarded["id"] = json!("member.demo.same.conditional");
+                    guarded["name"] = json!("conditional");
+                    guarded["guard"] = json!({"required_targets": ["windows"]});
+                    payload["members"].as_array_mut().unwrap().push(guarded);
+                }
+                Variant::DuplicateOwner => {
+                    let mut duplicate = module;
+                    duplicate["id"] = json!("package.demo.same.duplicate");
+                    duplicate["locator"] = json!({"kind": "artifact", "path": "demo/same/Duplicate.kt", "symbol": "demo.same"});
+                    payload["types"].as_array_mut().unwrap().push(duplicate);
+                    payload["types"][0]["jvm_inventory"]["supertypes"] = json!([{ "hierarchy_kind": "extends", "target": { "kind": "declared", "id": "package.demo.same.duplicate" } }]);
+                    payload["members"][0]["signature"]["returns"] =
+                        json!({"kind": "declared", "id": "package.demo.same.duplicate"});
+                    let mut second = clash;
+                    second["id"] = json!("member.demo.same.second");
+                    second["owner"] = json!("package.demo.same.duplicate");
+                    second["name"] = json!("second");
+                    payload["members"].as_array_mut().unwrap().push(second);
+                }
+                Variant::MultiShard => {
+                    let mut guarded_owner = module.clone();
+                    guarded_owner["id"] = json!("type.demo.same.guarded");
+                    guarded_owner["name"] = json!("demo.same.Guarded");
+                    guarded_owner["type_kind"] = json!("class");
+                    guarded_owner["guard"] = json!({"required_targets": ["windows"]});
+                    guarded_owner["locator"] = json!({"kind": "artifact", "path": "demo/same/Guarded.kt", "symbol": "demo.same.Guarded"});
+                    payload["types"][0]["jvm_inventory"]["supertypes"] = json!([{ "hierarchy_kind": "extends", "target": { "kind": "declared", "id": "type.demo.same.guarded" } }]);
+                    payload["members"][0]["signature"]["returns"] =
+                        json!({"kind": "declared", "id": "type.demo.same.guarded"});
+                    payload["members"][0]["signature"]["parameters"] = json!([{ "name": "duplicate", "type": { "kind": "declared", "id": "package.demo.same.second.shard" } }]);
+                    let mut same_shard_loser = module.clone();
+                    same_shard_loser["id"] = json!("package.demo.same.first.shard.loser");
+                    same_shard_loser["locator"] = json!({"kind": "artifact", "path": "demo/same/FirstDuplicate.kt", "symbol": "demo.same"});
+                    payload["types"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(same_shard_loser);
+                    let mut second_module = module;
+                    second_module["id"] = json!("package.demo.same.second.shard");
+                    second_module["locator"] = json!({"kind": "artifact", "path": "demo/same/Second.kt", "symbol": "demo.same"});
+                    let mut second = clash;
+                    second["id"] = json!("member.demo.same.second.shard");
+                    second["owner"] = json!("package.demo.same.second.shard");
+                    second["name"] = json!("second");
+                    second["guard"] = json!({"required_targets": ["windows"]});
+                    second_shard = Some(json!({
+                        "id": "declarations.kotlin-package-members.second",
+                        "activation": [{}],
+                        "payload": {
+                            "kind": "declaration_facts",
+                            "types": [second_module, guarded_owner],
+                            "members": [second],
+                            "relations": []
+                        }
+                    }));
+                }
+            }
+            if let Some(second_shard) = second_shard {
+                source["shards"].as_array_mut().unwrap().push(second_shard);
+            }
+            compile_pack(
+                &serde_json::from_value::<AuthoredSemanticModelPack>(source).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap()
+        }
+
+        fn activate_catalog(
+            catalog: &SemanticPackCatalog,
+            source_kind: CatalogPackSourceKind,
+        ) -> Arc<ResolvedActiveSemanticModels> {
+            let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
+                host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+                bifrost_version: semver::Version::new(0, 15, 1),
+                approximate_standard_libraries: Vec::new(),
+                evidence: vec![SemanticModelActivationEvidence {
+                    authored_block: None,
+                    language: "kotlin".into(),
+                    ecosystem: "maven".into(),
+                    package: None,
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: Vec::new(),
+                }],
+                controls: Vec::new(),
+                limits: SemanticModelRuntimeLimits::default(),
+            };
+            let SemanticModelResolutionOutcome::Ready(mut active) =
+                resolve_active_semantic_models(catalog, &request, &CancellationToken::new())
+            else {
+                panic!("catalog activation")
+            };
+            for shard in &mut active.shards {
+                Arc::make_mut(&mut Arc::get_mut(shard).unwrap().metadata).source_kind = source_kind;
+            }
+            Arc::new(active)
+        }
+
+        fn activate(
+            pack: &brokk_bifrost_analysis::analyzer::semantic_model::CompiledSemanticModelPack,
+            source_kind: CatalogPackSourceKind,
+        ) -> Arc<ResolvedActiveSemanticModels> {
+            let workspace = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            workspace
+                .register_compiled_pack(
+                    pack,
+                    &SessionPackSource {
+                        kind: SessionPackSourceKind::Embedded,
+                        source_id: "guard-falsifier-workspace".into(),
+                    },
+                )
+                .unwrap();
+            activate_catalog(&workspace, source_kind)
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum OwnerOutcome {
+            Found,
+            Ambiguous,
+            Open,
+            Absent,
+        }
+
+        #[derive(Debug)]
+        struct Answer {
+            absent: (Vec<(u32, bool)>, bool),
+            clash: (Vec<(u32, bool)>, bool),
+            special: Option<(Vec<(u32, bool)>, bool)>,
+            owner: OwnerOutcome,
+            static_absent: bool,
+        }
+
+        fn query(
+            fixture: &SelectionFixture,
+            active: Arc<ResolvedActiveSemanticModels>,
+            owner_name: &str,
+            special_member: Option<&str>,
+        ) -> Answer {
+            let root = tempfile::tempdir().unwrap();
+            let project = TestProject::new(root.path(), Language::Kotlin);
+            let languages = [fixture.language()];
+            let provider = active.shards()[0].inventory_provider_id();
+            let authority: Arc<dyn SelectedModelAuthority + Send + Sync> =
+                Arc::new(Authority { active });
+            let services = Services {
+                active: authority.active_models().unwrap(),
+                authority: Arc::clone(&authority),
+                provider: provider.clone(),
+            };
+            let SelectedResolutionOperationOpenOutcome::Ready(operation) = fixture
+                .store
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        &project,
+                        &fixture.workspace_id,
+                        &fixture.snapshots,
+                        &languages,
+                        &[],
+                    )
+                    .with_analyzer(&services)
+                    .with_model_authority(Some(authority)),
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+            else {
+                panic!("selected operation must open")
+            };
+            let token = CancellationToken::new();
+            let package = |name| {
+                operation
+                    .jvm_active_package_member_outcome_for_test(
+                        "demo.same",
+                        name,
+                        ResolutionNamespace::Callable,
+                        &token,
+                    )
+                    .unwrap()
+                    .unwrap()
+            };
+            let absent = package("absent");
+            let clash = package("clash");
+            let special = special_member.map(package);
+            let typed = operation.ready.typed_source();
+            let (owner, sealed) = typed
+                .external_owner_declaration_for_test(owner_name)
+                .unwrap();
+            let owner = match owner {
+                Some(Some(_)) => {
+                    assert_eq!(sealed, owner_name == "demo.same.AbsentOwner");
+                    OwnerOutcome::Found
+                }
+                Some(None) => OwnerOutcome::Ambiguous,
+                None if sealed => OwnerOutcome::Absent,
+                None => OwnerOutcome::Open,
+            };
+            let owner = if owner_name == "demo.same" && matches!(owner, OwnerOutcome::Found) {
+                assert!(!sealed);
+                owner
+            } else {
+                owner
+            };
+            let owner_identity = ExternalOwnerIdentity {
+                provider_id: provider.into(),
+                owner_fqn: "demo.same".into(),
+            };
+            let static_absent = typed
+                .external_owner_has_no_static_value_for_test(&owner_identity, "absentValue")
+                .unwrap();
+            Answer {
+                absent,
+                clash,
+                special,
+                owner,
+                static_absent,
+            }
+        }
+
+        for variant in [
+            Variant::Control,
+            Variant::GuardedOwner,
+            Variant::GuardedMember,
+            Variant::DuplicateOwner,
+            Variant::MultiShard,
+        ] {
+            let pack = fixture(variant);
+            let workspace = activate(&pack, CatalogPackSourceKind::WorkspaceProduced);
+            let root = tempfile::tempdir().unwrap();
+            let catalog = SemanticPackCatalog::open(
+                root.path(),
+                CatalogOpenMode::ReadWrite,
+                CatalogOptions::default(),
+            )
+            .unwrap();
+            catalog
+                .install(
+                    &pack,
+                    &DurablePackSource {
+                        kind: DurablePackSourceKind::Installed,
+                        source_id: "guard-falsifier-installed".into(),
+                    },
+                )
+                .unwrap();
+            let mut installed_models = activate_catalog(&catalog, CatalogPackSourceKind::Installed);
+            let expected = pack
+                .manifest
+                .shards
+                .iter()
+                .map(|shard| ExpectedCatalogEntry::Shard {
+                    kind: CatalogPackSourceKind::Installed,
+                    manifest_digest: pack.manifest.content_sha256.clone(),
+                    shard_id: shard.shard_id.clone(),
+                })
+                .collect::<Vec<_>>();
+            let reader = catalog
+                .pinned_catalog_source(
+                    &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
+                        &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                    ),
+                )
+                .pinned_jvm_reader(&expected, CancellationToken::new())
+                .unwrap();
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let projections = ProviderProjections {
+                reader: &reader,
+                projection_calls: &calls,
+            };
+            let token = CancellationToken::new();
+            if variant == Variant::MultiShard {
+                let names = projections
+                    .catalog_declaration_names(&reader.membership[0], &token)
+                    .unwrap();
+                assert_eq!(
+                    names.get("package.demo.same").map(String::as_str),
+                    Some("demo.same"),
+                    "the first record of the first manifest shard wins"
+                );
+                assert!(
+                    !names.contains_key("package.demo.same.first.shard.loser"),
+                    "the later record of the first shard is collapsed"
+                );
+                assert!(
+                    !names.contains_key("package.demo.same.second.shard"),
+                    "the duplicate in the later manifest shard is collapsed"
+                );
+            }
+            let provider = jvm_external_provider_id(&pack.manifest.semantic_sha256);
+            let expected_publication = if variant == Variant::Control {
+                ProviderPublication::Certified
+            } else {
+                ProviderPublication::Uncertified
+            };
+            let expected_outcomes = (0..expected.len())
+                .map(|ordinal| (ordinal, expected_publication.clone()))
+                .collect::<Vec<_>>();
+            let make_fixture = || {
+                SelectionFixture::with_blob_writer(
+                    AnalyzerStore::open_ephemeral().unwrap(),
+                    0,
+                    "kotlin",
+                    Language::Kotlin,
+                    false,
+                    false,
+                    |_, _, _, _, _| unreachable!("no mounts"),
+                )
+            };
+
+            if variant == Variant::GuardedOwner {
+                let cancelled = make_fixture();
+                let stop = CancellationToken::new();
+                stop.cancel();
+                let error = cancelled
+                    .store
+                    .publish_jvm_external_owner_inventories_from_activation_with_cancellation(
+                        &workspace, &stop,
+                    )
+                    .unwrap_err();
+                assert!(error.is_cancelled());
+                assert!(
+                    !cancelled
+                        .store
+                        .jvm_inventory_provider_exists(&provider)
+                        .unwrap()
+                );
+            }
+            let fresh = make_fixture();
+            fresh
+                .store
+                .publish_jvm_external_owner_inventories_from_activation(&workspace)
+                .unwrap();
+            if variant == Variant::MultiShard {
+                let brokk_bifrost_analysis::analyzer::store::writer::StoreWriter::Local(writer) =
+                    &fresh.store.conn
+                else {
+                    panic!("ephemeral store has local writer");
+                };
+                writer
+                    .lock()
+                    .unwrap()
+                    .execute_batch("PRAGMA query_only=ON")
+                    .unwrap();
+                fresh
+                    .store
+                    .publish_jvm_external_owner_inventories_from_activation(&workspace)
+                    .unwrap();
+                writer
+                    .lock()
+                    .unwrap()
+                    .execute_batch("PRAGMA query_only=OFF")
+                    .unwrap();
+            }
+            assert_eq!(
+                fresh
+                    .store
+                    .jvm_external_source_certificates(std::slice::from_ref(&provider))
+                    .unwrap()
+                    .len(),
+                usize::from(variant == Variant::Control),
+                "fresh {variant:?} certificate"
+            );
+
+            let warmed = make_fixture();
+            assert_eq!(
+                projections
+                    .publish_providers(&warmed.store, &token, |_| {})
+                    .unwrap(),
+                expected_outcomes
+            );
+            if variant != Variant::Control {
+                let before = calls.load(std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(
+                    projections
+                        .for_each_provider(
+                            &warmed.store,
+                            &token,
+                            |_| {},
+                            |_| panic!("warm receipt must not enter publication transaction")
+                        )
+                        .unwrap(),
+                    expected_outcomes
+                );
+                assert_eq!(
+                    calls.load(std::sync::atomic::Ordering::Relaxed),
+                    before,
+                    "warm receipt must not decode shards"
+                );
+            }
+            let generation = warmed.store.jvm_external_inventory_generation().unwrap();
+            if pack.manifest.shards.len() == 1 {
+                let mut probe = activate(&pack, CatalogPackSourceKind::WorkspaceProduced);
+                let shard = Arc::get_mut(&mut Arc::get_mut(&mut probe).unwrap().shards[0]).unwrap();
+                shard.decoded = None;
+                Arc::make_mut(&mut shard.metadata).row_store = None;
+                warmed
+                    .store
+                    .publish_jvm_external_owner_inventories_from_activation(&probe)
+                    .unwrap();
+            } else {
+                // Multi-shard manifests do not enter the single-shard receipt probe.
+                warmed
+                    .store
+                    .publish_jvm_external_owner_inventories_from_activation(&workspace)
+                    .unwrap();
+            }
+            assert_eq!(
+                generation,
+                warmed.store.jvm_external_inventory_generation().unwrap(),
+                "warm activation must preserve the existing publication for {variant:?}"
+            );
+            assert!(
+                warmed
+                    .store
+                    .jvm_external_seal_or_receipt(&provider, "non-exhaustive")
+                    .unwrap()
+            );
+            assert_eq!(
+                warmed
+                    .store
+                    .jvm_external_source_certificates(std::slice::from_ref(&provider))
+                    .unwrap()
+                    .len(),
+                usize::from(variant == Variant::Control),
+                "warmed {variant:?} certificate"
+            );
+            if variant == Variant::Control {
+                let non_exhaustive = jvm_external_projection(
+                    pack.manifest.semantic_sha256.clone(),
+                    "must-not-replace-seal".into(),
+                    std::iter::empty::<&TypeFact>(),
+                    std::iter::empty::<&MemberFact>(),
+                    false,
+                    &Default::default(),
+                )
+                .unwrap();
+                assert_eq!(
+                    warmed
+                        .store
+                        .publish_jvm_external_projection(|| Ok(Some(non_exhaustive)), || false)
+                        .unwrap(),
+                    JvmExternalPublication::Conflict
+                );
+                assert_eq!(
+                    generation,
+                    warmed.store.jvm_external_inventory_generation().unwrap()
+                );
+                assert_eq!(
+                    warmed
+                        .store
+                        .jvm_external_source_certificates(std::slice::from_ref(&provider))
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+            if variant == Variant::MultiShard {
+                let sealed = make_fixture();
+                let parent = jvm_external_projection(
+                    pack.manifest.semantic_sha256.clone(),
+                    "sealed-parent".into(),
+                    std::iter::empty::<&TypeFact>(),
+                    std::iter::empty::<&MemberFact>(),
+                    true,
+                    &Default::default(),
+                )
+                .unwrap();
+                assert_eq!(
+                    sealed
+                        .store
+                        .publish_jvm_external_projection(|| Ok(Some(parent)), || false)
+                        .unwrap(),
+                    JvmExternalPublication::Available
+                );
+                let before = sealed
+                    .store
+                    .jvm_external_source_certificates(std::slice::from_ref(&provider))
+                    .unwrap();
+                let generation = sealed.store.jvm_external_inventory_generation().unwrap();
+                assert_eq!(
+                    projections
+                        .publish_providers(&sealed.store, &token, |_| {})
+                        .unwrap(),
+                    (0..expected.len())
+                        .map(|ordinal| (ordinal, ProviderPublication::Conflict))
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    sealed.store.jvm_external_inventory_generation().unwrap(),
+                    generation
+                );
+                assert_eq!(
+                    sealed
+                        .store
+                        .jvm_external_source_certificates(std::slice::from_ref(&provider))
+                        .unwrap(),
+                    before
+                );
+            }
+
+            let installed = make_fixture();
+            assert_eq!(
+                projections
+                    .publish_providers(&installed.store, &token, |_| {})
+                    .unwrap(),
+                expected_outcomes
+            );
+            if matches!(
+                variant,
+                Variant::GuardedOwner | Variant::MultiShard | Variant::DuplicateOwner
+            ) {
+                for (route, fixture) in [
+                    ("fresh", &fresh),
+                    ("warmed", &warmed),
+                    ("installed", &installed),
+                ] {
+                    let provider = provider.clone();
+                    let (edges, result): (i64, String) = fixture.store.conn.execute(move |conn| {
+                        let edges = conn.query_row("SELECT count(*) FROM jvm_external_owner_supertypes WHERE provider_id=?1 AND supertype_fqn IN ('demo.same.Guarded','demo.same')", [&provider], |row| row.get(0))?;
+                        let result = conn.query_row("SELECT json_extract(return_type_jsonb,'$.kind') FROM jvm_external_owner_members WHERE provider_id=?1 AND owner_fqn='demo.same' AND member_name='clash'", [&provider], |row| row.get(0))?;
+                        if matches!(variant, Variant::MultiShard) {
+                            let param: String = conn.query_row("SELECT json_extract(parameters_jsonb,'$[0].type.kind') FROM jvm_external_owner_members WHERE provider_id=?1 AND owner_fqn='demo.same' AND member_name='clash'", [&provider], |row| row.get(0))?;
+                            assert_eq!(param, "declared", "collapsed cross-shard owner remains unresolved");
+                        }
+                        Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>((edges, result))
+                    }).unwrap();
+                    assert_eq!(edges, 0, "{variant:?} {route} guarded supertype");
+                    assert_eq!(result, "declared", "{variant:?} {route} guarded signature");
+                }
+            }
+            let generation = installed.store.jvm_external_inventory_generation().unwrap();
+            let source = CatalogSource {
+                reader: Arc::new(
+                    catalog
+                        .runtime_source_reader(
+                            pack.manifest
+                                .shards
+                                .iter()
+                                .map(|shard| {
+                                    (
+                                        pack.manifest.content_sha256.as_str(),
+                                        shard.shard_id.as_str(),
+                                        CatalogPackSourceKind::Installed,
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                        .unwrap(),
+                ),
+                provider: provider.clone(),
+                generation,
+                certified: variant == Variant::Control,
+            };
+            Arc::get_mut(&mut installed_models)
+                .unwrap()
+                .install_request_source(Some(Arc::new(source)))
+                .unwrap();
+
+            let (owner_name, special_member) = match variant {
+                Variant::Control => ("demo.same.AbsentOwner", None),
+                Variant::GuardedOwner => ("demo.same.Guarded", None),
+                Variant::GuardedMember => ("demo.same.AbsentOwner", Some("conditional")),
+                Variant::DuplicateOwner => ("demo.same", Some("second")),
+                Variant::MultiShard => ("demo.same.AbsentOwner", Some("second")),
+            };
+            let fresh_answer = query(&fresh, Arc::clone(&workspace), owner_name, special_member);
+            let warmed_answer = query(&warmed, Arc::clone(&workspace), owner_name, special_member);
+            let installed_answer = query(&installed, installed_models, owner_name, special_member);
+            let control = variant == Variant::Control;
+            for (store, answer) in [
+                ("fresh", &fresh_answer),
+                ("warmed", &warmed_answer),
+                ("installed", &installed_answer),
+            ] {
+                assert_eq!(
+                    answer.absent,
+                    (vec![], !control),
+                    "{variant:?} {store} absent"
+                );
+                assert_eq!(answer.clash.0.len(), 1, "{variant:?} {store} clash");
+                assert_eq!(
+                    answer.clash.0[0].1, control,
+                    "{variant:?} {store} clash coverage"
+                );
+                assert_eq!(
+                    answer.clash.1, !control,
+                    "{variant:?} {store} clash provider proof"
+                );
+                if let Some(special) = &answer.special {
+                    assert_eq!(
+                        special,
+                        &(vec![], true),
+                        "{variant:?} {store} dropped positive"
+                    );
+                }
+                let expected_owner = match variant {
+                    Variant::Control => OwnerOutcome::Absent,
+                    Variant::DuplicateOwner => OwnerOutcome::Found,
+                    _ => OwnerOutcome::Open,
+                };
+                assert_eq!(answer.owner, expected_owner, "{variant:?} {store} owner");
+                assert_eq!(
+                    answer.static_absent, control,
+                    "{variant:?} {store} static absence"
+                );
+            }
+            assert_eq!(fresh_answer.absent, warmed_answer.absent);
+            assert_eq!(fresh_answer.absent, installed_answer.absent);
+            assert_eq!(fresh_answer.clash, warmed_answer.clash);
+            assert_eq!(fresh_answer.clash, installed_answer.clash);
+            assert_eq!(fresh_answer.special, warmed_answer.special);
+            assert_eq!(fresh_answer.special, installed_answer.special);
+            assert_eq!(fresh_answer.owner, warmed_answer.owner);
+            assert_eq!(fresh_answer.owner, installed_answer.owner);
+            assert_eq!(fresh_answer.static_absent, warmed_answer.static_absent);
+            assert_eq!(fresh_answer.static_absent, installed_answer.static_absent);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21486: guarded owner leaked into names_by_id and resolved an unguarded type's Declared supertype/signature"
+    )]
+    fn guarded_owner_references_remain_unresolved_in_all_publication_routes() {
+        non_exhaustive_projection_never_seals_dropped_positive_records();
     }
 
     fn fixture_producer_version(version: &str) -> String {
@@ -2723,6 +3873,7 @@ mod tests {
                 derivation_extension: Default::default(),
                 reader: Arc::new(UnusedRows),
                 certified_providers: Default::default(),
+                uncertified_providers: Default::default(),
                 inventory_generation: None,
                 inventory_clock: None,
                 binding: ReaderBinding([0; 32]),
@@ -7686,6 +8837,115 @@ verified_raw_artifacts: Vec::new(),
     }
 
     #[test]
+    #[hardwon("#21486: eviction after receipt lookup bound an empty positive inventory")]
+    fn request_refuses_evicted_receipt_then_republishes_positive_owner() {
+        use brokk_bifrost_analysis::analyzer::store::model_catalog::RequestRowReaderSource;
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let guarded = json!({
+            "id": "declarations.guarded",
+            "activation": [{}],
+            "payload": {"kind": "declaration_facts", "types": [{
+                "id": "type.guarded", "name": "com.acme.Guarded", "type_kind": "class",
+                "visibility": "public", "guard": {"required_targets": ["windows"]},
+                "locator": {"kind": "artifact", "path": "com/acme/Guarded.class", "symbol": "com.acme.Guarded"}
+            }], "members": [], "relations": []}
+        });
+        let (pack, _catalog, _key, source, mut activation) =
+            generated_jvm_source(root.path(), [guarded]);
+        activation.set_excluded_shards(
+            brokk_bifrost_analysis::analyzer::store::active_models::ActivationExclusions::new(
+                pack.manifest
+                    .shards
+                    .iter()
+                    .map(|shard| (pack.manifest.content_sha256.clone(), shard.shard_id.clone()))
+                    .collect(),
+            ),
+        );
+        let analyzer = crate::analyzer::java::JavaAnalyzer::new_with_config(
+            Arc::clone(&source.project),
+            hermetic_analyzer_config(),
+        );
+        let request = OuterRequest::new();
+        let cancellation = CancellationToken::new();
+        let selections = source
+            .authority
+            .questions()
+            .iter()
+            .map(|question| {
+                source
+                    .authority
+                    .answer(
+                        &request,
+                        question,
+                        &SelectionRetry::default(),
+                        &cancellation,
+                    )
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let jdk = selections[1].records.downcast_ref::<SelectedJdk>().unwrap();
+        let handle = open_jvm_catalog_reader(
+            &request,
+            Arc::clone(&source.project),
+            &source.catalog,
+            &selections[0],
+            &selections[1],
+            jdk.catalog_expectations(),
+            CuratedAuthority {
+                admitted_digest: activation.indexes.admission().curated,
+                shards: Vec::new(),
+            },
+            activation_view_digest(&activation),
+            cancellation.clone(),
+        )
+        .unwrap();
+        let published = handle
+            .publish_providers(source.store.as_ref(), &cancellation)
+            .unwrap();
+        assert!(
+            published
+                .iter()
+                .any(|(_, outcome)| *outcome == ProviderPublication::Uncertified)
+        );
+        // Use the same receipt cache read as binding, then evict before clock capture.
+        let outcomes = handle
+            .provider_certificate_status(source.store.as_ref(), &cancellation)
+            .unwrap();
+        assert_eq!(outcomes, published);
+        *handle.provider_outcomes.lock().unwrap() = Some(outcomes);
+        let provider = jvm_external_provider_id(&pack.manifest.semantic_sha256);
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(source.store.as_ref());
+        let evicted = provider.clone();
+        concrete.conn.execute_fixture(move |conn| {
+            conn.execute(
+                "DELETE FROM jvm_external_provider_publications WHERE provider_id=?1",
+                [&evicted],
+            )
+            .unwrap();
+        });
+        {
+            let _scope = AnalyzerQueryScope::with_outer_request(&analyzer, request);
+            assert_eq!(
+                source.jvm_reader(&activation).err(),
+                Some(FamilyOpen::jvm("JVM provider publication unavailable"))
+            );
+        }
+        {
+            let _scope = AnalyzerQueryScope::with_outer_request(&analyzer, OuterRequest::new());
+            let reader = source
+                .jvm_reader(&activation)
+                .expect("retry republishes the inventory");
+            assert!(reader.uncertified_providers.contains(&provider));
+        }
+        let found: i64 = concrete.conn.execute(move |conn| {
+            conn.query_row("SELECT count(*) FROM jvm_external_owners WHERE provider_id=?1 AND owner_fqn='com.acme.Widget'", [&provider], |row| row.get(0))
+        }).unwrap();
+        assert_eq!(found, 1, "positive owner survives the retry");
+    }
+
+    #[test]
     fn request_reader_refusal_counters_include_memo_hits() {
         const CHILD: &str = "JVM_READER_COUNTER_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
@@ -7904,6 +9164,7 @@ verified_raw_artifacts: Vec::new(),
                         provider_id: jvm_external_provider_id(&provider_id),
                         semantic_sha256: provider_id,
                         source_identity: "test:empty-projection".into(),
+                        exhaustive: true,
                         owners: Vec::new(),
                         members: Vec::new(),
                         supertypes: Vec::new(),
@@ -8378,6 +9639,7 @@ verified_raw_artifacts: Vec::new(),
     #[hardwon(
         "#9559: warm binding and duplicate production expectations rebuilt declaration projections"
     )]
+    #[hardwon("#21138: partial JVM packs must not reuse complete provider exhaustion")]
     #[expect(
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
@@ -8399,6 +9661,10 @@ verified_raw_artifacts: Vec::new(),
             json!(brokk_bifrost_analysis::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
         source["compatibility"] = json!({});
         source["shards"][0]["activation"] = json!([{}]);
+        source["shards"][0]["payload"]["types"][0]["jvm_inventory"] = json!({
+            "callables_complete": true, "values_complete": true, "types_complete": true,
+            "supertypes_complete": true, "supertypes": [], "nested_types": [], "additional_members": []
+        });
         let second: JsonValue = serde_json::from_str(
             &serde_json::to_string(&source["shards"][0])
                 .unwrap()
@@ -8407,11 +9673,26 @@ verified_raw_artifacts: Vec::new(),
         )
         .unwrap();
         source["shards"].as_array_mut().unwrap().push(second);
-        let pack = compile_pack(
-            &serde_json::from_value::<AuthoredSemanticModelPack>(source).unwrap(),
+        let mut partial_source = source.clone();
+        partial_source["completeness"] = json!("partial");
+        let partial_pack = compile_pack(
+            &serde_json::from_value::<AuthoredSemanticModelPack>(partial_source).unwrap(),
             &CompilerOptions::default(),
         )
         .unwrap();
+        let pack = compile_pack(
+            &serde_json::from_value::<AuthoredSemanticModelPack>(source.clone()).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        assert_ne!(
+            pack.manifest.semantic_sha256,
+            partial_pack.manifest.semantic_sha256
+        );
+        assert_ne!(
+            jvm_external_provider_id(&pack.manifest.semantic_sha256),
+            jvm_external_provider_id(&partial_pack.manifest.semantic_sha256)
+        );
         let root = tempfile::tempdir().unwrap();
         let catalog = SemanticPackCatalog::open(
             root.path(),
@@ -8798,6 +10079,231 @@ verified_raw_artifacts: Vec::new(),
             handle.provider_certificate_status(&store, &token).unwrap()[0].1,
             ProviderPublication::Certified
         );
+
+        let partial_key = GeneratedProductionKey::new(
+            "b".repeat(64),
+            "artifact-scanner",
+            fixture_producer_version("2.0.0"),
+            brokk_bifrost_analysis::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION,
+        )
+        .unwrap();
+        let partial_pack = brokk_bifrost_analysis::test_support::generated_pack_fixture(
+            &partial_pack,
+            partial_key.input_digest(),
+            &brokk_bifrost_analysis::test_support::generated_input_slots(),
+        );
+        catalog
+            .install_generated(
+                &partial_key,
+                &partial_pack,
+                &brokk_bifrost_analysis::test_support::generated_input_slots(),
+            )
+            .unwrap();
+        let (_partial_request, partial_handle) = open(partial_key.production_digest().to_owned());
+        let partial_id = jvm_external_provider_id(&partial_pack.manifest.semantic_sha256);
+        let complete_id = jvm_external_provider_id(&pack.manifest.semantic_sha256);
+        assert_ne!(partial_id, complete_id);
+        let receipt_store = AnalyzerStore::open_ephemeral().unwrap();
+        let first_outcomes = partial_handle
+            .publish_providers(&receipt_store, &token)
+            .unwrap();
+        assert_eq!(first_outcomes[0].1, ProviderPublication::Uncertified);
+        let before = partial_handle
+            .projection_calls
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert!(before > 0);
+        let replay = ProviderProjections {
+            reader: &partial_handle.reader,
+            projection_calls: &partial_handle.projection_calls,
+        }
+        .for_each_provider(
+            &receipt_store,
+            &token,
+            |_| {},
+            |_| panic!("warm receipt must not enter publication transaction"),
+        )
+        .unwrap();
+        assert_eq!(replay, first_outcomes);
+        assert_eq!(
+            partial_handle
+                .projection_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "warm generated receipt must not decode shards"
+        );
+        for (i, order) in [[&handle, &partial_handle], [&partial_handle, &handle]]
+            .into_iter()
+            .enumerate()
+        {
+            let path = root.path().join(format!("transition-{i}.sqlite"));
+            let fixture = brokk_bifrost_analysis::analyzer::store::resolution_selection::selection_test_support::SelectionFixture::with_blob_writer(
+                AnalyzerStore::open_persistent(&path).unwrap(), 0, "java", Language::Java,
+                false, false, |_, _, _, _, _| unreachable!("no mounts"),
+            );
+            let workspace = fixture.workspace_id.clone();
+            let snapshots = fixture.snapshots.clone();
+            drop(fixture);
+            for reopen in [false, true] {
+                let warmed = AnalyzerStore::open_persistent(&path).unwrap();
+                for reader in order {
+                    let expected = if std::ptr::eq(reader, &partial_handle) {
+                        ProviderPublication::Uncertified
+                    } else {
+                        ProviderPublication::Certified
+                    };
+                    assert_eq!(
+                        reader.publish_providers(&warmed, &token).unwrap()[0].1,
+                        expected
+                    );
+                    let conn = warmed.read_conn().unwrap();
+                    let partial_rows: (i64, i64) = conn.query_row(
+                        "SELECT count(*), coalesce(sum(callables_complete+values_complete+types_complete+supertypes_complete),0) FROM jvm_external_owners WHERE provider_id=?1",
+                        [&partial_id], |row| Ok((row.get(0)?, row.get(1)?)),
+                    ).unwrap();
+                    if std::ptr::eq(reader, &handle) {
+                        let complete_bits: i64 = conn.query_row(
+                            "SELECT coalesce(sum(callables_complete+values_complete+types_complete+supertypes_complete),0) FROM jvm_external_owners WHERE provider_id=?1",
+                            [&complete_id], |row| row.get(0),
+                        ).unwrap();
+                        assert!(complete_bits > 0);
+                    }
+                    if std::ptr::eq(reader, &partial_handle) || reopen {
+                        assert!(partial_rows.0 > 0);
+                        assert_eq!(partial_rows.1, 0);
+                        let members: i64 = conn.query_row("SELECT count(*) FROM jvm_external_owner_members WHERE provider_id=?1", [&partial_id], |row| row.get(0)).unwrap();
+                        assert!(members > 0);
+                    }
+                    drop(conn);
+                    // Read the selected provider through the typed member-scope
+                    // gate, not just through its publication rows.
+                    use brokk_bifrost_analysis::analyzer::resolution::fact_source::FactPageVisitor;
+                    use brokk_bifrost_analysis::analyzer::store::resolution_selection::{
+                        SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
+                    };
+                    use brokk_bifrost_analysis::analyzer::store::resolution_typed::SelectedResolutionTypedSource;
+                    use brokk_bifrost_analysis::native_resolution_test_support::{
+                        ExternalOwnerIdentity, SelectedTypedFactSource, TypedFactRequest,
+                    };
+                    let SelectedResolutionMountInventoryOutcome::Ready(selection) = warmed
+                        .open_selected_resolution_mount_inventory(
+                            &workspace,
+                            &snapshots,
+                            &[SelectedResolutionLanguage::new("java", Language::Java)],
+                            &[],
+                            &token,
+                        )
+                        .unwrap()
+                    else {
+                        panic!("selection must be ready")
+                    };
+                    let partial = std::ptr::eq(reader, &partial_handle);
+                    let selected_provider = if partial { &partial_id } else { &complete_id };
+                    let owner = ExternalOwnerIdentity {
+                        provider_id: selected_provider.as_str().into(),
+                        owner_fqn: "com.acme.Widget".into(),
+                    };
+                    let (typed, definitions) =
+                        SelectedResolutionTypedSource::new_on_demand(&selection)
+                            .with_external_owner_test_inventory(
+                                vec![selected_provider.clone()],
+                                &[owner],
+                            );
+                    let mut scopes = Vec::new();
+                    typed
+                        .visit_member_scope_pages_for_definitions(
+                            TypedFactRequest::new(&definitions),
+                            &token,
+                            &mut FactPageVisitor::new(&mut |page| {
+                                scopes.extend_from_slice(page);
+                                Ok(true)
+                            }),
+                        )
+                        .unwrap();
+                    assert_eq!(scopes.len(), 1, "the selected owner row was read");
+                    let coverage = scopes[0].row().external_coverage().unwrap();
+                    assert_eq!(coverage.callables_complete, !partial, "{coverage:?}");
+                    assert_eq!(coverage.types_complete, !partial, "{coverage:?}");
+                    drop(scopes);
+                    drop(typed);
+                    drop(selection);
+
+                    // Decoded legacy publication has no source certificate,
+                    // even when the current input claims complete coverage.
+                    let authored: AuthoredSemanticModelPack =
+                        serde_json::from_value(source.clone()).unwrap();
+                    let brokk_bifrost_analysis::analyzer::semantic_model::AuthoredPayload::DeclarationFacts {
+                        types, members, ..
+                    } = &authored.shards[0].payload else { panic!("declaration fixture") };
+                    let legacy_semantic = if partial {
+                        "legacy-partial"
+                    } else {
+                        "legacy-complete"
+                    };
+                    warmed
+                        .publish_jvm_external_inventory_facts(
+                            legacy_semantic.into(),
+                            types,
+                            members,
+                            !partial,
+                        )
+                        .unwrap();
+                    let legacy_id = jvm_external_provider_id(legacy_semantic);
+                    let SelectedResolutionMountInventoryOutcome::Ready(legacy_selection) = warmed
+                        .open_selected_resolution_mount_inventory(
+                            &workspace,
+                            &snapshots,
+                            &[SelectedResolutionLanguage::new("java", Language::Java)],
+                            &[],
+                            &token,
+                        )
+                        .unwrap()
+                    else {
+                        panic!("legacy selection must be ready")
+                    };
+                    let legacy_owner = ExternalOwnerIdentity {
+                        provider_id: legacy_id.as_str().into(),
+                        owner_fqn: "com.acme.Widget".into(),
+                    };
+                    let (legacy_typed, legacy_definitions) =
+                        SelectedResolutionTypedSource::new_on_demand(&legacy_selection)
+                            .with_external_owner_test_inventory(
+                                vec![legacy_id.clone()],
+                                &[legacy_owner],
+                            );
+                    let mut legacy_scopes = Vec::new();
+                    legacy_typed
+                        .visit_member_scope_pages_for_definitions(
+                            TypedFactRequest::new(&legacy_definitions),
+                            &token,
+                            &mut FactPageVisitor::new(&mut |page| {
+                                legacy_scopes.extend_from_slice(page);
+                                Ok(true)
+                            }),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        legacy_scopes.len(),
+                        1,
+                        "the decoded legacy owner row was read"
+                    );
+                    let legacy_coverage = legacy_scopes[0].row().external_coverage().unwrap();
+                    assert!(
+                        !legacy_coverage.callables_complete && !legacy_coverage.types_complete,
+                        "{legacy_coverage:?}"
+                    );
+                    let positive: i64 = warmed
+                        .read_conn()
+                        .unwrap()
+                        .query_row(
+                            "SELECT count(*) FROM jvm_external_owner_members WHERE provider_id=?1",
+                            [&legacy_id],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert!(positive > 0, "legacy positive member survives");
+                }
+            }
+        }
     }
 
     /// The two readers that serve one row site must agree: the activation's

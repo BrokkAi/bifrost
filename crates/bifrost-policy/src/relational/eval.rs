@@ -3712,6 +3712,14 @@ fn row_may_evidence(
             }));
             Ok(())
         };
+    if row.domain == brokk_bifrost_rql_api::structural::DetailedCodeQueryDomain::CallBinding
+        && row.evidence.as_ref().is_some_and(|evidence| {
+            evidence.proof
+                == brokk_bifrost_rql_api::structural::results::CodeQuerySemanticProof::Unproven
+        })
+    {
+        add(None, detail)?;
+    }
     if let Some(UnitRowScalar::ConstrainedEnum(certainty)) = field("certainty")
         && matches!(certainty.as_ref(), "may" | "possible")
     {

@@ -53,6 +53,7 @@ mod rust_departing_tests_tests {
                     .flat_map(WorkspaceImportGraphBinding::from_provider_surface)
                     .collect();
                 WorkspaceImportGraphSource {
+                    gaps: None,
                     source_path: brokk_bifrost_core::path_utils::rel_path_string(file),
                     source_identity: hasher.finish(),
                     module_path_keys: module_path_keys

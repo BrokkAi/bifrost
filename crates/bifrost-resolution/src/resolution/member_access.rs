@@ -26,7 +26,18 @@ pub struct AccessCandidateId {
     slot: usize,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AccessAlternativeId(pub SemanticId);
+pub struct AccessAlternativeId {
+    pub root: SemanticId,
+    pub world: u8,
+}
+impl AccessAlternativeId {
+    pub const fn new(root: SemanticId, world: u8) -> Self {
+        Self { root, world }
+    }
+    pub const fn root(root: SemanticId) -> Self {
+        Self { root, world: 0 }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccessGroupId(pub u32);
 #[derive(Clone, Debug)]
@@ -38,6 +49,19 @@ pub enum AccessKey {
         owner: SemanticId,
     },
     Unknown,
+    /// An unproven precedence key carrying explicit incompleteness evidence.
+    /// The reducer reports that evidence only when lexicographic comparison
+    /// actually reaches this key between two surviving candidates.
+    Unproven(ResolutionCompletion),
+}
+impl AccessKey {
+    pub fn unproven(completion: ResolutionCompletion) -> Self {
+        assert!(
+            completion != ResolutionCompletion::Complete,
+            "unproven access key must carry explicit incompleteness evidence"
+        );
+        Self::Unproven(completion)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccessOrderedRange {
@@ -245,15 +269,21 @@ pub struct MemberAccessRangeCertificate {
     pub discharges: Box<[ProviderReasonSubset]>,
 }
 
+enum KeyComparison {
+    Ordered(Ordering),
+    Incomparable(ResolutionCompletion),
+    Cancelled,
+}
+
 fn compare_keys(
     view: HierarchyProvenanceView<'_>,
     left: &[AccessKey],
     right: &[AccessKey],
     cancelled: &mut dyn FnMut() -> bool,
-) -> Result<Option<Ordering>> {
+) -> Result<KeyComparison> {
     for (left, right) in left.iter().zip(right) {
         if cancelled() {
-            return Ok(None);
+            return Ok(KeyComparison::Cancelled);
         }
         let comparison = match (left, right) {
             (AccessKey::Fixed(left), AccessKey::Fixed(right)) => left.cmp(right),
@@ -274,7 +304,7 @@ fn compare_keys(
                     || status.required_base.is_some()
                     || *status.completion != ResolutionCompletion::Complete
                 {
-                    return Ok(None);
+                    return Ok(KeyComparison::Incomparable(ResolutionCompletion::Complete));
                 }
                 let mut positions = (None, None);
                 let mut index = 0;
@@ -290,20 +320,26 @@ fn compare_keys(
                     }
                     Ok(())
                 })? {
-                    return Ok(None);
+                    return Ok(KeyComparison::Cancelled);
                 }
                 let (Some(left), Some(right)) = positions else {
-                    return Ok(None);
+                    return Ok(KeyComparison::Incomparable(ResolutionCompletion::Complete));
                 };
                 left.cmp(&right)
             }
-            _ => return Ok(None),
+            (AccessKey::Unproven(left), AccessKey::Unproven(right)) => {
+                return Ok(KeyComparison::Incomparable(left.combine(right)));
+            }
+            (AccessKey::Unproven(evidence), _) | (_, AccessKey::Unproven(evidence)) => {
+                return Ok(KeyComparison::Incomparable(evidence.clone()));
+            }
+            _ => return Ok(KeyComparison::Incomparable(ResolutionCompletion::Complete)),
         };
         if comparison != Ordering::Equal {
-            return Ok(Some(comparison));
+            return Ok(KeyComparison::Ordered(comparison));
         }
     }
-    Ok(Some(left.len().cmp(&right.len())))
+    Ok(KeyComparison::Ordered(left.len().cmp(&right.len())))
 }
 
 fn required_coverage(
@@ -699,8 +735,14 @@ pub fn validate_member_access_certificate(
     } else {
         (&winner.facts.between_groups, &excluded.facts.between_groups)
     };
-    if compare_keys(context.provenance, left, right, &mut cancelled)? != Some(Ordering::Less) {
-        return Ok(refused());
+    match compare_keys(context.provenance, left, right, &mut cancelled)? {
+        KeyComparison::Ordered(Ordering::Less) => {}
+        KeyComparison::Cancelled => {
+            return Ok(Read::Cancelled(context.input_completion.clone()));
+        }
+        KeyComparison::Ordered(_) | KeyComparison::Incomparable(_) => {
+            return Ok(refused());
+        }
     }
     if cancellation.is_cancelled() {
         return Ok(Read::Cancelled(context.input_completion.clone()));
@@ -930,19 +972,25 @@ fn select_member_access(
                     } else {
                         (&left.facts.between_groups, &right.facts.between_groups)
                     };
-                    let comparison = compare_keys(context.provenance, lk, rk, &mut || {
+                    match compare_keys(context.provenance, lk, rk, &mut || {
                         !closer_step(
                             context.session,
                             cancellation,
                             CloserWork::CandidateClassification,
                         )
-                    })?;
-                    if comparison.is_none() {
-                        open = true;
-                        continue;
-                    }
-                    if comparison != Some(Ordering::Less) {
-                        continue;
+                    })? {
+                        KeyComparison::Cancelled => {
+                            return Ok(cancelled(
+                                completion.combine(&context.selection.completion),
+                            ));
+                        }
+                        KeyComparison::Incomparable(evidence) => {
+                            completion = completion.combine(&evidence);
+                            open = true;
+                            continue;
+                        }
+                        KeyComparison::Ordered(Ordering::Less) => {}
+                        KeyComparison::Ordered(_) => continue,
                     }
                     let Some(order) = context.selection.order else {
                         open = true;
@@ -1058,7 +1106,7 @@ fn select_member_access(
                             && *candidate_order == order
                             && *candidate_root == root
                         {
-                            let comparison = compare_keys(
+                            match compare_keys(
                                 context.provenance,
                                 std::slice::from_ref(key),
                                 &[AccessKey::Owner {
@@ -1073,8 +1121,13 @@ fn select_member_access(
                                         CloserWork::CandidateClassification,
                                     )
                                 },
-                            )?;
-                            earlier |= comparison == Some(Ordering::Less);
+                            )? {
+                                KeyComparison::Cancelled => {
+                                    return Ok(cancelled(completion.combine(obligation)));
+                                }
+                                KeyComparison::Ordered(Ordering::Less) => earlier = true,
+                                KeyComparison::Ordered(_) | KeyComparison::Incomparable(_) => {}
+                            }
                         }
                     }
                     if !earlier {
@@ -2121,7 +2174,7 @@ mod tests {
             facts: AccessFacts {
                 member_owner: None,
                 ordered_range: None,
-                alternative: AccessAlternativeId(id("receiver")),
+                alternative: AccessAlternativeId::root(id("receiver")),
                 group: AccessGroupId(group),
                 within_group: Box::new([within]),
                 between_groups: Box::new([between]),
@@ -2388,6 +2441,131 @@ mod tests {
                 value.targets[0].target.definition,
                 BindingNodeId::for_test("access-definition-2")
             );
+        });
+    }
+    #[test]
+    fn member_access_unproven_key_reports_evidence_only_when_compared() {
+        fixture(|view, selection| {
+            let providers = ProviderObservationStore::default();
+            let order = selection.order.unwrap();
+            let owner_key = |owner| AccessKey::Owner {
+                order,
+                root: id("root"),
+                owner: id(owner),
+            };
+            let reason_a = ResolutionIncompleteReason::UnsupportedSemantic(id("rank-a"));
+            let reason_b = ResolutionIncompleteReason::UnsupportedSemantic(id("rank-b"));
+            let unproven_a = ResolutionCompletion::incomplete([reason_a]);
+            let unproven_b = ResolutionCompletion::incomplete([reason_b]);
+
+            // Sole candidate: between_groups is never compared, so completion stays Complete.
+            let s = session();
+            let ctx = context(&s, &selection, view, &providers);
+            let Read::Ready { value, .. } = reduce_member_access(
+                &ctx,
+                vec![row(
+                    view,
+                    0,
+                    0,
+                    owner_key("first"),
+                    AccessKey::unproven(unproven_a.clone()),
+                )],
+                &s,
+                &CancellationToken::new(),
+            )
+            .unwrap() else {
+                panic!("ready");
+            };
+            assert_eq!(value.evidence.outcome, AccessOutcome::Unique);
+            assert_eq!(value.completion, ResolutionCompletion::Complete);
+
+            // Within-group loser: eliminated before between_groups runs, so its Unproven
+            // evidence is never reported.
+            let s = session();
+            let ctx = context(&s, &selection, view, &providers);
+            let Read::Ready { value, .. } = reduce_member_access(
+                &ctx,
+                vec![
+                    row(view, 0, 0, owner_key("first"), AccessKey::Fixed(2)),
+                    row(
+                        view,
+                        1,
+                        0,
+                        owner_key("second"),
+                        AccessKey::unproven(unproven_a.clone()),
+                    ),
+                    row(view, 2, 1, AccessKey::Fixed(0), AccessKey::Fixed(1)),
+                ],
+                &s,
+                &CancellationToken::new(),
+            )
+            .unwrap() else {
+                panic!("ready");
+            };
+            assert_eq!(value.evidence.outcome, AccessOutcome::Unique);
+            assert_eq!(value.completion, ResolutionCompletion::Complete);
+            assert_eq!(
+                value.targets[0].target.definition,
+                BindingNodeId::for_test("access-definition-2")
+            );
+
+            // Surviving cross-group comparison reaches Unproven and reports its evidence
+            // while retaining both candidates.
+            let s = session();
+            let ctx = context(&s, &selection, view, &providers);
+            let Read::Ready { value, .. } = reduce_member_access(
+                &ctx,
+                vec![
+                    row(
+                        view,
+                        0,
+                        0,
+                        owner_key("first"),
+                        AccessKey::unproven(unproven_a.clone()),
+                    ),
+                    row(view, 1, 1, AccessKey::Fixed(0), AccessKey::Fixed(1)),
+                ],
+                &s,
+                &CancellationToken::new(),
+            )
+            .unwrap() else {
+                panic!("ready");
+            };
+            assert_eq!(value.evidence.outcome, AccessOutcome::Open);
+            assert_eq!(value.targets.len(), 2);
+            assert!(value.completion.contains_reason(reason_a));
+
+            // Both sides Unproven combines both reasons.
+            let s = session();
+            let ctx = context(&s, &selection, view, &providers);
+            let Read::Ready { value, .. } = reduce_member_access(
+                &ctx,
+                vec![
+                    row(
+                        view,
+                        0,
+                        0,
+                        owner_key("first"),
+                        AccessKey::unproven(unproven_a),
+                    ),
+                    row(
+                        view,
+                        1,
+                        1,
+                        AccessKey::Fixed(0),
+                        AccessKey::unproven(unproven_b),
+                    ),
+                ],
+                &s,
+                &CancellationToken::new(),
+            )
+            .unwrap() else {
+                panic!("ready");
+            };
+            assert_eq!(value.evidence.outcome, AccessOutcome::Open);
+            assert_eq!(value.targets.len(), 2);
+            assert!(value.completion.contains_reason(reason_a));
+            assert!(value.completion.contains_reason(reason_b));
         });
     }
     #[test]
@@ -3547,7 +3725,7 @@ pub mod bridge_contract {
             Ok(AccessRowPoll::Ready(Read::ready(Box::new(AccessFacts {
                 member_owner: None,
                 ordered_range: None,
-                alternative: AccessAlternativeId(self.expected_root),
+                alternative: AccessAlternativeId::root(self.expected_root),
                 group: AccessGroupId(0),
                 within_group: Box::new([AccessKey::Owner {
                     order: context.selection.order.unwrap(),

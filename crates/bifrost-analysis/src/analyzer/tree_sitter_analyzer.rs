@@ -11635,7 +11635,7 @@ impl TreeSitterAnalyzerCore {
                 ));
             }
         };
-        let base_flows = self.stored_partial_flows(file, base.artifact().key(), base.id())?.filter(|flows| flows.outcome != crate::analyzer::semantic::partial_flow::fixpoint::PartialFlowOutcome::ExceededBudget || base.interpretation() != crate::analyzer::semantic::ProcedureInterpretation::Base || base.artifact().stored_producer_exceeded_partial_flow(base.id()));
+        let base_flows = self.stored_partial_flows(file, base.artifact().key(), base.id())?.filter(|flows| flows.outcome != crate::analyzer::semantic::partial_flow::fixpoint::PartialFlowOutcome::ExceededBudget || base.interpretation() != crate::analyzer::semantic::ProcedureInterpretation::Base || base.artifact().stored_producer_exceeded_partial_flow(base.id())).or_else(|| (base.interpretation() == crate::analyzer::semantic::ProcedureInterpretation::Base && base.artifact().stored_producer_exceeded_partial_flow(base.id())).then(|| crate::analyzer::semantic::partial_flow::fixpoint::ProcedurePartialFlows::without_flows(crate::analyzer::semantic::partial_flow::fixpoint::PartialFlowOutcome::ExceededBudget)));
         // A stored file publication can exist without an alternate for this
         // procedure. Such bodies use only the base acquisition: no admission
         // syntax (which may differ from a language's effective semantic source).
@@ -15158,35 +15158,6 @@ impl TreeSitterAnalyzerCore {
             // scope refuses reads outside its membership, so its configuration
             // is read through the separately approved build provider, and
             // through the view itself only where it holds an unsaved buffer.
-            if adapter.language() == Language::Python {
-                let owner = crate::analyzer::store::workspace_inputs::metadata_project(
-                    project,
-                    file.rel_path(),
-                );
-                return owner
-                    .read_source(file)
-                    .map(|source| {
-                        Some(WorkspaceConfigurationInput::new(
-                            crate::path_utils::rel_path_string(file),
-                            source.into_bytes().into_boxed_slice(),
-                        ))
-                    })
-                    .map_err(|error| {
-                        if brokk_bifrost_core::contained_read::refusal(&error).is_some()
-                            || brokk_bifrost_core::contained_read::NonRegularFile::is(&error)
-                        {
-                            error
-                        } else {
-                            std::io::Error::new(
-                                error.kind(),
-                                format!(
-                                    "reading {}: {error}",
-                                    crate::path_utils::rel_path_string(file)
-                                ),
-                            )
-                        }
-                    });
-            }
             match read_generation_input(project, file) {
                 Ok(bytes) => Ok(Some(WorkspaceConfigurationInput::new(
                     crate::path_utils::rel_path_string(file),

@@ -1560,6 +1560,132 @@ mod header_language_attribution_tests {
     use crate::analyzer::cpp::tests::*;
 
     #[test]
+    fn callable_body_counts_follow_physical_ranges_and_c_readings() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Cpp)
+            .file("shared.h", "struct Outer { struct Inner { int method() { return 1; } int second() { return 2; } } value; };\nint both(); int both() { return 1; }\n")
+            .file("main.c", "#include \"shared.h\"\n")
+            .file("main.cpp", "#include \"shared.h\"\n")
+            .build();
+        let analyzer = CppAnalyzer::from_project(fixture.project().clone());
+        let header = fixture.file("shared.h");
+        let declarations = analyzer.get_all_declarations();
+        let both = declarations
+            .iter()
+            .find(|u| u.identifier() == "both" && u.source() == &header && u.is_callable())
+            .unwrap();
+        let ranges = analyzer.ranges(both);
+        let counts = analyzer.ranges_with_body_normalized_token_counts(both);
+        assert_eq!(
+            counts.iter().map(|(range, _)| *range).collect::<Vec<_>>(),
+            ranges
+        );
+        assert_eq!(
+            counts.iter().map(|(_, count)| *count).collect::<Vec<_>>(),
+            vec![None, Some(2)]
+        );
+        let reading = analyzer
+            .c_reading(&header)
+            .expect("header has distinct C reading");
+        let c_method = reading
+            .declarations
+            .iter()
+            .find(|u| u.identifier() == "method" && u.is_callable())
+            .expect("C reading method");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let c_ranges = analyzer
+            .c_reading_ranges(scope.token(), c_method)
+            .expect("published C reading");
+        let c_counts = analyzer.ranges_with_body_normalized_token_counts(c_method);
+        assert_eq!(
+            c_counts.iter().map(|(range, _)| *range).collect::<Vec<_>>(),
+            c_ranges
+        );
+        assert!(c_counts.iter().any(|(_, count)| *count == Some(2)));
+        assert!(c_counts.iter().any(|(range, count)| {
+            *count == Some(2)
+                && reading
+                    .body_normalized_token_counts
+                    .get(&(c_method.clone(), *range))
+                    == Some(&2)
+        }));
+        let second = reading
+            .declarations
+            .iter()
+            .find(|u| u.identifier() == "second" && u.is_callable())
+            .expect("second C reading method");
+        let second_counts = analyzer.ranges_with_body_normalized_token_counts(second);
+        assert!(second_counts.iter().any(|(range, count)| {
+            *count == Some(2)
+                && reading
+                    .body_normalized_token_counts
+                    .get(&(second.clone(), *range))
+                    == Some(&2)
+        }));
+        let warm = analyzer.c_reading(&header).expect("cached C reading");
+        assert!(std::sync::Arc::ptr_eq(&reading, &warm));
+        let count_bytes = brokk_bifrost_cpp::allocated_cpp_table_bytes::<(
+            (CodeUnit, brokk_bifrost_core::analyzer::Range),
+            u32,
+        )>(reading.body_normalized_token_counts.capacity())
+            + reading
+                .body_normalized_token_counts
+                .keys()
+                .map(|(unit, _)| unit.allocated_bytes())
+                .sum::<usize>();
+        assert!(count_bytes > 0);
+        let without_counts = super::super::projection::CppCReading {
+            declarations: reading.declarations.clone(),
+            ranges: reading.ranges.clone(),
+            body_normalized_token_counts: HashMap::default(),
+            children: reading.children.clone(),
+            top_level_declarations: reading.top_level_declarations.clone(),
+            c_only: reading.c_only.clone(),
+            cpp_only: reading.cpp_only.clone(),
+            site_equivalents: reading.site_equivalents.clone(),
+        };
+        // Cloned collections may have different capacities, so compare with a
+        // copy whose count table alone has been cleared while retaining capacity.
+        let mut with_counts = without_counts;
+        with_counts.body_normalized_token_counts = reading.body_normalized_token_counts.clone();
+        let with_bytes = with_counts.allocated_bytes();
+        let expected = brokk_bifrost_cpp::allocated_cpp_table_bytes::<(
+            (CodeUnit, brokk_bifrost_core::analyzer::Range),
+            u32,
+        )>(with_counts.body_normalized_token_counts.capacity())
+            + with_counts
+                .body_normalized_token_counts
+                .keys()
+                .map(|(unit, _)| unit.allocated_bytes())
+                .sum::<usize>();
+        with_counts.body_normalized_token_counts = HashMap::default();
+        assert_eq!(with_bytes - with_counts.allocated_bytes(), expected);
+    }
+
+    #[test]
+    fn generated_and_recovered_ranges_do_not_claim_body_counts() {
+        let (_fixture, owner, analyzer) = macro_composed_fields_fixture();
+        let fields = analyzer.macro_composed_fields(&owner);
+        assert!(!fields.is_empty());
+        for field in fields.iter() {
+            let ranges = analyzer.ranges_with_body_normalized_token_counts(&field.unit);
+            assert!(!ranges.is_empty());
+            assert!(ranges.iter().all(|(_, count)| count.is_none()));
+        }
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Cpp)
+            .file("bad.cpp", "int broken() { return (1 + ); }\n")
+            .build();
+        let analyzer = CppAnalyzer::from_project(fixture.project().clone());
+        let declarations = analyzer.get_all_declarations();
+        let unit = declarations
+            .iter()
+            .find(|u| u.identifier() == "broken" && u.is_callable())
+            .expect("recovered function is admitted");
+        let ranges = analyzer.ranges_with_body_normalized_token_counts(unit);
+        assert!(!ranges.is_empty());
+        assert!(ranges.iter().all(|(_, count)| count.is_none()));
+    }
+
+    #[test]
     fn compile_database_evidence_overrides_extension_evidence() {
         // main.cpp is a `.cpp` translation unit, which extension evidence
         // alone would attribute C++, but its compile-database entry forces

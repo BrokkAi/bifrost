@@ -7471,3 +7471,1336 @@ fn formal_parameter_emission_honors_cancellation() {
         "cancellation must stop after some but before all 20 formal values are emitted"
     );
 }
+
+#[test]
+#[hardwon("#21808: module-level const read made the JS procedure unsupported since #17411")]
+fn module_primitive_literal_reads_keep_exception_paths() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for literal in [
+            "'/srv/uploads'",
+            "`/srv/uploads`",
+            "1",
+            "-1",
+            "true",
+            "false",
+            "null",
+        ] {
+            let source = format!(
+                "const UPLOAD_DIR={literal}; function g(){{try {{ const y=UPLOAD_DIR; sink({{UPLOAD_DIR}}); }} catch(e) {{sink(source())}} }}"
+            );
+            let parts = lower(&source);
+            let g = parts
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("g"))
+                .unwrap();
+            assert!(
+                !g.gaps
+                    .iter()
+                    .any(|gap| gap.detail.as_ref() == "module binding read has no modeled value"),
+                "{source}: {:?}",
+                g.gaps
+            );
+            assert!(
+                g.values
+                    .iter()
+                    .any(|v| matches!(v.kind, SemanticValueKind::Constant)),
+                "{source}"
+            );
+            assert!(
+                g.control_edges
+                    .iter()
+                    .any(|edge| edge.kind == ControlEdgeKind::Exceptional),
+                "{source}"
+            );
+        }
+        for source in [
+            "const fs=require('fs'); const path=require('path'); const UPLOAD_DIR='/srv/uploads'; function argumentAsContent(){const note=process.argv[2]; fs.writeFileSync(path.join(UPLOAD_DIR,'notes.txt'),note)} module.exports={argumentAsContent};",
+            "const UPLOAD_DIR='/srv/uploads'; export function g(){return UPLOAD_DIR}",
+            "const UPLOAD_DIR='/srv/uploads'; function g(){return ()=>UPLOAD_DIR}",
+        ] {
+            let parts = lower(source);
+            assert!(!parts.iter().filter(|p| !p.properties.is_synthetic).any(|p| p.gaps.iter().any(|gap| gap.detail.as_ref() == "module binding read has no modeled value" && matches!(gap.subject, SemanticGapSubject::Value(v) if mapped_text(p, source, p.values[v.index()].source) == "UPLOAD_DIR"))), "{source}: {parts:?}");
+            assert!(
+                !parts
+                    .iter()
+                    .filter(|p| p.lexical_parent.is_some())
+                    .any(|p| p
+                        .gaps
+                        .iter()
+                        .any(|gap| gap.capability == SemanticCapability::StaticMemory)),
+                "{source}: {parts:?}"
+            );
+        }
+        for initializer in ["source()", "{}", "[]", "`${x}`", "undefined"] {
+            let source = format!("const a={initializer}; function g(){{sink(a)}}");
+            let parts = lower(&source);
+            let g = parts
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("g"))
+                .unwrap();
+            assert!(
+                g.gaps
+                    .iter()
+                    .any(|gap| gap.detail.as_ref() == "module binding read has no modeled value"),
+                "{source}: {:?}",
+                g.gaps
+            );
+        }
+        let source = "const a='safe'; function outer(){return ()=>{sink(a); a=source()}}";
+        let parts = lower(source);
+        assert!(
+            parts.iter().any(|p| p.lexical_parent.is_some()
+                && p.gaps
+                    .iter()
+                    .any(|g| g.capability == SemanticCapability::StaticMemory)),
+            "{parts:?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21808: module-level const read made the JS procedure unsupported since #17411")]
+fn module_const_tdz_edges_reach_catch_in_functions_and_closures() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for source in [
+            "const a='safe'; function g(){try{const y=a}catch(e){sink(source())}}",
+            "const a='safe'; function outer(){return ()=>{try{const y=a}catch(e){sink(source())}}}",
+        ] {
+            let parts = lower(source);
+            let p = parts
+                .iter()
+                .find(|p| {
+                    p.call_sites.iter().any(|call| {
+                        mapped_text(p, source, p.values[call.callee.index()].source) == "sink"
+                    })
+                })
+                .unwrap();
+            let read = p.points.iter().find(|point| point.events.iter().any(|event| matches!(event.effect, SemanticEffect::ValueFlow { source: value, .. } if matches!(p.values[value.index()].kind, SemanticValueKind::Constant) && mapped_text(p, source, p.values[value.index()].source) == "a"))).unwrap();
+            let sink = p
+                .call_sites
+                .iter()
+                .find(|call| mapped_text(p, source, p.values[call.callee.index()].source) == "sink")
+                .unwrap()
+                .point;
+            assert!(
+                p.control_edges
+                    .iter()
+                    .filter(|e| e.kind == ControlEdgeKind::Exceptional && e.source_point == read.id)
+                    .any(
+                        |e| brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                            e.target_point,
+                            sink,
+                            |point, pending| pending.extend(
+                                p.control_edges
+                                    .iter()
+                                    .filter(|edge| edge.source_point == point)
+                                    .map(|edge| edge.target_point)
+                            )
+                        )
+                    ),
+                "{source}: {:?}",
+                p.control_edges
+            );
+        }
+    }
+}
+
+#[test]
+fn module_const_qualification_rejects_nonliteral_and_dynamic_bindings() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for source in [
+            "let a='safe'; function g(){sink(a)}",
+            "var a='safe'; function g(){sink(a)}",
+            "const a=source(); function g(){sink(a)}",
+            "const a={dir:'/srv'}; function g(){sink(a)}",
+            "const a=['/srv']; function g(){sink(a)}",
+            "const {a}={a:'/srv'}; function g(){sink(a)}",
+            "import {a} from './x'; function g(){sink(a)}",
+            "const a=`${x}`; function g(){sink(a)}",
+            "const a=undefined; function g(){sink(a)}",
+            "const a='safe'; function g(){eval(''); sink(a)}",
+            "const a='safe'; function g(){with({}){sink(a)}}",
+            "const a='safe'; function outer(){eval(''); return ()=>sink(a)}",
+            "const a='safe'; function outer(){with({}){return ()=>sink(a)}}",
+            r"const a='safe'; function g(){sink(\u0061)}",
+        ] {
+            let parts = lower(source);
+            assert!(
+                parts.iter().any(|p| p.gaps.iter().any(|g| matches!(
+                    g.capability,
+                    SemanticCapability::StaticMemory | SemanticCapability::LocalFlow
+                ))),
+                "{source}: {parts:?}"
+            );
+        }
+    }
+    for source in [
+        "const a: string='/srv'; function g(){return a}",
+        "const a='/srv' as const; function g(){return a}",
+        "export const a=('/srv' satisfies string); export function g(){return a}",
+    ] {
+        let parts = lower_typescript_source(source);
+        let g = parts
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("g"))
+            .unwrap();
+        assert!(
+            !g.gaps
+                .iter()
+                .any(|gap| gap.detail.as_ref() == "module binding read has no modeled value"),
+            "{source}: {:?}",
+            g.gaps
+        );
+    }
+}
+
+#[test]
+fn module_const_exemption_excludes_writes_blocks_and_recovery() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for source in [
+            "const a='safe'; function g(x){a=x}",
+            "const a='safe'; function g(){a++}",
+            "{const a='safe'; function g(){return a}}",
+            "const a=+1n; function g(){return a}",
+            "const a=('safe' + ); function g(){return a}",
+        ] {
+            let parts = lower(source);
+            assert!(
+                !parts
+                    .iter()
+                    .flat_map(|p| p.values.iter().map(move |v| (p, v)))
+                    .any(|(p, v)| matches!(v.kind, SemanticValueKind::Constant)
+                        && mapped_text(p, source, v.source) == "a"),
+                "{source}: {parts:?}"
+            );
+        }
+    }
+    let source = "const a=('safe'!); function g(){return a}";
+    let parts = lower_typescript_source(source);
+    assert!(
+        !parts
+            .iter()
+            .flat_map(|p| p.values.iter().map(move |v| (p, v)))
+            .any(|(p, v)| matches!(v.kind, SemanticValueKind::Constant)
+                && mapped_text(p, source, v.source) == "a"),
+        "{source}: {parts:?}"
+    );
+}
+
+#[test]
+#[hardwon("#21808: module-level const read made the JS procedure unsupported since #17411")]
+fn nested_module_const_writes_after_read_keep_static_memory_gap() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for write in [
+            "UPLOAD_DIR='other'",
+            "UPLOAD_DIR+='x'",
+            "UPLOAD_DIR++",
+            "for (UPLOAD_DIR of []) {}",
+            "(UPLOAD_DIR)='other'",
+        ] {
+            let source = format!(
+                "const UPLOAD_DIR='/srv'; function outer(){{return ()=>{{const read=UPLOAD_DIR; {write};}}}}"
+            );
+            let parts = lower(&source);
+            let closure = parts
+                .iter()
+                .find(|p| p.lexical_parent.is_some())
+                .expect("nested closure");
+            assert!(closure.points.iter().flat_map(|p| &p.events).any(|event| matches!(event.effect, SemanticEffect::ValueFlow { source: v, .. } if matches!(closure.values[v.index()].kind, SemanticValueKind::Constant) && mapped_text(closure, &source, closure.values[v.index()].source) == "UPLOAD_DIR")), "{source}: {closure:?}");
+            assert!(
+                closure
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.capability == SemanticCapability::StaticMemory
+                        && matches!(gap.subject, SemanticGapSubject::Procedure)),
+                "{source}: {:?}",
+                closure.gaps
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21809: implicit conversions invoke user code after their operands")]
+fn implicit_conversion_points_have_normal_and_exceptional_successors() {
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        for (expression, expected) in [
+            ("x + obj", true),
+            ("x < obj", true),
+            ("obj == 1", true),
+            ("obj != 1", true),
+            ("obj == null", false),
+            ("obj == void 0", false),
+            ("1 + 2", false),
+            ("(1 + 2) + 3", false),
+            ("+obj", true),
+            ("~obj", true),
+            ("+1", false),
+            ("typeof obj", false),
+            ("!obj", false),
+            ("void obj", false),
+            ("+i++", false),
+            ("x in obj", true),
+            ("x instanceof C", true),
+            ("x instanceof 1", false),
+        ] {
+            let source = format!(
+                "function f(x, obj, C, i) {{ try {{ let y = {expression}; }} catch (e) {{}} }}"
+            );
+            let parts = flavor.lower(&source);
+            let gaps = parts
+                .gaps
+                .iter()
+                .filter(|g| {
+                    g.detail.as_ref() == "operator coercion may invoke user code and change state"
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(!gaps.is_empty(), expected, "{flavor:?} {expression}");
+            for gap in gaps {
+                assert_eq!(gap.subject, SemanticGapSubject::Point);
+                assert_eq!(gap.capability, SemanticCapability::Calls);
+                assert!(
+                    parts
+                        .control_edges
+                        .iter()
+                        .any(|e| e.source_point == gap.point
+                            && e.kind == ControlEdgeKind::Exceptional),
+                    "{expression}"
+                );
+                assert!(
+                    parts
+                        .control_edges
+                        .iter()
+                        .any(|e| e.source_point == gap.point
+                            && e.kind != ControlEdgeKind::Exceptional),
+                    "{expression}"
+                );
+            }
+        }
+        for (expression, expected) in [
+            ("`${obj}`", true),
+            ("`${1}`", false),
+            ("`${1 + 2}`", false),
+            ("tag`${obj}`", false),
+        ] {
+            let source = format!(
+                "function f(obj, tag) {{ try {{ let y = {expression}; }} catch (e) {{}} }}"
+            );
+            let parts = flavor.lower(&source);
+            let gaps = parts
+                .gaps
+                .iter()
+                .filter(|g| {
+                    g.detail.as_ref() == "template substitution conversion may invoke user code"
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(!gaps.is_empty(), expected, "{flavor:?} {expression}");
+            for gap in gaps {
+                assert!(
+                    parts
+                        .control_edges
+                        .iter()
+                        .any(|e| e.source_point == gap.point
+                            && e.kind == ControlEdgeKind::Exceptional)
+                );
+                assert!(
+                    parts
+                        .control_edges
+                        .iter()
+                        .any(|e| e.source_point == gap.point
+                            && e.kind != ControlEdgeKind::Exceptional)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21809: JSX construction and template coercion can call after children run")]
+fn conversion_points_follow_child_assignment() {
+    for (flavor, expression, detail) in [
+        (
+            NumericFlavor::JavaScript,
+            "(x = 1, obj) + 1",
+            "operator coercion may invoke user code and change state",
+        ),
+        (
+            NumericFlavor::TypeScript,
+            "(x = 1, obj) + 1",
+            "operator coercion may invoke user code and change state",
+        ),
+        (
+            NumericFlavor::JavaScript,
+            "+(x = 1, obj)",
+            "operator coercion may invoke user code and change state",
+        ),
+        (
+            NumericFlavor::TypeScript,
+            "+(x = 1, obj)",
+            "operator coercion may invoke user code and change state",
+        ),
+        (
+            NumericFlavor::JavaScript,
+            "`${(x = new A(), obj)}`",
+            "template substitution conversion may invoke user code",
+        ),
+        (
+            NumericFlavor::TypeScript,
+            "`${(x = new A(), obj)}`",
+            "template substitution conversion may invoke user code",
+        ),
+        (
+            NumericFlavor::Jsx,
+            "<Comp>{(x = 1, obj)}</Comp>",
+            "JSX runtime construction depends on the configured JSX transform",
+        ),
+        (
+            NumericFlavor::Tsx,
+            "<Comp>{(x = 1, obj)}</Comp>",
+            "JSX runtime construction depends on the configured JSX transform",
+        ),
+    ] {
+        let source = format!(
+            "function f(obj, Comp, A) {{ let x = 0; try {{ let y = {expression}; }} catch (e) {{}} }}"
+        );
+        let parts = flavor.lower(&source);
+        let assignment = parts
+            .points
+            .iter()
+            .find(|p| {
+                (mapped_text(&parts, &source, p.source) == "x = 1"
+                    || mapped_text(&parts, &source, p.source) == "x = new A()")
+                    && p.events
+                        .iter()
+                        .any(|e| matches!(e.effect, SemanticEffect::Assignment { .. }))
+            })
+            .expect("child assignment")
+            .id;
+        let entry = parts
+            .points
+            .iter()
+            .find(|p| {
+                p.events
+                    .iter()
+                    .any(|e| matches!(e.effect, SemanticEffect::Entry))
+            })
+            .unwrap()
+            .id;
+        let gap = parts
+            .gaps
+            .iter()
+            .find(|g| {
+                g.detail.as_ref() == detail
+                    && parts.control_edges.iter().any(|e| {
+                        e.source_point == g.point && e.kind == ControlEdgeKind::Exceptional
+                    })
+            })
+            .expect("post-child gap with exceptional edge");
+        assert!(
+            parts
+                .control_edges
+                .iter()
+                .any(|e| e.source_point == gap.point && e.kind != ControlEdgeKind::Exceptional)
+        );
+        let reaches_without_assignment =
+            brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                entry,
+                gap.point,
+                |point, pending| {
+                    pending.extend(
+                        parts
+                            .control_edges
+                            .iter()
+                            .filter(|e| e.source_point == point && e.target_point != assignment)
+                            .map(|e| e.target_point),
+                    )
+                },
+            );
+        assert!(!reaches_without_assignment, "{flavor:?} {expression}");
+    }
+}
+
+#[test]
+#[hardwon("#21809: private brand checks do not call coercion hooks")]
+fn private_brand_check_has_no_conversion_call_gap() {
+    let parts = lower_javascript_parts("class C { #p; f(obj) { return #p in obj; } }");
+    let f = parts
+        .iter()
+        .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+        .unwrap();
+    assert!(!f.gaps.iter().any(|g| g.detail.as_ref() == "operator coercion may invoke user code and change state"));
+}
+
+#[test]
+#[hardwon("#21809: syntax recovery cannot certify a coercion operand as primitive")]
+fn recovered_operator_operand_does_not_suppress_conversion_gap() {
+    let parts = lower_javascript_parts("function f() { return 1 + (2 3); }");
+    let f = parts
+        .iter()
+        .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+        .unwrap();
+    assert!(f.gaps.iter().any(|g| g.detail.as_ref() == "operator coercion may invoke user code and change state"));
+}
+
+#[test]
+fn constant_string_switch_selector_uses_exact_edges_through_nested_parentheses() {
+    use brokk_bifrost_analysis::analyzer::semantic::{ControlEdgeId, ControlEdgeKind};
+    use brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression;
+
+    fn prepare_javascript(source: &str) -> PreparedSyntaxTree {
+        PreparedSyntaxTree::new(
+            PreparedSyntaxSource::Exact(Arc::from(source)),
+            parse_javascript_source(source),
+            brokk_bifrost_core::text_utils::compute_line_starts(source),
+            LanguageDialect::Standard(Language::JavaScript),
+            PreparedSourceOrigin::Disk,
+        )
+    }
+
+    fn edge_for_case(
+        parts: &ProcedureSemanticsParts,
+        prepared: &PreparedSyntaxTree,
+        source: &str,
+        label: &str,
+        kind: ControlEdgeKind,
+    ) -> ControlEdgeId {
+        let root = prepared.tree().root_node();
+        parts
+            .control_edges
+            .iter()
+            .enumerate()
+            .find_map(|(index, edge)| {
+                if edge.kind != kind {
+                    return None;
+                }
+                let mapping = parts.source_mappings.get(edge.source.index())?;
+                let span = mapping.locator.anchor().span();
+                let start = span.start_byte() as usize;
+                let end = span.end_byte() as usize;
+                let case = root.named_descendant_for_byte_range(start, end)?;
+                if case.kind() != "switch_case"
+                    || case.start_byte() != start
+                    || case.end_byte() != end
+                {
+                    return None;
+                }
+                let value = case.child_by_field_name("value")?;
+                (source.get(value.start_byte()..value.end_byte()) == Some(label))
+                    .then(|| ControlEdgeId::try_from_index(index).expect("validated edge index"))
+            })
+            .unwrap_or_else(|| panic!("missing {kind:?} edge for case {label}"))
+    }
+
+    for language in [Language::JavaScript, Language::TypeScript] {
+        for selector in ["\"ABC\"[1]", "(((\"ABC\"[1])))"] {
+            let source = format!(
+                r#"function dfb_source() {{ return "tainted"; }}
+function dfb_sink(value) {{ return value; }}
+function run() {{
+  switch ({selector}) {{
+    case "B": dfb_sink(dfb_source()); break;
+    case "C": dfb_sink("safe"); break;
+    default: dfb_sink("safe"); break;
+  }}
+}}
+"#
+            );
+            let prepared = match language {
+                Language::JavaScript => prepare_javascript(&source),
+                Language::TypeScript => prepare_typescript_source(&source),
+                _ => unreachable!("only JS/TS selectors are tested"),
+            };
+            let parts = match language {
+                Language::JavaScript => lower_javascript_procedure(&source, Some("run")),
+                Language::TypeScript => lower_typescript_source(&source)
+                    .into_iter()
+                    .find(|parts| {
+                        parts.kind == ProcedureKind::Function
+                            && parts.locator.declaration().last_segment_name() == Some("run")
+                    })
+                    .expect("run procedure is lowered"),
+                _ => unreachable!("only JS/TS selectors are tested"),
+            };
+
+            let matching_false = edge_for_case(
+                &parts,
+                &prepared,
+                &source,
+                "\"B\"",
+                ControlEdgeKind::ConditionalFalse,
+            );
+            let crossed_success = edge_for_case(
+                &parts,
+                &prepared,
+                &source,
+                "\"C\"",
+                ControlEdgeKind::SwitchCase,
+            );
+            let mut expected = vec![matching_false, crossed_success];
+            expected.sort_unstable();
+            let mut actual = constant_string_selector::infeasible_switch_edges_from_rows(
+                &prepared,
+                &parts.control_edges,
+                &parts.source_mappings,
+            );
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{language:?} selector {selector}");
+
+            assert!(
+                parts
+                    .gaps
+                    .iter()
+                    .all(|gap| gap.capability != SemanticCapability::IndexMemory),
+                "in-range switch-string indexing has no unresolved indexed-read gap: {:?}",
+                parts.gaps
+            );
+            assert!(
+                !parts
+                    .points
+                    .iter()
+                    .flat_map(|point| &point.events)
+                    .any(|event| {
+                        matches!(
+                            event.effect,
+                            SemanticEffect::MemoryLoad {
+                                kind: MemoryAccessKind::Index,
+                                ..
+                            }
+                        )
+                    }),
+                "the known string unit must not become an unknown memory load"
+            );
+
+            let root = prepared.tree().root_node();
+            let switch = first_named_kind(root, "switch_statement");
+            let selector_node = unwrap_parenthesized_expression(
+                switch.child_by_field_name("value").expect("switch value"),
+            );
+            assert!(
+                parts.values.iter().any(|value| {
+                    matches!(&value.kind, SemanticValueKind::ConstantString(value) if value.as_ref() == "B")
+                        && parts.source_mappings.get(value.source.index()).is_some_and(|mapping| {
+                            mapping.locator.anchor().span().start_byte() as usize
+                                == selector_node.start_byte()
+                                && mapping.locator.anchor().span().end_byte() as usize
+                                    == selector_node.end_byte()
+                        })
+                }),
+                "the selector result is an exact constant string for {selector}: {:?}",
+                parts.values
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21809: computed property conversion must occur after operand evaluation")]
+fn computed_key_and_delete_calls_have_ordered_exceptional_points() {
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        for (body, count, deleting) in [
+            ("const a = { [key]: rhs };", 1, false),
+            ("const a = { [key]() {} };", 1, false),
+            ("const a = { get [key]() {} };", 1, false),
+            ("const a = { set [key](v) {} };", 1, false),
+            ("class C { [key]() {} }", 1, false),
+            ("class C { get [key]() {} }", 1, false),
+            ("class C { set [key](v) {} }", 1, false),
+            ("class C { [key] = rhs; }", 1, false),
+            ("class C { static [key]() {} }", 1, false),
+            ("const { [key]: v } = obj;", 1, false),
+            ("const a = obj[key];", 1, false),
+            ("const a = obj?.[key];", 1, false),
+            ("obj[key] = rhs;", 1, false),
+            ("obj[key] += rhs;", 1, false),
+            ("++obj[key];", 1, false),
+            ("obj[key]++;", 1, false),
+            ("delete obj[key];", 1, true),
+            ("delete obj?.[key];", 1, true),
+            ("delete obj?.prop;", 0, true),
+            ("delete obj.prop;", 0, true),
+            ("const a = { ['a']: rhs };", 0, false),
+            ("const a = obj[0];", 0, false),
+            ("obj['k'] = rhs;", 0, false),
+        ] {
+            let source = format!("function f(obj, key, rhs) {{ try {{ {body} }} catch (e) {{}} }}");
+            let parts = flavor.lower(&source);
+            let keys = parts
+                .gaps
+                .iter()
+                .filter(|g| {
+                    g.detail.as_ref() == "computed property key conversion may invoke user code"
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(keys.len(), count, "{flavor:?}: {body}");
+            for gap in keys {
+                assert_eq!(gap.subject, SemanticGapSubject::Point);
+                assert_eq!(gap.capability, SemanticCapability::Calls);
+                assert!(
+                    parts
+                        .control_edges
+                        .iter()
+                        .any(|e| e.source_point == gap.point
+                            && e.kind == ControlEdgeKind::Exceptional),
+                    "{body}"
+                );
+                assert!(
+                    parts
+                        .control_edges
+                        .iter()
+                        .any(|e| e.source_point == gap.point
+                            && e.kind != ControlEdgeKind::Exceptional),
+                    "{body}"
+                );
+            }
+            let deletes = parts
+                .gaps
+                .iter()
+                .filter(|g| g.detail.as_ref() == "property deletion may invoke user code")
+                .count();
+            assert_eq!(deletes, usize::from(deleting), "{flavor:?}: {body}");
+            if deleting {
+                assert!(
+                    !parts
+                        .points
+                        .iter()
+                        .flat_map(|p| &p.events)
+                        .any(|event| matches!(event.effect, SemanticEffect::MemoryLoad { .. })),
+                    "{body}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21809: key conversion and store must preserve runtime side-effect order")]
+fn computed_key_points_follow_key_rhs_and_read_in_order() {
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        for (body, count, has_rhs, has_read) in [
+            ("obj[(n = 1, key)] = (n = 2, rhs);", 1, true, false),
+            ("obj[(n = 1, key)] += (n = 2, rhs);", 1, true, true),
+            ("++obj[(n = 1, key)];", 1, false, true),
+            (
+                "const a = { [(n = 1, key)]: (n = 2, rhs) };",
+                1,
+                true,
+                false,
+            ),
+            ("const a = { [(n = 1, key)]() {} };", 1, false, false),
+            ("class C { [(n = 1, key)]() {} }", 1, false, false),
+            ("const a = obj[(n = 1, key)];", 1, false, false),
+            ("const a = obj?.[(n = 1, key)];", 1, false, false),
+            ("delete obj[(n = 1, key)];", 1, false, false),
+            (
+                "const { [(n = 1, key)]: v = (n = 2, rhs) } = obj;",
+                1,
+                true,
+                false,
+            ),
+        ] {
+            let source = format!(
+                "function f(obj, key, rhs) {{ let n = 0; try {{ {body} }} catch (e) {{}} }}"
+            );
+            let parts = flavor.lower(&source);
+            let key_assignment = parts
+                .points
+                .iter()
+                .filter(|p| {
+                    mapped_text(&parts, &source, p.source) == "n = 1"
+                        && p.events
+                            .iter()
+                            .any(|e| matches!(e.effect, SemanticEffect::Assignment { .. }))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(key_assignment.len(), 1, "{body}");
+            let key_assignment = key_assignment[0].id;
+            let key_gaps = parts
+                .gaps
+                .iter()
+                .filter(|g| {
+                    g.detail.as_ref() == "computed property key conversion may invoke user code"
+                })
+                .map(|g| g.point)
+                .collect::<Vec<_>>();
+            assert_eq!(key_gaps.len(), count, "{body}");
+            let reaches = |from, to| {
+                brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                    from,
+                    to,
+                    |point, pending| {
+                        pending.extend(
+                            parts
+                                .control_edges
+                                .iter()
+                                .filter(|edge| {
+                                    edge.source_point == point
+                                        && edge.kind != ControlEdgeKind::Exceptional
+                                })
+                                .map(|edge| edge.target_point),
+                        )
+                    },
+                )
+            };
+            let first = *key_gaps
+                .iter()
+                .find(|point| {
+                    key_gaps
+                        .iter()
+                        .all(|other| point == &other || reaches(**point, *other))
+                })
+                .expect("first key conversion");
+            assert!(reaches(key_assignment, first), "{body}");
+            let rhs_assignment = parts
+                .points
+                .iter()
+                .find(|p| {
+                    mapped_text(&parts, &source, p.source) == "n = 2"
+                        && p.events
+                            .iter()
+                            .any(|e| matches!(e.effect, SemanticEffect::Assignment { .. }))
+                })
+                .map(|p| p.id);
+            if has_rhs {
+                let rhs = rhs_assignment.expect("RHS/default assignment");
+                if body.starts_with("obj[") && !has_read {
+                    assert!(reaches(rhs, first), "{body}");
+                } else {
+                    assert!(reaches(first, rhs), "{body}");
+                }
+            }
+            if has_read {
+                let read = parts
+                    .points
+                    .iter()
+                    .find(|p| {
+                        p.events
+                            .iter()
+                            .any(|e| matches!(e.effect, SemanticEffect::MemoryLoad { .. }))
+                    })
+                    .expect("old value read")
+                    .id;
+                let store = parts
+                    .points
+                    .iter()
+                    .find(|p| {
+                        p.events
+                            .iter()
+                            .any(|e| matches!(e.effect, SemanticEffect::MemoryStore { .. }))
+                    })
+                    .expect("updated value store")
+                    .id;
+                assert!(reaches(first, read) && reaches(read, store), "{body}");
+                if let Some(rhs) = rhs_assignment {
+                    assert!(reaches(read, rhs) && reaches(rhs, store), "{body}");
+                }
+                assert!(
+                    !reaches(read, first),
+                    "key conversion must not recur after the read: {body}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21809: optional deletion must skip key conversion and proxy deletion on nullish bases")]
+fn optional_delete_skips_key_and_delete_operations() {
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        let source = "function f(obj, key) { let n = 0; delete obj?.[(n = 1, key)]; }";
+        let parts = flavor.lower(source);
+        let key = parts
+            .gaps
+            .iter()
+            .find(|g| g.detail.as_ref() == "computed property key conversion may invoke user code")
+            .unwrap()
+            .point;
+        let delete = parts
+            .gaps
+            .iter()
+            .find(|g| g.detail.as_ref() == "property deletion may invoke user code")
+            .unwrap()
+            .point;
+        let branch = parts
+            .control_edges
+            .iter()
+            .find(|e| {
+                e.kind == ControlEdgeKind::ConditionalFalse
+                    && parts.control_edges.iter().any(|other| {
+                        other.source_point == e.source_point
+                            && other.kind == ControlEdgeKind::ConditionalTrue
+                    })
+            })
+            .expect("optional branch");
+        let yes = parts
+            .control_edges
+            .iter()
+            .find(|e| {
+                e.source_point == branch.source_point && e.kind == ControlEdgeKind::ConditionalTrue
+            })
+            .unwrap();
+        let reaches = |from, to| {
+            brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                from,
+                to,
+                |point, pending| {
+                    pending.extend(
+                        parts
+                            .control_edges
+                            .iter()
+                            .filter(|e| {
+                                e.source_point == point && e.kind != ControlEdgeKind::Exceptional
+                            })
+                            .map(|e| e.target_point),
+                    )
+                },
+            )
+        };
+        assert!(reaches(yes.target_point, key) && reaches(key, delete));
+        assert!(!reaches(branch.target_point, key) && !reaches(branch.target_point, delete));
+    }
+}
+
+#[test]
+#[hardwon(
+    "#21809: computed class keys execute at definition without running instance initializers"
+)]
+fn computed_class_keys_do_not_execute_method_or_instance_bodies() {
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        let source = "function f(key, instance, method) { class C { [key()] = instance(); get [key()]() { method(); } } }";
+        let parts = flavor.lower(source);
+        let callees = parts
+            .call_sites
+            .iter()
+            .map(|call| mapped_text(&parts, source, parts.values[call.callee.index()].source))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            callees.iter().filter(|name| **name == "key").count(),
+            2,
+            "{flavor:?}: {callees:?}"
+        );
+        assert!(
+            !callees.contains(&"instance") && !callees.contains(&"method"),
+            "{flavor:?}: {callees:?}"
+        );
+        assert_eq!(
+            parts
+                .gaps
+                .iter()
+                .filter(|g| g.detail.as_ref()
+                    == "computed property key conversion may invoke user code")
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21809: optional indexed reads must skip computed keys for nullish bases")]
+fn optional_read_skips_key_conversion_on_nullish_base() {
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        let source = "function f(obj, key) { let n = 0; obj?.[(n = 1, key)]; }";
+        let parts = flavor.lower(source);
+        let key = parts
+            .gaps
+            .iter()
+            .find(|g| g.detail.as_ref() == "computed property key conversion may invoke user code")
+            .unwrap()
+            .point;
+        let branch = parts
+            .control_edges
+            .iter()
+            .find(|e| {
+                e.kind == ControlEdgeKind::ConditionalFalse
+                    && parts.control_edges.iter().any(|other| {
+                        other.source_point == e.source_point
+                            && other.kind == ControlEdgeKind::ConditionalTrue
+                    })
+            })
+            .expect("optional branch");
+        let yes = parts
+            .control_edges
+            .iter()
+            .find(|e| {
+                e.source_point == branch.source_point && e.kind == ControlEdgeKind::ConditionalTrue
+            })
+            .unwrap();
+        let reaches = |from, to| {
+            brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                from,
+                to,
+                |point, pending| {
+                    pending.extend(
+                        parts
+                            .control_edges
+                            .iter()
+                            .filter(|e| {
+                                e.source_point == point && e.kind != ControlEdgeKind::Exceptional
+                            })
+                            .map(|e| e.target_point),
+                    )
+                },
+            )
+        };
+        assert!(reaches(yes.target_point, key));
+        assert!(!reaches(branch.target_point, key));
+    }
+}
+
+#[test]
+#[hardwon("#21809: wrapped subscript writes still convert the key and delete retains entry abort")]
+fn wrapped_subscript_targets_and_delete_entry_abort() {
+    for (flavor, body, expected) in [
+        (NumericFlavor::JavaScript, "(obj[key]) = 1;", 1),
+        (NumericFlavor::TypeScript, "(obj[key]) = 1;", 1),
+        (NumericFlavor::JavaScript, "(obj[key]) += 1;", 1),
+        (NumericFlavor::TypeScript, "(obj[key]) += 1;", 1),
+        (NumericFlavor::TypeScript, "obj[key]! = 1;", 1),
+        (NumericFlavor::TypeScript, "obj[key]! += 1;", 1),
+    ] {
+        let source = format!("function f(obj, key) {{ try {{ {body} }} catch (e) {{}} }}");
+        let parts = flavor.lower(&source);
+        let gaps = parts
+            .gaps
+            .iter()
+            .filter(|gap| {
+                gap.detail.as_ref() == "computed property key conversion may invoke user code"
+            })
+            .count();
+        assert_eq!(gaps, expected, "{flavor:?}: {body}");
+        let loads = parts
+            .points
+            .iter()
+            .flat_map(|p| &p.events)
+            .filter(|event| matches!(event.effect, SemanticEffect::MemoryLoad { .. }))
+            .count();
+        assert_eq!(
+            loads,
+            usize::from(body.contains("+=")),
+            "{flavor:?}: {body}"
+        );
+    }
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        let source = "function f(obj, key) { let n = 0; try { delete obj[(n = 1, key)]; } catch (e) { n = 3; } }";
+        let parts = flavor.lower(source);
+        let key = parts
+            .gaps
+            .iter()
+            .find(|gap| {
+                gap.detail.as_ref() == "computed property key conversion may invoke user code"
+            })
+            .unwrap()
+            .point;
+        let reaches = |from, to| {
+            brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                from,
+                to,
+                |point, pending| {
+                    pending.extend(
+                        parts
+                            .control_edges
+                            .iter()
+                            .filter(|e| {
+                                e.source_point == point && e.kind != ControlEdgeKind::Exceptional
+                            })
+                            .map(|e| e.target_point),
+                    )
+                },
+            )
+        };
+        let key_write = parts
+            .points
+            .iter()
+            .find(|point| {
+                mapped_text(&parts, source, point.source) == "n = 1"
+                    && point
+                        .events
+                        .iter()
+                        .any(|event| matches!(event.effect, SemanticEffect::Assignment { .. }))
+            })
+            .unwrap()
+            .id;
+        let catch = parts
+            .points
+            .iter()
+            .find(|point| {
+                mapped_text(&parts, source, point.source) == "n = 3"
+                    && point
+                        .events
+                        .iter()
+                        .any(|event| matches!(event.effect, SemanticEffect::Assignment { .. }))
+            })
+            .unwrap()
+            .id;
+        let reaches_without_key = |from| {
+            brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                from,
+                catch,
+                |point, pending| {
+                    if point != key_write {
+                        pending.extend(
+                            parts
+                                .control_edges
+                                .iter()
+                                .filter(|e| e.source_point == point && e.target_point != key_write)
+                                .map(|e| e.target_point),
+                        );
+                    }
+                },
+            )
+        };
+        assert!(
+            parts
+                .control_edges
+                .iter()
+                .any(|edge| edge.kind == ControlEdgeKind::Exceptional
+                    && edge.source_point != key
+                    && reaches(edge.source_point, key_write)
+                    && reaches_without_key(edge.target_point)),
+            "entry abort must reach catch without evaluating the key"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21809: deleting properties must open reaching memory facts")]
+fn deletion_opens_memory_and_optional_skip_bypasses_it() {
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        for (expr, capability, optional) in [
+            ("delete obj.prop", SemanticCapability::FieldMemory, false),
+            ("delete obj[key]", SemanticCapability::IndexMemory, false),
+            ("delete obj?.prop", SemanticCapability::FieldMemory, true),
+            ("delete obj?.[key]", SemanticCapability::IndexMemory, true),
+        ] {
+            let source = format!("function f(obj, key) {{ try {{ {expr}; }} catch (e) {{}} }}");
+            let parts = flavor.lower(&source);
+            let write = parts
+                .gaps
+                .iter()
+                .find(|g| {
+                    g.detail.as_ref() == "property deletion memory mutation is not yet lowered"
+                })
+                .expect("delete memory gap");
+            assert_eq!(write.capability, capability, "{expr}");
+            assert_eq!(write.subject, SemanticGapSubject::Point);
+            assert!(write.impacts.contains(SemanticGapImpact::HeapWrite));
+            assert!(
+                parts.control_edges.iter().any(
+                    |e| e.source_point == write.point && e.kind == ControlEdgeKind::Exceptional
+                )
+            );
+            let call = parts
+                .gaps
+                .iter()
+                .find(|g| g.detail.as_ref() == "property deletion may invoke user code")
+                .unwrap()
+                .point;
+            assert!(parts.control_edges.iter().any(|e| e.source_point == call
+                && e.target_point == write.point
+                && e.kind == ControlEdgeKind::Normal));
+            if optional {
+                let skip = parts
+                    .control_edges
+                    .iter()
+                    .find(|e| {
+                        e.kind == ControlEdgeKind::ConditionalFalse
+                            && parts.control_edges.iter().any(|other| {
+                                other.source_point == e.source_point
+                                    && other.kind == ControlEdgeKind::ConditionalTrue
+                            })
+                    })
+                    .expect("optional branch");
+                let reaches = |from, to| {
+                    brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                        from,
+                        to,
+                        |point, pending| {
+                            pending.extend(
+                                parts
+                                    .control_edges
+                                    .iter()
+                                    .filter(|e| {
+                                        e.source_point == point
+                                            && e.kind != ControlEdgeKind::Exceptional
+                                    })
+                                    .map(|e| e.target_point),
+                            )
+                        },
+                    )
+                };
+                assert!(
+                    !reaches(skip.target_point, call) && !reaches(skip.target_point, write.point),
+                    "{expr}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21809: statically throwing receivers must abort before key conversion and deletion")]
+fn statically_throwing_property_references_abort_before_conversion() {
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        for (body, n1, n2, method) in [
+            ("delete null[(n = 1, key)];", true, false, false),
+            ("delete (void (n = 1))[(n = 2, key)];", true, true, false),
+            ("delete super[(n = 1, key)];", true, false, true),
+            ("delete super.prop;", false, false, true),
+            ("null[(n = 1, key)];", true, false, false),
+            ("null[(n = 1, key)] = (n = 2, rhs);", true, true, false),
+            ("null[(n = 1, key)] += (n = 2, rhs);", true, false, false),
+            ("++null[(n = 1, key)];", true, false, false),
+        ] {
+            let source = if method {
+                format!(
+                    "class C extends B {{ f(key, rhs) {{ let n = 0; try {{ {body} n = 99; }} catch (e) {{ n = 3; }} }} }}"
+                )
+            } else {
+                format!(
+                    "function f(key, rhs) {{ let n = 0; try {{ {body} n = 99; }} catch (e) {{ n = 3; }} }}"
+                )
+            };
+            let parts = flavor.lower_kind(
+                &source,
+                if method {
+                    ProcedureKind::Method
+                } else {
+                    ProcedureKind::Function
+                },
+            );
+            assert!(
+                !parts.gaps.iter().any(|g| g.detail.as_ref()
+                    == "computed property key conversion may invoke user code"
+                    || g.detail.as_ref().starts_with("property deletion")),
+                "{flavor:?} {body}"
+            );
+            let assignment = |text: &str| {
+                parts
+                    .points
+                    .iter()
+                    .find(|p| {
+                        mapped_text(&parts, &source, p.source) == text
+                            && p.events
+                                .iter()
+                                .any(|e| matches!(e.effect, SemanticEffect::Assignment { .. }))
+                    })
+                    .map(|p| p.id)
+            };
+            let catch = assignment("n = 3").expect("catch assignment");
+            let post = assignment("n = 99").expect("post assignment");
+            let reaches = |from, to, include_exceptional| {
+                brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                    from,
+                    to,
+                    |point, pending| {
+                        pending.extend(
+                            parts
+                                .control_edges
+                                .iter()
+                                .filter(|e| {
+                                    e.source_point == point
+                                        && (include_exceptional
+                                            || e.kind != ControlEdgeKind::Exceptional)
+                                })
+                                .map(|e| e.target_point),
+                        )
+                    },
+                )
+            };
+            for (text, expected) in [("n = 1", n1), ("n = 2", n2)] {
+                let found = assignment(text);
+                assert_eq!(found.is_some(), expected, "{flavor:?} {body}: {text}");
+                if let Some(found) = found {
+                    assert!(
+                        reaches(found, catch, true),
+                        "{body}: {text} must reach catch"
+                    );
+                    assert!(
+                        !reaches(found, post, false),
+                        "{body}: {text} must not reach post statement"
+                    );
+                }
+            }
+        }
+        let parts = flavor.lower("function f(key) { delete null[key]; }");
+        assert!(
+            !parts
+                .gaps
+                .iter()
+                .any(|g| g.detail.as_ref().starts_with("property deletion")
+                    || g.detail.as_ref()
+                        == "computed property key conversion may invoke user code")
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21809: optional and super references retain valid key conversion paths")]
+fn nonthrowing_property_reference_controls() {
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        for (body, method, delete) in [
+            ("delete obj[key];", false, true),
+            ("delete super.x[key];", true, true),
+            ("super[key];", true, false),
+            ("super[key] = rhs;", true, false),
+            ("delete null?.[key];", false, true),
+        ] {
+            let source = if method {
+                format!("class C extends B {{ f(obj, key, rhs) {{ {body} }} }}")
+            } else {
+                format!("function f(obj, key, rhs) {{ {body} }}")
+            };
+            let parts = flavor.lower_kind(
+                &source,
+                if method {
+                    ProcedureKind::Method
+                } else {
+                    ProcedureKind::Function
+                },
+            );
+            assert!(
+                parts.gaps.iter().any(|g| g.detail.as_ref()
+                    == "computed property key conversion may invoke user code"),
+                "{flavor:?}: {body}"
+            );
+            assert_eq!(
+                parts
+                    .gaps
+                    .iter()
+                    .any(|g| g.detail.as_ref() == "property deletion may invoke user code"),
+                delete,
+                "{flavor:?}: {body}"
+            );
+        }
+    }
+    for body in [
+        "delete (null!)[key];",
+        "(null as any)[key];",
+        "(null!)[key] = rhs;",
+        "(null!)[key] += rhs;",
+        "++(null!)[key];",
+    ] {
+        let source = format!("function f(key, rhs) {{ {body} }}");
+        let parts = NumericFlavor::TypeScript.lower(&source);
+        assert!(
+            !parts.gaps.iter().any(|g| g.detail.as_ref()
+                == "computed property key conversion may invoke user code"
+                || g.detail.as_ref().starts_with("property deletion")),
+            "{body}"
+        );
+    }
+}

@@ -632,6 +632,29 @@ fn catalog_fixture_active(
     Arc<ResolvedActiveSemanticModels>,
     crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader,
 ) {
+    catalog_fixture_active_with_artifact(packs, label, &[])
+}
+
+fn catalog_fixture_active_with_artifact(
+    packs: &[CompiledSemanticModelPack],
+    label: &str,
+    artifacts: &[crate::analyzer::semantic_model::runtime::VerifiedRawArtifact],
+) -> (
+    Arc<ResolvedActiveSemanticModels>,
+    crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader,
+) {
+    catalog_fixture_active_with_artifact_map(packs, label, artifacts, &HashMap::default())
+}
+
+fn catalog_fixture_active_with_artifact_map(
+    packs: &[CompiledSemanticModelPack],
+    label: &str,
+    artifacts: &[crate::analyzer::semantic_model::runtime::VerifiedRawArtifact],
+    by_pack: &HashMap<String, Vec<crate::analyzer::semantic_model::runtime::VerifiedRawArtifact>>,
+) -> (
+    Arc<ResolvedActiveSemanticModels>,
+    crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader,
+) {
     let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
     let mut shards = Vec::new();
     for pack in packs {
@@ -653,7 +676,19 @@ fn catalog_fixture_active(
                 .flat_map(|shard| shard.diagnostics.iter())
                 .collect::<Vec<_>>()
         );
-        shards.extend(fixture_shards(pack, validated.shards, label));
+        let mut additions = fixture_shards(pack, validated.shards, label);
+        if !artifacts.is_empty() {
+            for shard in &mut additions {
+                Arc::get_mut(&mut shard.metadata)
+                    .unwrap()
+                    .matched_evidence
+                    .verified_raw_artifacts = by_pack
+                    .get(&pack.manifest.pack_id)
+                    .cloned()
+                    .unwrap_or_else(|| artifacts.to_vec());
+            }
+        }
+        shards.extend(additions);
     }
     let mut original = active(shards);
     let (reader, row_identities) = catalog
@@ -3181,6 +3216,7 @@ fn constructor_request_owned_refuses_unsealed_through_activation_source() {
                 } else {
                     Default::default()
                 },
+                uncertified_providers: Default::default(),
                 inventory_generation: Some(0),
                 inventory_clock: None,
                 reader: Arc::clone(&self.reader),
@@ -4868,13 +4904,34 @@ fn workspace_jvm_inventory_is_independent_of_shard_activation_order() {
     incremental
         .publish_jvm_external_owner_inventories_from_activation(&first)
         .unwrap();
+    let provider =
+        brokk_bifrost_store::analyzer::store::jvm_external_publication::jvm_external_provider_id(
+            &child.manifest.semantic_sha256,
+        );
+    let source_identity = format!("workspace-produced:{}", child.manifest.content_sha256);
+    assert!(
+        incremental
+            .jvm_external_source_certificate(&provider, &source_identity)
+            .unwrap()
+            .is_none(),
+        "a child-only multi-shard activation is never certified"
+    );
     assert_eq!(
         state(&incremental),
-        ((1, 1, 1, 1), vec!["com.acme.Base".to_owned()])
+        // Uncertified legacy rows retain the parent edge, but cannot
+        // certify owner exhaustion even for a complete source.
+        ((0, 0, 0, 0), vec!["com.acme.Base".to_owned()])
     );
     incremental
         .publish_jvm_external_owner_inventories_from_activation(&both)
         .unwrap();
+    assert!(
+        incremental
+            .jvm_external_source_certificate(&provider, &source_identity)
+            .unwrap()
+            .is_none(),
+        "a full multi-shard activation remains uncertified"
+    );
     let fresh = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
     fresh
         .publish_jvm_external_owner_inventories_from_activation(&both)
@@ -5021,6 +5078,400 @@ fn workspace_jvm_inventory_publication_preserves_rows_and_digest() {
 
 #[cfg(test)]
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21486: a complete activation must replace an uncertified stale provider before sealing"
+)]
+fn complete_workspace_inventory_replaces_stale_rows_and_keeps_partial_open() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_store::analyzer::store::jvm_external_publication::jvm_external_provider_id;
+
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    upgrade_v48_fixture(&mut source);
+    source["shards"][0]["payload"]["types"][0]["jvm_inventory"] = json!({
+        "callables_complete":true, "values_complete":true, "types_complete":true,
+        "supertypes_complete":true, "supertypes":[], "nested_types":[], "additional_members":[]
+    });
+    source["shards"][0]["payload"]["types"][0]["hierarchy"] = json!([]);
+    source["shards"][0]["payload"]["members"][0]["callable_family_complete"] = json!(true);
+    let make = |value: &Value, label: &str| {
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(value).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (mut models, reader) = catalog_fixture_active(&[pack], label);
+        for shard in &mut Arc::get_mut(&mut models).unwrap().shards {
+            Arc::make_mut(&mut Arc::get_mut(shard).unwrap().metadata).source_kind =
+                CatalogPackSourceKind::WorkspaceProduced;
+        }
+        let rows = metadata_only_active(&models, &reader);
+        (models, rows)
+    };
+    let (complete, complete_rows) = make(&source, "21486-complete");
+    source["completeness"] = json!("partial");
+    let (partial, _) = make(&source, "21486-partial");
+    let shard = &complete.shards[0];
+    let digest = shard.manifest.semantic_sha256.clone();
+    let provider = jvm_external_provider_id(&digest);
+    let identity = format!("workspace-produced:{}", shard.manifest.content_sha256);
+    let (types, members, _) = shard.decoded().payload().declaration_facts().unwrap();
+    let mut stale = members[0].as_ref().clone();
+    stale.name = "stale".into();
+    let fresh = AnalyzerStore::open_ephemeral().unwrap();
+    fresh
+        .publish_jvm_external_owner_inventories_from_activation(&complete_rows)
+        .unwrap();
+    let expected = fresh
+        .jvm_external_provider_inventory_digest(&provider)
+        .unwrap();
+    assert!(
+        fresh
+            .jvm_external_source_certificate(&provider, &identity)
+            .unwrap()
+            .is_some()
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("inventory.sqlite");
+    {
+        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        store
+            .publish_jvm_external_inventory_facts(
+                digest.clone(),
+                types.iter().map(AsRef::as_ref),
+                [&stale],
+                true,
+            )
+            .unwrap();
+        assert!(
+            store
+                .jvm_external_source_certificate(&provider, &identity)
+                .unwrap()
+                .is_none()
+        );
+        store
+            .publish_jvm_external_owner_inventories_from_activation(&complete)
+            .unwrap();
+        assert!(
+            store
+                .jvm_external_source_certificate(&provider, &identity)
+                .unwrap()
+                .is_some()
+        );
+        store
+            .publish_jvm_external_owner_inventories_from_activation(&complete)
+            .unwrap();
+    }
+    let reopened = AnalyzerStore::open_persistent(&path).unwrap();
+    assert_eq!(
+        reopened
+            .jvm_external_provider_inventory_digest(&provider)
+            .unwrap(),
+        expected
+    );
+    let conn = crate::test_support::store_read_connection(&reopened);
+    let stale_count: i64 = conn.query_row("SELECT count(*) FROM jvm_external_owner_members WHERE provider_id=?1 AND member_name='stale'", [&provider], |row| row.get(0)).unwrap();
+    assert_eq!(stale_count, 0);
+    let correct_count: i64 = conn.query_row("SELECT count(*) FROM jvm_external_owner_members WHERE provider_id=?1 AND member_name='create'", [&provider], |row| row.get(0)).unwrap();
+    assert_eq!(correct_count, 1);
+    drop(conn);
+    // A Partial clone carries true authored bits but is never certified, in
+    // either activation order, even when a complete sibling was sealed first.
+    let partial_provider = jvm_external_provider_id(&partial.shards[0].manifest.semantic_sha256);
+    for order in [[&complete, &partial], [&partial, &complete]] {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        for models in order {
+            store
+                .publish_jvm_external_owner_inventories_from_activation(models)
+                .unwrap();
+        }
+        let conn = crate::test_support::store_read_connection(&store);
+        let bits: (i64,i64,i64,i64) = conn.query_row("SELECT callables_complete,values_complete,types_complete,supertypes_complete FROM jvm_external_owners WHERE provider_id=?1 AND owner_fqn='com.acme.Widget'", [&partial_provider], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap();
+        assert_eq!(bits, (0, 0, 0, 0));
+        drop(conn);
+        let source_identity = format!(
+            "workspace-produced:{}",
+            partial.shards[0].manifest.content_sha256
+        );
+        assert!(
+            store
+                .jvm_external_source_certificate(&partial_provider, &source_identity)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21486: single-shard seals must match catalog privacy and hierarchy projections"
+)]
+fn sealed_workspace_inventory_matches_catalog_with_hidden_ancestor() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_store::analyzer::store::jvm_external_publication::jvm_external_provider_id;
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    upgrade_v48_fixture(&mut source);
+    let payload = &mut source["shards"][0]["payload"];
+    let mut hidden = payload["types"][0].clone();
+    hidden["id"] = json!("type.hidden");
+    hidden["name"] = json!("com.acme.Hidden");
+    hidden["visibility"] = json!("private");
+    hidden["aliases"] = json!([]);
+    hidden["extension_surfaces"] = json!([]);
+    hidden["hierarchy"] = json!([]);
+    hidden["jvm_hierarchy_only"] = json!({"module":"java.base","package":"com.acme","enclosing":[],"declaration":"type.hidden"});
+    let owner = &mut payload["types"][0];
+    owner["hierarchy"] =
+        json!([{"hierarchy_kind":"extends","target":{"kind":"declared","id":"type.hidden"}}]);
+    owner["jvm_inventory"] = json!({
+        "callables_complete":true,"values_complete":true,"types_complete":true,"supertypes_complete":true,
+        "supertypes":owner["hierarchy"].clone(),
+        "nested_types":[{"name":"Hidden","owner_fqn":"com.acme.Hidden","visibility":"public","is_static":true}],
+        "additional_members":[]
+    });
+    payload["types"].as_array_mut().unwrap().push(hidden);
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (mut decoded, reader) = catalog_fixture_active(&[pack], "21486-single-hidden");
+    for shard in &mut Arc::get_mut(&mut decoded).unwrap().shards {
+        Arc::make_mut(&mut Arc::get_mut(shard).unwrap().metadata).source_kind =
+            CatalogPackSourceKind::WorkspaceProduced;
+    }
+    let rows = metadata_only_active(&decoded, &reader);
+    let shard = &decoded.shards[0];
+    let provider = jvm_external_provider_id(&shard.manifest.semantic_sha256);
+    let source_identity = format!("workspace-produced:{}", shard.manifest.content_sha256);
+    let make = |active: &ResolvedActiveSemanticModels| {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store
+            .publish_jvm_external_owner_inventories_from_activation(active)
+            .unwrap();
+        assert!(
+            store
+                .jvm_external_source_certificate(&provider, &source_identity)
+                .unwrap()
+                .is_some()
+        );
+        store
+    };
+    let decoded_store = make(&decoded);
+    let row_store = make(&rows);
+    // Match catalog_reader::external_projection's public-row inputs.
+    use crate::analyzer::store::model_catalog::CatalogRowReader;
+    let reader = rows.activation_reader().unwrap();
+    let key = rows.shards[0].row_store.unwrap().shard_key;
+    let load = |table: &str| -> Vec<String> {
+        (reader as &dyn CatalogRowReader).scalar_question(
+            &format!("SELECT record_json FROM active_catalog_declaration_{table} WHERE source_db=:source_db AND shard_key=:shard_key ORDER BY record_key"),
+            brokk_bifrost_store_api::catalog_params! { ":source_db": "session", ":shard_key": key },
+            |row| row.get(0),
+        ).unwrap()
+    };
+    let types: Vec<crate::analyzer::semantic_model::TypeFact> = load("types")
+        .iter()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let members: Vec<crate::analyzer::semantic_model::MemberFact> = load("members")
+        .iter()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let names = types
+        .iter()
+        .map(|t| (t.id.clone(), t.name.clone()))
+        .collect();
+    let projection = brokk_bifrost_resolution_api::jvm_external_inventory::jvm_external_projection(
+        shard.manifest.semantic_sha256.clone(),
+        "installed:test".into(),
+        types.iter(),
+        members.iter(),
+        true,
+        &names,
+    )
+    .unwrap();
+    let installed_store = AnalyzerStore::open_ephemeral().unwrap();
+    let installed_projection =
+        brokk_bifrost_resolution_api::jvm_external_inventory::jvm_external_projection(
+            shard.manifest.semantic_sha256.clone(),
+            "installed:test".into(),
+            types.iter(),
+            members.iter(),
+            true,
+            &names,
+        )
+        .unwrap();
+    assert_eq!(installed_store.publish_jvm_external_projection(|| Ok(Some(installed_projection)), || false).unwrap(), brokk_bifrost_store::analyzer::store::jvm_external_publication::JvmExternalPublication::Available);
+    let generation = installed_store.jvm_external_inventory_generation().unwrap();
+    installed_store
+        .publish_jvm_external_owner_inventories_from_activation(&rows)
+        .unwrap();
+    assert_eq!(
+        generation,
+        installed_store.jvm_external_inventory_generation().unwrap()
+    );
+    assert!(
+        installed_store
+            .jvm_external_source_certificate(&provider, "installed:test")
+            .unwrap()
+            .is_some()
+    );
+    // A foreign current seal is reused even when its stored digest differs;
+    // direct conflicting publication remains a typed conflict.
+    let different_store = AnalyzerStore::open_ephemeral().unwrap();
+    let mut different_types = types.clone();
+    different_types[0].name.push_str("Different");
+    let different = brokk_bifrost_resolution_api::jvm_external_inventory::jvm_external_projection(
+        shard.manifest.semantic_sha256.clone(),
+        "foreign-different".into(),
+        different_types.iter(),
+        members.iter(),
+        true,
+        &names,
+    )
+    .unwrap();
+    assert_eq!(different_store.publish_jvm_external_projection(|| Ok(Some(different)), || false).unwrap(), brokk_bifrost_store::analyzer::store::jvm_external_publication::JvmExternalPublication::Available);
+    let generation = different_store.jvm_external_inventory_generation().unwrap();
+    different_store
+        .publish_jvm_external_owner_inventories_from_activation(&rows)
+        .unwrap();
+    assert_eq!(
+        generation,
+        different_store.jvm_external_inventory_generation().unwrap()
+    );
+    assert!(
+        different_store
+            .jvm_external_source_certificate(&provider, "foreign-different")
+            .unwrap()
+            .is_some()
+    );
+    let projection_debug = format!("{projection:?}");
+    let outcome = row_store
+        .publish_jvm_external_projection(|| Ok(Some(projection)), || false)
+        .unwrap();
+    assert_eq!(outcome, brokk_bifrost_store::analyzer::store::jvm_external_publication::JvmExternalPublication::Available, "catalog public projection: {projection_debug}");
+    assert_eq!(
+        decoded_store
+            .jvm_external_provider_inventory_digest(&provider)
+            .unwrap(),
+        row_store
+            .jvm_external_provider_inventory_digest(&provider)
+            .unwrap()
+    );
+    for store in [&decoded_store, &row_store] {
+        let conn = crate::test_support::store_read_connection(store);
+        let hidden_rows: i64 = conn.query_row("SELECT (SELECT count(*) FROM jvm_external_owners WHERE owner_fqn='com.acme.Hidden') + (SELECT count(*) FROM jvm_external_owner_members WHERE owner_fqn='com.acme.Hidden' OR member_name='Hidden') + (SELECT count(*) FROM jvm_external_owner_supertypes WHERE supertype_fqn='com.acme.Hidden')", [], |row| row.get(0)).unwrap();
+        assert_eq!(hidden_rows, 0);
+        let bits: (i64,i64,i64,i64) = conn.query_row("SELECT callables_complete,values_complete,types_complete,supertypes_complete FROM jvm_external_owners WHERE owner_fqn='com.acme.Widget'", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap();
+        assert_eq!(bits, (1, 1, 0, 0));
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "327a185c358a: catalog-backed workspace sealing ignored private hierarchy guards that decoded activation honoured"
+)]
+fn workspace_inventory_private_guards_match_decoded_and_catalog() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_store::analyzer::store::jvm_external_publication::jvm_external_provider_id;
+
+    for variant in ["unguarded", "owner", "member"] {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        upgrade_v48_fixture(&mut source);
+        let payload = &mut source["shards"][0]["payload"];
+        let mut hidden = payload["types"][0].clone();
+        hidden["id"] = json!("type.hidden");
+        hidden["name"] = json!("com.acme.Hidden");
+        hidden["visibility"] = json!("private");
+        hidden["aliases"] = json!([]);
+        hidden["extension_surfaces"] = json!([]);
+        hidden["hierarchy"] = json!([]);
+        hidden["jvm_hierarchy_only"] = json!({"module":"java.base","package":"com.acme","enclosing":[],"declaration":"type.hidden"});
+        if variant == "owner" {
+            hidden["guard"] = json!({"required_targets":["windows"]});
+        }
+        payload["types"][0]["hierarchy"] = json!([]);
+        payload["types"][0]["jvm_inventory"] = json!({
+            "callables_complete":true,"values_complete":true,"types_complete":true,"supertypes_complete":true,
+            "supertypes":[],"nested_types":[],"additional_members":[]
+        });
+        payload["types"].as_array_mut().unwrap().push(hidden);
+        let mut member = payload["members"][0].clone();
+        member["id"] = json!("member.hidden");
+        member["owner"] = json!("type.hidden");
+        if variant == "member" {
+            member["guard"] = json!({"required_targets":["windows"]});
+        }
+        payload["members"].as_array_mut().unwrap().push(member);
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let original = validate_pack(&pack, &DecodeLimits::default())
+            .unwrap()
+            .shards
+            .remove(0)
+            .decoded;
+        let (mut decoded, reader) = catalog_fixture_active(&[pack], variant);
+        Arc::get_mut(&mut Arc::get_mut(&mut decoded).unwrap().shards[0])
+            .unwrap()
+            .decoded = Some(original);
+        for shard in &mut Arc::get_mut(&mut decoded).unwrap().shards {
+            Arc::make_mut(&mut Arc::get_mut(shard).unwrap().metadata).source_kind =
+                CatalogPackSourceKind::WorkspaceProduced;
+        }
+        let rows = metadata_only_active(&decoded, &reader);
+        let shard = &decoded.shards[0];
+        let provider = jvm_external_provider_id(&shard.manifest.semantic_sha256);
+        let identity = format!("workspace-produced:{}", shard.manifest.content_sha256);
+        let mut digests = Vec::new();
+        for models in [&decoded, &rows] {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            store
+                .publish_jvm_external_owner_inventories_from_activation(models)
+                .unwrap();
+            let certificate = store
+                .jvm_external_source_certificate(&provider, &identity)
+                .unwrap();
+            assert!(certificate.is_some(), "{variant}");
+            let conn = crate::test_support::store_read_connection(&store);
+            let bits: (i64, i64) = conn.query_row("SELECT callables_complete,types_complete FROM jvm_external_owners WHERE provider_id=?1 AND owner_fqn='com.acme.Widget'", [&provider], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+            assert_eq!(bits, (1, 1), "{variant}");
+            drop(conn);
+            digests.push(
+                store
+                    .jvm_external_provider_inventory_digest(&provider)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(digests[0], digests[1], "{variant}");
+    }
+}
+
+#[cfg(test)]
+#[test]
 #[allow(
     clippy::disallowed_methods,
     reason = "#12820: inventory publication parity is a storage test"
@@ -5144,17 +5595,19 @@ fn workspace_jvm_inventory_redacts_cross_shard_hidden_owners_per_provider() {
         };
         let private = &packs[0].manifest.semantic_sha256;
         let public = &packs[1].manifest.semantic_sha256;
-        assert_eq!(coverage(private, "com.acme.Widget"), (1, 1, 0, 0));
-        assert_eq!(coverage(private, "com.acme.Unaffected"), (1, 1, 1, 1));
-        assert_eq!(coverage(private, "com.acme.NestedOnly"), (1, 1, 0, 1));
-        assert_eq!(coverage(public, "com.acme.Widget"), (1, 1, 1, 1));
-        assert_eq!(coverage(public, "com.acme.NestedOnly"), (1, 1, 1, 1));
+        assert_eq!(coverage(private, "com.acme.Widget"), (0, 0, 0, 0));
+        assert_eq!(coverage(private, "com.acme.Unaffected"), (0, 0, 0, 0));
+        assert_eq!(coverage(private, "com.acme.NestedOnly"), (0, 0, 0, 0));
+        assert_eq!(coverage(public, "com.acme.Widget"), (0, 0, 0, 0));
+        assert_eq!(coverage(public, "com.acme.NestedOnly"), (0, 0, 0, 0));
         for sha in [private, public] {
             let constructor: (String, i64, i64) = conn.query_row(
                 "SELECT member_kind,signature_present,callable_family_complete FROM jvm_external_owner_members m JOIN jvm_external_provider_publications p USING(provider_id) WHERE p.semantic_sha256=?1 AND m.owner_fqn='com.acme.Widget' AND m.member_name='<init>'",
                 [sha], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).unwrap();
-            assert_eq!(constructor, ("constructor".into(), 1, 1));
+            // Legacy publication keeps the constructor and signature but no
+            // callable-family exhaustion without a source certificate.
+            assert_eq!(constructor, ("constructor".into(), 1, 0));
         }
         let rows_for = |sha: &str, table: &str, field: &str| -> Vec<String> {
             let sql = format!(
@@ -9872,6 +10325,7 @@ mod partition_tests {
             Ok(RequestRowReader {
                 derivation_extension: Default::default(),
                 certified_providers: Default::default(),
+                uncertified_providers: Default::default(),
                 inventory_generation: None,
                 inventory_clock: None,
                 reader: Arc::new(DistinctReader {
@@ -9954,6 +10408,7 @@ mod partition_tests {
             Ok(RequestRowReader {
                 derivation_extension: Default::default(),
                 certified_providers: Default::default(),
+                uncertified_providers: Default::default(),
                 inventory_generation: None,
                 inventory_clock: None,
                 reader,
@@ -9980,6 +10435,7 @@ mod partition_tests {
                 Ok(RequestRowReader {
                     derivation_extension: Default::default(),
                     certified_providers: Default::default(),
+                    uncertified_providers: Default::default(),
                     inventory_generation: None,
                     inventory_clock: None,
                     reader: self.0.clone(),
@@ -10202,6 +10658,7 @@ mod partition_tests {
                     binding: ReaderBinding([1; 32]),
                     derivation_extension: Default::default(),
                     certified_providers: Default::default(),
+                    uncertified_providers: Default::default(),
                     inventory_generation: None,
                     inventory_clock: None,
                 })
@@ -10836,6 +11293,7 @@ mod partition_tests {
                 Ok(RequestRowReader {
                     derivation_extension: Default::default(),
                     certified_providers: Default::default(),
+                    uncertified_providers: Default::default(),
                     inventory_generation: None,
                     inventory_clock: None,
                     reader: request_reader(&self.reader, active),
@@ -10945,6 +11403,7 @@ mod partition_tests {
                 Ok(RequestRowReader {
                     derivation_extension: Default::default(),
                     certified_providers: Default::default(),
+                    uncertified_providers: Default::default(),
                     inventory_generation: None,
                     inventory_clock: None,
                     reader: Arc::new(CancellingReader {
@@ -11282,6 +11741,7 @@ mod partition_tests {
                 Ok(RequestRowReader {
                     derivation_extension: Default::default(),
                     certified_providers: Default::default(),
+                    uncertified_providers: Default::default(),
                     inventory_generation: None,
                     inventory_clock: None,
                     reader: self.0.clone(),
@@ -11585,6 +12045,7 @@ mod partition_tests {
             Ok(RequestRowReader {
                 derivation_extension: Default::default(),
                 certified_providers: Default::default(),
+                uncertified_providers: Default::default(),
                 inventory_generation: None,
                 inventory_clock: None,
                 reader: request_reader(
@@ -11760,6 +12221,7 @@ mod partition_tests {
                     reader: self.0.clone(),
                     binding: ReaderBinding([1; 32]),
                     certified_providers: Default::default(),
+                    uncertified_providers: Default::default(),
                     inventory_generation: None,
                     inventory_clock: None,
                 })
@@ -12085,6 +12547,7 @@ mod partition_tests {
                     reader: self.0.clone(),
                     binding: ReaderBinding([self.2.load(Ordering::Relaxed); 32]),
                     certified_providers: Default::default(),
+                    uncertified_providers: Default::default(),
                     inventory_generation: None,
                     inventory_clock: None,
                 })
@@ -12508,6 +12971,7 @@ mod partition_tests {
                     reader: self.0.clone(),
                     binding: ReaderBinding([7; 32]),
                     certified_providers: Default::default(),
+                    uncertified_providers: Default::default(),
                     inventory_generation: None,
                     inventory_clock: None,
                 })
@@ -12672,6 +13136,7 @@ mod partition_tests {
                 reader: self.reader.clone(),
                 binding: ReaderBinding([7; 32]),
                 certified_providers: Default::default(),
+                uncertified_providers: Default::default(),
                 inventory_generation: None,
                 inventory_clock: None,
             })
@@ -12929,6 +13394,7 @@ mod partition_tests {
                         reader: self.0.clone(),
                         binding: ReaderBinding([7; 32]),
                         certified_providers: Default::default(),
+                        uncertified_providers: Default::default(),
                         inventory_generation: None,
                         inventory_clock: None,
                     })
@@ -13746,6 +14212,7 @@ mod partition_tests {
             Ok(RequestRowReader {
                 derivation_extension: Default::default(),
                 certified_providers: Default::default(),
+                uncertified_providers: Default::default(),
                 inventory_generation: None,
                 inventory_clock: None,
                 reader: Arc::new(DistinctReader {
@@ -14863,6 +15330,7 @@ mod partition_tests {
             Ok(RequestRowReader {
                 derivation_extension: Default::default(),
                 certified_providers: Default::default(),
+                uncertified_providers: Default::default(),
                 inventory_generation: None,
                 inventory_clock: None,
                 reader: Arc::new(DistinctReader {
@@ -14989,6 +15457,7 @@ mod partition_tests {
             Ok(RequestRowReader {
                 derivation_extension: Default::default(),
                 certified_providers: Default::default(),
+                uncertified_providers: Default::default(),
                 inventory_generation: None,
                 inventory_clock: None,
                 reader: Arc::new(Self {
@@ -15134,6 +15603,7 @@ mod partition_tests {
                 Ok(RequestRowReader {
                     derivation_extension: Default::default(),
                     certified_providers: Default::default(),
+                    uncertified_providers: Default::default(),
                     inventory_generation: None,
                     inventory_clock: None,
                     reader: Arc::new(Self {
@@ -18401,7 +18871,7 @@ fn contributed_collection_flows_match_catalog_rows() {
         assert_eq!(format!("{decoded_answer:?}"), format!("{row_answer:?}"));
         assert_eq!(
             decoded_answer.disposition,
-            if disagree && !standalone {
+            if (disagree && !standalone) || partial {
                 SemanticModelOverlayDisposition::Conflict
             } else {
                 SemanticModelOverlayDisposition::Unique
@@ -18409,15 +18879,19 @@ fn contributed_collection_flows_match_catalog_rows() {
         );
         assert_eq!(
             decoded_answer.records.len(),
-            if disagree && !standalone { count } else { 1 }
+            if (disagree && !standalone) || partial {
+                count
+            } else {
+                1
+            }
         );
         assert_eq!(
             decoded.unique_complete_collection_flow(&symbol).is_some(),
-            !disagree || standalone
+            (!disagree || standalone) && !partial
         );
         assert_eq!(
             rows.unique_complete_collection_flow(&symbol).is_some(),
-            !disagree || standalone
+            (!disagree || standalone) && !partial
         );
         for (decoded_yields, row_yields) in [
             (
@@ -18890,4 +19364,683 @@ fn jvm_acquisition_gap_uses_existing_extraction_loss_receipt() {
         dependency_gaps(&[], &active).is_empty(),
         "accounted receipt closes the gap"
     );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21381: completeness-bit disagreement between local producer and pack raised semantic_model_conflict"
+)]
+fn jvm_dual_source_completeness_merges_across_backings() {
+    use crate::analyzer::semantic_model::dependency::DependencyArtifactRole;
+    use crate::analyzer::semantic_model::runtime::VerifiedRawArtifact;
+    use crate::analyzer::semantic_model::{
+        ArtifactExtraction, AuthoredSemanticModelPack, CompilerOptions, compile_pack,
+    };
+    use crate::analyzer::store::active_models::FamilyRows;
+
+    let _languages = crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[
+        Language::Java,
+        Language::Scala,
+        Language::Kotlin,
+    ]);
+    for (language, artifact, project_language) in [
+        ("scala", "scala-library", Language::Scala),
+        ("java", "jdk", Language::Java),
+        ("kotlin", "kotlin-stdlib", Language::Kotlin),
+    ] {
+        // Partial copies disagree in raw claims; Complete copies disagree in
+        // effective claims. Identical Complete copies agree, while identical
+        // facts with one Partial manifest conflict. The last case changes a signature.
+        for (manifest_complete, raw_claims, signature_conflict, conflict) in [
+            ([false, false], [false, true], false, false),
+            ([true, true], [false, true], false, true),
+            ([true, true], [true, true], false, false),
+            ([true, false], [true, true], false, true),
+            ([false, false], [false, true], true, true),
+        ] {
+            let packs = [0, 1].map(|index| {
+                let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/testdata/semantic-model-packs/declarations-v1.json"
+                )))
+                .unwrap();
+                source["schema_version"] =
+                    json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+                source["pack_id"] = json!(format!("fixture.{artifact}.{index}"));
+                source["language"] = json!(language);
+                source["ecosystem"] = json!("maven");
+                source["compatibility"] = json!({});
+                source["shards"][0]["activation"] = json!([{}]);
+                source["shards"][0]["payload"]["relations"] = json!([]);
+                let owner = &mut source["shards"][0]["payload"]["types"][0];
+                owner["callable_surface_complete"] = json!(raw_claims[index]);
+                owner["jvm_inventory"] = json!({
+                    "callables_complete":raw_claims[index], "values_complete":raw_claims[index],
+                    "types_complete":raw_claims[index], "supertypes_complete":raw_claims[index],
+                    "supertypes":[], "nested_types":[], "additional_members":[]
+                });
+                let member = &mut source["shards"][0]["payload"]["members"][0];
+                member["callable_family_complete"] = json!(raw_claims[index]);
+                if signature_conflict && index == 1 {
+                    member["signature"]["parameters"][0]["type"]["name"] =
+                        json!("java.lang.Integer");
+                }
+                let mut authored: AuthoredSemanticModelPack =
+                    serde_json::from_value(source).unwrap();
+                authored.completeness = if manifest_complete[index] {
+                    Completeness::Complete
+                } else {
+                    Completeness::Partial
+                };
+                authored.extraction = Some(ArtifactExtraction::single(
+                    ArtifactExtractionKind::JavaClassJar,
+                    &"a".repeat(64),
+                ));
+                compile_pack(&authored, &CompilerOptions::default()).unwrap()
+            });
+            let artifacts = [VerifiedRawArtifact::from_sha256(
+                DependencyArtifactRole::Reference,
+                ArtifactExtractionKind::JavaClassJar,
+                &"a".repeat(64),
+            )];
+            let (active, reader) = catalog_fixture_active_with_artifact_map(
+                &packs,
+                "fixture-21381",
+                &artifacts,
+                &HashMap::default(),
+            );
+            let rows = metadata_only_active(&active, &reader);
+            let directory = TempDir::new().unwrap();
+            let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(
+                directory.path(),
+                project_language,
+            )));
+            for active in [&active, &rows] {
+                let type_rows = active
+                    .all_type_records_with_id("type.widget")
+                    .rows
+                    .collect::<Vec<_>>();
+                let member_rows = active
+                    .all_member_records_with_id("member.widget.create")
+                    .rows
+                    .collect::<Vec<_>>();
+                assert_eq!(type_rows.len(), 2, "{artifact}");
+                assert_eq!(member_rows.len(), 2, "{artifact}");
+                if manifest_complete == [true, false] {
+                    assert_eq!(type_rows[0].record, type_rows[1].record);
+                    assert_eq!(member_rows[0].record, member_rows[1].record);
+                }
+                for reverse in [false, true] {
+                    let mut types = type_rows.clone();
+                    let mut members = member_rows.clone();
+                    if reverse {
+                        types.reverse();
+                        members.reverse();
+                    }
+                    let mut matched_types = with_artifact_declarations(
+                        resolve_records(FamilyRows::complete(types.clone())),
+                        types.into_iter(),
+                    );
+                    let mut matched_members = with_artifact_declarations(
+                        resolve_records(FamilyRows::complete(members.clone())),
+                        members.into_iter(),
+                    );
+                    assert_eq!(matched_types.records.len(), 2, "{artifact}");
+                    assert_eq!(matched_members.records.len(), 2, "{artifact}");
+                    matched_types
+                        .records
+                        .sort_by(|a, b| a.shard.manifest.pack_id.cmp(&b.shard.manifest.pack_id));
+                    matched_members
+                        .records
+                        .sort_by(|a, b| a.shard.manifest.pack_id.cmp(&b.shard.manifest.pack_id));
+                    if reverse {
+                        matched_types.records.reverse();
+                        matched_members.records.reverse();
+                    }
+                    assert_eq!(
+                        type_declaration_records_conflict(&matched_types),
+                        conflict && !signature_conflict,
+                        "{artifact}"
+                    );
+                    assert_eq!(
+                        member_declaration_records_conflict(&matched_members),
+                        conflict,
+                        "{artifact}"
+                    );
+                }
+                let overlay = SemanticModelOverlay::build(
+                    &analyzer,
+                    active,
+                    &CancellationToken::new(),
+                    u64::MAX,
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                )
+                .unwrap();
+                let members = overlay.members_named_in_family("type.widget", "create", language);
+                // The base lookup reports multiple provider members as a conflict.
+                assert_eq!(
+                    members.disposition,
+                    SemanticModelOverlayDisposition::Conflict,
+                    "{artifact}: {members:?}"
+                );
+                if !conflict {
+                    assert!(
+                        members.records.iter().all(|member| {
+                            member.callable_family_complete == manifest_complete[0]
+                        })
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21381: first-provider order changed mixed-artifact declaration conflicts"
+)]
+fn jvm_partial_declarations_agree_across_artifacts_in_any_order() {
+    use crate::analyzer::semantic_model::dependency::DependencyArtifactRole;
+    use crate::analyzer::semantic_model::runtime::VerifiedRawArtifact;
+    use crate::analyzer::semantic_model::{
+        ArtifactExtraction, AuthoredSemanticModelPack, CompilerOptions, compile_pack,
+    };
+    use crate::analyzer::store::active_models::FamilyRows;
+
+    let _languages =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Scala]);
+    let packs = [
+        ("a_true", true, "a"),
+        ("a_false", false, "a"),
+        ("b_false", false, "b"),
+    ]
+    .map(|(id, claim, digest)| {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        source["schema_version"] =
+            json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+        source["pack_id"] = json!(format!("fixture.{id}"));
+        source["language"] = json!("scala");
+        source["ecosystem"] = json!("maven");
+        source["compatibility"] = json!({});
+        source["shards"][0]["activation"] = json!([{}]);
+        source["shards"][0]["payload"]["relations"] = json!([]);
+        source["shards"][0]["payload"]["types"][0]["callable_surface_complete"] = json!(claim);
+        source["shards"][0]["payload"]["members"][0]["callable_family_complete"] = json!(claim);
+        let mut authored: AuthoredSemanticModelPack = serde_json::from_value(source).unwrap();
+        authored.completeness = Completeness::Partial;
+        authored.extraction = Some(ArtifactExtraction::single(
+            ArtifactExtractionKind::JavaClassJar,
+            &digest.repeat(64),
+        ));
+        compile_pack(&authored, &CompilerOptions::default()).unwrap()
+    });
+    let artifact = |digest: &str| {
+        VerifiedRawArtifact::from_sha256(
+            DependencyArtifactRole::Reference,
+            ArtifactExtractionKind::JavaClassJar,
+            &digest.repeat(64),
+        )
+    };
+    let by_pack = [("fixture.b_false".to_string(), vec![artifact("b")])]
+        .into_iter()
+        .collect();
+    let (active, reader) = catalog_fixture_active_with_artifact_map(
+        &packs,
+        "fixture-21381-order",
+        &[artifact("a")],
+        &by_pack,
+    );
+    let rows = metadata_only_active(&active, &reader);
+    let dir = TempDir::new().unwrap();
+    let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(dir.path(), Language::Scala)));
+    for active in [&active, &rows] {
+        let types = active
+            .all_type_records_with_id("type.widget")
+            .rows
+            .collect::<Vec<_>>();
+        let members = active
+            .all_member_records_with_id("member.widget.create")
+            .rows
+            .collect::<Vec<_>>();
+        assert_eq!(types.len(), 3);
+        assert_eq!(members.len(), 3);
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let ordered_types = order.map(|i| types[i].clone()).to_vec();
+            let ordered_members = order.map(|i| members[i].clone()).to_vec();
+            let mut mt = with_artifact_declarations(
+                resolve_records(FamilyRows::complete(ordered_types.clone())),
+                ordered_types.into_iter(),
+            );
+            let mut mm = with_artifact_declarations(
+                resolve_records(FamilyRows::complete(ordered_members.clone())),
+                ordered_members.into_iter(),
+            );
+            assert_eq!(mt.records.len(), 3);
+            assert_eq!(mm.records.len(), 3);
+            // Ranking may select a different first record, so force all orders at the predicate.
+            mt.records.sort_by_key(|row| {
+                order
+                    .iter()
+                    .position(|&i| types[i].shard.manifest.pack_id == row.shard.manifest.pack_id)
+                    .unwrap()
+            });
+            mm.records.sort_by_key(|row| {
+                order
+                    .iter()
+                    .position(|&i| members[i].shard.manifest.pack_id == row.shard.manifest.pack_id)
+                    .unwrap()
+            });
+            assert!(!type_declaration_records_conflict(&mt), "{order:?}");
+            assert!(!member_declaration_records_conflict(&mm), "{order:?}");
+        }
+        // The previous type predicate ignored runtime-base differences.
+        let left = types
+            .iter()
+            .find(|row| row.shard.manifest.pack_id == "fixture.a_false")
+            .unwrap()
+            .clone();
+        let right = types
+            .iter()
+            .find(|row| row.shard.manifest.pack_id == "fixture.b_false")
+            .unwrap();
+        let mut right_fact = right.record.as_ref().clone();
+        right_fact.runtime_bases = Some(vec![TypeRef::named("com.acme.Base")]);
+        let right = crate::analyzer::semantic_model::ActivatedSemanticModelRecord::new(
+            Arc::new(right_fact),
+            Arc::clone(&right.shard),
+        );
+        assert!(type_declarations_equivalent(&left.record, &right.record));
+        let different_bases = vec![left, right];
+        let matched = with_artifact_declarations(
+            resolve_records(FamilyRows::complete(different_bases.clone())),
+            different_bases.into_iter(),
+        );
+        assert_eq!(matched.records.len(), 2);
+        assert!(!type_declaration_records_conflict(&matched));
+
+        let overlay = SemanticModelOverlay::build(
+            &analyzer,
+            active,
+            &CancellationToken::new(),
+            u64::MAX,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let members = overlay.members_named_in_family("type.widget", "create", "scala");
+        assert_eq!(
+            members.disposition,
+            SemanticModelOverlayDisposition::Conflict
+        );
+        assert_eq!(members.records.len(), 3);
+        assert!(members.records.iter().all(
+            |member| !member.callable_family_complete && member.exact_return_classes.is_empty()
+        ));
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21381: exact-return claims on inventory members kept two Partial copies of one owner ambiguous"
+)]
+fn partial_jvm_inventory_member_claims_are_demoted_with_standalone_member_claims() {
+    use crate::analyzer::semantic_model::dependency::DependencyArtifactRole;
+    use crate::analyzer::semantic_model::runtime::VerifiedRawArtifact;
+    use crate::analyzer::semantic_model::{
+        ArtifactExtraction, AuthoredSemanticModelPack, CompilerOptions, compile_pack,
+    };
+
+    let _languages =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Scala]);
+    let artifact = VerifiedRawArtifact::from_sha256(
+        DependencyArtifactRole::Reference,
+        ArtifactExtractionKind::JavaClassJar,
+        &"a".repeat(64),
+    );
+    let packs_for = |signature_conflict: bool| {
+        [0, 1].map(|index| {
+            let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/testdata/semantic-model-packs/declarations-v1.json"
+            )))
+            .unwrap();
+            source["schema_version"] =
+                json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+            source["pack_id"] = json!(format!("fixture.21381.inventory.{index}"));
+            source["language"] = json!("scala");
+            source["ecosystem"] = json!("maven");
+            source["compatibility"] = json!({});
+            source["shards"][0]["activation"] = json!([{}]);
+            source["shards"][0]["payload"]["relations"] = json!([]);
+
+            let mut additional = source["shards"][0]["payload"]["members"][0].clone();
+            additional["id"] = json!("member.widget.inventory_only");
+            additional["name"] = json!("inventoryOnly");
+            additional["exact_return_classes"] = json!([{
+                "kind": "named",
+                "name": if index == 0 { "com.acme.Widget" } else { "java.lang.String" }
+            }]);
+            if signature_conflict && index == 1 {
+                additional["signature"]["returns"]["name"] = json!("java.lang.Integer");
+            }
+            source["shards"][0]["payload"]["types"][0]["jvm_inventory"] = json!({
+                "callables_complete": true,
+                "values_complete": true,
+                "types_complete": true,
+                "supertypes_complete": true,
+                "supertypes": [],
+                "nested_types": [],
+                "additional_members": [additional]
+            });
+
+            let mut authored: AuthoredSemanticModelPack = serde_json::from_value(source).unwrap();
+            authored.completeness = Completeness::Partial;
+            authored.extraction = Some(ArtifactExtraction::single(
+                ArtifactExtractionKind::JavaClassJar,
+                &"a".repeat(64),
+            ));
+            compile_pack(&authored, &CompilerOptions::default()).unwrap()
+        })
+    };
+
+    let directory = TempDir::new().unwrap();
+    let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(
+        directory.path(),
+        Language::Scala,
+    )));
+    for signature_conflict in [false, true] {
+        let packs = packs_for(signature_conflict);
+        for reverse in [false, true] {
+            let mut ordered = packs.clone();
+            if reverse {
+                ordered.reverse();
+            }
+            let (active, reader) = catalog_fixture_active_with_artifact_map(
+                &ordered,
+                "fixture-21381-inventory-demotion",
+                std::slice::from_ref(&artifact),
+                &HashMap::default(),
+            );
+            let rows = metadata_only_active(&active, &reader);
+            for active in [&active, &rows] {
+                let types = active
+                    .all_type_records_with_id("type.widget")
+                    .rows
+                    .collect::<Vec<_>>();
+                assert_eq!(types.len(), 2);
+                let matched = with_artifact_declarations(
+                    resolve_records(crate::analyzer::store::active_models::FamilyRows::complete(
+                        types.clone(),
+                    )),
+                    types.into_iter(),
+                );
+                assert_eq!(
+                    type_declaration_records_conflict(&matched),
+                    signature_conflict,
+                    "signature_conflict={signature_conflict}, reverse={reverse}"
+                );
+
+                let overlay = SemanticModelOverlay::build(
+                    &analyzer,
+                    active,
+                    &CancellationToken::new(),
+                    u64::MAX,
+                    &crate::retention_budget::RetentionBudget::for_tests(),
+                )
+                .unwrap();
+                let owners = overlay.type_symbols_named_for("Widget", "scala");
+                assert_eq!(
+                    owners.disposition,
+                    if signature_conflict {
+                        SemanticModelOverlayDisposition::Conflict
+                    } else {
+                        SemanticModelOverlayDisposition::Unique
+                    },
+                    "signature_conflict={signature_conflict}, reverse={reverse}"
+                );
+                assert_eq!(
+                    owners
+                        .records
+                        .iter()
+                        .any(|owner| owner.provenance.ambiguous),
+                    signature_conflict,
+                    "signature_conflict={signature_conflict}, reverse={reverse}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21381: effective JVM fact comparison rejected base-equivalent owner identities"
+)]
+fn jvm_owner_identity_and_navigation_use_base_projection() {
+    use crate::analyzer::semantic_model::dependency::DependencyArtifactRole;
+    use crate::analyzer::semantic_model::runtime::VerifiedRawArtifact;
+    use crate::analyzer::semantic_model::{
+        ArtifactExtraction, AuthoredSemanticModelPack, CompilerOptions, compile_pack,
+    };
+
+    let _languages =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Scala]);
+    let packs = [0, 1].map(|index| {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        source["schema_version"] =
+            json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+        source["pack_id"] = json!(format!("fixture.identity.{index}"));
+        source["language"] = json!("scala");
+        source["ecosystem"] = json!("maven");
+        source["compatibility"] = json!({});
+        source["shards"][0]["activation"] = json!([{}]);
+        source["shards"][0]["payload"]["relations"] = json!([]);
+        if index == 1 {
+            source["shards"][0]["payload"]["types"][0]["id"] = json!("type.widget.other");
+            source["shards"][0]["payload"]["types"][0]["locator"]["path"] =
+                json!("other/Widget.class");
+            source["shards"][0]["payload"]["members"][0]["owner"] = json!("type.widget.other");
+            source["shards"][0]["payload"]["members"][0]["locator"]["path"] =
+                json!("other/Widget.class");
+        }
+        let mut authored: AuthoredSemanticModelPack = serde_json::from_value(source).unwrap();
+        authored.completeness = Completeness::Partial;
+        authored.extraction = Some(ArtifactExtraction::single(
+            ArtifactExtractionKind::JavaClassJar,
+            &"a".repeat(64),
+        ));
+        compile_pack(&authored, &CompilerOptions::default()).unwrap()
+    });
+    let artifact = VerifiedRawArtifact::from_sha256(
+        DependencyArtifactRole::Reference,
+        ArtifactExtractionKind::JavaClassJar,
+        &"a".repeat(64),
+    );
+    let (active, reader) = catalog_fixture_active_with_artifact_map(
+        &packs,
+        "fixture-21381-identity",
+        &[artifact],
+        &HashMap::default(),
+    );
+    let rows = metadata_only_active(&active, &reader);
+    let directory = TempDir::new().unwrap();
+    let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(
+        directory.path(),
+        Language::Scala,
+    )));
+    for active in [&active, &rows] {
+        let left = active
+            .all_type_records_with_id("type.widget")
+            .rows
+            .next()
+            .unwrap();
+        let right = active
+            .all_type_records_with_id("type.widget.other")
+            .rows
+            .next()
+            .unwrap();
+        assert_ne!(left.record.id, right.record.id);
+        assert_ne!(left.record.locator, right.record.locator);
+        let left_symbol = type_symbol(&analyzer, active, &left.shard, &left.record, false);
+        let right_symbol = type_symbol(&analyzer, active, &right.shard, &right.record, false);
+        let reads = composition::RowCompositionReads::new(active, &[], &[]);
+        let result =
+            composition::representative_identity(&[&left_symbol, &right_symbol], &reads).unwrap();
+        assert!(result.composed && !result.disagreement, "{result:?}");
+        let overlay = SemanticModelOverlay::build(
+            &analyzer,
+            active,
+            &CancellationToken::new(),
+            u64::MAX,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let members = overlay.members_named_in_family("type.widget", "create", "scala");
+        assert!(!members.records.is_empty(), "{members:?}");
+        assert!(
+            members
+                .records
+                .iter()
+                .all(|member| !member.provenance.ambiguous),
+            "{members:?}"
+        );
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21381: effective JVM comparison rejected distinct verified JDK artifacts"
+)]
+fn distinct_verified_jdk_artifacts_keep_base_exemption() {
+    use crate::analyzer::semantic_model::dependency::DependencyArtifactRole;
+    use crate::analyzer::semantic_model::runtime::VerifiedRawArtifact;
+    use crate::analyzer::semantic_model::{
+        ArtifactExtraction, AuthoredSemanticModelPack, CompilerOptions, compile_pack,
+    };
+    use crate::analyzer::store::active_models::FamilyRows;
+
+    let _languages =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Java]);
+    for different_rank in [false, true] {
+        let packs = [0, 1].map(|index| {
+            let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/testdata/semantic-model-packs/declarations-v1.json"
+            )))
+            .unwrap();
+            source["schema_version"] =
+                json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+            source["pack_id"] = json!(format!("fixture.jdk.{index}"));
+            source["language"] = json!("java");
+            source["ecosystem"] = json!("jdk");
+            source["compatibility"] = json!({});
+            source["shards"][0]["activation"] = json!([{}]);
+            source["shards"][0]["payload"]["relations"] = json!([]);
+            if index == 1 && !different_rank {
+                source["shards"][0]["payload"]["types"][0]["is_abstract"] = json!(true);
+                source["shards"][0]["payload"]["members"][0]["signature"]["parameters"][0]["type"]
+                    ["name"] = json!("java.lang.Integer");
+            }
+            if different_rank {
+                source["shards"][0]["payload"]["types"][0]["callable_surface_complete"] =
+                    json!(true);
+                source["shards"][0]["payload"]["members"][0]["callable_family_complete"] =
+                    json!(true);
+            }
+            let mut authored: AuthoredSemanticModelPack = serde_json::from_value(source).unwrap();
+            authored.completeness = if different_rank && index == 1 {
+                Completeness::Partial
+            } else {
+                Completeness::Complete
+            };
+            authored.extraction = Some(ArtifactExtraction::single(
+                ArtifactExtractionKind::JavaClassJar,
+                &if index == 0 { "a" } else { "b" }.repeat(64),
+            ));
+            compile_pack(&authored, &CompilerOptions::default()).unwrap()
+        });
+        let artifact = |digest: &str| {
+            VerifiedRawArtifact::from_sha256(
+                DependencyArtifactRole::Reference,
+                ArtifactExtractionKind::JavaClassJar,
+                &digest.repeat(64),
+            )
+        };
+        let by_pack = [("fixture.jdk.1".to_string(), vec![artifact("b")])]
+            .into_iter()
+            .collect();
+        let (mut active, reader) = catalog_fixture_active_with_artifact_map(
+            &packs,
+            "fixture-21381-jdk",
+            &[artifact("a")],
+            &by_pack,
+        );
+        if different_rank {
+            for shard in &mut Arc::get_mut(&mut active).unwrap().shards {
+                if shard.manifest.pack_id == "fixture.jdk.0" {
+                    Arc::make_mut(&mut Arc::get_mut(shard).unwrap().metadata).evidence_rank =
+                        EvidenceRank::ExactArtifact;
+                }
+            }
+        }
+        let rows = metadata_only_active(&active, &reader);
+        for active in [&active, &rows] {
+            let types = active
+                .all_type_records_with_id("type.widget")
+                .rows
+                .collect::<Vec<_>>();
+            let members = active
+                .all_member_records_with_id("member.widget.create")
+                .rows
+                .collect::<Vec<_>>();
+            assert_eq!(types.len(), 2);
+            assert_eq!(members.len(), 2);
+            if different_rank {
+                assert_eq!(types[0].record, types[1].record);
+                assert_eq!(members[0].record, members[1].record);
+            } else {
+                assert_ne!(types[0].record, types[1].record);
+                assert_ne!(members[0].record, members[1].record);
+            }
+            for reverse in [false, true] {
+                let mut types = types.clone();
+                let mut members = members.clone();
+                if reverse {
+                    types.reverse();
+                    members.reverse();
+                }
+                let mt = with_artifact_declarations(
+                    resolve_records(FamilyRows::complete(types.clone())),
+                    types.into_iter(),
+                );
+                let mm = with_artifact_declarations(
+                    resolve_records(FamilyRows::complete(members.clone())),
+                    members.into_iter(),
+                );
+                assert_eq!(mt.records.len(), 2);
+                assert_eq!(mm.records.len(), 2);
+                if different_rank {
+                    assert_eq!(mt.disposition, SemanticModelMatchDisposition::Unique);
+                    assert_eq!(mm.disposition, SemanticModelMatchDisposition::Unique);
+                }
+                assert!(!declaration_records_conflict(&mt));
+                assert!(!declaration_records_conflict(&mm));
+                assert!(!type_declaration_records_conflict(&mt));
+                assert!(!member_declaration_records_conflict(&mm));
+            }
+        }
+    }
 }

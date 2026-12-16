@@ -170,7 +170,12 @@ impl TypestateQueryState {
             binding_plan_hash: registration.bindings().hash(),
             provider_behavior: provider.behavior_identity(),
         };
-        let analysis = match self.cache.get(&cache_key).cloned() {
+        let analysis = match cache_key
+            .provider_behavior
+            .is_reusable()
+            .then(|| self.cache.get(&cache_key).cloned())
+            .flatten()
+        {
             Some(cached) => {
                 self.work.cache_hits = self.work.cache_hits.saturating_add(1);
                 replay_solver_diagnostics(&mut self.diagnostics, &cached.diagnostics);
@@ -229,13 +234,15 @@ impl TypestateQueryState {
                             ),
                         );
                         replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
-                        self.cache.insert(
-                            cache_key,
-                            CachedTypestateAnalysis {
-                                analysis: None,
-                                diagnostics: solve_diagnostics.into(),
-                            },
-                        );
+                        if cache_key.provider_behavior.is_reusable() {
+                            self.cache.insert(
+                                cache_key,
+                                CachedTypestateAnalysis {
+                                    analysis: None,
+                                    diagnostics: solve_diagnostics.into(),
+                                },
+                            );
+                        }
                         return Vec::new();
                     }
                 };
@@ -326,13 +333,15 @@ impl TypestateQueryState {
                             ),
                         );
                         replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
-                        self.cache.insert(
-                            cache_key,
-                            CachedTypestateAnalysis {
-                                analysis: None,
-                                diagnostics: solve_diagnostics.into(),
-                            },
-                        );
+                        if cache_key.provider_behavior.is_reusable() {
+                            self.cache.insert(
+                                cache_key,
+                                CachedTypestateAnalysis {
+                                    analysis: None,
+                                    diagnostics: solve_diagnostics.into(),
+                                },
+                            );
+                        }
                         return Vec::new();
                     }
                     Err(TypestateFlowProblemError::FindingCancelled) => {
@@ -345,13 +354,15 @@ impl TypestateQueryState {
                             ),
                         );
                         replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
-                        self.cache.insert(
-                            cache_key,
-                            CachedTypestateAnalysis {
-                                analysis: None,
-                                diagnostics: solve_diagnostics.into(),
-                            },
-                        );
+                        if cache_key.provider_behavior.is_reusable() {
+                            self.cache.insert(
+                                cache_key,
+                                CachedTypestateAnalysis {
+                                    analysis: None,
+                                    diagnostics: solve_diagnostics.into(),
+                                },
+                            );
+                        }
                         return Vec::new();
                     }
                     Err(error) => {
@@ -374,13 +385,15 @@ impl TypestateQueryState {
                             ),
                         );
                         replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
-                        self.cache.insert(
-                            cache_key,
-                            CachedTypestateAnalysis {
-                                analysis: None,
-                                diagnostics: solve_diagnostics.into(),
-                            },
-                        );
+                        if cache_key.provider_behavior.is_reusable() {
+                            self.cache.insert(
+                                cache_key,
+                                CachedTypestateAnalysis {
+                                    analysis: None,
+                                    diagnostics: solve_diagnostics.into(),
+                                },
+                            );
+                        }
                         return Vec::new();
                     }
                 };
@@ -448,13 +461,15 @@ impl TypestateQueryState {
                     report,
                 });
                 replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
-                self.cache.insert(
-                    cache_key,
-                    CachedTypestateAnalysis {
-                        analysis: Some(Arc::clone(&analysis)),
-                        diagnostics: solve_diagnostics.into(),
-                    },
-                );
+                if cache_key.provider_behavior.is_reusable() {
+                    self.cache.insert(
+                        cache_key,
+                        CachedTypestateAnalysis {
+                            analysis: Some(Arc::clone(&analysis)),
+                            diagnostics: solve_diagnostics.into(),
+                        },
+                    );
+                }
                 analysis
             }
         };

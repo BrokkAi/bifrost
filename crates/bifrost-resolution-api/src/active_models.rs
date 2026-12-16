@@ -759,6 +759,13 @@ pub fn jvm_request_owns_payload(payload_kind: &str) -> bool {
 }
 
 impl ActiveSemanticModelShard {
+    /// Whether this shard can contribute JVM declaration inventory.
+    pub fn is_jvm_declaration_provider(&self) -> bool {
+        semantic_pack_realm(&self.manifest.language) == "jvm"
+            && self.descriptor.payload_kind
+                == brokk_bifrost_semantic_model::analyzer::semantic_model::PayloadKind::DeclarationFacts
+    }
+
     /// The request owner supplies JVM-family shard rows: a JVM-realm shard
     /// whose source kind the request's external selection admits. Generator
     /// rules are a build-time-only payload: overlay construction generates
@@ -806,17 +813,29 @@ impl ActiveSemanticModelShard {
             && matches!(self.manifest.language.as_str(), "java" | "kotlin" | "scala")
     }
 
+    /// Whether this selected source can independently enumerate JVM owners.
+    /// Installed sources additionally require an artifact or source owner locator.
+    pub fn source_independently_enumerates_jvm_owners(&self) -> bool {
+        matches!(
+            self.source_kind,
+            CatalogPackSourceKind::Generated
+                | CatalogPackSourceKind::WorkspaceProduced
+                | CatalogPackSourceKind::Installed
+        )
+    }
+
     pub fn independently_enumerates_jvm_owner(&self, owner: &TypeFact) -> bool {
-        owner.guard.is_none()
-            && (matches!(
-                self.source_kind,
-                CatalogPackSourceKind::Generated | CatalogPackSourceKind::WorkspaceProduced
-            ) || (self.source_kind == CatalogPackSourceKind::Installed
-                && matches!(
+        (!matches!(self.manifest.language.as_str(), "java" | "kotlin" | "scala")
+            || crate::jvm_external_inventory::effective_jvm_completeness(self)
+                == brokk_bifrost_semantic_model::analyzer::semantic_model::Completeness::Complete)
+            && owner.guard.is_none()
+            && self.source_independently_enumerates_jvm_owners()
+            && (self.source_kind != CatalogPackSourceKind::Installed
+                || matches!(
                     owner.locator,
                     brokk_bifrost_semantic_model::analyzer::semantic_model::Locator::Artifact { .. }
                         | brokk_bifrost_semantic_model::analyzer::semantic_model::Locator::Source { .. }
-                )))
+                ))
     }
 
     /// Whether a record is applicable without a selected operation's guard
@@ -1627,7 +1646,9 @@ impl ResolvedActiveSemanticModels {
         match bound {
             Ok(owner) => {
                 providers.retain(|id| {
-                    !owned.contains(id.as_str()) || owner.certified_providers.contains(id)
+                    !owned.contains(id.as_str())
+                        || owner.certified_providers.contains(id)
+                        || owner.uncertified_providers.contains(id)
                 });
                 None
             }
@@ -3560,7 +3581,7 @@ impl ResolvedActiveSemanticModels {
                     let domain_match = ruby_summary_domain_match(
                         explicit.map(|(_, _, domain)| domain), ruby_domains, Some(is_static),
                         brokk_bifrost_semantic::analyzer::semantic::split_qualified_member(&summary.target.symbol).is_some(),
-                        // for_ruby_unshadowed_external requires owner-absence proof.
+                        // Ruby instance-domain proofs require owner-absence proof.
                         (target.has_resolver_owned_call_shape() && target.ruby_is_static.is_some())
                             .then_some(brokk_bifrost_semantic_model::analyzer::semantic_model::RubyWorkspaceMemberDomains::Empty),
                     );
@@ -7051,6 +7072,8 @@ pub struct UnmaterializedExternalTarget {
     /// This target identifies a Rust external callee but does not prove the
     /// declaration needed to admit authored procedure summaries.
     pub target_identity_only: bool,
+    /// The declared identity is only a possible runtime target.
+    possible_runtime_target: bool,
     /// Query-local proof of the selected implicit instance receiver route.
     pub implicit_receiver: bool,
     pub receiver_adjustment_call: Option<brokk_bifrost_semantic::analyzer::semantic::StableDigest>,
@@ -7135,6 +7158,9 @@ impl UnmaterializedExternalTarget {
             u8::from(self.implicit_receiver),
             u8::from(self.receiver_is_first_argument),
         ]);
+        if self.possible_runtime_target {
+            digest.push(b"possible-runtime-target");
+        }
         if let Some(is_static) = self.ruby_is_static {
             digest.push(&[u8::from(is_static)]);
         }
@@ -7386,6 +7412,7 @@ impl UnmaterializedExternalTarget {
             ruby_is_static: None,
             rust_member_applicability: RustExternalMemberApplicability::Unknown,
             target_identity_only: false,
+            possible_runtime_target: false,
             implicit_receiver: false,
             receiver_adjustment_call: None,
             unadmitted_receiver_deref: false,
@@ -7415,6 +7442,15 @@ impl UnmaterializedExternalTarget {
     pub const fn with_target_identity_only(mut self) -> Self {
         self.target_identity_only = true;
         self
+    }
+
+    pub const fn with_possible_runtime_target(mut self) -> Self {
+        self.possible_runtime_target = true;
+        self
+    }
+
+    pub const fn is_possible_runtime_target(&self) -> bool {
+        self.possible_runtime_target
     }
 
     pub const fn is_target_identity_only(&self) -> bool {

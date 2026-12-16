@@ -11,6 +11,8 @@ pub struct RequestRowReader {
     pub derivation_extension: Arc<std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>>,
     /// Request-owned providers whose inventory was certified in this request.
     pub certified_providers: std::collections::HashSet<String>,
+    /// Positive-only providers published without an exhaustion certificate.
+    pub uncertified_providers: std::collections::HashSet<String>,
     pub inventory_generation: Option<i64>,
     /// Verified own publications after certification, shared only by clones
     /// of this OuterRequest's ReaderDerivationMemo entry.
@@ -911,6 +913,7 @@ mod confinement_tests {
         RequestRowReader {
             derivation_extension: Default::default(),
             certified_providers: providers,
+            uncertified_providers: Default::default(),
             inventory_generation: Some(7),
             inventory_clock: Some(clock),
             reader,

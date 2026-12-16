@@ -62,7 +62,8 @@ use crate::analyzer::usages::callable_signature::{
 };
 use crate::analyzer::usages::effects::ModeledProcedureKey;
 use crate::analyzer::usages::get_definition::{
-    DefinitionLookupDiagnostic, DefinitionLookupStatus, DefinitionResolutionAuthority,
+    CallTargetLookupOutcome, DefinitionLookupDiagnostic, DefinitionLookupStatus,
+    DefinitionResolutionAuthority,
 };
 use brokk_bifrost_core::analyzer::structural::callable::{
     ArgumentListKind, CallKind, CallShapeCoverage, ReceiverContract,
@@ -341,6 +342,7 @@ impl CallBindingIdentityRequest {
 #[derive(Debug, Clone)]
 pub(super) struct CallBindingSiteValue {
     pub(super) workspace_declaration_proven: bool,
+    pub(super) possible_runtime_target: bool,
     pub(super) report: Arc<CallBindingReport>,
     /// The exact call-shape report that supplied the actual argument rows.
     pub(super) shape: CallShapeValue,
@@ -2376,6 +2378,10 @@ fn authored_residual_arm(answer: &DispatchSiteAnswer) -> Option<&super::dispatch
         DispatchStatus::Unknown | DispatchStatus::Unproven
     ) && answer.call_site_count == 1
         && answer.arms.len() == 1
+        && answer.arms[0]
+            .unmaterialized_target
+            .as_ref()
+            .is_none_or(|target| !target.is_possible_runtime_target())
         && is_authored_override_residual(&answer.unnamed_boundaries))
     .then(|| &answer.arms[0])
 }
@@ -2436,7 +2442,7 @@ fn authored_summary_selector_proof_for_target(
     target: &UnmaterializedExternalTarget,
     key: &ModeledProcedureKey,
 ) -> Option<CallBindingSelectorProof> {
-    if !unmaterialized_target_has_key(target, key) {
+    if target.is_possible_runtime_target() || !unmaterialized_target_has_key(target, key) {
         return None;
     }
     authored_summary_selector_proof(analyzer, key)
@@ -3088,7 +3094,31 @@ pub(super) fn call_binding_expansions(
             .flatten()
     });
     let shape = &certified_shape;
-    let resolved = resolve_call_target(analyzer, shape, bindings, selected, cancellation);
+    let workspace_declaration_lookup = lookup.as_ref().and_then(|lookup| {
+        let definitions = &lookup.outcome.definitions;
+        (lookup.outcome.status == DefinitionLookupStatus::Resolved
+            && !lookup.structure_unavailable
+            && !lookup.truncated
+            && !lookup.unproven_link_unit
+            && lookup.outcome.incomplete_evidence.is_none()
+            && lookup.outcome.lexical_definition.is_none()
+            && lookup.outcome.modeled_definitions.is_empty()
+            && lookup.outcome.diagnostics.is_empty()
+            && lookup.exact_external_call.is_none()
+            && lookup.binding_external_call.is_none()
+            && lookup
+                .native_resolution
+                .as_ref()
+                .is_none_or(|native| matches!(native.completion, ResolutionCompletion::Complete)))
+        .then(|| {
+            definitions
+                .first()
+                .filter(|first| definitions.iter().all(|unit| unit == *first))
+                .cloned()
+        })
+        .flatten()
+    });
+    let resolved = resolve_call_target(lookup);
     let mut native_resolution_gap = None;
     let mut incomplete_callee_diagnostics = None;
     let mut native_selected = false;
@@ -3225,6 +3255,14 @@ pub(super) fn call_binding_expansions(
         .map_or((None, Incompleteness::Content), |(answer, cause)| {
             (Some(answer), cause)
         });
+    let any_possible_runtime_target_arm = dispatch_answer.as_ref().is_some_and(|answer| {
+        answer.arms.iter().any(|arm| {
+            arm.unmaterialized_target
+                .as_ref()
+                .is_some_and(|target| target.is_possible_runtime_target())
+        })
+    });
+    let mut selected_possible_runtime_target = any_possible_runtime_target_arm;
     let external_model_arm = dispatch_answer.as_ref().and_then(|answer| {
         (answer.arms.len() == 1
             && answer.arms[0].target_unit.is_none()
@@ -3531,6 +3569,15 @@ pub(super) fn call_binding_expansions(
             || binding_external_dispatch.is_some())
         && let Some(model_binding) = resolved_model_call_binding
     {
+        if !receiver_proof_model
+            && binding_external_dispatch.is_none()
+            && let Some(arm) = external_model_arm
+        {
+            selected_possible_runtime_target = arm
+                .unmaterialized_target
+                .as_ref()
+                .is_some_and(|target| target.is_possible_runtime_target());
+        }
         match model_binding {
             ModelCallBinding::Unique {
                 python_constructor,
@@ -3762,6 +3809,10 @@ pub(super) fn call_binding_expansions(
         && let Some(signature) = crate::analyzer::languages::language_support(identity.language())
             .and_then(|support| support.intrinsic_external_signature(identity))
     {
+        selected_possible_runtime_target = arm
+            .unmaterialized_target
+            .as_ref()
+            .is_some_and(|target| target.is_possible_runtime_target());
         let written_receiver = shape.report.outcome.call_kind != CallKind::Function
             && shape.report.outcome.receiver_range.is_some();
         // A path call (`Clone::clone(&value)`) writes the receiver as its
@@ -4558,27 +4609,13 @@ pub(super) fn call_binding_expansions(
         && incomplete_callee_diagnostics.is_none()
         && binding_is_complete
         && report.coverage == CallBindingCoverage::Exhaustive
-        && lookup.as_ref().is_some_and(|lookup| {
-            lookup.outcome.status == DefinitionLookupStatus::Resolved
-                && !lookup.structure_unavailable
-                && !lookup.truncated
-                && !lookup.unproven_link_unit
-                && lookup.outcome.incomplete_evidence.is_none()
-                && lookup.outcome.lexical_definition.is_none()
-                && lookup.outcome.modeled_definitions.is_empty()
-                && lookup.outcome.diagnostics.is_empty()
-                && lookup.exact_external_call.is_none()
-                && lookup.binding_external_call.is_none()
-                && lookup.native_resolution.as_ref().is_none_or(|native| {
-                    matches!(native.completion, ResolutionCompletion::Complete)
-                })
-                && source_target.as_ref().is_some_and(|target| {
-                    !lookup.outcome.definitions.is_empty()
-                        && lookup.outcome.definitions.iter().all(|unit| unit == target)
-                })
-        });
+        && workspace_declaration_lookup
+            .as_ref()
+            .zip(source_target.as_ref())
+            .is_some_and(|(proven, target)| proven == target);
     let site = CallBindingSiteValue {
         workspace_declaration_proven,
+        possible_runtime_target: selected_possible_runtime_target,
         report,
         shape: shape.clone(),
         target: declaration,
@@ -4622,6 +4659,7 @@ pub(super) fn call_binding_expansions(
                         unreachable!("exact receiver model bindings are complete and unique")
                     };
                     let mut target_site = site.clone();
+                    target_site.possible_runtime_target = any_possible_runtime_target_arm;
                     let mut target_report = target_site.report.as_ref().clone();
                     for row in &mut target_report.rows {
                         let mut digest = LengthDelimitedDigest::new(
@@ -4746,50 +4784,16 @@ struct IncompleteCalleeLookup {
 
 impl IncompleteCalleeLookup {
     fn incompleteness(&self) -> Incompleteness {
-        self.evidence.as_ref().map_or(
-            Incompleteness::Operational(DerivationExecutionCause::Provider),
-            |evidence| {
-                evidence
-                    .execution_cause()
-                    .map_or(Incompleteness::Content, Incompleteness::Operational)
-            },
+        crate::analyzer::usages::get_definition::incomplete_lookup_execution_cause(
+            self.evidence.as_ref(),
         )
+        .map_or(Incompleteness::Content, Incompleteness::Operational)
     }
 }
 
-/// Resolve the callee reference of one call shape through the production
-/// definition resolver.
-///
-/// The lookup is anchored on the call shape's own `callee_range` -- the span of
-/// the token that names the callee -- so no text is matched and no name is
-/// compared here. A callable-object call (`proc.(x)`) records no callee token
-/// and is therefore unresolved rather than guessed at.
-///
-/// The resolution itself runs through `bindings`' per-file prefetch (issue
-/// #2765): the first call site of a file resolves every call site's callee
-/// range in one batch, and every other call site of that file is served from
-/// the cached outcome instead of re-deriving a fresh per-file resolution
-/// context. This changes nothing about which resolver runs or what it
-/// answers -- same resolver, same per-request outcome -- only how many times
-/// its shared per-file setup work is paid.
-fn resolve_call_target(
-    analyzer: &dyn IAnalyzer,
-    shape: &CallShapeValue,
-    bindings: &mut CallBindingCache,
-    selected: Option<&std::sync::Arc<[crate::analyzer::Range]>>,
-    cancellation: Option<&CancellationToken>,
-) -> ResolvedCallTarget {
-    let outcome = &shape.report.outcome;
-    let Some(callee_range) = outcome.callee_range else {
-        return ResolvedCallTarget::Unresolved;
-    };
-    let Some(mut lookup) = bindings.resolved_selected_call_target(
-        analyzer,
-        &outcome.file,
-        callee_range,
-        selected,
-        cancellation,
-    ) else {
+/// Convert the call shape's already-resolved callee into binding evidence.
+fn resolve_call_target(lookup: Option<CallTargetLookupOutcome>) -> ResolvedCallTarget {
+    let Some(mut lookup) = lookup else {
         return ResolvedCallTarget::Unresolved;
     };
     let native_selected = lookup.authority.is_native_selected();

@@ -1,8 +1,8 @@
 //! Query-scoped Python import-cycle checks over persisted file adjacency.
 
 use super::*;
+use crate::analyzer::PersistedImportAdjacency;
 use crate::analyzer::content_identity::WorkspaceContentIdentity;
-use crate::analyzer::{PersistedImportAdjacency, PersistedImportDirection};
 use brokk_bifrost_analysis::analyzer::workspace_authority::{CaptureScopedMemo, memo_attribution};
 use std::path::Path;
 
@@ -153,7 +153,18 @@ pub(super) fn reverse_import_reachability(
             break;
         }
         if adjacency.exhausted {
-            report_budget_exhausted(diagnostics, "edge", context);
+            context.reuse.join_in(adjacency.reuse);
+            if adjacency.retention_refused {
+                // dual-write: context.reuse
+                brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+                report_incomplete(
+                    diagnostics,
+                    Incompleteness::Operational(DerivationExecutionCause::Provider),
+                    "persisted Python import graph retention was refused.",
+                );
+            } else {
+                report_budget_exhausted(diagnostics, "edge", context);
+            }
             result.complete = false;
             break;
         }
@@ -307,9 +318,20 @@ pub(super) fn annotate_import_site(
             break;
         }
         if adjacency.exhausted {
-            report_budget_exhausted(diagnostics, "edge", context);
-            traversal_incompleteness =
-                Incompleteness::Operational(DerivationExecutionCause::Budget);
+            context.reuse.join_in(adjacency.reuse);
+            traversal_incompleteness = if adjacency.retention_refused {
+                // dual-write: context.reuse
+                brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+                report_incomplete(
+                    diagnostics,
+                    Incompleteness::Operational(DerivationExecutionCause::Provider),
+                    "persisted Python import graph retention was refused.",
+                );
+                Incompleteness::Operational(DerivationExecutionCause::Provider)
+            } else {
+                report_budget_exhausted(diagnostics, "edge", context);
+                Incompleteness::Operational(DerivationExecutionCause::Budget)
+            };
             incomplete = true;
             break;
         }
@@ -421,9 +443,8 @@ pub(super) fn read_reverse_adjacency(
         .limits
         .max_pipeline_rows
         .saturating_sub(context.budget.import_edges_resolved);
-    let read = context.analyzer.read_persisted_import_adjacency(
+    let read = context.analyzer.read_persisted_reverse_import_edges(
         identity,
-        PersistedImportDirection::Reverse,
         frontier,
         edge_limit,
     );
@@ -519,9 +540,8 @@ pub(super) fn read_reverse_adjacency(
                         .limits
                         .max_pipeline_rows
                         .saturating_sub(context.budget.import_edges_resolved);
-                    match context.analyzer.read_persisted_import_adjacency(
+                    match context.analyzer.read_persisted_reverse_import_edges(
                         identity,
-                        PersistedImportDirection::Reverse,
                         frontier,
                         refreshed_limit,
                     ) {

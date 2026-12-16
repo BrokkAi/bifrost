@@ -42,6 +42,88 @@ use brokk_bifrost_js_ts::tsconfig::AliasResolver;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+#[derive(Debug, PartialEq, Eq)]
+enum UnanalyzedImportDecision {
+    EmitTargets,
+    CompetingGap(Vec<String>),
+    Partial,
+}
+
+fn classify_unanalyzed_import(
+    target: &brokk_bifrost_js_ts::imports::UnanalyzedImportTarget,
+    import_targets: &[ProjectFile],
+    possible: Option<&[ProjectFile]>,
+) -> UnanalyzedImportDecision {
+    use UnanalyzedImportDecision::{CompetingGap, EmitTargets, Partial};
+    if target.indeterminate_later_probe {
+        return Partial;
+    }
+    if target.competing_source.is_none()
+        && !matches!(
+            target.target.language(),
+            Language::JavaScript | Language::TypeScript
+        )
+        && !import_targets.iter().any(|file| file != &target.target)
+    {
+        return EmitTargets;
+    }
+    let Some(possible) = possible else {
+        return Partial;
+    };
+    let candidates = std::iter::once(&target.target)
+        .chain(target.competing_source.iter())
+        .chain(import_targets.iter())
+        .chain(possible.iter())
+        .map(|file| brokk_bifrost_core::analyzer::capabilities::import_gap_path(file.rel_path()))
+        .collect::<Option<Vec<_>>>();
+    let Some(mut candidates) = candidates else {
+        return Partial;
+    };
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates.len() > 1 {
+        CompetingGap(candidates)
+    } else if target.competing_source.is_some() && import_targets.is_empty() {
+        Partial
+    } else {
+        EmitTargets
+    }
+}
+
+#[cfg(test)]
+mod competition_tests {
+    use super::{UnanalyzedImportDecision, classify_unanalyzed_import};
+    use brokk_bifrost_core::analyzer::model::ProjectFile;
+    use brokk_bifrost_js_ts::imports::UnanalyzedImportTarget;
+    use std::path::Path;
+
+    #[test]
+    fn degenerate_unanalyzed_competition_is_partial() {
+        let root = Path::new("/workspace");
+        let first = ProjectFile::new(root, "one.js");
+        let second = ProjectFile::new(root, "two.ts");
+        let mut target = UnanalyzedImportTarget {
+            target: first.clone(),
+            competing_source: Some(first.clone()),
+            indeterminate_later_probe: false,
+        };
+        assert_eq!(
+            classify_unanalyzed_import(&target, &[], Some(&[])),
+            UnanalyzedImportDecision::Partial
+        );
+        target.competing_source = None;
+        assert_eq!(
+            classify_unanalyzed_import(&target, &[], Some(&[])),
+            UnanalyzedImportDecision::EmitTargets
+        );
+        target.competing_source = Some(second);
+        assert_eq!(
+            classify_unanalyzed_import(&target, &[], Some(&[])),
+            UnanalyzedImportDecision::CompetingGap(vec!["one.js".to_owned(), "two.ts".to_owned()])
+        );
+    }
+}
+
 /// Language-specific behavior used by the shared JavaScript and TypeScript analyzer.
 pub trait JsTsAdapterKind: LanguageAdapter + Default + Clone {
     /// The language used for resolution and path-based grammar selection.
@@ -203,22 +285,54 @@ impl<A: JsTsAdapterKind> JsTsMemoSource for JsTsAnalyzer<A> {
 }
 
 impl<A: JsTsAdapterKind> JsTsAnalyzer<A> {
+    fn assemble(
+        inner: TreeSitterAnalyzer<A>,
+        memo_budget: u64,
+        memo_caches: Arc<JsTsMemoCaches>,
+    ) -> Self {
+        let inner = inner.with_workspace_identity_extension(Arc::new(
+            super::cache::JsTsIdentityExtension {
+                memo_caches: Arc::clone(&memo_caches),
+            },
+        ));
+        let alias_resolver = crate::analyzer::js_ts::providers::alias_resolver(&inner);
+        Self {
+            inner,
+            memo_budget,
+            memo_caches,
+            alias_resolver,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn evict_resolution_inputs_for_test(&self) {
+        self.memo_caches.js_ts_resolution_inputs.invalidate_all();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn warm_resolution_inputs_for_test(&self) -> bool {
+        self.memo_caches
+            .js_ts_resolution_inputs
+            .get_or_build_pool_independent(|| {
+                super::cache::resolution_inputs(&self.inner, self.inner.project())
+            })
+            .as_ref()
+            .is_some()
+    }
+
     pub(crate) fn update_all_with_progress(
         &self,
         progress: Option<brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::BuildProgress>,
     ) -> Self {
         brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
             let inner = self.inner.update_all_with_progress(progress);
-            let alias_resolver = crate::analyzer::js_ts::providers::alias_resolver(&inner);
-            Self {
-                memo_caches: Arc::new(JsTsMemoCaches::new(
-                    self.memo_budget,
-                    inner.analyzer_store().retention_budget(),
-                )),
-                inner,
-                memo_budget: self.memo_budget,
-                alias_resolver,
-            }
+            let memo_caches = Arc::new(JsTsMemoCaches::new(
+                self.memo_budget,
+                inner.analyzer_store().retention_budget(),
+            ));
+            Self::assemble(inner, self.memo_budget, memo_caches)
         })
     }
 
@@ -230,10 +344,12 @@ impl<A: JsTsAdapterKind> JsTsAnalyzer<A> {
             project.root(),
             "re-projecting a JS/TS analyzer must not change its root"
         );
-        let mut clone = self.clone();
-        clone.inner = clone.inner.clone_with_project(project);
-        clone.alias_resolver = crate::analyzer::js_ts::providers::alias_resolver(&clone.inner);
-        clone
+        let inner = self.inner.clone_with_project(project);
+        let memo_caches = Arc::new(
+            self.memo_caches
+                .fresh_dependencies(self.memo_budget, inner.analyzer_store().retention_budget()),
+        );
+        Self::assemble(inner, self.memo_budget, memo_caches)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -245,16 +361,11 @@ impl<A: JsTsAdapterKind> JsTsAnalyzer<A> {
     pub fn new_with_config(project: Arc<dyn Project>, config: AnalyzerConfig) -> Self {
         let memo_budget = config.memo_cache_budget_bytes();
         let inner = TreeSitterAnalyzer::new_with_config(project, A::default(), config);
-        let alias_resolver = crate::analyzer::js_ts::providers::alias_resolver(&inner);
-        Self {
-            memo_caches: Arc::new(JsTsMemoCaches::new(
-                memo_budget,
-                inner.analyzer_store().retention_budget(),
-            )),
-            inner,
+        let memo_caches = Arc::new(JsTsMemoCaches::new(
             memo_budget,
-            alias_resolver,
-        }
+            inner.analyzer_store().retention_budget(),
+        ));
+        Self::assemble(inner, memo_budget, memo_caches)
     }
 
     pub(crate) fn new_with_config_store_context(
@@ -275,16 +386,11 @@ impl<A: JsTsAdapterKind> JsTsAnalyzer<A> {
                 )
             },
             |inner, memo_budget| {
-                let alias_resolver = crate::analyzer::js_ts::providers::alias_resolver(&inner);
-                Self {
-                    memo_caches: Arc::new(JsTsMemoCaches::new(
-                        memo_budget,
-                        inner.analyzer_store().retention_budget(),
-                    )),
-                    inner,
+                let memo_caches = Arc::new(JsTsMemoCaches::new(
                     memo_budget,
-                    alias_resolver,
-                }
+                    inner.analyzer_store().retention_budget(),
+                ));
+                Self::assemble(inner, memo_budget, memo_caches)
             },
         )
     }
@@ -400,6 +506,237 @@ impl<A: JsTsAdapterKind> ImportAnalysisProvider for JsTsAnalyzer<A> {
         providers::imported_files_from_infos(self, file, imports)
     }
 
+    fn for_each_import_edge_facts_from_infos_with_gaps(
+        &self,
+        files: &[ProjectFile],
+        import_infos: Option<&HashMap<ProjectFile, Vec<ImportInfo>>>,
+        selected_ordinals: &HashMap<ProjectFile, Vec<u32>>,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+        visit: &mut dyn FnMut(
+            &ProjectFile,
+            Vec<brokk_bifrost_core::analyzer::capabilities::ImportedFileEdgeFacts>,
+            Vec<brokk_bifrost_core::analyzer::capabilities::ImportSourceGap>,
+            brokk_bifrost_core::analyzer::capabilities::ImportFileCompleteness,
+        ) -> bool,
+    ) -> brokk_bifrost_core::analyzer::capabilities::ImportEdgeFactsVisit {
+        use brokk_bifrost_core::analyzer::capabilities::{
+            ImportEdgeFactsVisit, ImportFileCompleteness, ImportSourceGap, ImportSourceGapKind,
+            ImportedFileEdgeFacts,
+        };
+        use brokk_bifrost_core::retention_budget::{AllocationCharge, RetentionBudget};
+        use brokk_bifrost_js_ts::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        fn push_gap(
+            gaps: &mut Vec<ImportSourceGap>,
+            charges: &mut Vec<AllocationCharge>,
+            budget: &RetentionBudget,
+            gap: ImportSourceGap,
+        ) -> bool {
+            let bytes = gap.candidates.as_ref().map_or(0, |paths| {
+                paths.iter().fold(
+                    paths
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<String>()),
+                    |bytes, path| bytes.saturating_add(path.capacity()),
+                )
+            });
+            let charge = AllocationCharge::acquire(
+                budget,
+                bytes
+                    .saturating_add(std::mem::size_of::<ImportSourceGap>())
+                    .saturating_add(256),
+            );
+            if charge.resident_refused() {
+                return false;
+            }
+            charges.push(charge);
+            gaps.push(gap);
+            true
+        }
+        if !selected_ordinals.is_empty() {
+            return ImportEdgeFactsVisit::Unsupported;
+        }
+        let scope = AnalyzerQueryScope::new(self);
+        // The direct import topology is a whole-language derived layer whose
+        // language scope already covers its sources and resolution inputs. Do
+        // not turn the resolver's internal probes (binder admission's
+        // WorkspaceFileListing lookup and candidate-file inventory) into
+        // whole-workspace dependencies of every consuming unit; unattributed
+        // crossings and execution channels still propagate.
+        let (outcome, _) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_subsumed_query_reads(
+                self,
+                || {
+                    let mut any_partial = false;
+                    for (index, file) in files.iter().enumerate() {
+                        #[cfg(any(test, feature = "test-support"))]
+                        IMPORT_VISITOR_FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if cancellation.is_some_and(|token| token.is_cancelled()) {
+                            return ImportEdgeFactsVisit::Incomplete {
+                                first_unfinished: index,
+                            };
+                        }
+                        let owned;
+                        let imports =
+                            if let Some(imports) = import_infos.and_then(|map| map.get(file)) {
+                                imports.as_slice()
+                            } else {
+                                let Some(imports) =
+                                    self.inner.import_info_of_checked(scope.token(), file)
+                                else {
+                                    return ImportEdgeFactsVisit::Incomplete {
+                                        first_unfinished: index,
+                                    };
+                                };
+                                owned = imports;
+                                &owned
+                            };
+                        let mut targets = HashSet::default();
+                        let mut gaps = Vec::new();
+                        let mut gap_charges = Vec::new();
+                        let budget = self.inner.analyzer_store().retention_budget();
+                        let config = self.alias_resolver.import_config_state(file);
+                        let mut partial =
+                            config == brokk_bifrost_js_ts::tsconfig::ImportConfigState::Unavailable;
+                        let manifest = if imports
+                            .iter()
+                            .filter_map(|import| import.path.as_ref())
+                            .any(|path| {
+                                let specifier = path.render_segments("/");
+                                !specifier.starts_with('.')
+                                    && !std::path::Path::new(&specifier).is_absolute()
+                            }) {
+                            self.alias_resolver.import_manifest_state(file)
+                        } else {
+                            brokk_bifrost_js_ts::tsconfig::ImportConfigState::Complete
+                        };
+                        partial |= manifest
+                            == brokk_bifrost_js_ts::tsconfig::ImportConfigState::Unavailable;
+                        if !imports.is_empty()
+                            && (config
+                                == brokk_bifrost_js_ts::tsconfig::ImportConfigState::Malformed
+                                || manifest
+                                    == brokk_bifrost_js_ts::tsconfig::ImportConfigState::Malformed)
+                        {
+                            partial |= !push_gap(
+                                &mut gaps,
+                                &mut gap_charges,
+                                budget,
+                                ImportSourceGap {
+                                    kind: ImportSourceGapKind::ConfigIndeterminate,
+                                    candidates: None,
+                                },
+                            );
+                        }
+                        for import in imports {
+                            if cancellation.is_some_and(|token| token.is_cancelled()) {
+                                return ImportEdgeFactsVisit::Incomplete {
+                                    first_unfinished: index,
+                                };
+                            }
+                            let Some(path) = &import.path else {
+                                continue;
+                            };
+                            let import_targets = providers::imported_files_from_infos(
+                                self,
+                                file,
+                                std::slice::from_ref(import),
+                            )
+                            .unwrap_or_default();
+                            let specifier = path.render_segments("/");
+                            match resolve_js_ts_binder_module(
+                    self.alias_resolver.project(),
+                    file,
+                    &specifier,
+                    A::LANGUAGE,
+                    Some(&self.alias_resolver),
+                ) {
+                    JsTsModuleResolution::Unanalyzed(target) => {
+                        let import_files: Vec<_> = import_targets.iter().cloned().collect();
+                        let initial = classify_unanalyzed_import(&target, &import_files, None);
+                        let decision = if initial == UnanalyzedImportDecision::EmitTargets || target.indeterminate_later_probe {
+                            initial
+                        } else {
+                            let possible = brokk_bifrost_js_ts::imports::js_ts_module_specifier_candidate_files(
+                                self.alias_resolver.project(), file, &specifier, A::LANGUAGE, Some(&self.alias_resolver),
+                            );
+                            classify_unanalyzed_import(&target, &import_files, possible.as_deref())
+                        };
+                        match decision {
+                            UnanalyzedImportDecision::EmitTargets => {}
+                            UnanalyzedImportDecision::Partial => { partial = true; continue; }
+                            UnanalyzedImportDecision::CompetingGap(candidates) => {
+                                if !push_gap(&mut gaps, &mut gap_charges, budget, ImportSourceGap {
+                                    kind: ImportSourceGapKind::CompetingTarget,
+                                    candidates: Some(candidates),
+                                }) {
+                                    partial = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    JsTsModuleResolution::InventoryUnavailable
+                        if config != brokk_bifrost_js_ts::tsconfig::ImportConfigState::Malformed
+                            || !brokk_bifrost_js_ts::imports::unsupported_module_resolution_is_deterministic(self.alias_resolver.project(), file, &specifier, A::LANGUAGE, &self.alias_resolver) =>
+                    {
+                        partial = true;
+                    }
+                    _ => {}
+                }
+                            targets.extend(import_targets);
+                        }
+                        gaps.sort_unstable();
+                        gaps.dedup();
+                        if !gaps.is_empty()
+                && (brokk_bifrost_core::analyzer::capabilities::import_gap_path(file.rel_path())
+                    .is_none()
+                    || !brokk_bifrost_core::analyzer::capabilities::validate_import_source_gaps(
+                        &gaps,
+                    ))
+            {
+                partial = true;
+            }
+                        if partial {
+                            gaps.clear();
+                            gap_charges.clear();
+                        }
+                        any_partial |= partial;
+                        let completeness = if partial {
+                            ImportFileCompleteness::Partial
+                        } else if gaps.is_empty() {
+                            ImportFileCompleteness::Complete
+                        } else {
+                            ImportFileCompleteness::CompleteWithGaps
+                        };
+                        let provenance =
+                            serde_json::json!({"kind":"structured_import_facts","facts":imports});
+                        let edges = targets
+                            .into_iter()
+                            .map(|target| (target, vec![provenance.clone()]))
+                            .collect();
+                        if !visit(
+                            file,
+                            vec![ImportedFileEdgeFacts {
+                                import_ordinal: u32::MAX,
+                                edges,
+                            }],
+                            gaps,
+                            completeness,
+                        ) {
+                            return ImportEdgeFactsVisit::Complete;
+                        }
+                    }
+                    if any_partial {
+                        ImportEdgeFactsVisit::Partial
+                    } else {
+                        ImportEdgeFactsVisit::Complete
+                    }
+                },
+            );
+        outcome
+    }
+
     fn could_import_file(
         &self,
         source_file: &ProjectFile,
@@ -466,6 +803,7 @@ impl<A: JsTsAdapterKind> CodeUnitIndex for JsTsAnalyzer<A> {
         languages,
         location_declarations,
         location_ranges,
+        ranges_with_body_normalized_token_counts,
         lookup_candidates_by_identifier,
         lookup_candidates_by_short_name,
         materialization_records,
@@ -592,17 +930,12 @@ impl<A: JsTsAdapterKind> IAnalyzer for JsTsAnalyzer<A> {
             // Rebuild from root so a changed jsconfig/tsconfig drops its stale parse cache.
             // Configuration reads are recorded by the alias resolver's recorder,
             // so the inner effects cover them.
-            let alias_resolver = crate::analyzer::js_ts::providers::alias_resolver(&inner);
+            let memo_caches = Arc::new(JsTsMemoCaches::new(
+                self.memo_budget,
+                inner.analyzer_store().retention_budget(),
+            ));
             (
-                Self {
-                    memo_caches: Arc::new(JsTsMemoCaches::new(
-                        self.memo_budget,
-                        inner.analyzer_store().retention_budget(),
-                    )),
-                    inner,
-                    memo_budget: self.memo_budget,
-                    alias_resolver,
-                },
+                Self::assemble(inner, self.memo_budget, memo_caches),
                 effects.no_changes_or_unreported(changed_files),
             )
         })
@@ -722,13 +1055,15 @@ where
     fn dependency_inputs_changed(
         &self,
     ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer>> {
-        let mut next = self.clone();
-        next.memo_caches = Arc::new(self.memo_caches.fresh_dependencies(
+        let memo_caches = Arc::new(self.memo_caches.fresh_dependencies(
             self.memo_budget,
             self.inner.analyzer_store().retention_budget(),
         ));
-        next.alias_resolver = crate::analyzer::js_ts::providers::alias_resolver(&next.inner);
-        Some(Box::new(next))
+        Some(Box::new(Self::assemble(
+            self.inner.clone(),
+            self.memo_budget,
+            memo_caches,
+        )))
     }
 
     fn resolution_backfill_provider(
@@ -800,7 +1135,176 @@ where
         Box::new(JsTsAnalyzer::update_all_with_progress(self, progress))
     }
 
-    brokk_bifrost_analysis::delegate_generation_membership_updates!(JsTsAnalyzer<A>);
+    fn detach_selected_workspace_snapshots(&mut self) {
+        self.inner.detach_selected_workspace_snapshots();
+    }
+    fn clone_pinned_view(
+        &self,
+        allow_resolution_backfill: bool,
+    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
+        // Every other field is a content-keyed cache or an immutable
+        // receipt this generation already published, so the ordinary clone
+        // shares exactly what a pin may share. Only `inner` owns the
+        // mutable snapshot cell and the build abort that must be detached.
+        let mut next = std::clone::Clone::clone(self);
+        next.inner = self
+            .inner
+            .clone_pinned_view_with_resolution_backfill(allow_resolution_backfill);
+        Box::new(next)
+    }
+    fn pin_source_bytes_for_view(
+        &mut self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        paths: &std::sync::Arc<brokk_bifrost_analysis::analyzer::PinnedPathIndex>,
+        cancellation: &brokk_bifrost_analysis::CancellationToken,
+    ) -> Result<(), brokk_bifrost_core::analyzer::store_error::StoreError> {
+        self.inner
+            .pin_source_bytes_for_view(budget, paths, cancellation)?;
+        let caches = Arc::new(JsTsMemoCaches::new(
+            self.memo_budget,
+            self.inner.analyzer_store().retention_budget(),
+        ));
+        *self = Self::assemble(self.inner.clone(), self.memo_budget, caches);
+        Ok(())
+    }
+    fn pinned_source_bytes(
+        &self,
+    ) -> Option<&brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PinnedSourceBytes> {
+        self.inner.pinned_source_bytes()
+    }
+    fn pins_source_against_live_disk(&self) -> bool {
+        self.inner.pins_source_against_live_disk()
+    }
+    fn pinned_project_view(
+        &self,
+    ) -> Option<std::sync::Arc<dyn brokk_bifrost_analysis::analyzer::Project>> {
+        self.inner.pinned_project_view()
+    }
+    fn pinned_delegate_sources(
+        &self,
+    ) -> Option<(
+        std::sync::Arc<brokk_bifrost_analysis::analyzer::store::liveness::LiveSnapshot>,
+        std::sync::Arc<brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PinnedSourceBytes>,
+    )> {
+        self.inner.pinned_delegate_sources()
+    }
+    fn source_publication_error(
+        &self,
+    ) -> Option<&brokk_bifrost_analysis::analyzer::store::StoreError> {
+        self.inner.source_publication_error()
+    }
+    fn require_matching_build_epochs(
+        &self,
+    ) -> Result<(), brokk_bifrost_analysis::analyzer::store::StoreError> {
+        self.inner.require_matching_build_epochs()
+    }
+    fn seed_epochs(&self) -> Vec<brokk_bifrost_analysis::analyzer::store::SeedWorkspaceEpochs> {
+        self.inner.seed_epochs()
+    }
+    fn paired_stamp_producers(
+        &self,
+    ) -> Vec<brokk_bifrost_analysis::analyzer::multi_analyzer::PairedStampProducer> {
+        self.inner.paired_stamp_producers()
+    }
+    fn primary_storage_language(
+        &self,
+        file: &brokk_bifrost_analysis::analyzer::ProjectFile,
+    ) -> Option<&'static str> {
+        Some(
+                brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter::storage_language_key_for_file(
+                    self.inner.adapter(),
+                    file,
+                ),
+            )
+    }
+    fn ignore_inputs_verified(&self) -> bool {
+        self.inner.ignore_inputs_verified()
+    }
+    fn update_report(
+        &self,
+        changed_files: &std::collections::BTreeSet<brokk_bifrost_analysis::analyzer::ProjectFile>,
+        listing: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+    ) -> (
+        Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer>,
+        brokk_bifrost_analysis::analyzer::read_verification::UpdateEffects,
+    ) {
+        let (next, effects) =
+            brokk_bifrost_analysis::analyzer::IAnalyzer::update_with_listing_report(
+                self,
+                changed_files,
+                listing,
+            );
+        (Box::new(next), effects)
+    }
+    fn is_configuration_input(&self, file: &brokk_bifrost_analysis::analyzer::ProjectFile) -> bool {
+        self.inner.is_configuration_input(file)
+    }
+    fn import_resolution_inputs_digest(
+        &self,
+    ) -> brokk_bifrost_analysis::analyzer::multi_analyzer::ImportResolutionInputsDigest {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::ImportResolutionInputsDigest;
+        match self
+            .memo_caches
+            .resolution_inputs_digest(&self.inner, self.inner.project())
+        {
+            Some(digest) => ImportResolutionInputsDigest::Inputs(digest),
+            None => ImportResolutionInputsDigest::Indeterminate,
+        }
+    }
+    fn should_receive_changed_file(&self, language: Language, file: &ProjectFile) -> bool {
+        brokk_bifrost_core::analyzer::common::language_for_file(file) == language
+            || self.inner.is_analyzed(file)
+            || self.inner.is_configuration_input(file)
+            || self.alias_resolver.read_config_path(file)
+            || self.inner.has_probed_path(file)
+    }
+    fn has_probed_path(&self, file: &ProjectFile) -> bool {
+        self.inner.has_probed_path(file)
+            || self.alias_resolver.read_config_path(file)
+            || brokk_bifrost_js_ts::imports::is_js_ts_module_candidate(file.rel_path())
+            || self
+                .memo_caches
+                .js_ts_resolution_inputs
+                .get()
+                .is_some_and(|inputs| {
+                    inputs
+                        .as_ref()
+                        .as_ref()
+                        .is_some_and(|inputs| inputs.matches_path(file.rel_path()))
+                })
+    }
+    fn update_all_with_membership(
+        &self,
+        progress: Option<brokk_bifrost_analysis::analyzer::BuildProgress>,
+        membership: std::sync::Arc<
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership,
+        >,
+    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
+        let mut next = self.clone();
+        next.inner = self.inner.prepare_generation_rebuild(membership);
+        Box::new(<JsTsAnalyzer<A>>::update_all_with_progress(&next, progress))
+    }
+    fn with_generation_membership(
+        &self,
+        membership: std::sync::Arc<
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership,
+        >,
+    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
+        let mut next = self.clone();
+        let changed = !std::sync::Arc::ptr_eq(
+            brokk_bifrost_analysis::analyzer::IAnalyzer::generation_membership(&self.inner),
+            &membership,
+        );
+        next.inner = self.inner.with_generation_membership(membership);
+        if changed {
+            let memo_caches = Arc::new(self.memo_caches.fresh_dependencies(
+                self.memo_budget,
+                next.inner.analyzer_store().retention_budget(),
+            ));
+            next = JsTsAnalyzer::assemble(next.inner, self.memo_budget, memo_caches);
+        }
+        Box::new(next)
+    }
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -811,4 +1315,14 @@ where
     ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
         Box::new(Clone::clone(self))
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static IMPORT_VISITOR_FILES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn import_visitor_files_for_test() -> usize {
+    IMPORT_VISITOR_FILES.load(std::sync::atomic::Ordering::Relaxed)
 }

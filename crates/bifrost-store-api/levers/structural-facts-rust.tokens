@@ -1,3 +1,4 @@
 # Append structural facts format changes for this language here.
 17677-inside-iteration
 17487-17198-rust-native-sysroot-provenance
+21654-rust-body-normalized-token-count

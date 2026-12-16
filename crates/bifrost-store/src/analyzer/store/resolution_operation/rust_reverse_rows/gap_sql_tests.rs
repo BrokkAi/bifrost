@@ -366,8 +366,13 @@ fn wildcard_selection_preserves_sites_and_ignores_unrelated_blobs() {
         );
 
         assert_eq!(new_rows, old_rows);
+        // The production arm scans macro inputs once per host: about 25,400 VM
+        // steps here in both statistics states. The per-name wildcard shape
+        // took 607,000 steps without statistics and, once the candidate index
+        // led with blob_id, 53,800 with representative statistics, so the old
+        // shape is no longer a fixed 10x yardstick. Bound the production arm.
         assert!(
-            new_steps * 10 < old_steps,
+            new_steps < 40_000,
             "{state:?}: new={new_steps} old={old_steps}"
         );
         connection.execute_batch("DELETE FROM main.source_rust_macro_inputs WHERE invocation_occurrence_id>=1000; DELETE FROM main.resolution_rust_reverse_gap_candidates WHERE site>=1000; DELETE FROM main.resolution_gap_reasons WHERE site>=1000;").unwrap();

@@ -42,20 +42,111 @@ const SET_QUERY_MIN_REQUESTS: usize = 64;
 
 // This is deliberately separate from `content_sql`: the ordinary relational
 // views are ready-only and therefore cannot witness a matching blob that was
-// excluded by the source-facts readiness boundary. The candidate view keeps
-// that row with a persisted availability bit for this bounded preflight.
+// excluded by the source-facts readiness boundary. Each arm probes readiness
+// only after the exact-name indexes have selected a candidate blob.
 #[doc(hidden)]
-pub const CALLABLE_CANDIDATE_AVAILABILITY_SQL: &str = "SELECT EXISTS(
-     SELECT 1
-     FROM callable_candidate_definition_names AS names
-     WHERE names.lang = ?1
-       AND names.prefix = ?2
-       AND names.tail = ?3
-       AND names.exact_parent_tail = ?4
-       AND names.identifier = ?5
-       AND names.visibility_available = 0
-     LIMIT 1
-   )";
+pub const CALLABLE_CANDIDATE_AVAILABILITY_SQL: &str = "SELECT
+     EXISTS(
+       SELECT 1
+       FROM main.code_units AS units INDEXED BY idx_code_units_stable_parent_identifier
+       CROSS JOIN main.blob_meta AS meta ON meta.blob_id = units.blob_id
+       CROSS JOIN main.blobs AS blobs ON blobs.id = units.blob_id
+       CROSS JOIN selected_workspace_revisions AS selected ON selected.lang = units.lang
+       CROSS JOIN main.workspace_file_versions AS files
+            INDEXED BY idx_workspace_file_versions_snapshot_blob
+         ON files.input_kind = 'source'
+        AND files.workspace_id = selected.workspace_id
+        AND files.lang = selected.lang
+        AND files.generation = selected.generation
+        AND files.blob_oid = blobs.blob_oid
+       LEFT JOIN main.analysis_epochs AS epochs ON epochs.lang = files.lang
+       WHERE units.lang = ?1
+         AND ?2 = ''
+         AND units.exact_fqn_tail = ?3
+         AND units.exact_parent_fqn_tail = ?4
+         AND units.identifier = ?5
+         AND blobs.parse_variant = COALESCE(files.decision_digest, x'')
+         AND units.fq_anchor_kind IS NULL
+         AND units.exact_fqn_tail IS NOT NULL
+         AND units.exact_parent_fqn_tail IS NOT NULL
+         AND (units.in_declarations = 1 OR units.in_definition_lookup = 1)
+         AND meta.is_complete = 1
+         AND files.valid_from <= selected.revision
+         AND (files.valid_until IS NULL OR selected.revision < files.valid_until)
+         AND files.generation = COALESCE(epochs.generation, 0)
+         AND blobs.generation = files.generation
+         AND CASE WHEN files.file_version_id IS NOT NULL THEN
+           COALESCE((SELECT visibility.available FROM main.source_fact_readiness AS visibility
+                     WHERE visibility.blob_id = units.blob_id), 0) END = 0
+     ) OR EXISTS(
+       SELECT 1
+       FROM main.workspace_file_anchor_rows AS anchors
+            INDEXED BY idx_workspace_file_anchor_rows_package
+       CROSS JOIN main.workspace_file_versions AS files
+         ON files.input_kind = 'source'
+        AND files.file_version_id = anchors.file_version_id
+       CROSS JOIN selected_workspace_revisions AS selected
+         ON selected.workspace_id = files.workspace_id
+        AND selected.lang = files.lang
+        AND selected.generation = files.generation
+       CROSS JOIN main.blobs AS blobs INDEXED BY sqlite_autoindex_blobs_1
+         ON blobs.lang = files.lang AND blobs.blob_oid = files.blob_oid
+        AND blobs.parse_variant = COALESCE(files.decision_digest, x'')
+       CROSS JOIN main.blob_meta AS meta ON meta.blob_id = blobs.id
+       CROSS JOIN main.code_units AS units INDEXED BY idx_code_units_anchored_parent_identifier
+         ON units.blob_id = blobs.id
+        AND units.fq_anchor_kind = anchors.anchor_kind
+        AND units.fq_anchor_pop = anchors.anchor_pop
+       LEFT JOIN main.analysis_epochs AS epochs ON epochs.lang = files.lang
+       WHERE files.lang = ?1
+         AND units.lang = ?1
+         AND anchors.package_name = ?2
+         AND units.exact_fqn_tail = ?3
+         AND units.exact_parent_fqn_tail = ?4
+         AND units.identifier = ?5
+         AND units.fq_anchor_kind IS NOT NULL
+         AND units.exact_fqn_tail IS NOT NULL
+         AND units.exact_parent_fqn_tail IS NOT NULL
+         AND (units.in_declarations = 1 OR units.in_definition_lookup = 1)
+         AND meta.is_complete = 1
+         AND files.valid_from <= selected.revision
+         AND (files.valid_until IS NULL OR selected.revision < files.valid_until)
+         AND files.generation = COALESCE(epochs.generation, 0)
+         AND blobs.generation = files.generation
+         AND CASE WHEN units.unit_key IS NOT NULL THEN
+           COALESCE((SELECT visibility.available FROM main.source_fact_readiness AS visibility
+                     WHERE visibility.blob_id = units.blob_id), 0) END = 0
+     )";
+
+pub(super) const CALLABLE_BLOB_ID_SQL: &str =
+    "SELECT id FROM main.blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?3";
+
+pub(super) const CALLABLE_SIGNATURE_SQL: &str = "SELECT signatures.ordinal, signatures.text,
+            CASE WHEN pairing_manifest.blob_id IS NULL THEN signatures.ordinal
+                 ELSE pairing.metadata_ordinal END AS metadata_ordinal,
+            CASE WHEN pairing_manifest.blob_id IS NULL THEN 1
+                 ELSE pairing_manifest.row_count = pairing_meta.signature_metadata_count END
+     FROM main.unit_signatures AS signatures
+     LEFT JOIN main.blob_optional_fact_manifest AS pairing_manifest
+       ON pairing_manifest.blob_id = signatures.blob_id
+      AND pairing_manifest.fact_kind = 6
+     LEFT JOIN main.blob_meta AS pairing_meta ON pairing_meta.blob_id = signatures.blob_id
+     LEFT JOIN main.unit_signature_metadata_signatures AS pairing
+       ON pairing.blob_id = signatures.blob_id
+      AND pairing.unit_key = signatures.unit_key
+      AND pairing.signature_ordinal = signatures.ordinal
+      AND pairing_manifest.blob_id IS NOT NULL
+     WHERE signatures.blob_id = ?1 AND signatures.unit_key = ?2
+     ORDER BY signatures.ordinal, metadata_ordinal";
+
+pub(super) fn callable_metadata_sql() -> String {
+    let metadata_columns = super::signature_metadata_projection_columns_sql("metadata");
+    format!(
+        "SELECT {metadata_columns}
+         FROM main.unit_signature_metadata_values AS metadata
+         WHERE metadata.blob_id = ?1 AND metadata.unit_key = ?2 AND metadata.ordinal = ?3"
+    )
+}
 
 #[doc(hidden)]
 pub fn content_sql(view: &str, predicate: &str) -> String {
@@ -1803,6 +1894,54 @@ fn callable_metadata(
     }
 }
 
+fn point_callable_fact_rows(
+    tx: &super::CountedConnection<'_>,
+    key: &super::BlobKey,
+    unit_key: i64,
+    metadata_sql: &str,
+) -> Result<Vec<(i64, String, Option<crate::analyzer::SignatureMetadata>)>> {
+    let Some(blob_id) = tx
+        .prepare_cached(CALLABLE_BLOB_ID_SQL)?
+        .query_row(params![key.oid.to_string(), key.lang, key.variant], |row| {
+            row.get::<_, i64>(0)
+        })
+        .optional()?
+    else {
+        return Ok(Vec::new());
+    };
+    let signatures = tx
+        .prepare_cached(CALLABLE_SIGNATURE_SQL)?
+        .query_map(params![blob_id, unit_key], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<bool>>(3)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut facts = Vec::with_capacity(signatures.len());
+    let mut metadata_statement = tx.prepare_cached(metadata_sql)?;
+    for (ordinal, signature, metadata_ordinal, pairing_available) in signatures {
+        if pairing_available != Some(true) {
+            return Err(StoreError::new(
+                "callable signature/metadata pairing is unavailable",
+            ));
+        }
+        let metadata = match metadata_ordinal {
+            Some(metadata_ordinal) => metadata_statement
+                .query_row(params![blob_id, unit_key, metadata_ordinal], |row| {
+                    callable_metadata(row, 0)
+                })
+                .optional()?
+                .flatten(),
+            None => None,
+        };
+        facts.push((ordinal, signature, metadata));
+    }
+    Ok(facts)
+}
+
 fn callable_values<A: StoreLanguageAdapter + ?Sized>(
     tx: &super::CountedConnection<'_>,
     fq: &mut CandidateFqBatch<'_>,
@@ -1817,15 +1956,7 @@ fn callable_values<A: StoreLanguageAdapter + ?Sized>(
         "live_definition_exact_names",
         "names.prefix = ?2 AND names.exact_parent_tail = ?3 AND names.identifier = ?4",
     );
-    let metadata_columns = super::signature_metadata_projection_columns_sql("facts");
-    let fact_sql = format!(
-        "SELECT facts.ordinal, facts.text,
-                {metadata_columns}, facts.pairing_available
-         FROM live_callable_facts AS facts
-         WHERE facts.blob_id = (SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?4)
-           AND facts.unit_key = ?3
-         ORDER BY facts.ordinal, facts.metadata_ordinal"
-    );
+    let metadata_sql = callable_metadata_sql();
     let mut facts = Vec::new();
     let mut seen_rust_rows = crate::hash::HashSet::default();
     for lang in storage_languages {
@@ -1873,32 +2004,9 @@ fn callable_values<A: StoreLanguageAdapter + ?Sized>(
             if declarations.is_empty() {
                 continue;
             }
-            let mut statement = tx.prepare_cached(&fact_sql)?;
-            let rows = statement.query_map(
-                params![
-                    locator.0.oid.to_string(),
-                    locator.0.lang,
-                    locator.1,
-                    locator.0.variant
-                ],
-                |row| {
-                    if row
-                        .get::<_, Option<bool>>(3 + super::SIGNATURE_METADATA_VALUE_COLUMNS.len())?
-                        != Some(true)
-                    {
-                        return Err(super::rusqlite_error_from_store(StoreError::new(
-                            "callable signature/metadata pairing is unavailable",
-                        )));
-                    }
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        callable_metadata(row, 2)?,
-                    ))
-                },
-            )?;
-            for row in rows {
-                let (ordinal, signature, metadata) = row?;
+            for (ordinal, signature, metadata) in
+                point_callable_fact_rows(tx, &locator.0, locator.1, &metadata_sql)?
+            {
                 let signature_ordinal = usize::try_from(ordinal).map_err(|_| {
                     StoreError::new(format!("negative callable signature ordinal {ordinal}"))
                 })?;
@@ -2352,8 +2460,6 @@ pub mod tests {
     use rusqlite::params;
 
     #[cfg(test)]
-    use super::CALLABLE_CANDIDATE_AVAILABILITY_SQL;
-    #[cfg(test)]
     use super::{
         AnalyzerStore, PACKAGE_EXISTS_SQL, batched_content_sql, batched_definition_order_sql,
         scanned_content_sql,
@@ -2361,6 +2467,8 @@ pub mod tests {
 
     #[cfg(test)]
     use crate::analyzer::store::REVISIONED_WORKSPACE_VIEWS_SQL;
+    #[cfg(test)]
+    use crate::analyzer::store::planner_statistics::pinned_plans::{explain_pin, pinned};
 
     // Every EXPLAIN QUERY PLAN pin below runs its assertions once against a
     // store with no planner statistics and once with the statistics captured
@@ -2734,67 +2842,245 @@ pub mod tests {
             .execute_batch(REVISIONED_WORKSPACE_VIEWS_SQL)
             .expect("install revisioned candidate views");
         state.install(&connection);
-        let mut statement = connection
-            .prepare(&format!(
-                "EXPLAIN QUERY PLAN {CALLABLE_CANDIDATE_AVAILABILITY_SQL}"
-            ))
-            .expect("prepare callable candidate availability plan");
-        let plan = statement
-            .query_map(params!["java", "demo", "Widget", "demo", "Widget"], |row| {
-                row.get::<_, String>(3)
-            })
-            .expect("read callable candidate availability plan")
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .expect("collect callable candidate availability plan");
+        for prefix in ["", "demo"] {
+            let query = if prefix.is_empty() {
+                pinned("callable_candidate_availability_stable")
+            } else {
+                pinned("callable_candidate_availability_anchored")
+            };
+            let tree = crate::analyzer::store::resolution_producer_tests::cost_plan_tree(
+                &connection,
+                &query.sql,
+                &query.params,
+            );
+            let plan = tree
+                .iter()
+                .map(|(_, _, detail)| detail.clone())
+                .collect::<Vec<_>>();
+            let context = || format!("{state} {} plan tree: {tree:#?}", query.name);
 
-        assert!(
-            plan.iter()
-                .any(|detail| detail.contains("idx_code_units_stable_parent_identifier")),
-            "stable callable candidates must seek the stable name index {state}: {plan:#?}"
-        );
-        assert!(
-            plan.iter()
-                .any(|detail| detail.contains("idx_code_units_anchored_parent_identifier")),
-            "anchored callable candidates must seek the anchored name index {state}: {plan:#?}"
-        );
-        assert!(
-            plan.iter()
-                .any(|detail| detail.contains("idx_workspace_file_anchor_rows_package")),
-            "anchored callable candidates must seek the package anchor index {state}: {plan:#?}"
-        );
-        assert!(
-            plan.iter().all(|detail| !detail.contains("SCAN units")
-                && !detail.contains("SCAN anchors")
-                && !detail.contains("TEMP B-TREE")),
-            "callable candidate preflight must not scan names or anchors or sort {state}: {plan:#?}"
-        );
-        // Readiness is materialized separately before each UNION arm and its
-        // lookup may scan that result. Check the anchored join chain before
-        // readiness and the outer scan of the UNION result.
-        let anchored = plan
-            .iter()
-            .skip_while(|detail| !detail.starts_with("SEARCH anchors "))
-            .take_while(|detail| {
-                !detail.starts_with("SCAN names") && !detail.contains("visibility")
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            anchored.iter().all(|detail| !detail.contains("SCAN ")),
-            "anchored join chain must not scan tables {state}: {plan:#?}"
-        );
-        let decision = anchored
-            .iter()
-            .position(|detail| detail.starts_with("SEARCH files USING INTEGER PRIMARY KEY"));
-        let blob = anchored.iter().position(|detail| {
-            detail.contains("SEARCH blobs")
-                && detail.contains("blob_oid=?")
-                && detail.contains("lang=?")
-                && detail.contains("parse_variant=?")
-        });
-        assert!(
-            matches!((decision, blob), (Some(decision), Some(blob)) if decision < blob),
-            "anchored callable candidates must probe file versions before seeking the full blob key {state}: {plan:#?}"
-        );
+            assert!(
+                plan.iter()
+                    .any(|detail| detail.contains("idx_code_units_stable_parent_identifier")),
+                "stable callable candidates must seek the stable name index: {}",
+                context()
+            );
+            assert!(
+                plan.iter()
+                    .any(|detail| detail.contains("idx_code_units_anchored_parent_identifier")),
+                "anchored callable candidates must seek the anchored name index: {}",
+                context()
+            );
+            assert!(
+                plan.iter()
+                    .any(|detail| detail.contains("idx_workspace_file_anchor_rows_package")),
+                "anchored callable candidates must seek the package anchor index: {}",
+                context()
+            );
+            assert!(
+                plan.iter().all(|detail| {
+                    !detail.contains("CO-ROUTINE")
+                        && !detail.contains("MATERIALIZE")
+                        && !detail.contains("AUTOMATIC")
+                        && !detail.contains("TEMP B-TREE")
+                        && (!detail.starts_with("SCAN ")
+                            || detail.contains("CONSTANT ROW")
+                            || detail.contains("selected"))
+                }),
+                "callable candidate preflight must seek candidates and point-check readiness: {}",
+                context()
+            );
+            let arm_for_index = |index: &str| {
+                let matches = tree
+                    .iter()
+                    .filter(|(_, _, detail)| {
+                        detail.starts_with("SEARCH units ") && detail.contains(index)
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    matches.len(),
+                    1,
+                    "expected one units search for {index}: {}",
+                    context()
+                );
+                matches[0].1
+            };
+            let stable_arm = arm_for_index("idx_code_units_stable_parent_identifier");
+            let anchored_arm = arm_for_index("idx_code_units_anchored_parent_identifier");
+            assert_ne!(
+                stable_arm,
+                anchored_arm,
+                "stable and anchored searches must belong to separate arms: {}",
+                context()
+            );
+            let arm_node = |arm| {
+                let matches = tree
+                    .iter()
+                    .filter(|(id, _, _)| *id == arm)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    matches.len(),
+                    1,
+                    "expected one node for arm {arm}: {}",
+                    context()
+                );
+                assert!(
+                    matches[0].2.starts_with("SCALAR SUBQUERY"),
+                    "arm node must be a scalar subquery: {}",
+                    context()
+                );
+            };
+            arm_node(stable_arm);
+            arm_node(anchored_arm);
+            let arm_steps = |arm| {
+                let steps = tree
+                    .iter()
+                    .filter(|(_, parent, _)| *parent == arm)
+                    .map(|(_, _, detail)| detail.as_str())
+                    .collect::<Vec<_>>();
+                let probes = steps
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, detail)| detail.starts_with("CORRELATED SCALAR SUBQUERY"))
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    probes.len(),
+                    1,
+                    "expected one direct readiness probe in arm {arm}: {}",
+                    context()
+                );
+                (steps, probes[0])
+            };
+            let (stable_steps, stable_probe) = arm_steps(stable_arm);
+            assert!(
+                stable_steps[..stable_probe].iter().any(|detail| {
+                    detail.starts_with("SEARCH units ")
+                        && detail.contains("idx_code_units_stable_parent_identifier")
+                }),
+                "stable arm must seek its units before readiness: {}",
+                context()
+            );
+            assert!(
+                stable_steps[..stable_probe].iter().any(|detail| {
+                    detail.starts_with("SEARCH files ")
+                        && detail.contains("idx_workspace_file_versions_snapshot_blob")
+                }),
+                "stable arm must seek file versions before readiness: {}",
+                context()
+            );
+            let (anchored_steps, anchored_probe) = arm_steps(anchored_arm);
+            let before_probe = &anchored_steps[..anchored_probe];
+            assert!(
+                before_probe.iter().any(|detail| {
+                    detail.starts_with("SEARCH anchors ")
+                        && detail.contains("idx_workspace_file_anchor_rows_package")
+                }),
+                "anchored arm must seek package anchors before readiness: {}",
+                context()
+            );
+            assert!(
+                before_probe.iter().any(|detail| {
+                    detail.starts_with("SEARCH files ") && detail.contains("INTEGER PRIMARY KEY")
+                }),
+                "anchored arm must seek file versions by primary key before readiness: {}",
+                context()
+            );
+            let blob = before_probe.iter().position(|detail| {
+                detail.starts_with("SEARCH blobs ")
+                    && detail.contains("blob_oid=?")
+                    && detail.contains("lang=?")
+                    && detail.contains("parse_variant=?")
+            });
+            assert!(
+                before_probe.iter().any(|detail| {
+                    detail.starts_with("SEARCH units ")
+                        && detail.contains("idx_code_units_anchored_parent_identifier")
+                }),
+                "anchored arm must seek its units before readiness: {}",
+                context()
+            );
+            assert!(
+                before_probe
+                    .iter()
+                    .all(|detail| !detail.starts_with("SCAN ")),
+                "anchored arm must not scan tables before readiness: {}",
+                context()
+            );
+            let decision = before_probe
+                .iter()
+                .position(|detail| detail.starts_with("SEARCH files USING INTEGER PRIMARY KEY"));
+            assert!(
+                matches!((decision, blob), (Some(decision), Some(blob)) if decision < blob),
+                "anchored arm must seek file versions before the full blob key: {}",
+                context()
+            );
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn callable_fact_point_reads_seek_primary_keys() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+            let connection = store.conn.lock().expect("store mutex");
+            state.install(&connection);
+            let plans = [
+                (
+                    "blob",
+                    explain_pin(&connection, &pinned("callable_fact_blob_id")),
+                ),
+                (
+                    "signature",
+                    explain_pin(&connection, &pinned("callable_fact_signatures")),
+                ),
+                (
+                    "metadata",
+                    explain_pin(&connection, &pinned("callable_fact_metadata")),
+                ),
+            ];
+            for (label, plan) in plans {
+                assert!(
+                    plan.iter().all(|detail| {
+                        !detail.contains("CO-ROUTINE")
+                            && !detail.contains("MATERIALIZE")
+                            && !detail.contains("AUTOMATIC")
+                            && !detail.starts_with("SCAN ")
+                    }),
+                    "callable {label} point read must not scan or materialize {state}: {plan:#?}"
+                );
+                match label {
+                    "blob" => assert!(
+                        plan.iter().any(|detail| {
+                            detail.starts_with("SEARCH ")
+                                && detail.contains("blobs ")
+                                && detail.contains("blob_oid=?")
+                                && detail.contains("lang=?")
+                                && detail.contains("parse_variant=?")
+                        }),
+                        "callable blob read must seek the full blob key {state}: {plan:#?}"
+                    ),
+                    "signature" => assert!(
+                        plan.iter().any(|detail| {
+                            detail.starts_with("SEARCH signatures USING PRIMARY KEY")
+                                && detail.contains("blob_id=?")
+                                && detail.contains("unit_key=?")
+                        }),
+                        "callable signatures must seek their unit primary key {state}: {plan:#?}"
+                    ),
+                    "metadata" => assert!(
+                        plan.iter().any(|detail| {
+                            detail.starts_with("SEARCH metadata USING PRIMARY KEY")
+                                && detail.contains("blob_id=?")
+                                && detail.contains("unit_key=?")
+                                && detail.contains("ordinal=?")
+                        }),
+                        "callable metadata must seek its full primary key {state}: {plan:#?}"
+                    ),
+                    _ => unreachable!(),
+                }
+            }
+        }
     }
 }
 
@@ -2824,12 +3110,12 @@ mod batched_query_tests {
     use rusqlite::params;
 
     use super::{
-        AnalyzerStore, CandidateFqMemo, RelationalStoreOutcome, SET_QUERY_MIN_REQUESTS,
-        live_unit_counts,
+        AnalyzerStore, CALLABLE_CANDIDATE_AVAILABILITY_SQL, CandidateFqMemo,
+        RelationalStoreOutcome, SET_QUERY_MIN_REQUESTS, live_unit_counts, point_callable_fact_rows,
     };
     use crate::analyzer::store::{
-        GenerationId, PathSymbolRow, StoreLanguageAdapter, WorkspaceAnchorRow, WorkspaceFileRow,
-        WorkspacePackageEdgeRow, WorkspacePackageFileRow, WorkspaceSnapshots,
+        BlobKey, GenerationId, PathSymbolRow, StoreLanguageAdapter, WorkspaceAnchorRow,
+        WorkspaceFileRow, WorkspacePackageEdgeRow, WorkspacePackageFileRow, WorkspaceSnapshots,
         code_unit_kind_to_i64, prepare_unit_fq, test_blob_oid,
     };
     use crate::analyzer::{
@@ -2919,6 +3205,7 @@ mod batched_query_tests {
         in_workspace: bool,
         /// Whether the blob was ever parsed into the store.
         parsed: bool,
+        source_facts_version: Option<i64>,
     }
 
     struct Units {
@@ -3068,9 +3355,16 @@ mod batched_query_tests {
             "INSERT INTO blob_meta(
                blob_id, lang, contains_tests, content_package, stored_unit_count,
                range_count, signature_count, signature_metadata_count, supertype_count,
-               child_count, import_statement_count, type_identifier_count, is_complete
-             ) VALUES(?1, ?2, 0, '', ?3, ?4, 0, 0, 0, 0, 0, 0, 1)",
-            params![blob_id, blob.lang, blob.rows.len(), range_count],
+               child_count, import_statement_count, type_identifier_count, is_complete,
+               source_facts_version
+             ) VALUES(?1, ?2, 0, '', ?3, ?4, 0, 0, 0, 0, 0, 0, 1, ?5)",
+            params![
+                blob_id,
+                blob.lang,
+                blob.rows.len(),
+                range_count,
+                blob.source_facts_version
+            ],
         )
         .unwrap();
     }
@@ -3163,6 +3457,7 @@ mod batched_query_tests {
             rows,
             in_workspace,
             parsed,
+            source_facts_version: None,
         };
         let stale_run = unit(
             "src/demo/Stale.java",
@@ -3606,6 +3901,7 @@ mod batched_query_tests {
                     ],
                     parsed: true,
                     in_workspace: true,
+                    source_facts_version: None,
                 };
                 insert_blob(&conn, &adapter, &blob);
                 conn.execute("UPDATE blobs SET parse_variant=?1 WHERE blob_oid=?2 AND lang='csharp' AND parse_variant=x''",
@@ -3988,37 +4284,429 @@ mod batched_query_tests {
         units.clone()
     }
 
-    fn widget_blob_id(fixture: &Fixture) -> i64 {
-        let widget = fixture
+    fn blob_id_for_path(fixture: &Fixture, rel_path: &str) -> i64 {
+        let blob = fixture
             .blobs
             .iter()
-            .find(|blob| blob.rel_path == "src/demo/Widget.java")
+            .find(|blob| blob.rel_path == rel_path)
             .unwrap();
         let conn = fixture.store.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = 'java'",
-            [widget.oid.to_string()],
+            "SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = ?2",
+            params![blob.oid.to_string(), blob.lang],
             |row| row.get(0),
         )
         .unwrap()
     }
 
+    fn widget_blob_id(fixture: &Fixture) -> i64 {
+        blob_id_for_path(fixture, "src/demo/Widget.java")
+    }
+
+    fn blob_key_for_path(fixture: &Fixture, rel_path: &str) -> BlobKey {
+        let blob = fixture
+            .blobs
+            .iter()
+            .find(|blob| blob.rel_path == rel_path)
+            .unwrap();
+        BlobKey {
+            oid: blob.oid,
+            lang: blob.lang.to_string(),
+            variant: crate::analyzer::store::ParseVariant::Empty,
+        }
+    }
+
+    fn legacy_callable_fact_rows(
+        conn: &rusqlite::Connection,
+        key: &BlobKey,
+        unit_key: i64,
+    ) -> crate::analyzer::store::Result<
+        Vec<(i64, String, Option<crate::analyzer::SignatureMetadata>)>,
+    > {
+        let metadata_columns = super::super::signature_metadata_projection_columns_sql("facts");
+        let sql = format!(
+            "SELECT facts.ordinal, facts.text, {metadata_columns}, facts.pairing_available
+             FROM live_callable_facts AS facts
+             WHERE facts.blob_id = (SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?4)
+               AND facts.unit_key = ?3
+             ORDER BY facts.ordinal, facts.metadata_ordinal"
+        );
+        let rows = conn
+            .prepare_cached(&sql)?
+            .query_map(
+                params![key.oid.to_string(), key.lang, unit_key, key.variant],
+                |row| {
+                    if row.get::<_, Option<bool>>(
+                        3 + super::super::SIGNATURE_METADATA_VALUE_COLUMNS.len(),
+                    )? != Some(true)
+                    {
+                        return Err(super::super::rusqlite_error_from_store(
+                            crate::analyzer::store::StoreError::new(
+                                "callable signature/metadata pairing is unavailable",
+                            ),
+                        ));
+                    }
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        super::callable_metadata(row, 2)?,
+                    ))
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: legacy-view differential oracle, not a production answer read"
+    )]
+    fn assert_point_callable_rows_match_legacy(fixture: &Fixture, rel_path: &str, unit_key: i64) {
+        let connection = fixture
+            .store
+            .read_conn_for_workspace(&fixture.snapshots)
+            .unwrap();
+        let counted = super::super::CountedConnection {
+            conn: &connection,
+            failures: &fixture.store.selected_failure_counter,
+        };
+        let key = blob_key_for_path(fixture, rel_path);
+        let legacy = legacy_callable_fact_rows(&connection, &key, unit_key)
+            .map_err(|error| error.to_string());
+        let point =
+            point_callable_fact_rows(&counted, &key, unit_key, &super::callable_metadata_sql())
+                .map_err(|error| error.to_string());
+        assert_eq!(point, legacy, "point callable rows differ for {rel_path}");
+    }
+
+    #[hardwon("#21638: workspace-wide callable views made point lookups scan every declaration")]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: legacy availability differential oracle, not a production answer read"
+    )]
+    fn point_callable_facts_match_the_wide_views_and_their_failures() {
+        const LEGACY_AVAILABILITY_SQL: &str = "SELECT EXISTS(
+             SELECT 1 FROM callable_candidate_definition_names AS names
+             WHERE names.lang = ?1 AND names.prefix = ?2 AND names.tail = ?3
+               AND names.exact_parent_tail = ?4 AND names.identifier = ?5
+               AND names.visibility_available = 0 LIMIT 1)";
+        let fixture = fixture();
+        let widget_id = widget_blob_id(&fixture);
+        let other_id = blob_id_for_path(&fixture, "src/demo/Other.java");
+        {
+            let conn = fixture.store.conn.lock().unwrap();
+            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+            conn.execute(
+                "UPDATE blob_meta SET signature_count = 3, signature_metadata_count = 3 WHERE blob_id = ?1",
+                [widget_id],
+            )
+            .unwrap();
+            for (ordinal, text) in ["zero", "one", "two"].into_iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO unit_signatures(blob_id, lang, unit_key, ordinal, text)
+                     VALUES(?1, 'java', 1, ?2, ?3)",
+                    params![widget_id, ordinal as i64, text],
+                )
+                .unwrap();
+            }
+            for ordinal in 0_i64..3 {
+                conn.execute(
+                    "INSERT INTO unit_signature_metadata(blob_id, lang, unit_key, ordinal, label)
+                     VALUES(?1, 'java', 1, ?2, ?3)",
+                    params![widget_id, ordinal, format!("paired-{ordinal}")],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO blob_optional_fact_manifest(blob_id, fact_kind, row_count)
+                 VALUES(?1, 6, 3)",
+                [widget_id],
+            )
+            .unwrap();
+            for (metadata_ordinal, signature_ordinal) in [(0_i64, 1_i64), (1, 0), (2, 0)] {
+                conn.execute(
+                    "INSERT INTO unit_signature_metadata_signatures(
+                       blob_id, unit_key, metadata_ordinal, signature_ordinal
+                     ) VALUES(?1, 1, ?2, ?3)",
+                    params![widget_id, metadata_ordinal, signature_ordinal],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "UPDATE blob_meta SET signature_count = 2, signature_metadata_count = 1 WHERE blob_id = ?1",
+                [other_id],
+            )
+            .unwrap();
+            for (ordinal, text) in [(0_i64, "legacy-zero"), (2, "legacy-two")] {
+                conn.execute(
+                    "INSERT INTO unit_signatures(blob_id, lang, unit_key, ordinal, text)
+                     VALUES(?1, 'java', 0, ?2, ?3)",
+                    params![other_id, ordinal, text],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO unit_signature_metadata(blob_id, lang, unit_key, ordinal, label)
+                 VALUES(?1, 'java', 0, 0, 'legacy-0')",
+                [other_id],
+            )
+            .unwrap();
+        }
+
+        assert_point_callable_rows_match_legacy(&fixture, "src/demo/Widget.java", 1);
+        assert_point_callable_rows_match_legacy(&fixture, "src/demo/Other.java", 0);
+        let callable_request = || {
+            request(
+                0,
+                &stable(&[("demo", P), ("Widget", T), ("run", M)]),
+                &RelationalDefinitionQuery::CallableFacts,
+            )
+        };
+        let values = fixture.values(&[callable_request()]);
+        let [RelationalDefinitionValue::CallableFacts(facts)] = values.as_slice() else {
+            panic!("callable request returned the wrong shape: {values:?}");
+        };
+        assert_eq!(facts.len(), 6, "{facts:?}");
+        let widget_facts = facts
+            .iter()
+            .filter(|fact| {
+                fact.declaration
+                    .source()
+                    .rel_path()
+                    .ends_with("Widget.java")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            widget_facts
+                .iter()
+                .map(|fact| fact.signature_ordinal)
+                .collect::<Vec<_>>(),
+            [0, 0, 1, 2]
+        );
+        assert_eq!(
+            widget_facts
+                .iter()
+                .map(|fact| fact.metadata.as_ref().map(|metadata| metadata.label()))
+                .collect::<Vec<_>>(),
+            [Some("paired-1"), Some("paired-2"), Some("paired-0"), None]
+        );
+        let other_facts = facts
+            .iter()
+            .filter(|fact| fact.declaration.source().rel_path().ends_with("Other.java"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            other_facts
+                .iter()
+                .map(|fact| fact.metadata.as_ref().map(|metadata| metadata.label()))
+                .collect::<Vec<_>>(),
+            [Some("legacy-0"), None]
+        );
+
+        let legacy_availability = |prefix: &str, fq_name: &str, parent: &str, identifier: &str| {
+            let connection = fixture
+                .store
+                .read_conn_for_workspace(&fixture.snapshots)
+                .unwrap();
+            connection
+                .query_row(
+                    LEGACY_AVAILABILITY_SQL,
+                    params!["java", prefix, fq_name, parent, identifier],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        };
+        let point_availability = |prefix: &str, fq_name: &str, parent: &str, identifier: &str| {
+            let connection = fixture
+                .store
+                .read_conn_for_workspace(&fixture.snapshots)
+                .unwrap();
+            connection
+                .query_row(
+                    CALLABLE_CANDIDATE_AVAILABILITY_SQL,
+                    params!["java", prefix, fq_name, parent, identifier],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        };
+        let run_callable = |fixture: &Fixture, request: &RelationalDefinitionRequest| {
+            let requests = [request.clone()];
+            fixture.store.relational_definition_values(
+                &fixture.adapter,
+                &fixture.root,
+                &fixture.generations,
+                &fixture.languages,
+                &fixture.snapshots,
+                &requests,
+                &CancellationToken::new(),
+                &CandidateFqMemo::default(),
+                |_| {},
+            )
+        };
+        for prefix in ["", "other_pkg"] {
+            assert_eq!(
+                point_availability(prefix, "demo.Widget.run", "demo.Widget", "run"),
+                legacy_availability(prefix, "demo.Widget.run", "demo.Widget", "run")
+            );
+        }
+        assert!(!point_availability(
+            "",
+            "demo.Widget.run",
+            "demo.Widget",
+            "run"
+        ));
+
+        let mismatch = self::fixture();
+        let mismatch_id = widget_blob_id(&mismatch);
+        {
+            let conn = mismatch.store.conn.lock().unwrap();
+            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+            conn.execute(
+                "UPDATE blob_meta SET signature_count = 1, signature_metadata_count = 2 WHERE blob_id = ?1",
+                [mismatch_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO unit_signatures(blob_id, lang, unit_key, ordinal, text)
+                 VALUES(?1, 'java', 1, 0, 'mismatch')",
+                [mismatch_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO unit_signature_metadata(blob_id, lang, unit_key, ordinal, label)
+                 VALUES(?1, 'java', 1, 0, 'mismatch')",
+                [mismatch_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blob_optional_fact_manifest(blob_id, fact_kind, row_count)
+                 VALUES(?1, 6, 1)",
+                [mismatch_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO unit_signature_metadata_signatures(
+                   blob_id, unit_key, metadata_ordinal, signature_ordinal
+                 ) VALUES(?1, 1, 0, 0)",
+                [mismatch_id],
+            )
+            .unwrap();
+        }
+        assert_point_callable_rows_match_legacy(&mismatch, "src/demo/Widget.java", 1);
+        assert_eq!(
+            run_callable(&mismatch, &callable_request())
+                .err()
+                .expect("pairing mismatch must fail")
+                .to_string(),
+            "callable signature/metadata pairing is unavailable"
+        );
+        let mounted_callable_request = request(
+            0,
+            &mounted("mnt", &[("Mounted", T), ("go", M)]),
+            &RelationalDefinitionQuery::CallableFacts,
+        );
+        assert!(!legacy_availability("mnt", "Mounted.go", "Mounted", "go"));
+        assert!(!point_availability("mnt", "Mounted.go", "Mounted", "go"));
+        republish_blob_with_source_facts_version(
+            &fixture,
+            "anchored/Mounted.java",
+            vec![
+                row(&fixture.units.mounted, &[1]),
+                row(&fixture.units.go, &[3]),
+            ],
+            &str::to_string,
+            Some(1),
+        );
+        assert!(legacy_availability("mnt", "Mounted.go", "Mounted", "go"));
+        assert!(point_availability("mnt", "Mounted.go", "Mounted", "go"));
+        for (prefix, fq_name, parent, identifier) in [
+            ("", "Mounted.go", "Mounted", "go"),
+            ("other_pkg", "Mounted.go", "Mounted", "go"),
+            ("", "demo.Widget.run", "demo.Widget", "run"),
+        ] {
+            assert!(!legacy_availability(prefix, fq_name, parent, identifier));
+            assert!(!point_availability(prefix, fq_name, parent, identifier));
+        }
+        assert_eq!(
+            run_callable(&fixture, &mounted_callable_request)
+                .err()
+                .expect("anchored unready candidate must fail")
+                .to_string(),
+            "canonical declaration visibility is unavailable for callable candidates in java"
+        );
+        republish_blob_with_source_facts_version(
+            &fixture,
+            "src/demo/Widget.java",
+            widget_rows(&fixture.units),
+            &str::to_string,
+            Some(1),
+        );
+        assert!(legacy_availability(
+            "",
+            "demo.Widget.run",
+            "demo.Widget",
+            "run"
+        ));
+        assert!(point_availability(
+            "",
+            "demo.Widget.run",
+            "demo.Widget",
+            "run"
+        ));
+        assert!(!legacy_availability(
+            "other_pkg",
+            "demo.Widget.run",
+            "demo.Widget",
+            "run"
+        ));
+        assert!(!point_availability(
+            "other_pkg",
+            "demo.Widget.run",
+            "demo.Widget",
+            "run"
+        ));
+        assert_eq!(
+            run_callable(&fixture, &callable_request())
+                .err()
+                .expect("unready candidate must fail")
+                .to_string(),
+            "canonical declaration visibility is unavailable for callable candidates in java"
+        );
+    }
+
     /// Replace `src/demo/Widget.java`'s stored blob in the same generation and
     /// under the same blob ID, as a Rust repair that keeps its ID does.
     fn republish_widget(fixture: &Fixture, rows: Vec<Row>, segment_text: &dyn Fn(&str) -> String) {
-        let widget = fixture
+        republish_blob_with_source_facts_version(
+            fixture,
+            "src/demo/Widget.java",
+            rows,
+            segment_text,
+            None,
+        );
+    }
+
+    fn republish_blob_with_source_facts_version(
+        fixture: &Fixture,
+        rel_path: &str,
+        rows: Vec<Row>,
+        segment_text: &dyn Fn(&str) -> String,
+        source_facts_version: Option<i64>,
+    ) {
+        let original = fixture
             .blobs
             .iter()
-            .find(|blob| blob.rel_path == "src/demo/Widget.java")
+            .find(|blob| blob.rel_path == rel_path)
             .unwrap();
-        let blob_id = widget_blob_id(fixture);
+        let blob_id = blob_id_for_path(fixture, rel_path);
         let blob = Blob {
-            lang: widget.lang,
-            rel_path: widget.rel_path,
-            oid: widget.oid,
+            lang: original.lang,
+            rel_path: original.rel_path,
+            oid: original.oid,
             rows,
-            in_workspace: widget.in_workspace,
+            in_workspace: original.in_workspace,
             parsed: true,
+            source_facts_version,
         };
         let conn = fixture.store.conn.lock().unwrap();
         let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);

@@ -50,8 +50,11 @@ impl PropertyFact<'_> {
 pub(super) struct PropertyIndex<'tree> {
     entries: UniqueDeclarations<(usize, Box<str>), PropertyFact<'tree>>,
     types: UniqueDeclarations<Box<str>, Node<'tree>>,
+    top_level_values: UniqueDeclarations<Box<str>, Node<'tree>>,
+    declared_type_names: HashSet<Box<str>>,
     blocked_type_names: HashSet<Box<str>>,
     imported_names: HashSet<Box<str>>,
+    has_wildcard_import: bool,
     declaration_counts: HashMap<Box<str>, usize>,
     names: HashSet<Box<str>>,
 }
@@ -64,6 +67,22 @@ impl<'tree> PropertyIndex<'tree> {
     /// Whether any indexed property in the file has this name.
     pub fn declares_name(&self, name: &str) -> bool {
         self.names.contains(name)
+    }
+
+    /// One unambiguous top-level property declaration in this source file.
+    pub fn top_level_value(&self, name: &str) -> Option<Node<'tree>> {
+        self.top_level_values.get(&name.into()).copied()
+    }
+
+    /// Whether an import could compete with a same-spelled package property.
+    pub fn import_may_bind_name(&self, name: &str) -> bool {
+        self.has_wildcard_import || self.imported_names.contains(name)
+    }
+
+    /// Whether a same-spelled type declaration or import could shadow a
+    /// Kotlin built-in type name in this file.
+    pub fn builtin_type_name_may_be_shadowed(&self, name: &str) -> bool {
+        self.import_may_bind_name(name) || self.declared_type_names.contains(name)
     }
 }
 
@@ -122,8 +141,11 @@ pub(super) fn property_index<'tree>(
     let mut index = PropertyIndex {
         entries: UniqueDeclarations::default(),
         types: UniqueDeclarations::default(),
+        top_level_values: UniqueDeclarations::default(),
+        declared_type_names: HashSet::default(),
         blocked_type_names: HashSet::default(),
         imported_names: HashSet::default(),
+        has_wildcard_import: false,
         declaration_counts: HashMap::default(),
         names: HashSet::default(),
     };
@@ -151,7 +173,10 @@ pub(super) fn property_index<'tree>(
             *index.declaration_counts.entry(name.into()).or_default() += 1;
         }
         match node.kind() {
-            "import_header" if child_of_kind(node, "wildcard_import").is_none() => {
+            "import_header" if child_of_kind(node, "wildcard_import").is_some() => {
+                index.has_wildcard_import = true;
+            }
+            "import_header" => {
                 if let Some(name) =
                     brokk_bifrost_jvm::kotlin::syntax::kotlin_import_header_segments(node)
                         .last()
@@ -171,6 +196,7 @@ pub(super) fn property_index<'tree>(
                 if let Some(name) = child_of_kind(node, "type_identifier")
                     .map(|n| kotlin_identifier_text(n, prepared.source()))
                 {
+                    index.declared_type_names.insert(name.into());
                     if node.kind() == "class_declaration" {
                         index.types.insert(name.into(), node);
                     } else {
@@ -179,6 +205,18 @@ pub(super) fn property_index<'tree>(
                 }
             }
             _ => {}
+        }
+        if node.kind() == "property_declaration"
+            && node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "source_file")
+            && let Some(binding) = binding_node(node).filter(|binding| {
+                binding.kind() == "variable_declaration" && binding_names(*binding).len() == 1
+            })
+            && let Some(name) = binding_names(binding).first().copied()
+        {
+            let name = kotlin_identifier_text(name, prepared.source());
+            index.top_level_values.insert(name.into(), node);
         }
         let (owner, binding) = match node.kind() {
             "property_declaration"

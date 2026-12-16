@@ -541,6 +541,17 @@ fn js_ts_candidates_outcome(
     candidates_outcome(prefer_js_ts_alias_representatives(analyzer, candidates))
 }
 
+fn incomplete_jsx_member_outcome(mut outcome: DefinitionLookupOutcome) -> DefinitionLookupOutcome {
+    outcome.status = DefinitionLookupStatus::Incomplete;
+    outcome.selection_reason = Some("incomplete_jsx_member");
+    outcome.diagnostics.push(DefinitionLookupDiagnostic {
+        kind: "incomplete_jsx_member".to_string(),
+        message: "JSX attribute has possible receiver members".to_string(),
+        claim: None,
+    });
+    outcome
+}
+
 fn prefer_js_ts_alias_representatives(
     analyzer: &dyn IAnalyzer,
     candidates: Vec<CodeUnit>,
@@ -1569,14 +1580,10 @@ pub(crate) fn resolve_js_ts(
             .resolve_jsx_attribute_targets(node, ReceiverAnalysisBudget::default())
         }) {
             if targets.incomplete {
-                let mut outcome = js_ts_candidates_outcome(analyzer, targets.targets);
-                outcome.status = DefinitionLookupStatus::Incomplete;
-                outcome.diagnostics.push(DefinitionLookupDiagnostic {
-                    kind: "incomplete_jsx_member".to_string(),
-                    message: "JSX attribute has possible receiver members".to_string(),
-                    claim: None,
-                });
-                return outcome;
+                return incomplete_jsx_member_outcome(js_ts_candidates_outcome(
+                    analyzer,
+                    targets.targets,
+                ));
             }
             return if targets.is_empty() {
                 no_definition(
@@ -1595,6 +1602,7 @@ pub(crate) fn resolve_js_ts(
             if incomplete {
                 let mut outcome = js_ts_candidates_outcome(analyzer, contextual_members);
                 outcome.status = DefinitionLookupStatus::Incomplete;
+                outcome.selection_reason = Some("incomplete_contextual_member");
                 outcome.diagnostics.push(DefinitionLookupDiagnostic {
                     kind: "incomplete_contextual_member".to_string(),
                     message: "contextual property has possible receiver members".to_string(),
@@ -1663,6 +1671,7 @@ pub(crate) fn resolve_js_ts(
             if incomplete {
                 let mut outcome = js_ts_candidates_outcome(analyzer, candidates);
                 outcome.status = DefinitionLookupStatus::Incomplete;
+                outcome.selection_reason = Some("incomplete_destructured_member");
                 outcome.diagnostics.push(DefinitionLookupDiagnostic {
                     kind: "incomplete_destructured_member".to_string(),
                     message: "destructured property has possible receiver members".to_string(),
@@ -1870,6 +1879,7 @@ pub(crate) fn resolve_js_ts(
                             .collect(),
                     );
                     outcome.status = DefinitionLookupStatus::Incomplete;
+                    outcome.selection_reason = Some("incomplete_import_member_chain");
                     outcome.diagnostics.push(DefinitionLookupDiagnostic {
                         kind: "incomplete_import_member_chain".to_string(),
                         message: format!("`{reference}` has possible imported member targets"),
@@ -2168,6 +2178,7 @@ pub(crate) fn resolve_js_ts(
                 ReceiverAnalysisOutcome::Incomplete { candidates } => {
                     let mut outcome = js_ts_candidates_outcome(analyzer, candidates);
                     outcome.status = DefinitionLookupStatus::Incomplete;
+                    outcome.selection_reason = Some("incomplete_receiver_member");
                     outcome.diagnostics.push(DefinitionLookupDiagnostic {
                         kind: "incomplete_receiver_member".to_string(),
                         message: format!("`{reference}` has possible receiver members"),
@@ -2722,6 +2733,7 @@ fn resolve_js_ts_module_as_namespace(
                     "JS/TS import target inventory unavailable",
                 );
                 outcome.status = DefinitionLookupStatus::Incomplete;
+                outcome.selection_reason = Some("import_inventory_unavailable");
                 return outcome;
             }
             JsTsModuleResolution::Unanalyzed(target) => {
@@ -2732,6 +2744,7 @@ fn resolve_js_ts_module_as_namespace(
                     format!("`{module}` addresses unanalyzed file {target}"),
                 );
                 outcome.status = DefinitionLookupStatus::Incomplete;
+                outcome.selection_reason = Some("unanalyzed_import_target");
                 return outcome;
             }
             JsTsModuleResolution::Unresolved => {
@@ -2744,6 +2757,7 @@ fn resolve_js_ts_module_as_namespace(
                     ),
                 );
                 outcome.status = DefinitionLookupStatus::Incomplete;
+                outcome.selection_reason = Some("unresolved_import");
                 return outcome;
             }
         };
@@ -2783,11 +2797,18 @@ fn merge_js_ts_binding_outcomes(
     let mut unresolved_import = false;
     let mut unavailable = false;
     let mut incomplete = false;
+    let mut selection_reason = None;
     let mut stopped = None;
     for outcome in outcomes {
         match outcome.status {
             DefinitionLookupStatus::Unavailable => unavailable = true,
-            DefinitionLookupStatus::Incomplete => incomplete = true,
+            DefinitionLookupStatus::Incomplete => {
+                incomplete = true;
+                if let Some(reason) = outcome.selection_reason {
+                    selection_reason =
+                        Some(selection_reason.map_or(reason, |current: &str| current.min(reason)));
+                }
+            }
             DefinitionLookupStatus::Cancelled => stopped = Some(DefinitionLookupStatus::Cancelled),
             DefinitionLookupStatus::ExceededBudget(limit) => {
                 stopped = Some(DefinitionLookupStatus::ExceededBudget(limit))
@@ -2826,12 +2847,14 @@ fn merge_js_ts_binding_outcomes(
     }
     if incomplete {
         outcome.status = DefinitionLookupStatus::Incomplete;
+        outcome.selection_reason = selection_reason;
     }
     if let Some(status) = stopped.as_ref().copied() {
         // A stopped import branch cannot publish the prefix accumulated by
         // sibling branches. Preserve the operational terminal status and its
         // diagnostics, but withhold all target candidates.
         outcome.status = status;
+        outcome.selection_reason = None;
         outcome.definitions.clear();
         outcome.lexical_definition = None;
     }
@@ -3172,6 +3195,7 @@ fn resolve_js_ts_specifier_binding(
                     "JS/TS import target inventory unavailable",
                 );
                 outcome.status = DefinitionLookupStatus::Incomplete;
+                outcome.selection_reason = Some("import_inventory_unavailable");
                 return outcome;
             }
             JsTsModuleResolution::Unanalyzed(target) => {
@@ -3182,6 +3206,7 @@ fn resolve_js_ts_specifier_binding(
                     format!("`{module}` addresses unanalyzed file {target}"),
                 );
                 outcome.status = DefinitionLookupStatus::Incomplete;
+                outcome.selection_reason = Some("unanalyzed_import_target");
                 return outcome;
             }
             JsTsModuleResolution::Unresolved => {
@@ -3194,6 +3219,7 @@ fn resolve_js_ts_specifier_binding(
                     ),
                 );
                 outcome.status = DefinitionLookupStatus::Incomplete;
+                outcome.selection_reason = Some("unresolved_import");
                 return outcome;
             }
         };
@@ -3225,6 +3251,7 @@ fn resolve_js_ts_specifier_binding(
             analyzer.record_query_incomplete(gap);
             let mut outcome = no_definition(diagnostic.0, diagnostic.1);
             outcome.status = DefinitionLookupStatus::Incomplete;
+            outcome.selection_reason = Some(diagnostic.0);
             return outcome;
         }
     };
@@ -3252,6 +3279,7 @@ fn resolve_js_ts_specifier_binding(
                         ),
                     );
                     outcome.status = DefinitionLookupStatus::Incomplete;
+                    outcome.selection_reason = Some("unresolved_import");
                     return outcome;
                 }
                 JsTsModuleResolution::Unanalyzed(target) => {
@@ -3265,6 +3293,7 @@ fn resolve_js_ts_specifier_binding(
                         format!("`{external_module}` addresses unanalyzed file {target}"),
                     );
                     outcome.status = DefinitionLookupStatus::Incomplete;
+                    outcome.selection_reason = Some("unanalyzed_import_target");
                     return outcome;
                 }
                 JsTsModuleResolution::InventoryUnavailable => {
@@ -3276,6 +3305,7 @@ fn resolve_js_ts_specifier_binding(
                         "JS/TS import target inventory unavailable",
                     );
                     outcome.status = DefinitionLookupStatus::Incomplete;
+                    outcome.selection_reason = Some("import_inventory_unavailable");
                     return outcome;
                 }
                 JsTsModuleResolution::Resolved(_) => {
@@ -5885,6 +5915,21 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
+    #[hardwon(
+        "#21805: a generic missing-candidate diagnostic preceded the open JSX selection reason"
+    )]
+    fn empty_jsx_candidates_declare_the_open_selection_reason() {
+        let analyzer = brokk_bifrost_analysis::analyzer::MultiAnalyzer::default();
+        let outcome = super::incomplete_jsx_member_outcome(super::js_ts_candidates_outcome(
+            &analyzer,
+            Vec::new(),
+        ));
+        assert_eq!(outcome.diagnostics[0].kind, "no_indexed_definition");
+        assert_eq!(outcome.selection_reason, Some("incomplete_jsx_member"));
+        assert_eq!(outcome.status, super::DefinitionLookupStatus::Incomplete);
+    }
+
+    #[test]
     #[hardwon("#17730: incomplete or cancelled model reads fell through to generic navigation")]
     fn modeled_parameter_candidate_propagates_incomplete_and_cancellation() {
         use super::{
@@ -6108,6 +6153,39 @@ mod source_acquisition_tests {
     use brokk_bifrost_core::analyzer::CodeUnitIndex;
     use brokk_bifrost_core::analyzer::model::Range;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#21805: an unresolved JS/TS import lost the declared selection reason")]
+    fn unresolved_namespace_import_declares_selection_reason() {
+        let source = "import * as missing from './missing'; missing.name();";
+        let (_temp, _project, analyzer) =
+            refusing_typescript_project(&[("src/app.ts", source)], &[]);
+        let file = ProjectFile::new(analyzer.project().root().to_path_buf(), "src/app.ts");
+        let outcome = resolve_js_ts_module_as_namespace(
+            &analyzer,
+            &file,
+            Language::TypeScript,
+            "./missing",
+            None,
+        );
+        assert_eq!(
+            outcome.status,
+            DefinitionLookupStatus::Incomplete,
+            "{outcome:#?}"
+        );
+        assert_eq!(
+            outcome.selection_reason,
+            Some("unresolved_import"),
+            "{outcome:#?}"
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == "unresolved_import"),
+            "{outcome:#?}"
+        );
+    }
 
     #[test]
     #[hardwon(

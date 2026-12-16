@@ -544,7 +544,12 @@ impl SelectedResolutionTypedSource<'_, '_> {
         let scopes = decode_external_owner_scopes(owner, row, true)?;
         // This certifies the selected nominal owner, not its inherited member
         // surface. Hierarchy consumers carry supertypes_complete separately.
-        Ok(JvmInventoryMemoValue::new(scopes.types_complete, proof))
+        // Unsealed legacy rows do not certify which source produced their
+        // inventory bits, even when their generation is still current.
+        Ok(JvmInventoryMemoValue::new(
+            matches!(proof, JvmInventoryMemoProof::Immutable) && scopes.types_complete,
+            proof,
+        ))
     }
 
     /// The model-declared counterpart of `external_owner_has_no_static_value`:
@@ -556,12 +561,21 @@ impl SelectedResolutionTypedSource<'_, '_> {
         &self,
         fqn: &str,
         name: &str,
-    ) -> Option<bool> {
+    ) -> StoreResult<Option<bool>> {
         use crate::analyzer::semantic_model::{MemberKind, TypeRef};
-        let models = self.external_models.as_ref()?;
+        let Some(models) = self.external_models.as_ref() else {
+            return Ok(None);
+        };
         if models.types_named(fqn).records.is_empty() {
-            return None;
+            return Ok(None);
         }
+        if self.external_static_absence_is_open()? {
+            return Ok(Some(false));
+        }
+        let selected = super::super::jvm_external_publication::selected_jvm_inventory_providers(
+            Some(models),
+            &self.external_providers,
+        );
         let mut seen = std::collections::HashSet::new();
         let mut pending = vec![fqn.to_owned()];
         while let Some(owner) = pending.pop() {
@@ -573,6 +587,11 @@ impl SelectedResolutionTypedSource<'_, '_> {
             // enumeration authority, closes the owner's static values and
             // supertypes; absence of either is unknown.
             if types.records.is_empty()
+                || types.records.iter().any(|candidate| {
+                    !selected
+                        .declarations
+                        .contains(&candidate.shard.inventory_provider_id())
+                })
                 || !types.records.iter().any(|candidate| {
                     candidate
                         .shard
@@ -586,7 +605,7 @@ impl SelectedResolutionTypedSource<'_, '_> {
                             })
                 })
             {
-                return Some(false);
+                return Ok(Some(false));
             }
             if models
                 .members_named(&owner, name)
@@ -603,7 +622,7 @@ impl SelectedResolutionTypedSource<'_, '_> {
                         )
                 })
             {
-                return Some(false);
+                return Ok(Some(false));
             }
             for candidate in &types.records {
                 if candidate
@@ -624,17 +643,17 @@ impl SelectedResolutionTypedSource<'_, '_> {
                         })
                     })
                 {
-                    return Some(false);
+                    return Ok(Some(false));
                 }
                 for edge in &candidate.record.hierarchy {
                     match &edge.target {
                         TypeRef::Named { name, .. } => pending.push(name.clone()),
-                        _ => return Some(false),
+                        _ => return Ok(Some(false)),
                     }
                 }
             }
         }
-        Some(true)
+        Ok(Some(true))
     }
 
     /// Whether this owner's static values are enumerated completely, through
@@ -657,7 +676,14 @@ impl SelectedResolutionTypedSource<'_, '_> {
         {
             return Ok(false);
         }
-        let providers = serde_json::to_string(&self.external_providers)
+        if self.external_static_absence_is_open()? {
+            return Ok(false);
+        }
+        let selected = super::super::jvm_external_publication::selected_jvm_inventory_providers(
+            self.external_models.as_deref(),
+            &self.external_providers,
+        );
+        let providers = serde_json::to_string(&selected.proofs)
             .map_err(|error| StoreError::new(error.to_string()))?;
         let mut statement = self.selection.connection().prepare_cached(
             "WITH RECURSIVE closure(owner_fqn) AS (\
@@ -682,6 +708,51 @@ impl SelectedResolutionTypedSource<'_, '_> {
             rusqlite::params![owner.owner_fqn.as_ref(), name, providers],
             |row| row.get(0),
         )?)
+    }
+
+    fn external_static_absence_is_open(&self) -> StoreResult<bool> {
+        let selected = super::super::jvm_external_publication::selected_jvm_inventory_providers(
+            self.external_models.as_deref(),
+            &self.external_providers,
+        );
+        Ok(selected.partial || !self.external_providers_are_sealed(&selected.proofs)?)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn external_owner_declaration_for_test(
+        &self,
+        fqn: &str,
+    ) -> StoreResult<(Option<Option<ExternalOwnerIdentity>>, bool)> {
+        let generation = self.external_inventory_generation()?;
+        let answer = self
+            .read_statement(&CancellationToken::new(), |connection| {
+                super::super::resolution_operation::selected_jvm_declaration_owner_with_memo_proof(
+                    jvm_external_owner_relations(),
+                    connection,
+                    self.model_authority.as_deref(),
+                    &self.external_providers,
+                    fqn,
+                    generation,
+                )
+                .map(Some)
+            })?
+            .expect("uncancelled test read");
+        let sealed = matches!(
+            answer.proof(),
+            super::super::jvm_external_publication::JvmInventoryMemoProof::Immutable
+        );
+        Ok((answer.into_value(), sealed))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn external_owner_has_no_static_value_for_test(
+        &self,
+        owner: &ExternalOwnerIdentity,
+        name: &str,
+    ) -> StoreResult<bool> {
+        self.external_owner_has_no_static_value(owner, name)
     }
 
     fn external_owner_family_is_enumerated(&self, owner: &ExternalOwnerIdentity) -> bool {
@@ -710,12 +781,45 @@ impl SelectedResolutionTypedSource<'_, '_> {
             })
     }
 
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn external_providers_are_sealed(&self, providers: &[String]) -> StoreResult<bool> {
+        use super::super::jvm_external_publication::JvmInventoryMemoProof;
+        let proof = JvmInventoryMemoProof::capture(
+            self.selection.connection(),
+            providers,
+            self.external_inventory_generation()?,
+        )?;
+        Ok(matches!(proof, JvmInventoryMemoProof::Immutable))
+    }
+
     pub(super) fn visit_external_member_scopes(
         &self,
         definitions: &[SemanticId],
         cancellation: &CancellationToken,
         visitor: &mut TypedFactPageVisitor<'_, SelectedTypedRow<LoweredMemberScopeProperty>>,
     ) -> StoreResult<TypedFactReadOutcome> {
+        let selected = super::super::jvm_external_publication::selected_jvm_inventory_providers(
+            self.external_models.as_deref(),
+            &self.external_providers,
+        );
+        let mut sealed = std::collections::HashMap::new();
+        for &definition in definitions {
+            let Some(owner) = self.context_identities.external_owner_identity(definition) else {
+                continue;
+            };
+            if self.external_owner_adapter(&owner).is_some()
+                && selected
+                    .proofs
+                    .iter()
+                    .any(|id| id == owner.provider_id.as_ref())
+                && !sealed.contains_key(&owner.provider_id)
+            {
+                sealed.insert(
+                    owner.provider_id.clone(),
+                    self.external_providers_are_sealed(&[owner.provider_id.to_string()])?,
+                );
+            }
+        }
         for &definition in definitions {
             if cancellation.is_cancelled() {
                 return cancelled();
@@ -766,7 +870,8 @@ impl SelectedResolutionTypedSource<'_, '_> {
             cancellation,
             visitor,
             |owner, definition, row| {
-                let enumerated = self.external_owner_family_is_enumerated(owner);
+                let enumerated = self.external_owner_family_is_enumerated(owner)
+                    && sealed.get(&owner.provider_id).copied().unwrap_or(false);
                 let scopes = decode_external_owner_scopes(owner, row, enumerated)?;
                 Ok(SelectedTypedRow::external_owner(
                     owner.clone(),
@@ -2492,6 +2597,7 @@ mod inventory_generation_tests {
             provider_id: provider.clone(),
             semantic_sha256: "descriptor-order-fixture".into(),
             source_identity: "fixture".into(),
+            exhaustive: true,
             owners: vec![vec![
                 Value::Text(provider.clone()),
                 Value::Text(owner.owner_fqn.to_string()),
@@ -2615,6 +2721,7 @@ mod inventory_generation_tests {
             provider_id: provider.clone(),
             semantic_sha256: "definition-fixture".into(),
             source_identity: "fixture".into(),
+            exhaustive: true,
             owners: vec![vec![
                 Value::Text(provider.clone()),
                 Value::Text(owner.owner_fqn.to_string()),
@@ -2650,6 +2757,7 @@ mod inventory_generation_tests {
             provider_id: competing_provider.clone(),
             semantic_sha256: "competing-definition".into(),
             source_identity: "fixture".into(),
+            exhaustive: true,
             owners: vec![vec![
                 Value::Text(competing_provider.clone()),
                 Value::Text(owner.owner_fqn.to_string()),
@@ -2726,6 +2834,11 @@ mod inventory_generation_tests {
                 .with_external_inventory_generation(&store, Some(generation))
         };
         let control = fresh();
+        assert!(
+            control
+                .external_owner_has_no_static_value(&owner, "missing")
+                .unwrap()
+        );
         let missing_owner = ExternalOwnerIdentity {
             provider_id: owner.provider_id.clone(),
             owner_fqn: Arc::from("example.Missing"),
@@ -3142,5 +3255,429 @@ mod inventory_generation_tests {
                 .unwrap_err()
                 .is_stale_resolution()
         );
+    }
+
+    fn complete_java_declaration_model(
+        source_kind: crate::analyzer::semantic_model::CatalogPackSourceKind,
+    ) -> Arc<crate::analyzer::semantic_model::ResolvedActiveSemanticModels> {
+        use crate::analyzer::semantic_model::{
+            ActivationExclusions, ActiveSemanticModelShard, ActiveSemanticModelShardMetadata,
+            CompilerOptions, EvidenceRank, MatcherIndexes, ResolvedActiveSemanticModels,
+            SemanticModelActivationEvidence, SemanticModelActivationReport,
+            SemanticModelRuntimeLimits, SourceFormat, compile_source,
+        };
+        let json = serde_json::json!({
+            "schema_version": 2, "pack_id": "test.static-owner", "version": "1.0.0",
+            "producer": {"name":"fixture", "version":"1.0.0"},
+            "language":"java", "ecosystem":"maven", "compatibility":{"bifrost":">=0.8.0,<1.0.0","toolchains":[]},
+            "provenance":{"source":"fixture", "revision":"1"}, "license":"MIT",
+            "completeness":"complete", "safety":{"generated_code_only":false,"review_required":false},
+            "shards":[{"id":"declarations", "activation":[{"configurations":["test"]}], "payload":{
+                "kind":"declaration_facts", "types":[{"id":"owner", "name":"example.Owner",
+                "type_kind":"class", "visibility":"public", "locator":{"kind":"artifact","path":"owner.jar","symbol":"example.Owner"},
+                "jvm_inventory":{"callables_complete":true,"values_complete":true,"types_complete":true,"supertypes_complete":true,"supertypes":[],"nested_types":[],"additional_members":[]}}],
+                "members":[], "relations":[]}}]
+        });
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&json).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let decoded = crate::analyzer::semantic_model::decode_shard(
+            &pack.shards[0].descriptor,
+            &pack.shards[0].bytes,
+            &crate::analyzer::semantic_model::DecodeLimits::default(),
+        )
+        .unwrap();
+        let manifest = Arc::new(pack.manifest);
+        let evidence = SemanticModelActivationEvidence {
+            authored_block: None,
+            language: "java".into(),
+            ecosystem: "maven".into(),
+            package: None,
+            module: None,
+            toolchain: None,
+            target: None,
+            configuration: None,
+            production_input_digest: None,
+            verified_raw_artifacts: Vec::new(),
+        };
+        let shard = Arc::new(ActiveSemanticModelShard {
+            metadata: Arc::new(ActiveSemanticModelShardMetadata {
+                hidden_ids: None,
+                standard_library_selection: None,
+                approximation: None,
+                assumed_rust_toolchain: false,
+                descriptor: manifest.shards[0].clone(),
+                manifest,
+                selectors: Vec::new(),
+                row_store: None,
+                has_callable_values: false,
+                source_kind,
+                source_id: "fixture".into(),
+                matched_evidence: evidence.clone(),
+                matching_evidence: vec![evidence],
+                evidence_rank: EvidenceRank::Language,
+                source_rank: 0,
+                extraction_deferred: false,
+            }),
+            decoded: Some(decoded),
+        });
+        let shards = vec![shard];
+        let cancellation = CancellationToken::new();
+        let mut report = SemanticModelActivationReport::default();
+        let indexes = MatcherIndexes::build(
+            &shards,
+            SemanticModelRuntimeLimits::default(),
+            &cancellation,
+            &mut report,
+        )
+        .unwrap();
+        Arc::new(ResolvedActiveSemanticModels::new(
+            "fixture".into(),
+            None,
+            shards,
+            indexes,
+            Vec::new(),
+            Default::default(),
+            ActivationExclusions::default(),
+            report,
+        ))
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21138: an active but unselected model owner certified static-field absence"
+    )]
+    fn unselected_model_owner_cannot_certify_static_absence() {
+        let models = complete_java_declaration_model(
+            crate::analyzer::semantic_model::CatalogPackSourceKind::Installed,
+        );
+        let mut selected = vec![models.shards()[0].inventory_provider_id()];
+        let cancellation = CancellationToken::new();
+        assert!(models.gate_inventory_providers(&mut selected).is_some());
+        assert!(
+            selected.is_empty(),
+            "uncertified request-owned provider is excluded"
+        );
+        assert_eq!(models.types_named("example.Owner").records.len(), 1);
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture must select")
+        };
+        let typed = SelectedResolutionTypedSource::new_on_demand(&selection)
+            .with_external_providers(selected)
+            .with_external_models(Some(models));
+        assert_eq!(
+            typed
+                .model_owner_has_no_static_value("example.Owner", "missing")
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            typed
+                .model_owner_has_no_static_value("example.Missing", "missing")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn reused_partial_receipt_keeps_member_absence_open() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let semantic = "raw-partial-test";
+        let provider = jvm_external_provider_id(semantic);
+        let owner = ExternalOwnerIdentity {
+            provider_id: Arc::from(provider.as_str()),
+            owner_fqn: Arc::from("example.Owner"),
+        };
+        let projection = JvmExternalProjection {
+            semantic_sha256: semantic.into(),
+            provider_id: provider.clone(),
+            source_identity: "raw-java-class-jar-partial:v1:raw-partial-test".into(),
+            exhaustive: false,
+            owners: vec![vec![
+                Value::Text(provider.clone()),
+                Value::Text("example.Owner".into()),
+                Value::Integer(0),
+                Value::Integer(0),
+                Value::Integer(0),
+                Value::Integer(0),
+                Value::Text("[]".into()),
+            ]],
+            members: vec![],
+            supertypes: vec![],
+        };
+        assert_eq!(
+            projection.source_identity,
+            format!(
+                "raw-java-class-jar-partial:v1:{}",
+                projection.semantic_sha256
+            )
+        );
+        assert!(
+            store
+                .publish_jvm_external_receipted_projection(projection, || false)
+                .unwrap()
+        );
+        assert!(
+            store
+                .jvm_external_partial_receipt(
+                    &provider,
+                    "raw-java-class-jar-partial:v1:raw-partial-test"
+                )
+                .unwrap()
+        );
+        assert!(store.jvm_inventory_provider_exists(&provider).unwrap());
+        let generation = store.jvm_external_inventory_generation().unwrap();
+        let cancellation = CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture must select")
+        };
+        let typed = SelectedResolutionTypedSource::new_on_demand(&selection)
+            .with_external_providers(vec![provider])
+            .with_external_inventory_generation(&store, Some(generation));
+        assert!(!typed.external_owner_type_is_indexed(&owner).unwrap());
+        assert!(
+            !typed
+                .external_owner_has_no_static_value(&owner, "missing")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21138: an unsealed selected JVM declaration provider falsely certified static absence"
+    )]
+    fn unsealed_selected_declaration_keeps_static_absence_open() {
+        let models = complete_java_declaration_model(
+            crate::analyzer::semantic_model::CatalogPackSourceKind::WorkspaceProduced,
+        );
+        let provider = models.shards()[0].inventory_provider_id();
+        let mut selected = vec![provider.clone()];
+        assert!(models.gate_inventory_providers(&mut selected).is_none());
+        assert_eq!(selected, vec![provider.clone()]);
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let cancellation = CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture must select")
+        };
+        let typed = SelectedResolutionTypedSource::new_on_demand(&selection)
+            .with_external_providers(selected)
+            .with_external_models(Some(models));
+        assert_eq!(
+            typed
+                .model_owner_has_no_static_value("example.Owner", "missing")
+                .unwrap(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21138: a partial rival with no owner row was dropped from a negative proof"
+    )]
+    fn unsealed_rival_without_owner_keeps_static_absence_open() {
+        use crate::analyzer::semantic_model::TypeFact;
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let rival_types: Vec<TypeFact> = serde_json::from_value(serde_json::json!([{
+            "id":"other", "name":"example.Other", "type_kind":"class", "visibility":"public",
+            "locator":{"kind":"artifact", "path":"rival.jar", "symbol":"example.Other"}
+        }]))
+        .unwrap();
+        store
+            .publish_jvm_external_inventory_facts("partial-rival".into(), &rival_types, &[], false)
+            .unwrap();
+        let rival = jvm_external_provider_id("partial-rival");
+        let provider = jvm_external_provider_id("complete-owner");
+        let owner = ExternalOwnerIdentity {
+            provider_id: Arc::from(provider.as_str()),
+            owner_fqn: Arc::from("example.Owner"),
+        };
+        let projection = JvmExternalProjection {
+            provider_id: provider.clone(),
+            semantic_sha256: "complete-owner".into(),
+            source_identity: "fixture".into(),
+            exhaustive: true,
+            owners: vec![vec![
+                Value::Text(provider.clone()),
+                Value::Text(owner.owner_fqn.to_string()),
+                Value::Integer(1),
+                Value::Integer(1),
+                Value::Integer(1),
+                Value::Integer(1),
+                Value::Text("[]".into()),
+            ]],
+            members: Vec::new(),
+            supertypes: Vec::new(),
+        };
+        store
+            .publish_jvm_external_projection(|| Ok(Some(projection)), || false)
+            .unwrap();
+        let generation = store.jvm_external_inventory_generation().unwrap();
+        let cancellation = CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture must select")
+        };
+        let complete = SelectedResolutionTypedSource::new_on_demand(&selection)
+            .with_external_providers(vec![provider.clone()])
+            .with_external_inventory_generation(&store, Some(generation));
+        assert!(complete.external_owner_type_is_indexed(&owner).unwrap());
+        assert!(
+            complete
+                .external_owner_has_no_static_value(&owner, "missing")
+                .unwrap()
+        );
+        let combined = SelectedResolutionTypedSource::new_on_demand(&selection)
+            .with_external_providers(vec![provider, rival.clone()])
+            .with_external_inventory_generation(&store, Some(generation));
+        let rival_owner = ExternalOwnerIdentity {
+            provider_id: Arc::from(rival),
+            owner_fqn: owner.owner_fqn.clone(),
+        };
+        assert!(
+            !combined
+                .external_owner_type_is_indexed(&rival_owner)
+                .unwrap(),
+            "rival has no selected owner row"
+        );
+        assert!(
+            !combined
+                .external_owner_has_no_static_value(&owner, "missing")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21138: unsealed legacy owner bits cannot certify a complete type inventory"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture reads selected identities"
+    )]
+    fn legacy_owner_type_bit_does_not_certify_inventory() {
+        use crate::analyzer::semantic_model::TypeFact;
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let types: Vec<TypeFact> = serde_json::from_value(serde_json::json!([{
+            "id":"owner", "name":"example.Legacy", "type_kind":"class", "visibility":"public",
+            "locator":{"kind":"artifact","path":"legacy.jar","symbol":"example.Legacy"}
+        }]))
+        .unwrap();
+        store
+            .publish_jvm_external_inventory_facts("legacy-owner-proof".into(), &types, &[], true)
+            .unwrap();
+        let provider = jvm_external_provider_id("legacy-owner-proof");
+        let fixture_provider = provider.clone();
+        store
+            .conn
+            .execute_fixture(move |conn| -> StoreResult<()> {
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE jvm_external_owners SET callables_complete=1, values_complete=1, types_complete=1, supertypes_complete=1 WHERE provider_id=?1",
+                        [&fixture_provider]
+                    )?,
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
+        let generation = store.jvm_external_inventory_generation().unwrap();
+        let cancellation = CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture must select")
+        };
+        let typed = SelectedResolutionTypedSource::new_on_demand(&selection)
+            .with_external_providers(vec![provider.clone()])
+            .with_external_inventory_generation(&store, Some(generation));
+        let owner = ExternalOwnerIdentity {
+            provider_id: Arc::from(provider.as_str()),
+            owner_fqn: Arc::from("example.Legacy"),
+        };
+        assert!(!typed.external_owner_type_is_indexed(&owner).unwrap());
+        assert!(
+            !typed
+                .external_owner_has_no_static_value(&owner, "missing")
+                .unwrap()
+        );
+        let names = selection
+            .shared_name_table()
+            .interner(selection.connection());
+        let definition = typed
+            .context_identities
+            .external_owner_semantic(&owner, &names);
+        let mut observed = false;
+        let mut sink = |page: &[SelectedTypedRow<LoweredMemberScopeProperty>]| {
+            for row in page {
+                let coverage = row.row().external_coverage().unwrap();
+                assert!(
+                    !coverage.callables_complete
+                        && !coverage.values_complete
+                        && !coverage.types_complete
+                        && !coverage.supertypes_complete
+                );
+                observed = true;
+            }
+            Ok(true)
+        };
+        typed
+            .visit_external_member_scopes(
+                &[definition],
+                &cancellation,
+                &mut TypedFactPageVisitor::new(&mut sink),
+            )
+            .unwrap();
+        assert!(observed, "the legacy owner row must be read");
     }
 }

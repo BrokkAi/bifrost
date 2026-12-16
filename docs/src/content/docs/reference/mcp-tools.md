@@ -609,13 +609,15 @@ Git's blob hash. Coordinates refer to the declaration range before attached
 comments: lines are one-based, and bytes are zero-based with an exclusive end.
 `source` preserves indexed text and includes attached leading comments. There
 is one record per range; overloads and multiple declaration sites remain separate.
-`body_normalized_token_count` counts normalized syntax tokens in the callable
-body, excluding the signature, comments and outer body delimiters. It is stable
-under formatting and identifier or literal spelling changes. A nested function
-literal contributes to its enclosing body's count. Counts across languages are
-approximate and are not equivalent statements or execution costs. The field is
-`null` when unavailable, including bodyless declarations, syntax recovery and
-languages not yet supported; currently only Go is supported.
+`body_normalized_token_count` estimates callable body size from syntax tokens.
+It excludes the signature, outer block delimiters, comments, whitespace-only
+leaves, comma and semicolon tokens, and optional leading TypeScript union and
+intersection operators. Plain literals count once. For interpolated strings,
+the count includes embedded syntax and ignores surrounding text and quotes.
+Nested functions contribute to the enclosing body. Changes to syntax such as
+adding grouping parentheses can change the count. Counts are approximate across
+languages. The value is null for bodyless declarations, syntax recovery and
+unsupported languages. Currently Go, Python, JavaScript, TypeScript, Java, Kotlin, Scala, Rust, C, C++ and C# are supported.
 `summary.file_count` counts files contributing records, `record_count` counts
 records, and `skipped_files` lists `rel_path` and `reason` when indexed source
 or blob identity is unavailable.

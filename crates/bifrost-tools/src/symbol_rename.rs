@@ -971,6 +971,7 @@ mod tests {
 
     fn unresolved_outcome(status: DefinitionLookupStatus) -> DefinitionLookupOutcome {
         DefinitionLookupOutcome {
+            selection_reason: None,
             selected_sites: Vec::new(),
             inventory_evidence: None,
             incomplete_evidence: None,

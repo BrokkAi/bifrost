@@ -3171,6 +3171,37 @@ impl CodeUnitIndex for CppAnalyzer {
         self.c_reading_ranges(token, code_unit).unwrap_or(ranges)
     }
 
+    fn ranges_with_body_normalized_token_counts(
+        &self,
+        code_unit: &CodeUnit,
+    ) -> Vec<(brokk_bifrost_core::analyzer::model::Range, Option<u32>)> {
+        let scope = AnalyzerQueryScope::new(self);
+        let ranges = self
+            .inner
+            .ranges_with_body_normalized_token_counts(code_unit);
+        if !ranges.is_empty() {
+            return ranges;
+        }
+        if let Some(generated) = self
+            .macro_composed_fields(code_unit.source())
+            .iter()
+            .find(|candidate| candidate.unit == *code_unit)
+        {
+            return generated
+                .ranges
+                .iter()
+                .map(|range| (*range, None))
+                .collect();
+        }
+        if let Some(provisional) = self.reconciled_provisional(code_unit) {
+            return self
+                .inner
+                .ranges_with_body_normalized_token_counts(&provisional);
+        }
+        self.c_reading_ranges_with_body_normalized_token_counts(scope.token(), code_unit)
+            .unwrap_or(ranges)
+    }
+
     fn ranges_with_limit(
         &self,
         code_unit: &CodeUnit,

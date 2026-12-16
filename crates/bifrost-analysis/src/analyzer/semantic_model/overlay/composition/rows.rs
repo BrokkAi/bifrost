@@ -2404,7 +2404,7 @@ impl GroupProjection<'_> {
                 super::SameIdMemberAdjudication::Joined(_) => false,
                 super::SameIdMemberAdjudication::Refused(_) => true,
                 super::SameIdMemberAdjudication::NotApplicable => {
-                    declaration_records_conflict(&matched)
+                    member_declaration_records_conflict(&matched)
                 }
             };
             for activated in matched.records {

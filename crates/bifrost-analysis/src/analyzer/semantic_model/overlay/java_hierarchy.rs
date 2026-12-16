@@ -24,10 +24,7 @@ impl SemanticModelOverlay {
             Some(inventory) => (inventory.supertypes.clone(), inventory.supertypes_complete),
             None => (owner.hierarchy.clone(), false),
         };
-        Ok((
-            parents,
-            complete && source.provenance.completeness == SemanticModelCompleteness::Complete,
-        ))
+        Ok((parents, complete && symbol_exhaustion_allowed(source)))
     }
 
     #[doc(hidden)]
@@ -55,7 +52,7 @@ impl SemanticModelOverlay {
                 }
                 Ok((
                     owner.hierarchy.clone(),
-                    current.provenance.completeness == SemanticModelCompleteness::Complete,
+                    symbol_exhaustion_allowed(current),
                     None,
                 ))
             },
@@ -92,7 +89,7 @@ impl SemanticModelOverlay {
                 {
                     return Ok((
                         inventory.supertypes.clone(),
-                        inventory.supertypes_complete,
+                        inventory.supertypes_complete && symbol_exhaustion_allowed(current),
                         Some(owner.type_parameters.clone()),
                     ));
                 }
@@ -108,7 +105,9 @@ impl SemanticModelOverlay {
                 let owner = owner.ok_or(JavaHierarchyIncomplete::MissingHierarchy)?;
                 Ok((
                     owner.hierarchy.clone(),
-                    current.callable_surface_complete && !current.provenance.ambiguous,
+                    current.callable_surface_complete
+                        && symbol_exhaustion_allowed(current)
+                        && !current.provenance.ambiguous,
                     None,
                 ))
             },
@@ -191,6 +190,11 @@ impl SemanticModelOverlay {
             };
             let mut path_parameters = path_parameters;
             path_parameters.push(parameters);
+            if !complete {
+                answer
+                    .incomplete
+                    .push(JavaHierarchyIncomplete::MissingHierarchy);
+            }
             if current.id == target.id {
                 answer.witness.get_or_insert(JavaHierarchyWitness {
                     declarations: path,
@@ -198,11 +202,6 @@ impl SemanticModelOverlay {
                     edges: path_edges,
                 });
                 continue;
-            }
-            if !complete {
-                answer
-                    .incomplete
-                    .push(JavaHierarchyIncomplete::MissingHierarchy);
             }
             for edge in &edges {
                 if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {

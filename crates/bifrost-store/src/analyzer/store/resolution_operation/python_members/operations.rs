@@ -605,7 +605,12 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
     let operations = indices
         .into_iter()
         .map(|index| &inventory[index])
-        .filter(|mutation| mutation.matches_name(spelling))
+        .filter(|mutation| {
+            mutation.matches_name(spelling)
+                || mutation.replaces_instance_dict()
+                || mutation.replaces_instance_class()
+                || mutation.mutates_class_getattribute()
+        })
         .map(|mutation| mutation.operation(owners, self.witness()))
         .collect::<Vec<_>>();
     Ok(operations)
@@ -874,7 +879,9 @@ pub(in crate::analyzer::store::resolution_operation) struct OperationRow {
     structural: bool,
     instance_receiver: bool,
     site: u32,
-    form: u8,
+    pub(super) form: u8,
+    pub(super) replaces_dict: bool,
+    pub(super) replaces_class: bool,
     pub(super) callee: Option<SemanticId>,
     pub(super) receiver: Option<SemanticId>,
     owners: std::rc::Rc<[SemanticId]>,
@@ -1056,6 +1063,52 @@ pub(in crate::analyzer::store::resolution_operation) fn source_rows(
         operations.len()
     ));
     Ok(Read::ready(operations))
+}
+
+pub(in crate::analyzer::store::resolution_operation) fn instance_replacement_reason(
+    row: &OperationRow,
+    reference: SemanticId,
+) -> ResolutionIncompleteReason {
+    ResolutionIncompleteReason::UnsupportedSemantic(
+        row.receiver.or(row.callee).unwrap_or(reference),
+    )
+}
+
+/// Collect proven instance `__class__` replacements across every non-fixed
+/// owner of a runtime `super()` lookup, independent of which owners declare
+/// the requested member spelling.
+pub(in crate::analyzer::store::resolution_operation) fn super_class_replacements(
+    rules: &super::super::python_demand::PythonRules<'_, '_, '_>,
+    reference: SemanticId,
+    query_obligations: &std::cell::RefCell<
+        crate::analyzer::resolution::query_obligations::NodeQueryObligations,
+    >,
+    spelling: &str,
+    owners: &[SemanticId],
+) -> Result<Read<Vec<(OperationRow, ResolutionCompletion)>>> {
+    let owners: Vec<SemanticId> = owners
+        .iter()
+        .copied()
+        .filter(|owner| !fixed_owner(rules.ready, *owner))
+        .collect();
+    if owners.is_empty() {
+        return Ok(Read::ready(Vec::new()));
+    }
+    rules.record_dynamic_receiver_scope(reference, query_obligations)?;
+    let rows = rules.mutations.operations_for_owners(spelling, &owners)?;
+    let mut replacements = Vec::new();
+    for row in rows {
+        if !rules.session.scope_step() || rules.cancellation.is_cancelled() {
+            return Ok(Read::Cancelled(ResolutionCompletion::Complete));
+        }
+        if !row.replaces_class {
+            continue;
+        }
+        if let OperationProof::Instance(effect) = prove(rules, &row, &[])? {
+            replacements.push((row, effect));
+        }
+    }
+    Ok(Read::ready(replacements))
 }
 
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -1414,11 +1467,19 @@ pub(super) fn classify(
         OperationProof::NoEffect => {
             return Ok(AccessRowPoll::Observed(ResolutionCompletion::Complete));
         }
+        OperationProof::Instance(_)
+            if half.super_cursor.is_some()
+                && (!row.replaces_class
+                    || half
+                        .member_values
+                        .iter()
+                        .all(|value| matches!(value, ResolutionSlotValue::TypeObject(_, _)))) =>
+        {
+            return Ok(AccessRowPoll::Observed(ResolutionCompletion::Complete));
+        }
         OperationProof::Instance(completion) | OperationProof::Possible { completion, .. } => {
             completion.combine(&ResolutionCompletion::incomplete([
-                ResolutionIncompleteReason::UnsupportedSemantic(
-                    row.receiver.or(row.callee).unwrap_or(context.reference),
-                ),
+                instance_replacement_reason(row, context.reference),
             ]))
         }
     };
@@ -1477,9 +1538,7 @@ pub(super) fn observe_access(
             ),
             visit: HierarchyProviderVisit::Observed,
             completion: completion.combine(&ResolutionCompletion::incomplete([
-                ResolutionIncompleteReason::UnsupportedSemantic(
-                    row.receiver.or(row.callee).unwrap_or(context.reference),
-                ),
+                instance_replacement_reason(row, context.reference),
             ])),
             inventory_complete: None,
         });
@@ -1505,6 +1564,7 @@ pub(in crate::analyzer::store::resolution_operation) struct StructuralMutation {
     classes: Vec<SemanticId>,
     builtins: bool,
     open_receiver: bool,
+    instance_receiver: bool,
     mount: u32,
     site: u32,
     form: u8,
@@ -1570,8 +1630,10 @@ impl StructuralMutation {
             mount: self.mount,
             site: self.site,
             form: self.form,
+            replaces_dict: self.replaces_instance_dict(),
+            replaces_class: self.replaces_instance_class(),
             structural: true,
-            instance_receiver: self.receiver_kind == "method_receiver",
+            instance_receiver: self.instance_receiver,
             callee: None,
             receiver: self.receiver,
             owners: std::rc::Rc::from(owners),
@@ -1597,6 +1659,17 @@ impl StructuralMutation {
                 }
             })
     }
+    fn replaces_instance_dict(&self) -> bool {
+        !matches!(self.form, 3 | 4) && self.matches_name("__dict__")
+    }
+    fn replaces_instance_class(&self) -> bool {
+        !matches!(self.form, 3 | 4) && self.matches_name("__class__")
+    }
+    fn mutates_class_getattribute(&self) -> bool {
+        !self.instance_receiver
+            && !matches!(self.form, 3 | 4)
+            && self.matches_name("__getattribute__")
+    }
 }
 
 // Alternatives join by openness, independent of the alias worklist order.
@@ -1607,6 +1680,15 @@ enum StructuralReceiverKind {
     Parameter,
     Attribute,
     UnresolvedName,
+}
+
+fn instance_only_receiver(
+    kind: Option<StructuralReceiverKind>,
+    non_instance: bool,
+    open: bool,
+    has_receiver: bool,
+) -> bool {
+    !non_instance && !open && has_receiver && kind == Some(StructuralReceiverKind::MethodReceiver)
 }
 
 impl StructuralReceiverKind {
@@ -1751,6 +1833,7 @@ fn read_structural_mutations(
                 let mut classes = Vec::new();
                 let mut builtins = false;
                 let mut open_receiver = false;
+                let mut non_instance_receiver = false;
                 let mut receiver_kind = None;
                 if let Some(receiver) = receiver {
                     let mut pending = vec![StructuralAlias::Reference(blob, mount, receiver)];
@@ -1826,6 +1909,8 @@ fn read_structural_mutations(
                         {
                             let owners = parameter_classes(blob, mount, parameter)?;
                             open_receiver |= owners.is_empty();
+                            non_instance_receiver |=
+                                owners.is_empty() || !owners.iter().all(|(_, instance)| *instance);
                             receiver_kind = receiver_kind.max(Some(if owners.is_empty() {
                                 StructuralReceiverKind::Parameter
                             } else if owners.iter().all(|(_, instance)| *instance) {
@@ -1882,7 +1967,10 @@ fn read_structural_mutations(
                             open_receiver = true;
                             continue;
                         }
+                        non_instance_receiver |= !state.selection.residual.is_empty()
+                            || !state.selection.unbound.is_empty();
                         if state.selection.selected.is_empty() {
+                            non_instance_receiver = true;
                             if name == "__builtins__" {
                                 builtins = true;
                             } else {
@@ -1909,6 +1997,7 @@ fn read_structural_mutations(
                             };
                             match event.kind {
                         ResolutionBindingEventKind::Import => {
+                            non_instance_receiver = true;
                             for import in rows.imports.iter().filter(|import| import.binding_event == Some(event.event)) {
                                 let key = (summary, blob, import.import_site.get(), mount);
                                 let selected = if let Some(cached) = selected_import_containers.get(&key) {
@@ -1948,6 +2037,7 @@ fn read_structural_mutations(
                             }
                         }
                         ResolutionBindingEventKind::Class => {
+                            non_instance_receiver = true;
                             if let Some(authored)=event.authored
                                 && let Some(key)=connection.prepare_cached("SELECT semantic_key FROM resolution_semantic_sites WHERE blob_id=?1 AND source_site=?2 AND semantic_role='definition'")?.query_row(
                                     rusqlite::params![blob,authored],|row|row.get::<_,u32>(0)).optional()? {
@@ -1964,6 +2054,7 @@ fn read_structural_mutations(
                                 Vec::new()
                             };
                             open_receiver |= owners.is_empty();
+                            non_instance_receiver |= owners.is_empty() || !owners.iter().all(|(_, instance)| *instance);
                             receiver_kind = receiver_kind.max(Some(if owners.is_empty() {
                                 StructuralReceiverKind::Parameter
                             } else {
@@ -1992,6 +2083,7 @@ fn read_structural_mutations(
                     classes,
                     builtins,
                     open_receiver,
+                    instance_receiver: instance_only_receiver(receiver_kind, non_instance_receiver, open_receiver, receiver.is_some()),
                     mount,
                     site,
                     form,
@@ -2112,7 +2204,7 @@ const ALL_STRUCTURAL_MUTATIONS_SQL: &str = "SELECT mounts.blob_id,op.receiver_re
          CROSS JOIN python_member_operations op ON op.blob_id=mounts.blob_id AND op.effect IN (1,2)
          WHERE mounts.storage_language='python'
          UNION
-         SELECT mounts.blob_id,receiver.source_site,writes.write_receiver,0,json_array(name.spelling),mounts.mount_ordinal,writes.site,7
+         SELECT DISTINCT mounts.blob_id,coalesce(receiver.source_site,incoming_receiver.source_site),writes.write_receiver,0,json_array(name.spelling),mounts.mount_ordinal,writes.site,7
          FROM resolution_unit_summary_members member
          CROSS JOIN temp.selected_unit_member_paths selected_member
           ON member.summary_id=?1 AND selected_member.summary_id=member.summary_id
@@ -2129,6 +2221,9 @@ const ALL_STRUCTURAL_MUTATIONS_SQL: &str = "SELECT mounts.blob_id,op.receiver_re
          CROSS JOIN resolution_qualified_routes qualified ON qualified.blob_id=target.blob_id AND qualified.reference=target.semantic_key
          LEFT JOIN resolution_binding_projections projection ON projection.blob_id=qualified.blob_id AND projection.output_slot=qualified.qualifier_slot AND projection.kind<>2
          LEFT JOIN resolution_semantic_sites receiver ON receiver.blob_id=projection.blob_id AND receiver.semantic_key=projection.reference AND receiver.semantic_role='reference'
+         LEFT JOIN resolution_type_transfers transfer ON transfer.blob_id=qualified.blob_id AND transfer.target_slot=qualified.qualifier_slot AND transfer.kind=11 AND transfer.value_transform=0
+         LEFT JOIN resolution_binding_projections incoming ON incoming.blob_id=transfer.blob_id AND incoming.output_slot=transfer.source_slot AND incoming.kind<>2
+         LEFT JOIN resolution_semantic_sites incoming_receiver ON incoming_receiver.blob_id=incoming.blob_id AND incoming_receiver.semantic_key=incoming.reference AND incoming_receiver.semantic_role='reference'
          WHERE mounts.storage_language='python'
          ORDER BY 6,7,8";
 
@@ -2152,7 +2247,7 @@ const PARENT_STRUCTURAL_MUTATIONS_SQL: &str = "SELECT mounts.blob_id,op.receiver
               (op.name_kind=1 AND (substr('__mro_entries__',1,length(n.spelling))=n.spelling OR
                  (op.form NOT IN (3,4) AND substr('__bases__',1,length(n.spelling))=n.spelling))))))))
          UNION
-         SELECT mounts.blob_id,receiver.source_site,writes.write_receiver,0,json_array(name.spelling),mounts.mount_ordinal,writes.site,7
+         SELECT DISTINCT mounts.blob_id,coalesce(receiver.source_site,incoming_receiver.source_site),writes.write_receiver,0,json_array(name.spelling),mounts.mount_ordinal,writes.site,7
          FROM resolution_unit_summary_members member
          CROSS JOIN temp.selected_unit_member_paths selected_member
           ON member.summary_id=?1 AND selected_member.summary_id=member.summary_id
@@ -2169,11 +2264,63 @@ const PARENT_STRUCTURAL_MUTATIONS_SQL: &str = "SELECT mounts.blob_id,op.receiver
          CROSS JOIN resolution_qualified_routes qualified ON qualified.blob_id=target.blob_id AND qualified.reference=target.semantic_key
          LEFT JOIN resolution_binding_projections projection ON projection.blob_id=qualified.blob_id AND projection.output_slot=qualified.qualifier_slot AND projection.kind<>2
          LEFT JOIN resolution_semantic_sites receiver ON receiver.blob_id=projection.blob_id AND receiver.semantic_key=projection.reference AND receiver.semantic_role='reference'
+         LEFT JOIN resolution_type_transfers transfer ON transfer.blob_id=qualified.blob_id AND transfer.target_slot=qualified.qualifier_slot AND transfer.kind=11 AND transfer.value_transform=0
+         LEFT JOIN resolution_binding_projections incoming ON incoming.blob_id=transfer.blob_id AND incoming.output_slot=transfer.source_slot AND incoming.kind<>2
+         LEFT JOIN resolution_semantic_sites incoming_receiver ON incoming_receiver.blob_id=incoming.blob_id AND incoming_receiver.semantic_key=incoming.reference AND incoming_receiver.semantic_role='reference'
          WHERE mounts.storage_language='python' AND name.spelling IN ('__bases__','__mro_entries__')
          ORDER BY 6,7,8";
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mixed_class_and_self_remains_an_open_non_instance_mutation() {
+        let make = |kind, non_instance| StructuralMutation {
+            containers: Vec::new(),
+            classes: vec![SemanticId::local(0, 1)],
+            builtins: false,
+            open_receiver: false,
+            instance_receiver: instance_only_receiver(kind, non_instance, false, true),
+            mount: 0,
+            site: 1,
+            form: 1,
+            receiver_kind: kind
+                .map(StructuralReceiverKind::label)
+                .unwrap_or("unresolved_name"),
+            receiver: None,
+            names: vec!["plain".into()],
+            name_kind: 0,
+        };
+        let class = make(None, true);
+        assert!(!class.instance_receiver);
+        assert!(dynamic_receiver_obligation(&[class]).is_none());
+        let mixed = make(Some(StructuralReceiverKind::MethodReceiver), true);
+        assert!(!mixed.instance_receiver);
+        assert!(dynamic_receiver_obligation(&[mixed]).is_some());
+        let instance = make(Some(StructuralReceiverKind::MethodReceiver), false);
+        assert!(instance.instance_receiver);
+        assert!(dynamic_receiver_obligation(&[instance]).is_some());
+        let cls = make(Some(StructuralReceiverKind::ClassReceiver), true);
+        assert!(!cls.instance_receiver);
+        assert!(dynamic_receiver_obligation(&[cls]).is_some());
+    }
+    #[test]
+    fn structural_receiver_transfer_codes_match_encoding() {
+        use brokk_bifrost_core::analyzer::resolution_facts::{
+            ALL_RESOLUTION_TYPE_TRANSFER_KINDS, ResolutionTypeTransferKind,
+        };
+        assert_eq!(
+            ALL_RESOLUTION_TYPE_TRANSFER_KINDS
+                .iter()
+                .position(|kind| *kind == ResolutionTypeTransferKind::Receiver),
+            Some(11)
+        );
+        assert_eq!(
+            crate::analyzer::store::resolution_prepare::typed_rows::value_transform_code(
+                crate::analyzer::resolution::TypeTransferValueTransform::Preserve
+            ),
+            0
+        );
+    }
     use super::super::super::python_lexical::PythonBindingProfile;
     use super::*;
     use crate::analyzer::store::AnalyzerStore;

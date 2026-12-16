@@ -18,7 +18,7 @@ name = "brokk_bifrost_js_ts"
 [dependencies]
 icu_properties = "=2.2.0"
 js-semver = "1.0.0"
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.17.1" }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.17.2" }
 # `scan_files_for_seeds` and the usage-index builder walk the workspace file set
 # in parallel; these are the seam's only two rayon sites and both moved here.
 rayon = "1.10.0"
@@ -53,7 +53,7 @@ test-support = ["brokk-bifrost-core/test-support"]
 
 [dev-dependencies]
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.17.1", features = ["test-support"] }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.17.2", features = ["test-support"] }
 tempfile = "3.23.0"
 # Test fakes of `JsTsSource` answer `CodeUnitIndex::indexed_blob_oid`, whose type is git2's.
 git2 = { version = "0.20.2", default-features = false }

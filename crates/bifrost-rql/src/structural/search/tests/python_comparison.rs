@@ -578,7 +578,7 @@ fn comparison_chains_are_selectable_and_role_queries_are_incomplete() {
         .flat_map(|operators| {
             operators
                 .iter()
-                .map(|operator| operator.text(facts.source()))
+                .map(|operator| operator.span.text(facts.source()))
         })
         .collect::<Vec<_>>();
     assert_eq!(texts, ["<", "<"]);

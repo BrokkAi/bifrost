@@ -12604,11 +12604,12 @@ mod tests {
                 "self.make",
                 Open,
             ),
+            // #21554: a form-7 write may shadow the method with a replacement.
             (
                 "method a field assignment replaces",
                 "class Maker:\n    def make(self):\n        return 1\n    def swap(self, replacement):\n        self.make = replacement\n    def run(self):\n        return self.make()\n",
                 "self.make",
-                Value,
+                Open,
             ),
             (
                 "set-only descriptor field",

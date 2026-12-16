@@ -2864,17 +2864,12 @@ pub(crate) fn exact_ruby_external_call(
     tree: &Tree,
     site: &ResolvedReferenceSite,
     cancellation: Option<&CancellationToken>,
-) -> Option<(ExactExternalCallProof, ResolverOwnedExternalCalleeIdentity)> {
+) -> Option<(
+    Option<ExactExternalCallProof>,
+    ResolverOwnedExternalCalleeIdentity,
+)> {
     let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), cancellation);
-    let proof = exact_ruby_external_call_in_session(
-        analyzer,
-        file,
-        source,
-        tree,
-        site,
-        &session,
-        cancellation,
-    );
+    let proof = exact_ruby_external_call_in_session(analyzer, file, source, tree, site, &session);
     // The proof cannot carry a verdict; the session's joins the current
     // captures, where its ambient marks went.
     analyzer.join_reuse_verdict(
@@ -2892,8 +2887,10 @@ fn exact_ruby_external_call_in_session(
     tree: &Tree,
     site: &ResolvedReferenceSite,
     session: &ResolutionSession,
-    cancellation: Option<&CancellationToken>,
-) -> Option<(ExactExternalCallProof, ResolverOwnedExternalCalleeIdentity)> {
+) -> Option<(
+    Option<ExactExternalCallProof>,
+    ResolverOwnedExternalCalleeIdentity,
+)> {
     let ruby = resolve_analyzer::<RubyAnalyzer>(analyzer)?;
     let overlay = analyzer.semantic_model_overlay_read().published();
     let mut provider = RubyDefinitionProvider::new(ruby, session);
@@ -2923,37 +2920,6 @@ fn exact_ruby_external_call_in_session(
     let application = ruby_written_application(call, source)?;
     let parameter_count = ruby_written_arity(&application)?;
 
-    if receiver_node.is_none() && member_name == "system" {
-        if !ruby_bare_core_method_is_proven(&provider, &context, call, source) {
-            return None;
-        }
-        // A singleton self may see a singleton method as well as Kernel's
-        // instance method; this fallback does not prove their lookup order.
-        if context.enclosing_receiver()?.mode == RubyReceiverMode::Class {
-            return None;
-        }
-        let constants = RubyOverlayConstants::new(overlay.as_deref());
-        let owner = ruby_unshadowed_external_type(ruby, session, constants, "Kernel")?;
-        let member =
-            constants.callable(&owner, "system", &application, RubyReceiverMode::Instance)?;
-        let proof = ExactExternalCallProof::for_ruby_unshadowed_external(
-            &owner.qualified_name,
-            &member.name,
-            parameter_count,
-            false,
-        );
-        let identity = ResolverOwnedExternalCalleeIdentity::new(
-            Language::Ruby,
-            owner.qualified_name.clone(),
-            member.name.clone(),
-        )
-        .with_ruby_member_domain(false);
-        return match session.finish((proof, identity)) {
-            BoundedResolution::Complete { value, .. } => Some(value),
-            _ => None,
-        };
-    }
-
     let receiver_node = receiver_node?;
     let receiver = context
         .expression_receiver_type(receiver_node)
@@ -2980,70 +2946,41 @@ fn exact_ruby_external_call_in_session(
     // owner, so check this result identity independently.
     let owner = ruby_unshadowed_external_type(ruby, session, constants, &receiver.owner_fq_name)?;
     let member = constants.callable(&owner, member_name, &application, receiver.mode)?;
-    // #9336: the model answers for the singleton method only while the
-    // workspace leaves it alone. The caller's file carries the #3494
-    // method-table rules, including refinements active at the call. The
-    // workspace declares nothing for an external constant, so a rewrite can
-    // also sit in any other file; the memoized workspace scan reads those.
-    if receiver.mode == RubyReceiverMode::Class
-        && (!ruby_caller_file_keeps_method_table(&provider, file, root, call, source, member_name)
-            || !ruby.external_singleton_mutation_free(&owner.qualified_name, member_name, &|| {
-                cancellation.is_none_or(|cancellation| !cancellation.is_cancelled())
-            }))
-    {
-        return None;
+    // External singleton method tables can be changed by arbitrary Ruby code.
+    if receiver.mode == RubyReceiverMode::Class {
+        if !matches!(receiver_node.kind(), "constant" | "scope_resolution") {
+            return None;
+        }
+        // This walks the scope/name AST fields and rejects non-constant roots.
+        context.constant_name_path(receiver_node)?;
+        let declared_arity = u32::try_from(member.structured_signature()?.parameters.len()).ok()?;
+        let identity = ResolverOwnedExternalCalleeIdentity::new(
+            Language::Ruby,
+            owner.qualified_name.clone(),
+            member.name.clone(),
+        )
+        .with_ruby_member_domain(true)
+        .with_declared_shape(declared_arity, true);
+        return match session.finish((None, identity)) {
+            BoundedResolution::Complete { value, .. } => Some(value),
+            _ => None,
+        };
     }
     let proof = ExactExternalCallProof::for_ruby_unshadowed_external(
         &owner.qualified_name,
         &member.name,
         parameter_count,
-        receiver.mode == RubyReceiverMode::Class,
     );
     let identity = ResolverOwnedExternalCalleeIdentity::new(
         Language::Ruby,
         owner.qualified_name.clone(),
         member.name.clone(),
     )
-    .with_ruby_member_domain(receiver.mode == RubyReceiverMode::Class);
-    match session.finish((proof, identity)) {
+    .with_ruby_member_domain(false);
+    match session.finish((Some(proof), identity)) {
         BoundedResolution::Complete { value, .. } => Some(value),
         _ => None,
     }
-}
-
-/// Bare Ruby calls use the enclosing receiver and can fall through to Kernel.
-/// The fallback is deliberately narrower than the ordinary method resolver:
-/// unknown class ancestry, workspace dynamic hooks, or a lexical refinement
-/// means that `system` may select something other than Kernel#system.
-fn ruby_bare_core_method_is_proven(
-    provider: &RubyDefinitionProvider<'_>,
-    context: &BoundedRubyLookupContext<'_, '_>,
-    call: Node<'_>,
-    source: &str,
-) -> bool {
-    if ruby_has_active_refinement(context.root, call, source)
-        || ruby_has_dynamic_bare_dispatch(context.root, context.scope.lexical(), call, source)
-        || ruby_has_unknown_receiver_ancestry(provider, context, call, source)
-    {
-        return false;
-    }
-    let Some(receiver) = context.enclosing_receiver() else {
-        return false;
-    };
-    let Some(system_candidates) =
-        ruby_bare_method_candidates(provider, context, &receiver, "system")
-    else {
-        return false;
-    };
-    if !system_candidates.is_empty() {
-        return false;
-    }
-    let Some(method_missing_candidates) =
-        ruby_bare_method_candidates(provider, context, &receiver, "method_missing")
-    else {
-        return false;
-    };
-    method_missing_candidates.is_empty()
 }
 
 fn ruby_bare_method_candidates(
@@ -3170,76 +3107,6 @@ fn ruby_type_contains_dynamic_dispatch(root: Node<'_>, source: &str) -> bool {
     false
 }
 
-fn ruby_has_unknown_receiver_ancestry(
-    provider: &RubyDefinitionProvider<'_>,
-    context: &BoundedRubyLookupContext<'_, '_>,
-    call: Node<'_>,
-    source: &str,
-) -> bool {
-    let mut enclosing_types = Vec::new();
-    let mut ancestor = call;
-    while let Some(parent) = ancestor.parent() {
-        if parent.kind() == "class" {
-            enclosing_types.push(parent);
-        }
-        ancestor = parent;
-    }
-    for owner in enclosing_types {
-        if owner.kind() == "singleton_class" {
-            return true;
-        }
-        let Some(owner_name) = owner
-            .child_by_field_name("name")
-            .and_then(|name| context.resolve_constant_owner(name))
-        else {
-            return true;
-        };
-        if ruby_owner_ancestry_is_unknown(provider, context.file, &owner_name) {
-            return true;
-        }
-        if let Some(superclass) = owner.child_by_field_name("superclass")
-            && !ruby_known_core_ancestor(superclass, context)
-            && context.resolve_constant_owner(superclass).is_none()
-        {
-            return true;
-        }
-        let mut pending = vec![owner];
-        while let Some(node) = pending.pop() {
-            if node != owner && matches!(node.kind(), "class" | "module" | "singleton_class") {
-                continue;
-            }
-            if node.kind() == "call"
-                && node.child_by_field_name("method").is_some_and(|method| {
-                    matches!(
-                        ruby_node_text(method, source),
-                        "include" | "prepend" | "extend"
-                    )
-                })
-            {
-                let Some(arguments) = node.child_by_field_name("arguments") else {
-                    return true;
-                };
-                let Some(argument) = arguments.named_child(0) else {
-                    return true;
-                };
-                if context.resolve_constant_owner(argument).is_none() {
-                    return true;
-                }
-            }
-            push_named_children_reversed(node, &mut pending);
-        }
-    }
-    false
-}
-
-fn ruby_owner_ancestry_is_unknown(
-    provider: &RubyDefinitionProvider<'_>,
-    file: &ProjectFile,
-    owner: &str,
-) -> bool {
-    ruby_closed_ancestry(provider, file, owner).is_none()
-}
-
 /// The workspace declarations of `owner` and of every ancestor it can reach
 /// through a superclass, `include`, `prepend` or `extend`, when each of them is
 /// declared exactly once and every written ancestor resolves. `None` means some
@@ -3338,18 +3205,6 @@ fn ruby_known_core_superclass(path: &RubyConstantPath) -> bool {
         path.segments.as_slice(),
         [name] if matches!(name.as_str(), "Object" | "BasicObject" | "Kernel" | "String")
     )
-}
-
-fn ruby_known_core_ancestor(node: Node<'_>, context: &BoundedRubyLookupContext<'_, '_>) -> bool {
-    let Some(path) = context.constant_name_path(node) else {
-        return false;
-    };
-    path.segments.len() == 1
-        && matches!(
-            path.segments[0].as_str(),
-            "Object" | "BasicObject" | "Kernel" | "String"
-        )
-        && !path.absolute
 }
 
 /// Hook methods Ruby calls on a class or module when its method table or its
@@ -3452,9 +3307,7 @@ const RUBY_METHOD_TABLE_DEFINERS: &[&str] = &[
 /// file -- is not seen. That is the stated limit of the proof, not an
 /// oversight: an unbounded workspace scan per call is not an option, and the
 /// files that declare the owner and call it are where Ruby code rewrites a
-/// class in practice. A constant that only an activated model declares has no
-/// declaring file, so its singleton calls read every workspace file once per
-/// snapshot instead (see [`ruby_file_keeps_external_singleton`]).
+/// class in practice. Modeled singleton calls do not use this proof.
 pub(crate) fn ruby_member_selection_closed(
     analyzer: &dyn IAnalyzer,
     file: &ProjectFile,
@@ -3832,168 +3685,6 @@ fn ruby_definer_names_avoid(call: Node<'_>, source: &str, member: &str) -> bool 
         ruby_symbol_or_string_value(argument, source)
             .is_some_and(|name| name != member && member.strip_suffix('=') != Some(&name))
     })
-}
-
-/// Calls on a constant, beyond the evaluators, that change its singleton
-/// method lookup or hand the constant itself to a block.
-const RUBY_SINGLETON_TABLE_WRITERS: &[&str] = &[
-    "extend",
-    "prepend",
-    "include",
-    "module_function",
-    "private_class_method",
-    "public_class_method",
-    "tap",
-    "then",
-    "yield_self",
-    "itself",
-];
-
-/// Calls that run source text, or read, write or remove a constant by name.
-const RUBY_REFLECTIVE_REWRITERS: &[&str] = &[
-    "eval",
-    "instance_eval",
-    "class_eval",
-    "module_eval",
-    "const_get",
-    "const_set",
-    "remove_const",
-];
-
-/// Whether one workspace file leaves the singleton method `member` of the
-/// external constant `owner` (its `::`-joined model path) as the activated
-/// model declares it (#9336).
-///
-/// The workspace declares nothing for an external constant, so a rewrite can
-/// sit in any file (`config/initializers/patch.rb`). This reads every
-/// reference to the constant, and every call that could reach it without one:
-///
-/// * A reference may receive an ordinary call, name the object of a
-///   `def Owner.other`, be the name or superclass of a declaration (a
-///   workspace declaration of the constant already takes precedence over the
-///   model), or be a constant argument of `include`/`extend`/`prepend`. It
-///   may not receive an evaluator, a writer from
-///   [`RUBY_SINGLETON_TABLE_WRITERS`] or a definer that can name `member`,
-///   open `class << Owner` or `def Owner.member`, and it may not escape as a
-///   value (an assignment, an argument, a constant reassignment).
-/// * Source-text evaluation (`eval`, a string `class_eval`) keeps it open
-///   anywhere, as do `const_set`/`remove_const` of a run-time name and
-///   `const_get`/`const_set`/`remove_const` or a `send` of one of them that
-///   names the constant literally.
-///
-/// A relative reference matches every constant path it can end; that only
-/// keeps more calls open. Reflection that computes a constant name at run
-/// time and reads it (`Object.const_get(name)`), or a method name it sends
-/// (`receiver.send(name)`), is not followed. A file over `max_nodes` keeps
-/// the member open.
-pub(crate) fn ruby_file_keeps_external_singleton(
-    root: Node<'_>,
-    source: &str,
-    owner: &str,
-    member: &str,
-    max_nodes: usize,
-) -> bool {
-    let names_owner = |path: &str, absolute: bool| {
-        owner
-            .strip_suffix(path)
-            .is_some_and(|prefix| prefix.is_empty() || (!absolute && prefix.ends_with("::")))
-    };
-    let mut pending = vec![root];
-    let mut visited = 0usize;
-    while let Some(node) = pending.pop() {
-        visited += 1;
-        if visited > max_nodes {
-            return false;
-        }
-        match node.kind() {
-            "call" => {
-                let method = node
-                    .child_by_field_name("method")
-                    .map_or("", |method| ruby_node_text(method, source));
-                let arguments = node.child_by_field_name("arguments");
-                let first_name = arguments
-                    .and_then(|arguments| arguments.named_child(0))
-                    .and_then(|argument| ruby_symbol_or_string_value(argument, source));
-                let reflective = match method {
-                    "eval" => true,
-                    // A block body is ordinary code this walk reads; an
-                    // argument is source text it cannot.
-                    "instance_eval" | "class_eval" | "module_eval" => arguments.is_some(),
-                    "const_get" => first_name.is_some_and(|name| {
-                        names_owner(name.trim_start_matches("::"), name.starts_with("::"))
-                    }),
-                    "const_set" | "remove_const" => first_name.is_none_or(|name| {
-                        names_owner(name.trim_start_matches("::"), name.starts_with("::"))
-                    }),
-                    "send" | "__send__" | "public_send" => first_name
-                        .is_some_and(|name| RUBY_REFLECTIVE_REWRITERS.contains(&name.as_str())),
-                    _ => false,
-                };
-                if reflective {
-                    return false;
-                }
-            }
-            "constant" | "scope_resolution"
-                if node
-                    .parent()
-                    .is_none_or(|parent| parent.kind() != "scope_resolution") =>
-            {
-                let path = brokk_bifrost_ruby::declarations::extract_name_path(node, source);
-                if names_owner(&path.segments.join("::"), path.absolute)
-                    && !ruby_reference_keeps_singleton(node, source, member)
-                {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-        push_named_children_reversed_as(node, &mut pending, |child| child);
-    }
-    true
-}
-
-/// Whether one reference to an external constant leaves its singleton method
-/// `member` alone. See [`ruby_file_keeps_external_singleton`] for the rules.
-fn ruby_reference_keeps_singleton(reference: Node<'_>, source: &str, member: &str) -> bool {
-    let Some(parent) = reference.parent() else {
-        return false;
-    };
-    let is_field = |field| {
-        parent
-            .child_by_field_name(field)
-            .is_some_and(|child| child.id() == reference.id())
-    };
-    match parent.kind() {
-        "call" if is_field("receiver") => {
-            let method = parent
-                .child_by_field_name("method")
-                .map_or("", |method| ruby_node_text(method, source));
-            if RUBY_METHOD_TABLE_DEFINERS.contains(&method) {
-                return ruby_definer_names_avoid(parent, source, member);
-            }
-            !RUBY_METHOD_TABLE_EVALUATORS.contains(&method)
-                && !RUBY_SINGLETON_TABLE_WRITERS.contains(&method)
-        }
-        "singleton_method" if is_field("object") => parent
-            .child_by_field_name("name")
-            .is_some_and(|name| ruby_node_text(name, source) != member),
-        "class" | "module" if is_field("name") => true,
-        // `Owner[k]` and `Owner[k] = v` call `[]` and `[]=` on the singleton;
-        // neither rewrites its method table.
-        "element_reference" if is_field("object") => true,
-        "superclass" => true,
-        "argument_list" => parent.parent().is_some_and(|call| {
-            call.kind() == "call"
-                && call.child_by_field_name("receiver").is_none()
-                && call.child_by_field_name("method").is_some_and(|method| {
-                    matches!(
-                        ruby_node_text(method, source),
-                        "include" | "extend" | "prepend"
-                    )
-                })
-        }),
-        _ => false,
-    }
 }
 
 /// The written application of one call: how many positional actuals it
@@ -4859,38 +4550,8 @@ pub(crate) fn receiver_class_of_expression(
             let constructors = ruby_argument_singleton_fresh(node, source)?;
             let context =
                 BoundedRubyLookupContext::build(&provider, file, source, root, span.start);
-            // The typer assumes `Const.new` builds a `Const`. A modeled
-            // external class keeps that promise while the workspace leaves its
-            // `new` alone, the guard the external-call path applies to a
-            // constructor call. A workspace class proves nothing: `new`,
-            // `allocate` and `initialize` (and anything it calls) can install
-            // singleton methods no bounded check rules out, and a
-            // workspace-class hypothesis could never close a call anyway.
-            let constructors_kept = constructors.iter().all(|constructor| {
-                constructor
-                    .child_by_field_name("receiver")
-                    .and_then(|receiver| context.constant_receiver_type(receiver))
-                    .is_some_and(|receiver| {
-                        provider.fqn(&receiver.owner_fq_name).is_empty()
-                            && ruby_caller_file_keeps_method_table(
-                                &provider,
-                                file,
-                                root,
-                                *constructor,
-                                source,
-                                "new",
-                            )
-                            && ruby.external_singleton_mutation_free(
-                                &receiver.owner_fq_name,
-                                "new",
-                                &|| {
-                                    cancellation
-                                        .is_none_or(|cancellation| !cancellation.is_cancelled())
-                                },
-                            )
-                    })
-            });
-            if !constructors_kept {
+            // External constructors can be rewritten outside the analyzed scope.
+            if !constructors.is_empty() {
                 return None;
             }
             context.expression_receiver_type(node)
@@ -4961,17 +4622,22 @@ pub(crate) fn resolve_definition_dispatch<'a>(
         }) {
             outcome = boundary_unchecked(
                 format!(
-                    "`{}` is declared by the activated Ruby model",
-                    proof.canonical_callee()
+                    "`{}.{}` is declared by the activated Ruby model",
+                    identity.owner_fqn(),
+                    identity.member()
                 ),
                 UnindexedClaim::external_boundary(identity.owner_fqn(), ClaimSubjectRole::Any),
             );
             let mut reference = outcome.reference.take().unwrap_or_else(|| site.clone());
-            reference.text = proof.canonical_callee().to_owned();
+            reference.text = format!("{}.{}", identity.owner_fqn(), identity.member());
             outcome.reference = Some(reference);
-            evidence.call_application = proof.call_application();
-            evidence.dispatch_extensibility = proof.dispatch_extensibility();
-            evidence.exact_external_call = Some(proof);
+            if let Some(proof) = proof {
+                evidence.call_application = proof.call_application();
+                evidence.dispatch_extensibility = proof.dispatch_extensibility();
+                evidence.exact_external_call = Some(proof);
+            } else {
+                evidence.call_application = CallApplicationKind::BoundReceiver;
+            }
             evidence.external_callee_identity = Some(identity);
         }
         // #3494: a resolved member call on an exact receiver whose method
