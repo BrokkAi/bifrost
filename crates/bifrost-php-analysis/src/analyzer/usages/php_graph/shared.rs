@@ -1,6 +1,7 @@
 use crate::analyzer::usages::php_graph::PhpAnalyzerFacts;
 
 use crate::analyzer::usages::php_graph::php_graph_source;
+use brokk_bifrost_analysis::analyzer::usages::inverted_edges::RootedUsageEdges;
 
 use brokk_bifrost_analysis::analyzer::usages::common::analyzed_files_for_language;
 
@@ -10,9 +11,7 @@ use brokk_bifrost_analysis::analyzer::usages::inverted_edges::EdgeNodeDomain;
 
 use brokk_bifrost_analysis::analyzer::usages::inverted_edges::UsageEdgeBuildOutput;
 
-use brokk_bifrost_core::analyzer::usages::inverted_edges::{
-    DeclarationKinds, UsageEdges, terminal_index,
-};
+use brokk_bifrost_core::analyzer::usages::inverted_edges::{DeclarationKinds, terminal_index};
 
 use brokk_bifrost_analysis::analyzer::usages::inverted_edges::build_edge_output;
 
@@ -38,6 +37,8 @@ use brokk_bifrost_core::analyzer::model::CodeUnit;
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
 use brokk_bifrost_core::analyzer::model::Language;
+
+use brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge;
 
 use crate::analyzer::PhpAnalyzer;
 
@@ -187,11 +188,13 @@ impl<'a> PhpEdgeResolver<'a> {
     {
         // The caller already read indexed declarations to select these nodes.
         // Retain their kinds instead of resolving every rendered name again.
-        let catalog = terminal_index(&brokk_bifrost_php::PhpKnowledge, nodes, |key| {
-            kinds
-                .get(key)
-                .expect("graph node has indexed declaration kinds")
-                .clone()
+        let knowledge = brokk_bifrost_php::PhpKnowledge;
+        let catalog = terminal_index(&knowledge, nodes, |key| {
+            knowledge.terminal_catalog_kinds(
+                kinds
+                    .get(key)
+                    .expect("graph node has indexed declaration kinds"),
+            )
         });
         self.build_php_edges(
             analyzer,
@@ -205,7 +208,7 @@ impl<'a> PhpEdgeResolver<'a> {
         analyzer: &dyn IAnalyzer,
         callers: &HashSet<String>,
         keep_file: F,
-    ) -> UsageEdges
+    ) -> RootedUsageEdges
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {

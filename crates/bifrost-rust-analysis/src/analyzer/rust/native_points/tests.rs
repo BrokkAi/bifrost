@@ -6675,6 +6675,190 @@ fn assert_enum_receiver_expression_type(expression: &str) {
 }
 
 #[test]
+#[hardwon("#21342: Rust point and reverse operations must retain valid warm completed-root reuse")]
+fn completed_root_rust_forward_reverse_warm_reuse() {
+    let source = "pub struct Item; pub fn run() { let _value = Item; }";
+    let (fixture, analyzer) = rust_source_project(source);
+    let file = fixture.file("src/lib.rs");
+    let tree = rust_tree(source);
+    let site = reference_site(source, "Item");
+    let cancellation = CancellationToken::new();
+    let factory = RustDefinitionOperationFactory::new(&analyzer, &cancellation).unwrap();
+    let SelectedResolutionOperationOpenOutcome::Ready(mut operation) =
+        factory.open_concrete_for_test(&cancellation).unwrap()
+    else {
+        panic!("selected Rust operation must open");
+    };
+    {
+        use brokk_bifrost_resolution::resolution::{SeamProfiled, SelectedTypedFactSource};
+        let first = operation.ready().typed_source();
+        let second = operation.ready().typed_source();
+        let first = SeamProfiled::observing(&first);
+        let second = SeamProfiled::observing(&second);
+        let authority = first
+            .typed_selection_authority()
+            .expect("Rust typed source must be attested");
+        assert_eq!(second.typed_selection_authority(), Some(authority));
+    }
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        SemanticModelActivationRead, SemanticModelOverlayStatus, SemanticModelWarmStage,
+    };
+    use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, capture_query_reads};
+    let completion = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+    let _models = AnalyzerQueryScope::with_semantic_model_activation_read(
+        &analyzer,
+        SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::Pending {
+                stage: SemanticModelWarmStage::SelectedNotPublished,
+                pending_acquisitions: Vec::new(),
+                shipped_pack_acquisition: None,
+            },
+        ),
+    );
+    {
+        use brokk_bifrost_resolution::resolution::{SeamProfiled, SelectedTypedFactSource};
+        let first = operation.ready().typed_source();
+        let first = SeamProfiled::observing(&first);
+        let (value, reads) = capture_query_reads(&analyzer, || {
+            brokk_bifrost_core::analyzer::carried_context::without_model_reads("authority", || {
+                first.typed_selection_authority()
+            })
+        });
+        assert!(value.is_some());
+        assert!(reads.keys().is_empty());
+        assert!(completion.captured_read_incompleteness().is_empty());
+    }
+    let before = operation.ready().operation_demand_state.hits_for_test();
+    for _ in 0..3 {
+        let query = BoundedReceiverQuery {
+            analyzer: &analyzer,
+            file: &file,
+            source,
+            tree: Some(&tree),
+            site: &site,
+            budget: ReceiverAnalysisBudget::default(),
+            cancellation: Some(&cancellation),
+        };
+        let (outcome, _, _) = factory.resolve_with_evidence(operation.as_mut(), query);
+        let BoundedResolution::Complete { value: outcome, .. } = outcome else {
+            panic!("Rust point must complete");
+        };
+        assert_eq!(
+            outcome.status,
+            DefinitionLookupStatus::Resolved,
+            "{outcome:?}"
+        );
+    }
+    let after_forward = operation.ready().operation_demand_state.hits_for_test();
+    assert!(
+        after_forward > before,
+        "the repeated Rust point must hit the completed-root memo"
+    );
+    let locator = brokk_bifrost_resolution::resolution::local_identity::SelectedSemanticLocator::for_reference_range(
+        "rust", "src/lib.rs", site.focus_start_byte, site.focus_end_byte,
+    );
+    for _ in 0..3 {
+        let confirmation = operation
+            .confirm_rust_reverse_references(Path::new("src/lib.rs"), &[&locator], &cancellation)
+            .unwrap();
+        let brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::RustReverseConfirmation::Ready(reports) = confirmation else { panic!("Rust reverse confirmation must complete"); };
+        assert!(
+            !reports.is_empty(),
+            "reverse confirmation must visit the reference"
+        );
+    }
+    assert!(completion.captured_read_incompleteness().is_empty());
+    assert!(
+        operation.ready().operation_demand_state.hits_for_test() > after_forward,
+        "repeated Rust reverse confirmation must hit the completed-root memo"
+    );
+}
+
+#[test]
+#[hardwon("#21342: binary model reads and gaps must survive fresh-scope completed-root reuse")]
+fn completed_root_binary_operator_replays_pending_model_reads() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        SemanticModelActivationRead, SemanticModelInput, SemanticModelOverlayStatus,
+        SemanticModelWarmStage,
+    };
+    use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, ReadKey, capture_query_reads};
+    let source = "struct A; impl std::ops::Add for A { type Output = A; fn add(self, _: A) -> A { self } } impl A { fn as_str(&self) -> &str { \"a\" } } fn run() { let q = A + A; let _ = q.as_str(); }";
+    let (fixture, analyzer) = rust_source_project(source);
+    let file = fixture.file("src/lib.rs");
+    let tree = rust_tree(source);
+    let site = reference_site(source, "as_str");
+    let cancellation = CancellationToken::new();
+    let factory = RustDefinitionOperationFactory::new(&analyzer, &cancellation).unwrap();
+    let SelectedResolutionOperationOpenOutcome::Ready(mut operation) =
+        factory.open_concrete_for_test(&cancellation).unwrap()
+    else {
+        panic!("operation");
+    };
+    let pending = || {
+        SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::Pending {
+                stage: SemanticModelWarmStage::SelectedNotPublished,
+                pending_acquisitions: Vec::new(),
+                shipped_pack_acquisition: None,
+            },
+        ))
+    };
+    let mut run = |input| {
+        let completion = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let _models = AnalyzerQueryScope::with_semantic_model_input(&analyzer, input);
+        let hits_before = operation.ready().operation_demand_state.hits_for_test();
+        let (outcome, reads) = capture_query_reads(&analyzer, || {
+            let query = BoundedReceiverQuery {
+                analyzer: &analyzer,
+                file: &file,
+                source,
+                tree: Some(&tree),
+                site: &site,
+                budget: ReceiverAnalysisBudget::default(),
+                cancellation: Some(&cancellation),
+            };
+            factory.resolve_with_evidence(operation.as_mut(), query)
+        });
+        let hits_after = operation.ready().operation_demand_state.hits_for_test();
+        let (outcome, _, _) = outcome;
+        let BoundedResolution::Complete { value: outcome, .. } = outcome else {
+            panic!("operator method must complete");
+        };
+        assert_eq!(
+            outcome.status,
+            DefinitionLookupStatus::Resolved,
+            "{outcome:?}"
+        );
+        let models = reads
+            .keys()
+            .iter()
+            .filter(|key| matches!(key, ReadKey::Models(_)))
+            .cloned()
+            .collect::<Vec<_>>();
+        (
+            models,
+            completion.captured_read_incompleteness(),
+            hits_after - hits_before,
+        )
+    };
+    let cold = run(pending());
+    assert!(!cold.0.is_empty());
+    assert!(!cold.1.is_empty());
+    let warm = run(pending());
+    assert_eq!(cold.0, warm.0);
+    assert_eq!(cold.1, warm.1);
+    assert_eq!(warm.2, 0);
+    let model_free = run(SemanticModelInput::ModelFree);
+    assert!(model_free.1.is_empty());
+    let again = run(pending());
+    assert_eq!(cold.0, again.0);
+    assert_eq!(cold.1, again.1);
+    assert_eq!(again.2, 0);
+}
+
+#[test]
 fn rust_definition_batch_reuses_one_selected_operation_per_file() {
     use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupRequest;
 

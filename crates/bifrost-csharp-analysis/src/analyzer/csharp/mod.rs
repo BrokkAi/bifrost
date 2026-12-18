@@ -1933,6 +1933,15 @@ impl CodeUnitIndex for CSharpAnalyzer {
     fn lookup_candidates_by_identifier(&self, identifier: &str) -> BTreeSet<CodeUnit> {
         self.declaration_candidates_by_identifier(identifier)
     }
+
+    delegate_inner_methods! {
+        fn lookup_candidates_by_identifiers_for_language(
+            &self,
+            language: Language,
+            identifiers: &brokk_bifrost_core::hash::HashSet<String>,
+            cancellation: Option<&brokk_bifrost_core::CancellationToken>,
+        ) -> brokk_bifrost_core::hash::HashMap<String, BTreeSet<CodeUnit>>;
+    }
 }
 
 impl IAnalyzer for CSharpAnalyzer {

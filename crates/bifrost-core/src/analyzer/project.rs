@@ -686,7 +686,7 @@ fn contained_selected_path_absence(root: &Path, rel_path: &Path) -> SelectedPath
 
 /// Normalize a path component for conservative case-fold collision detection
 /// across case-insensitive volumes (mirrors `rust_case_fold_key`).
-fn probe_case_fold_key(text: &str) -> String {
+pub fn probe_case_fold_key(text: &str) -> String {
     let mut current: String = text
         .chars()
         .flat_map(char::to_uppercase)
@@ -1332,6 +1332,13 @@ pub struct ObservedWorkspaceFileListing {
 }
 
 impl ObservedWorkspaceFileListing {
+    /// See [`CapturedWorkspaceSelection::covers_relative_path`]. A consumer
+    /// that infers a path's absence from this listing and its certification
+    /// checks the coordinate here first and otherwise asks the project.
+    pub fn covers_relative_path(&self, rel: &Path) -> bool {
+        self.selection.covers_relative_path(rel)
+    }
+
     fn publish_omissions(&self) {
         publish_omission_evidence(
             self.configuration_omissions_complete,
@@ -1362,6 +1369,7 @@ impl ObservedWorkspaceFileListing {
             root: project.root().to_path_buf(),
             files: selection_files,
             observation,
+            covered_prefixes: project.listing_covered_prefixes(),
         };
         Self {
             selection,
@@ -1395,10 +1403,103 @@ pub enum CapturedWorkspaceSelection {
         root: PathBuf,
         files: Arc<BTreeSet<ProjectFile>>,
         observation: Result<IgnoreObservation, IgnoreObservationError>,
+        /// The owning project's [`Project::listing_covered_prefixes`] at
+        /// capture; `None` covers the whole workspace.
+        covered_prefixes: Option<Arc<[PathBuf]>>,
     },
 }
 
+/// Whether a workspace-relative coordinate lies under one of a project's
+/// listing-covered prefixes (`None` covers the whole workspace). A coordinate
+/// that is not a plain relative path (`..`, `.`, a root or a drive prefix) is
+/// never covered.
+pub fn covered_prefixes_cover_relative_path(prefixes: Option<&[PathBuf]>, rel: &Path) -> bool {
+    rel.components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+        && prefixes.is_none_or(|prefixes| prefixes.iter().any(|prefix| rel.starts_with(prefix)))
+}
+
 impl CapturedWorkspaceSelection {
+    /// Whether a workspace-relative coordinate lies in the domain this
+    /// selection's listing answers for. A certified listing proves what its
+    /// own domain omits, never what lies outside it: a listing-based absence
+    /// proof for `rel` is valid only when this returns true. A coordinate that
+    /// is not a plain relative path (`..`, `.`, a root or a drive prefix) is
+    /// never covered. Single-root selections cover the whole workspace;
+    /// [`Self::ExplicitSources`] preserves its wrapped selection's domain;
+    /// [`Self::Roots`] covers its enrolled checkouts, and a checkout at the
+    /// common anchor covers everything beneath it.
+    pub fn covers_relative_path(&self, rel: &Path) -> bool {
+        if !rel
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return false;
+        }
+        let mut pending = vec![(self, rel)];
+        while let Some((selection, path)) = pending.pop() {
+            match selection {
+                Self::ExplicitSources(inner) => pending.push((inner, path)),
+                Self::Roots { root, children } => {
+                    for (child, inner) in children {
+                        let prefix = child
+                            .strip_prefix(root)
+                            .expect("child root belongs to common root");
+                        if let Ok(rest) = path.strip_prefix(prefix) {
+                            pending.push((inner, rest));
+                        }
+                    }
+                }
+                Self::Observed {
+                    covered_prefixes, ..
+                } => {
+                    if covered_prefixes.as_deref().is_none_or(|prefixes| {
+                        prefixes.iter().any(|prefix| path.starts_with(prefix))
+                    }) {
+                        return true;
+                    }
+                }
+                Self::Matcher { .. } | Self::Unignored(_) => return true,
+            }
+        }
+        false
+    }
+
+    /// The workspace-relative prefixes this selection's listing covers, or
+    /// `None` when it covers the whole workspace. It is the prefix form of
+    /// [`Self::covers_relative_path`] for a consumer that carries the domain
+    /// without the selection.
+    pub fn covered_prefixes(&self) -> Option<Arc<[PathBuf]>> {
+        let mut covered = Vec::new();
+        let mut restricted = false;
+        let mut pending = vec![(self, PathBuf::new())];
+        while let Some((selection, base)) = pending.pop() {
+            match selection {
+                Self::ExplicitSources(inner) => pending.push((inner, base)),
+                Self::Roots { root, children } => {
+                    restricted = true;
+                    for (child, inner) in children {
+                        let prefix = child
+                            .strip_prefix(root)
+                            .expect("child root belongs to common root");
+                        pending.push((inner, base.join(prefix)));
+                    }
+                }
+                Self::Observed {
+                    covered_prefixes: Some(prefixes),
+                    ..
+                } => {
+                    restricted = true;
+                    covered.extend(prefixes.iter().map(|prefix| base.join(prefix)));
+                }
+                Self::Matcher { .. } | Self::Unignored(_) | Self::Observed { .. } => {
+                    covered.push(base);
+                }
+            }
+        }
+        restricted.then(|| covered.into())
+    }
+
     /// Whether this selection's listing is Git-backed (see
     /// [`CapturedWorkspaceSelection::Matcher`]). Every other shape (a walk,
     /// explicit sources, multiple roots) is not.
@@ -1503,6 +1604,7 @@ impl CapturedWorkspaceSelection {
                 root,
                 files: captured,
                 observation,
+                ..
             } => {
                 if captured.as_ref() == files {
                     return observation;
@@ -1740,6 +1842,11 @@ pub trait SelectedConfigurationView: Send + Sync {
 }
 
 pub trait Project: AsProject + Send + Sync {
+    /// Prove that this selected view refuses every path under a prefix.
+    fn proves_closed_refused_prefix(&self, _rel_path: &Path) -> bool {
+        false
+    }
+
     fn build_authority(&self) -> ProjectBuildAuthority<'_> {
         ProjectBuildAuthority::Current
     }
@@ -2078,6 +2185,13 @@ pub trait Project: AsProject + Send + Sync {
     fn configuration_listing_omissions_complete(&self) -> bool {
         record_omission_certification(self.as_project(), false);
         false
+    }
+    /// The workspace-relative prefixes this project's listing answers for, or
+    /// `None` when it answers for the whole workspace. A certified listing
+    /// proves nothing about a coordinate outside them, so a view that rebuilds
+    /// an observed listing carries the prefixes with the certification.
+    fn listing_covered_prefixes(&self) -> Option<Arc<[PathBuf]>> {
+        None
     }
     /// Whole-workspace file listings this project instance has performed --
     /// the per-instance complexity signal pinned by the issue #1325 regression
@@ -2518,6 +2632,42 @@ pub trait Project: AsProject + Send + Sync {
     fn read_file_snapshot(&self, file: &ProjectFile) -> io::Result<ProjectFileSnapshot> {
         self.read_source(file)
             .map(|source| ProjectFileSnapshot::disk(source.into_bytes()))
+    }
+
+    /// Capture raw bytes only when they fit in `max_bytes`. `None` means the
+    /// file exceeded the limit.
+    ///
+    /// The default probes [`Project::source_len`] and refuses an oversized
+    /// file unread, then falls back to [`Project::read_file_snapshot`] and a
+    /// post-read length check. A custom provider with neither a size probe
+    /// nor an override therefore reads the whole file before refusing it;
+    /// disk-backed projects override this to open once and read at most
+    /// `max_bytes + 1` bytes.
+    fn read_file_snapshot_limited(
+        &self,
+        file: &ProjectFile,
+        max_bytes: usize,
+    ) -> io::Result<Option<ProjectFileSnapshot>> {
+        let read = || {
+            if let Ok(Some(len)) = self.source_len(file)
+                && len > u64::try_from(max_bytes).unwrap_or(u64::MAX)
+            {
+                return Ok(None);
+            }
+            let snapshot = self.read_file_snapshot(file)?;
+            Ok((snapshot.bytes().len() <= max_bytes).then_some(snapshot))
+        };
+        match self.project_read_slot() {
+            Some(slot) => slot.source(
+                self.as_project(),
+                file,
+                read,
+                |snapshot: &Option<ProjectFileSnapshot>| {
+                    snapshot.as_ref().map(ProjectFileSnapshot::oid)
+                },
+            ),
+            None => read(),
+        }
     }
 
     /// Capture source text and its disk identity in one read.
@@ -3250,6 +3400,13 @@ fn snapshot_from_open_limited(
         .map(Option::flatten)
 }
 
+fn snapshot_from_open_limited_raw(
+    opened: std::fs::File,
+    max_bytes: usize,
+) -> io::Result<Option<ProjectFileSnapshot>> {
+    Ok(read_open_file_limited(opened, max_bytes)?.map(ProjectFileSnapshot::disk))
+}
+
 fn open_disk_source(file: &ProjectFile) -> io::Result<std::fs::File> {
     map_source_open(crate::contained_read::open_file(
         file.root(),
@@ -3344,12 +3501,19 @@ impl std::error::Error for BinarySourceRejection {}
 pub fn decode_source_bytes(bytes: Vec<u8>) -> io::Result<String> {
     match String::from_utf8(bytes) {
         Ok(text) => Ok(text),
-        Err(error) if error.as_bytes().contains(&0) => Err(io::Error::new(
+        Err(error) if is_nul_binary_source(error.as_bytes()) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             BinarySourceRejection,
         )),
         Err(error) => Ok(String::from_utf8_lossy(error.as_bytes()).into_owned()),
     }
+}
+
+/// Whether `bytes` are binary under the source-decoding rule: not valid UTF-8
+/// and containing a NUL byte. The single definition shared by
+/// [`decode_source_bytes`] and raw readers that must refuse what it refuses.
+pub fn is_nul_binary_source(bytes: &[u8]) -> bool {
+    bytes.contains(&0) && std::str::from_utf8(bytes).is_err()
 }
 
 #[derive(Debug, Clone)]
@@ -3563,6 +3727,19 @@ impl Project for TestProject {
             file,
             || read_disk_source_snapshot_limited(file, max_bytes),
             |source| source.as_ref().map(ProjectSourceSnapshot::oid),
+        )
+    }
+
+    fn read_file_snapshot_limited(
+        &self,
+        file: &ProjectFile,
+        max_bytes: usize,
+    ) -> io::Result<Option<ProjectFileSnapshot>> {
+        self.project_reads.source(
+            self.as_project(),
+            file,
+            || snapshot_from_open_limited_raw(open_disk_source(file)?, max_bytes),
+            |snapshot| snapshot.as_ref().map(ProjectFileSnapshot::oid),
         )
     }
 
@@ -6150,6 +6327,14 @@ impl FilesystemProject {
 }
 
 impl Project for FilesystemProject {
+    fn proves_closed_refused_prefix(&self, rel_path: &Path) -> bool {
+        self.lookup_literal(rel_path).1 == WorkspacePathKind::Refused
+            && self
+                .contained_root
+                .as_ref()
+                .is_some_and(|root| root.proves_closed_refused_link(rel_path))
+    }
+
     fn configuration_listing_omissions_complete(&self) -> bool {
         record_omission_certification(self.as_project(), true);
         true
@@ -6523,6 +6708,20 @@ impl Project for FilesystemProject {
             file,
             || snapshot_from_open_limited(self.open_disk_file(file)?, max_bytes),
             |source| source.as_ref().map(ProjectSourceSnapshot::oid),
+        )
+    }
+
+    fn read_file_snapshot_limited(
+        &self,
+        file: &ProjectFile,
+        max_bytes: usize,
+    ) -> io::Result<Option<ProjectFileSnapshot>> {
+        self.check_source_read_admission(file.rel_path())?;
+        self.project_reads.source(
+            self.as_project(),
+            file,
+            || snapshot_from_open_limited_raw(self.open_disk_file(file)?, max_bytes),
+            |snapshot| snapshot.as_ref().map(ProjectFileSnapshot::oid),
         )
     }
 
@@ -6951,22 +7150,36 @@ pub struct FileSetProject {
     root: PathBuf,
     files: BTreeSet<ProjectFile>,
     omissions: Arc<Vec<WorkspaceFileOmission>>,
+    directory_symlink_omissions: Arc<[usize]>,
     receipt: ProjectReadReceipt,
     languages: BTreeSet<Language>,
 }
 
-fn has_directory_symlink_omission_covering(
-    omissions: &[WorkspaceFileOmission],
-    rel: &Path,
-) -> bool {
-    omissions.iter().any(|o| {
-        o.reason == WorkspaceFileOmissionReason::SymlinkToDirectory
-            && !o.path.as_os_str().is_empty()
-            && (rel == o.path || strict_descendant(rel, &o.path))
-    })
+fn directory_symlink_omissions(omissions: &[WorkspaceFileOmission]) -> Arc<[usize]> {
+    let mut indices: Vec<_> = omissions
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| {
+            o.reason == WorkspaceFileOmissionReason::SymlinkToDirectory
+                && !o.path.as_os_str().is_empty()
+        })
+        .map(|(i, _)| i)
+        .collect();
+    indices.sort_unstable_by(|&a, &b| omissions[a].path.cmp(&omissions[b].path));
+    indices.dedup_by(|later, kept| omissions[*later].path.starts_with(&omissions[*kept].path));
+    Arc::from(indices)
 }
 
 impl FileSetProject {
+    fn has_directory_symlink_omission_covering(&self, relative: &Path) -> bool {
+        let end = self
+            .directory_symlink_omissions
+            .partition_point(|&i| self.omissions[i].path.as_path() <= relative);
+        self.directory_symlink_omissions[..end]
+            .last()
+            .is_some_and(|&i| relative.starts_with(&self.omissions[i].path))
+    }
+
     fn has_listed_descendant(&self, relative: &Path) -> bool {
         let bound = ProjectFile::new(self.root.clone(), relative);
         let mut candidates = self.files.range(bound..);
@@ -6983,7 +7196,7 @@ impl FileSetProject {
     }
 
     fn omits_unselected_directory_symlink(&self, relative: &Path) -> bool {
-        has_directory_symlink_omission_covering(&self.omissions, relative)
+        self.has_directory_symlink_omission_covering(relative)
             && !self
                 .files
                 .contains(&ProjectFile::new(self.root.clone(), relative))
@@ -7094,6 +7307,7 @@ impl FileSetProject {
         }
         let membership_digest = membership.finish();
         let view_content_digest = Self::view_content_digest(membership_digest, &omissions);
+        let directory_symlink_omissions = directory_symlink_omissions(&omissions);
         let languages = detect_languages_in_files(&files);
         let receipt = BifrostIgnoreMatcher::build_with(&root, &files, |_| Ok(None))
             .expect("explicit file set has no ignore-rule inputs")
@@ -7114,6 +7328,7 @@ impl FileSetProject {
             root,
             files,
             omissions: Arc::new(omissions),
+            directory_symlink_omissions,
             receipt,
             languages,
         }
@@ -7164,6 +7379,7 @@ impl FileSetProject {
     /// states its typed bounded-tree record this way.
     pub fn with_omissions(mut self, omissions: Arc<Vec<WorkspaceFileOmission>>) -> Self {
         self.view_content_digest = Self::view_content_digest(self.membership_digest, &omissions);
+        self.directory_symlink_omissions = directory_symlink_omissions(&omissions);
         self.omissions = omissions;
         self
     }
@@ -7219,9 +7435,33 @@ impl FileSetProject {
 }
 
 impl Project for FileSetProject {
+    fn proves_closed_refused_prefix(&self, rel_path: &Path) -> bool {
+        let Some(normalized) = crate::analyzer_owned_paths::normalize_relative(rel_path) else {
+            return false;
+        };
+        if normalized.as_os_str().is_empty() || normalized != rel_path {
+            return false;
+        }
+        let first = ProjectFile::new(self.root(), &normalized);
+        self.live_inventory.is_none()
+            && !self.files.contains(&first)
+            && !self.has_listed_descendant(&normalized)
+            && (self.omits_unselected_directory_symlink(&normalized)
+                || self
+                    .live_delegate
+                    .as_deref()
+                    .is_some_and(|delegate| delegate.proves_closed_refused_prefix(&normalized)))
+    }
+
     fn configuration_listing_omissions_complete(&self) -> bool {
         record_omission_certification(self.as_project(), self.configuration_omissions_complete);
         self.configuration_omissions_complete
+    }
+
+    fn listing_covered_prefixes(&self) -> Option<Arc<[PathBuf]>> {
+        self.live_delegate
+            .as_deref()
+            .and_then(Project::listing_covered_prefixes)
     }
 
     fn is_live_sources_subset(&self) -> bool {
@@ -7487,7 +7727,7 @@ impl Project for FileSetProject {
             }
         } else if self.has_listed_descendant(rel_path) {
             WorkspacePathKind::Directory
-        } else if has_directory_symlink_omission_covering(&self.omissions, rel_path) {
+        } else if self.has_directory_symlink_omission_covering(rel_path) {
             WorkspacePathKind::Refused
         } else {
             WorkspacePathKind::Absent
@@ -7584,6 +7824,28 @@ impl Project for FileSetProject {
                 }
             },
             |source| source.as_ref().map(ProjectSourceSnapshot::oid),
+        )
+    }
+
+    fn read_file_snapshot_limited(
+        &self,
+        file: &ProjectFile,
+        max_bytes: usize,
+    ) -> io::Result<Option<ProjectFileSnapshot>> {
+        self.check_source_read_admission(file.rel_path())?;
+        self.project_reads.source(
+            self.as_project(),
+            file,
+            || {
+                if self.live_inventory.is_none() && !self.files.contains(file) {
+                    return Err(contained_read::refuse(file.rel_path()));
+                }
+                match &self.live_delegate {
+                    Some(delegate) => delegate.read_file_snapshot_limited(file, max_bytes),
+                    None => snapshot_from_open_limited_raw(self.open_disk_file(file)?, max_bytes),
+                }
+            },
+            |snapshot| snapshot.as_ref().map(ProjectFileSnapshot::oid),
         )
     }
 
@@ -7828,11 +8090,22 @@ struct MultiRootListingParts {
     /// The exact combined handle, weakly, and the exact handle of each child.
     listing: WeakWorkspaceFileListing,
     parts: Vec<WeakWorkspaceFileListing>,
-    /// The per-root rules a captured acquisition made this combined listing
-    /// under, so the pair can later be bound to exactly them even after the
-    /// children's own part listings are gone. `None` for a listing that was
-    /// assembled from cached children without a captured selection.
-    captured: Option<(CapturedWorkspaceSelection, RetainedIgnoreObservation)>,
+    /// What a captured acquisition made this combined listing under, so the
+    /// pair can later be bound to exactly it even after the children's own
+    /// part listings are gone. `None` for a listing that was assembled from
+    /// cached children without a captured selection.
+    captured: Option<CapturedMultiRootListing>,
+}
+
+/// The per-root rules and the omission certification one acquisition made a
+/// combined listing under. Binding returns exactly these, never a value
+/// recomputed from the live children.
+#[derive(Clone)]
+struct CapturedMultiRootListing {
+    selection: CapturedWorkspaceSelection,
+    ignore_observation: RetainedIgnoreObservation,
+    configuration_omissions_complete: bool,
+    omission_digest: Option<Arc<OnceLock<[u8; 32]>>>,
 }
 
 impl std::fmt::Debug for MultiRootListingParts {
@@ -8427,7 +8700,7 @@ impl MultiRootProject {
         generation: u64,
         listing: &SharedWorkspaceFileListing,
         parts: &[SharedWorkspaceFileListing],
-        captured: Option<(CapturedWorkspaceSelection, RetainedIgnoreObservation)>,
+        captured: Option<CapturedMultiRootListing>,
     ) {
         assert_eq!(parts.len(), self.roots.len());
         let mut state = self
@@ -8468,6 +8741,40 @@ impl MultiRootProject {
 }
 
 impl Project for MultiRootProject {
+    /// Whether the roots' listings account for the entries they cannot
+    /// enumerate. The domain is the enrolled roots: a coordinate under the
+    /// common anchor that no root owns is outside it and stays `Refused` or
+    /// `PresentOrUnproven` through `lookup_literal` and the `probe_*`
+    /// methods. A listing-based absence proof must therefore check
+    /// [`ObservedWorkspaceFileListing::covers_relative_path`] before it reads
+    /// "not listed" as absent.
+    fn configuration_listing_omissions_complete(&self) -> bool {
+        let complete = !self.replaced.load(Ordering::Acquire)
+            && !self.roots.is_empty()
+            && super::project_reads::without_project_reads(|| {
+                self.roots
+                    .iter()
+                    .all(Project::configuration_listing_omissions_complete)
+            });
+        record_omission_certification(self.as_project(), complete);
+        complete
+    }
+
+    fn listing_covered_prefixes(&self) -> Option<Arc<[PathBuf]>> {
+        Some(
+            self.roots
+                .iter()
+                .map(|checkout| {
+                    checkout
+                        .root()
+                        .strip_prefix(&self.root)
+                        .expect("child root belongs to common root")
+                        .to_path_buf()
+                })
+                .collect(),
+        )
+    }
+
     #[cfg(windows)]
     fn watcher_path_requires_listing_refresh(&self, file: &ProjectFile) -> bool {
         first_reserved_prefix(file.rel_path()).is_some()
@@ -8696,6 +9003,20 @@ impl Project for MultiRootProject {
         )
     }
 
+    fn read_file_snapshot_limited(
+        &self,
+        file: &ProjectFile,
+        max_bytes: usize,
+    ) -> io::Result<Option<ProjectFileSnapshot>> {
+        self.check_source_read_admission(file.rel_path())?;
+        self.project_reads.source(
+            self.as_project(),
+            file,
+            || snapshot_from_open_limited_raw(self.open_owned_source(file)?, max_bytes),
+            |snapshot| snapshot.as_ref().map(ProjectFileSnapshot::oid),
+        )
+    }
+
     fn root(&self) -> &Path {
         &self.root
     }
@@ -8846,18 +9167,18 @@ impl Project for MultiRootProject {
             .listing_parts
             .lock()
             .expect("multi-root listing parts lock poisoned");
-        let (selection, ignore_observation) = parts
+        let captured = parts
             .parts
             .as_ref()
             .filter(|parts| parts.listing.is_listing(listing))
             .and_then(|parts| parts.captured.clone())
             .ok_or_else(stale_listing_error)?;
         Ok(ObservedWorkspaceFileListing {
-            configuration_omissions_complete: false,
-            omission_digest: None,
-            selection,
+            configuration_omissions_complete: captured.configuration_omissions_complete,
+            omission_digest: captured.omission_digest,
+            selection: captured.selection,
             listing: listing.clone(),
-            ignore_observation,
+            ignore_observation: captured.ignore_observation,
         })
     }
 
@@ -8876,9 +9197,19 @@ impl Project for MultiRootProject {
         let mut omissions = Vec::new();
         let mut parts = Vec::with_capacity(self.roots.len());
         let mut aliases = AliasDependencies::default();
+        // The listing is certified only when every child acquisition is and no
+        // child row is a bounded-image record, whose resolver this combined
+        // listing does not carry.
+        let mut omissions_complete = !self.roots.is_empty();
         for root in &self.roots {
             let root_additions = self.files_for_checkout_verified(root, additional_files)?;
             let observed = root.all_files_with_ignore_observation_for(&root_additions)?;
+            omissions_complete &= observed.configuration_omissions_complete
+                && observed
+                    .listing
+                    .omissions()
+                    .iter()
+                    .all(|omission| omission.bounded.is_none());
             children.push((root.root().to_path_buf(), observed.selection));
             ignore_observation = ignore_observation.merge(observed.ignore_observation);
             let child = observed.listing;
@@ -8927,15 +9258,21 @@ impl Project for MultiRootProject {
             Arc::new(aliases),
             witness,
         );
+        let omission_digest = omissions_complete.then(|| Arc::new(OnceLock::new()));
         self.record_listing_parts(
             generation,
             &listing,
             &parts,
-            Some((selection.clone(), ignore_observation.clone())),
+            Some(CapturedMultiRootListing {
+                selection: selection.clone(),
+                ignore_observation: ignore_observation.clone(),
+                configuration_omissions_complete: omissions_complete,
+                omission_digest: omission_digest.clone(),
+            }),
         );
         Ok(ObservedWorkspaceFileListing {
-            configuration_omissions_complete: false,
-            omission_digest: None,
+            configuration_omissions_complete: omissions_complete,
+            omission_digest,
             selection,
             listing,
             ignore_observation,
@@ -11157,6 +11494,15 @@ fn git_workspace_listing(
     let mut git_named_omission =
         scan.has_scoped_skip_worktree() || !scan.unresolved_skip_worktree.is_empty();
     let mut omissions = Vec::new();
+    if scan.status_unverified {
+        omissions.push(WorkspaceFileOmission {
+            path: PathBuf::new(),
+            reason: WorkspaceFileOmissionReason::WalkError,
+            directory_entries: None,
+            link_target: None,
+            bounded: None,
+        });
+    }
     #[cfg(windows)]
     let mut reserved_directories = HashMap::new();
     #[cfg(windows)]
@@ -12661,6 +13007,7 @@ fn collect_workspace_listing(
     super::project_reads::count_workspace_walk(root);
     let _scope = crate::profiling::scope("project::collect_workspace_files");
     let mut fallback_inputs = None;
+    let mut fallback_status_unverified = false;
     if let Some(repo) = crate::gitblob::discover(root) {
         #[cfg(test)]
         AFTER_GIT_LISTING_REPOSITORY_DISCOVERY.with(|hook| {
@@ -12719,18 +13066,29 @@ fn collect_workspace_listing(
                     .and_then(|index| index.for_repository(&repo)),
                 scan.skip_worktree_witness,
             );
+            if scan.status_unverified && listing.ignore_inputs.is_ok() {
+                listing.ignore_inputs = Err(ignore_inputs::unavailable(
+                    root,
+                    "Git status coverage unverified",
+                ));
+            }
             return Ok(listing);
         }
         // The empty Git result selected this Walk fallback. Its index and
         // Git inputs still determine whether that choice remains valid.
-        fallback_inputs = Some(ignore_inputs::git_listing_inputs(
-            root,
-            pre_inputs.map(|pre_inputs| pre_inputs.inputs),
-            scan.directories,
-            scan.index_receipt
-                .and_then(|index| index.for_repository(&repo)),
-            scan.skip_worktree_witness,
-        ));
+        fallback_status_unverified = scan.status_unverified;
+        fallback_inputs = Some(if scan.status_unverified {
+            Err(io::Error::other("Git status coverage unverified"))
+        } else {
+            ignore_inputs::git_listing_inputs(
+                root,
+                pre_inputs.map(|pre_inputs| pre_inputs.inputs),
+                scan.directories,
+                scan.index_receipt
+                    .and_then(|index| index.for_repository(&repo)),
+                scan.skip_worktree_witness,
+            )
+        });
         // An ancestor repository can discover this root while its ignore rules
         // hide the complete subtree. In that case, Git cannot represent the
         // explicitly selected workspace. Walk the selected root instead.
@@ -12956,6 +13314,21 @@ fn collect_workspace_listing(
         .and_then(|inputs| inputs.finish(started))
         .map_err(|error| ignore_inputs::InputReceiptUnavailable::new(root, error));
 
+    if fallback_status_unverified
+        && !listing.omissions.iter().any(|omission| {
+            omission.path.as_os_str().is_empty()
+                && omission.reason == WorkspaceFileOmissionReason::WalkError
+        })
+    {
+        listing.omissions.push(WorkspaceFileOmission {
+            path: PathBuf::new(),
+            reason: WorkspaceFileOmissionReason::WalkError,
+            directory_entries: None,
+            link_target: None,
+            bounded: None,
+        });
+    }
+
     if let Some(error) = first_error.lock().expect("walk error lock poisoned").take() {
         return Err(io::Error::other(PartialWorkspaceListing {
             files: listing.files,
@@ -13166,6 +13539,210 @@ pub fn age_ignore_test_inputs(root: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21264: unreadable untracked Git directories must not certify configuration coverage"
+    )]
+    fn git_listing_unreadable_configuration_directory() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = crate::gitblob::test_repo::init_repo(root);
+        std::fs::write(root.join("Main.java"), "class Main {}\n").unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        let directory = root.join("unreadable");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("inside.json"), "{}").unwrap();
+        let _restore = Restore(directory.clone());
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&directory).is_ok() {
+            return;
+        }
+        let listing = collect_workspace_files_with_omissions(root).unwrap();
+        assert!(listing.omissions.iter().any(|omission| {
+            (omission.path.as_os_str().is_empty() || omission.path == Path::new("unreadable"))
+                && omission.reason == WorkspaceFileOmissionReason::WalkError
+        }));
+        assert!(listing.ignore_inputs.is_err());
+        assert!(crate::gitblob::all_working_tree_paths(&repo).is_err());
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let restored = collect_workspace_files_with_omissions(root).unwrap();
+        assert!(
+            restored
+                .files
+                .iter()
+                .any(|file| file.rel_path() == Path::new("unreadable/inside.json"))
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21264: unverified empty Git status must preserve selected-root walk fallback"
+    )]
+    fn unverified_empty_git_result_preserves_selected_root_walk_fallback() {
+        use super::*;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ignore_inputs::UNREADABLE_DIR_WARNINGS_OVERRIDE.with(|v| v.set(None));
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = crate::gitblob::test_repo::init_repo(root);
+        std::fs::write(root.join(".gitignore"), "selected/\n").unwrap();
+        std::fs::write(root.join("Root.java"), "class Root {}\n").unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "ignore selected subdir");
+        let selected = root.join("selected");
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::write(selected.join("App.java"), "class App {}\n").unwrap();
+
+        let _reset = Reset;
+        ignore_inputs::UNREADABLE_DIR_WARNINGS_OVERRIDE.with(|v| v.set(Some(false)));
+        let unverified = collect_workspace_files_with_omissions(&selected).unwrap();
+        assert_eq!(unverified.enumeration, WorkspaceEnumeration::Walk);
+        assert!(
+            unverified
+                .files
+                .iter()
+                .any(|file| file.rel_path() == Path::new("App.java")),
+            "walk fallback must retain readable files: {unverified:?}"
+        );
+        assert!(unverified.omissions.iter().any(|omission| {
+            omission.path.as_os_str().is_empty()
+                && omission.reason == WorkspaceFileOmissionReason::WalkError
+        }));
+        assert!(unverified.ignore_inputs.is_err());
+
+        ignore_inputs::UNREADABLE_DIR_WARNINGS_OVERRIDE.with(|v| v.set(None));
+        let verified = collect_workspace_files_with_omissions(&selected).unwrap();
+        assert_eq!(verified.enumeration, WorkspaceEnumeration::Walk);
+        assert!(
+            verified
+                .files
+                .iter()
+                .any(|file| file.rel_path() == Path::new("App.java"))
+        );
+        assert!(verified.omissions.is_empty(), "{:?}", verified.omissions);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21975: indexed directory-link omissions preserve refusal coverage"
+    )]
+    fn indexed_directory_symlink_coverage_matches_reference() {
+        use super::{
+            FileSetProject, WorkspaceFileOmission, WorkspaceFileOmissionReason as R,
+            strict_descendant,
+        };
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+        let row = |path: &str, reason| WorkspaceFileOmission {
+            path: PathBuf::from(path),
+            reason,
+            link_target: None,
+            bounded: None,
+            directory_entries: None,
+        };
+        let rows = vec![
+            row("", R::SymlinkToDirectory),
+            row("./a/", R::SymlinkToDirectory),
+            row("a/b", R::SymlinkToDirectory),
+            row("a/b/c/d", R::SymlinkToDirectory),
+            row("a-b", R::SymlinkToDirectory),
+            row("other/nested/", R::SymlinkToDirectory),
+            row("sibling", R::DanglingSymlink),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let reference = |rows: &[WorkspaceFileOmission], path: &Path| {
+            rows.iter().any(|o| {
+                o.reason == R::SymlinkToDirectory
+                    && !o.path.as_os_str().is_empty()
+                    && (path == o.path || strict_descendant(path, &o.path))
+            })
+        };
+        for rows in [vec![], rows] {
+            let project =
+                FileSetProject::from_listing(root.path(), Vec::<PathBuf>::new(), rows.clone());
+            let replaced = FileSetProject::new(root.path(), Vec::<PathBuf>::new())
+                .with_omissions(Arc::new(rows.clone()));
+            for name in [
+                "",
+                ".",
+                "a",
+                "./a",
+                "a/",
+                "a/b",
+                "a-b",
+                "a-b/child",
+                "a/b/c/d/e",
+                "other",
+                "other/nested",
+                "other/nested/deep",
+                "sibling",
+                "sibling/x",
+            ] {
+                let path = Path::new(name);
+                let expected = reference(&rows, path);
+                assert_eq!(
+                    project.has_directory_symlink_omission_covering(path),
+                    expected,
+                    "{name:?}"
+                );
+                assert_eq!(
+                    replaced.has_directory_symlink_omission_covering(path),
+                    expected,
+                    "replacement {name:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21975: live subset refusal alone cannot prove a closed symlink prefix"
+    )]
+    fn live_subset_closed_refusal_requires_coverage() {
+        use super::{
+            FileSetProject, FilesystemProject, Project, WorkspaceFileOmission,
+            WorkspaceFileOmissionReason as R,
+        };
+        use std::{
+            os::unix::fs::symlink,
+            path::{Path, PathBuf},
+            sync::Arc,
+        };
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file.js"), "ok").unwrap();
+        symlink("..", root.join("up")).unwrap();
+        symlink(parent.path().join("outside"), root.join("external")).unwrap();
+        let delegate = Arc::new(FilesystemProject::new(&root).unwrap());
+        let row = WorkspaceFileOmission {
+            path: PathBuf::from("up"),
+            reason: R::SymlinkToDirectory,
+            link_target: None,
+            bounded: None,
+            directory_entries: None,
+        };
+        let base = FileSetProject::from_listing(&root, Vec::<PathBuf>::new(), vec![])
+            .with_project_build(delegate.clone());
+        assert!(!base.proves_closed_refused_prefix(Path::new("up")));
+        assert!(base.proves_closed_refused_prefix(Path::new("external")));
+        let covered = base.with_omissions(Arc::new(vec![row]));
+        assert!(covered.proves_closed_refused_prefix(Path::new("up")));
+    }
+
     #[test]
     fn matching_omission_paths_distinguish_certificates_and_exact_entries() {
         use super::{WorkspaceFileOmission, WorkspaceFileOmissionReason as R};
@@ -13434,12 +14011,9 @@ mod tests {
                     && omission_may_hide_source(o.reason))
         );
         assert!(listing.ignore_inputs.is_err());
-        assert!(
-            crate::gitblob::working_tree_identity(&repo)
-                .unwrap()
-                .working_tree_paths(None, None)
-                .is_err()
-        );
+        // Git warns on the unreadable directory, so the identity itself
+        // fails closed instead of failing only when it lists paths.
+        assert!(crate::gitblob::working_tree_identity(&repo).is_err());
         assert!(crate::gitblob::all_working_tree_paths(&repo).is_err());
         assert!(
             crate::gitblob::WorkingTreeMembership::new(&repo)
@@ -19097,6 +19671,251 @@ mod tests {
             crate::contained_read::refusal(&error).is_some(),
             "{error:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_root_sibling_roots_certify_their_enrolled_domain() {
+        use crate::analyzer::project_reads::{
+            capture_published_inventory_reads, workspace_omission_digest,
+        };
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        write_file(&root.join("first"), "a.ts", "export {}");
+        write_file(&root.join("second"), "sub/b.ts", "export {}");
+        let project = MultiRootProject::new([root.join("first"), root.join("second")]).unwrap();
+        assert!(project.configuration_listing_omissions_complete());
+        let observed = project.all_files_with_ignore_observation().unwrap();
+        assert!(observed.configuration_omissions_complete);
+        let digest = observed
+            .omission_digest
+            .clone()
+            .expect("a certified listing retains its digest cell");
+        // Binding returns the acquisition's own certification and digest cell.
+        let bound = project.bind_listing(&observed.listing).unwrap();
+        assert!(bound.configuration_omissions_complete);
+        assert!(Arc::ptr_eq(
+            bound.omission_digest.as_ref().unwrap(),
+            &digest
+        ));
+        // The listing publishes certified omission evidence.
+        let (listing, captured) =
+            capture_published_inventory_reads(|| project.all_files_with_omissions().unwrap());
+        let rendered = format!("{captured:?}");
+        assert!(
+            rendered.contains(&format!(
+                "{:?}",
+                workspace_omission_digest(true, listing.omissions())
+            )),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains(&format!(
+                "{:?}",
+                workspace_omission_digest(false, listing.omissions())
+            )),
+            "{rendered}"
+        );
+        // The domain is the enrolled roots, whatever lies outside them.
+        for (rel, covered) in [
+            ("first", true),
+            ("first/a.ts", true),
+            ("second/sub/b.ts", true),
+            ("first2/a.ts", false),
+            ("Directory.Build.props", false),
+            ("other/x.ts", false),
+            ("", false),
+            ("../first/a.ts", false),
+            ("./first/a.ts", false),
+            ("first/../second/sub/b.ts", false),
+        ] {
+            assert_eq!(
+                observed.covers_relative_path(Path::new(rel)),
+                covered,
+                "{rel:?}"
+            );
+        }
+        assert!(!observed.covers_relative_path(&root.join("first/a.ts")));
+        let wrapped =
+            CapturedWorkspaceSelection::ExplicitSources(Box::new(observed.selection.clone()));
+        assert!(wrapped.covers_relative_path(Path::new("first/a.ts")));
+        assert!(!wrapped.covers_relative_path(Path::new("Directory.Build.props")));
+        // The prefix form survives a wrap and an observed rebuild, so a view
+        // that rebuilds the listing keeps the domain with the certification.
+        let prefixes = wrapped.covered_prefixes().unwrap();
+        assert_eq!(
+            prefixes.iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([&PathBuf::from("first"), &PathBuf::from("second")])
+        );
+        let rebuilt = ObservedWorkspaceFileListing::from_uncertified_listing(
+            &project,
+            observed.listing.clone(),
+            &BTreeSet::new(),
+        );
+        assert!(rebuilt.covers_relative_path(Path::new("second/b.ts")));
+        assert!(!rebuilt.covers_relative_path(Path::new("Directory.Build.props")));
+        assert!(
+            covered_prefixes_cover_relative_path(None, Path::new("Directory.Build.props"))
+                && !covered_prefixes_cover_relative_path(None, Path::new("../x"))
+        );
+        // An unowned file at the anchor is outside the domain and keeps its
+        // per-path answer; the certification does not change either way.
+        let props = Path::new("Directory.Build.props");
+        assert_eq!(project.path_kind(props), WorkspacePathKind::Absent);
+        std::fs::write(root.join(props), "<Project/>\n").unwrap();
+        assert_eq!(project.path_kind(props), WorkspacePathKind::Refused);
+        assert_eq!(
+            project.lookup_literal(props),
+            (None, WorkspacePathKind::Refused)
+        );
+        assert!(project.configuration_listing_omissions_complete());
+        let after = project.all_files_with_ignore_observation().unwrap();
+        assert!(after.configuration_omissions_complete);
+        assert!(!after.covers_relative_path(props));
+        assert!(
+            after
+                .listing
+                .files()
+                .iter()
+                .all(|file| file.rel_path() != props)
+        );
+    }
+
+    #[test]
+    fn multi_root_anchor_checkout_covers_every_relative_path() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        write_file(&root, "own.ts", "export {}");
+        write_file(&root.join("nested"), "inner.ts", "export {}");
+        let project = MultiRootProject::new([root.clone(), root.join("nested")]).unwrap();
+        let observed = project.all_files_with_ignore_observation().unwrap();
+        assert!(observed.configuration_omissions_complete);
+        for rel in ["", "own.ts", "nested/inner.ts", "anything/else.ts"] {
+            assert!(observed.covers_relative_path(Path::new(rel)), "{rel:?}");
+        }
+        for rel in ["..", "../x", "./own.ts"] {
+            assert!(!observed.covers_relative_path(Path::new(rel)), "{rel:?}");
+        }
+    }
+
+    #[test]
+    fn single_root_selection_covers_every_normal_relative_path() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        write_file(&root, "a.ts", "export {}");
+        let observed = FilesystemProject::new(&root)
+            .unwrap()
+            .all_files_with_ignore_observation()
+            .unwrap();
+        for (rel, covered) in [
+            ("", true),
+            ("a.ts", true),
+            ("x/y/z.ts", true),
+            ("..", false),
+            ("x/../y", false),
+            ("./a.ts", false),
+        ] {
+            assert_eq!(
+                observed.covers_relative_path(Path::new(rel)),
+                covered,
+                "{rel:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_root_nested_checkout_rows_stay_with_their_owner() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let nested = root.join("b");
+        write_file(&root, ".gitignore", "b/\n");
+        write_file(&root, "own.rs", "fn own() {}");
+        write_file(&nested, "inner.rs", "fn inner() {}");
+        std::os::unix::fs::symlink(nested.join("inner.rs"), nested.join("inner_link.rs")).unwrap();
+        std::os::unix::fs::symlink(&nested, root.join("dirlink")).unwrap();
+        let project = MultiRootProject::new([root.clone(), nested]).unwrap();
+        let observed = project.all_files_with_ignore_observation().unwrap();
+        assert!(observed.configuration_omissions_complete);
+        assert!(project.configuration_listing_omissions_complete());
+        // The parent's ignore rule neither hides nor duplicates the nested
+        // owner's files.
+        let listed: Vec<_> = observed
+            .listing
+            .files()
+            .iter()
+            .map(|file| file.rel_path().to_path_buf())
+            .collect();
+        assert!(listed.contains(&PathBuf::from("own.rs")), "{listed:?}");
+        assert!(listed.contains(&PathBuf::from("b/inner.rs")), "{listed:?}");
+        // Every row under the nested prefix is the nested owner's, rebased;
+        // the parent's link into the nested root keeps its own row.
+        let rows: Vec<_> = observed
+            .listing
+            .omissions()
+            .iter()
+            .map(|row| (row.path.clone(), row.reason))
+            .collect();
+        assert!(
+            rows.contains(&(
+                PathBuf::from("b/inner_link.rs"),
+                WorkspaceFileOmissionReason::Symlink
+            )),
+            "{rows:?}"
+        );
+        assert!(
+            rows.contains(&(
+                PathBuf::from("dirlink"),
+                WorkspaceFileOmissionReason::SymlinkToDirectory
+            )),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|(path, _)| path.starts_with("b"))
+                .count(),
+            1,
+            "{rows:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_root_replaced_binding_withdraws_the_certification() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let first = root.join("first");
+        write_file(&first, "a.rs", "fn a() {}");
+        write_file(&root.join("second"), "b.rs", "fn b() {}");
+        let project = MultiRootProject::new([first.clone(), root.join("second")]).unwrap();
+        assert!(project.configuration_listing_omissions_complete());
+        std::fs::rename(&first, root.join("moved")).unwrap();
+        write_file(&first, "a.rs", "fn replacement() {}");
+        assert!(project.all_files_with_ignore_observation().is_err());
+        assert!(!project.configuration_listing_omissions_complete());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_root_unproven_alias_policy_yields_no_certified_listing() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        write_file(&root, "Repo/child.rs", "child");
+        write_file(&root, "repo/parent.rs", "parent");
+        let mut project = MultiRootProject::new([root.clone(), root.join("Repo")]).unwrap();
+        assert!(
+            project
+                .all_files_with_ignore_observation()
+                .unwrap()
+                .configuration_omissions_complete
+        );
+        for policy in [
+            ParentLookupPolicy::CaseFolding,
+            ParentLookupPolicy::Uncertain,
+        ] {
+            project.lookup_policy_override = Some(policy);
+            assert!(project.all_files_with_ignore_observation().is_err());
+        }
     }
 
     #[cfg(unix)]
@@ -25902,5 +26721,187 @@ mod certified_directory_link_tests {
         std::fs::write(root.join(".gitignore"), "/ignored/\n").unwrap();
         git2::Repository::init(root.join("data/sub")).unwrap();
         assert!(get(&read(), "alias").is_none());
+    }
+}
+
+/// #21893: bounded raw snapshots take one handle and at most `max + 1` bytes.
+#[cfg(test)]
+mod bounded_raw_snapshot_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    fn raw(project: &dyn Project, file: &ProjectFile, max: usize) -> Option<(Vec<u8>, Oid)> {
+        project
+            .read_file_snapshot_limited(file, max)
+            .unwrap()
+            .map(|snapshot| (snapshot.bytes().to_vec(), snapshot.oid()))
+    }
+
+    #[test]
+    fn concrete_projects_admit_exact_raw_bytes_within_the_bound() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let binary = [0xff, 0x00, b'a', b'\n'];
+        std::fs::write(root.join("a.java"), binary).unwrap();
+        std::fs::write(root.join("b.java"), b"class B {}").unwrap();
+        let file = ProjectFile::new(root.clone(), "a.java");
+        let outside = ProjectFile::new(root.clone(), "b.java");
+        let expected = (
+            binary.to_vec(),
+            ProjectFileSnapshot::disk(binary.to_vec()).oid(),
+        );
+        let delegate = Arc::new(FilesystemProject::new(&root).unwrap());
+        let inventory = delegate.all_files_shared().unwrap();
+        let projects: Vec<Box<dyn Project>> = vec![
+            Box::new(TestProject::new(&root, Language::Java)),
+            Box::new(FilesystemProject::new(&root).unwrap()),
+            Box::new(MultiRootProject::new([root.clone()]).unwrap()),
+            Box::new(FileSetProject::new(&root, [PathBuf::from("a.java")])),
+            Box::new(
+                FileSetProject::new(&root, [PathBuf::from("a.java")])
+                    .with_live_delegate(Arc::clone(&delegate), inventory),
+            ),
+        ];
+        for project in &projects {
+            assert_eq!(raw(project.as_ref(), &file, 4), Some(expected.clone()));
+            assert_eq!(raw(project.as_ref(), &file, 3), None);
+            assert_eq!(
+                raw(project.as_ref(), &file, 4),
+                raw(project.as_ref(), &file, usize::MAX),
+            );
+        }
+        // A fixed subset refuses a file outside its membership.
+        assert!(
+            projects[3]
+                .read_file_snapshot_limited(&outside, 100)
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#21893: a bounded raw read of a growing file read to EOF instead of stopping at the bound"
+    )]
+    fn a_handle_that_grows_past_the_bound_is_read_for_at_most_one_extra_byte() {
+        use std::io::{Read, Write};
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        // A socket reports length zero, so the open-time size check admits it,
+        // like a regular file that grows after the open.
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let mut remainder = reader.try_clone().unwrap();
+        writer.write_all(&[b'x'; 1000]).unwrap();
+        drop(writer);
+        let opened = std::fs::File::from(OwnedFd::from(reader));
+        assert_eq!(opened.metadata().unwrap().len(), 0);
+
+        assert!(
+            snapshot_from_open_limited_raw(opened, 100)
+                .unwrap()
+                .is_none()
+        );
+        let mut left = Vec::new();
+        remainder.read_to_end(&mut left).unwrap();
+        assert_eq!(
+            left.len(),
+            1000 - 101,
+            "at most max + 1 bytes were consumed"
+        );
+    }
+
+    #[test]
+    fn the_default_falls_back_to_the_custom_reader_when_no_size_is_provable() {
+        struct Custom {
+            delegate: TestProject,
+            len: Option<u64>,
+            reads: AtomicUsize,
+        }
+        impl Project for Custom {
+            fn root(&self) -> &Path {
+                self.delegate.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.delegate.analyzer_languages()
+            }
+            fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+                self.delegate.all_files()
+            }
+            fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+                self.delegate.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+                self.delegate.file_by_rel_path(rel_path)
+            }
+            fn read_source(&self, _file: &ProjectFile) -> io::Result<String> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                Ok("class Custom {}".to_owned())
+            }
+            fn source_len(&self, _file: &ProjectFile) -> io::Result<Option<u64>> {
+                match self.len {
+                    Some(len) => Ok(Some(len)),
+                    None => Err(io::Error::new(io::ErrorKind::Unsupported, "no size probe")),
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("Custom.java"), "class Disk {}").unwrap();
+        let file = ProjectFile::new(root.clone(), "Custom.java");
+        let project = Custom {
+            delegate: TestProject::new(&root, Language::Java),
+            len: None,
+            reads: AtomicUsize::new(0),
+        };
+        let unbounded = project.read_file_snapshot(&file).unwrap();
+        assert_eq!(unbounded.bytes(), b"class Custom {}");
+        let text_len = unbounded.bytes().len();
+        assert_eq!(
+            project.read_file_snapshot_limited(&file, text_len).unwrap(),
+            Some(unbounded),
+            "bounded bytes match the unbounded custom read"
+        );
+        assert_eq!(
+            project
+                .read_file_snapshot_limited(&file, text_len - 1)
+                .unwrap(),
+            None
+        );
+
+        // A provable oversize is refused without any read.
+        let probed = Custom {
+            len: Some(1_000_000),
+            reads: AtomicUsize::new(0),
+            delegate: TestProject::new(&root, Language::Java),
+        };
+        assert_eq!(probed.read_file_snapshot_limited(&file, 10).unwrap(), None);
+        assert_eq!(probed.reads.load(Ordering::Relaxed), 0);
+        // A probe that over-reports does not refuse what the bound admits.
+        assert!(
+            probed
+                .read_file_snapshot_limited(&file, 2_000_000)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn shared_binary_predicate_matches_the_text_decoder() {
+        for bytes in [
+            &b"text"[..],
+            b"text\0nul",
+            &[0xff, b'a'],
+            &[0xff, 0x00],
+            &[0x68, 0x00, 0x69, 0x00],
+            &[0xff, 0xfe, 0x00],
+        ] {
+            assert_eq!(
+                decode_source_bytes(bytes.to_vec()).is_err(),
+                is_nul_binary_source(bytes),
+                "{bytes:?}"
+            );
+        }
     }
 }

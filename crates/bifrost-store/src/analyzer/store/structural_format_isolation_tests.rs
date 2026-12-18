@@ -48,7 +48,7 @@ pub(super) fn empty_facts(
     }
 }
 
-fn publish_facts(
+pub(super) fn publish_facts(
     store: &AnalyzerStore,
     key: &BlobKey,
     generation: GenerationId,

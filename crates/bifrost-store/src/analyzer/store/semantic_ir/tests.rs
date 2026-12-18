@@ -50,6 +50,7 @@ fn persisted_decode_reservation_matches_the_written_documents() {
           UNION ALL SELECT declaration_segments FROM semantic_ir_publications WHERE blob_id=?1
           UNION ALL SELECT locators FROM semantic_ir_publications WHERE blob_id=?1
           UNION ALL SELECT body FROM semantic_ir_procedures WHERE blob_id=?1
+          UNION ALL SELECT go_predeclared_builtins FROM semantic_ir_procedures WHERE blob_id=?1 AND go_predeclared_builtins IS NOT NULL
         ) SELECT (SELECT count(*) FROM docs, json_tree(docs.doc)),
                  (SELECT coalesce(sum(length(doc)),0) FROM docs),
                  (SELECT count(*) FROM semantic_ir_procedures WHERE blob_id=?1)",
@@ -2935,22 +2936,19 @@ pub(in crate::analyzer::store::semantic_ir) mod row_fixture {
         }
     }
 
-    /// The fixture's parts as the decoder must return them: every Go builtin
-    /// assumption of the blob, sorted and without duplicates, on procedure 0.
+    /// The fixture's parts as the decoder must return them.
     pub(in crate::analyzer::store::semantic_ir) fn expected_decoded_parts(
         fixture: &Fixture,
     ) -> Vec<ProcedureSemanticsParts> {
         let mut parts = fixture.parts.clone();
         for procedure in &mut parts {
-            procedure.go_predeclared_builtin_assumptions.clear();
+            procedure
+                .go_predeclared_builtin_assumptions
+                .sort_unstable_by_key(|builtin| builtin.name());
+            procedure.go_predeclared_builtin_assumptions.dedup();
             procedure.footprint_coverage = ProcedureFootprintCoverage::unclassified();
             procedure.call_control_coverage = Default::default();
         }
-        parts[0].go_predeclared_builtin_assumptions = vec![
-            GoPredeclaredBuiltin::Append,
-            GoPredeclaredBuiltin::Cap,
-            GoPredeclaredBuiltin::Len,
-        ];
         parts
     }
 
@@ -9317,4 +9315,66 @@ fn fixed_limit_summary_rejects_unlisted_or_misaligned_outcomes() {
             .is_err()
         );
     }
+}
+
+#[test]
+#[hardwon("#22039: selected semantic IR reads retain each procedure's Go assumptions")]
+fn go_predeclared_builtins_round_trip_per_procedure() {
+    use crate::analyzer::semantic::{GoPredeclaredBuiltin, ProcedureId};
+    use brokk_bifrost_core::analyzer::model::Language;
+    use row_fixture::{fixture_for_language, insert_for_language, prepare};
+    let store = AnalyzerStore::open_ephemeral().unwrap();
+    let mut fixture = fixture_for_language(Language::Go);
+    for part in &mut fixture.parts {
+        part.go_predeclared_builtin_assumptions.clear();
+    }
+    fixture.parts[1].go_predeclared_builtin_assumptions = vec![GoPredeclaredBuiltin::Len];
+    fixture.parts[2].go_predeclared_builtin_assumptions = vec![GoPredeclaredBuiltin::Panic];
+    let (oid, blob) = insert_for_language(&store, "22039-go", &prepare(&fixture), "go");
+    let full = store.read_semantic_ir(blob, &fixture.scope).unwrap();
+    for (id, expected) in [
+        (0, vec![]),
+        (1, vec![GoPredeclaredBuiltin::Len]),
+        (2, vec![GoPredeclaredBuiltin::Panic]),
+    ] {
+        assert_eq!(
+            full[id as usize].go_predeclared_builtin_assumptions,
+            expected
+        );
+        let selected = store
+            .read_semantic_ir_procedure(blob, &fixture.scope, ProcedureId::new(id))
+            .unwrap();
+        assert_eq!(selected.go_predeclared_builtin_assumptions, expected);
+    }
+    let mut other = fixture_for_language(Language::Rust);
+    for part in &mut other.parts {
+        part.go_predeclared_builtin_assumptions.clear();
+    }
+    let (_, rust_blob) = insert_for_language(&store, "22039-rust", &prepare(&other), "rust");
+    let conn = store.conn.lock().unwrap();
+    let count: i64 = conn.query_row("SELECT count(*) FROM semantic_ir_procedures WHERE blob_id=?1 AND go_predeclared_builtins IS NOT NULL", [rust_blob], |r| r.get(0)).unwrap();
+    assert_eq!(count, 0);
+    conn.execute("UPDATE semantic_ir_procedures SET go_predeclared_builtins=jsonb('[\"not-a-builtin\"]') WHERE blob_id=?1 AND procedure=1", [blob]).unwrap();
+    assert!(
+        super::decode::read_one_procedure(&conn, blob, &fixture.scope, 1)
+            .unwrap_err()
+            .is_corrupt()
+    );
+    conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+        .unwrap();
+    conn.execute("UPDATE semantic_ir_procedures SET go_predeclared_builtins=x'ff' WHERE blob_id=?1 AND procedure=1", [blob]).unwrap();
+    assert!(
+        super::decode::read_one_procedure(&conn, blob, &fixture.scope, 1)
+            .unwrap_err()
+            .is_corrupt()
+    );
+    drop(conn);
+    store
+        .ensure_semantic_ir_producer_epoch("go", "22039-new-epoch")
+        .unwrap();
+    let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go");
+    assert_eq!(
+        store.semantic_ir_head_observation(&key).unwrap(),
+        super::SemanticIrHeadObservation::StaleEpoch
+    );
 }

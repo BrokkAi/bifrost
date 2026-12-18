@@ -270,8 +270,16 @@ fn call_result_conversion_for_kind(
     // The target is a declared Java type; a primitive, array, generic, `var`
     // or unresolved target is never a reference conversion this proof admits.
     // An unresolved target is retried by the scoping proof below.
-    let target =
-        resolve_type_node(java, token, packs.clone(), file, target_node, exact_source).ok();
+    let target = resolve_type_node(
+        java,
+        token,
+        packs.clone(),
+        file,
+        target_node,
+        exact_source,
+        &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
+    )
+    .ok();
     // A source declaration's own return type is the only safe source of
     // erasure evidence. `a2_resolve_source_invocation_type` rejects generic
     // methods, type parameters in scope and arrays; an external-only callee
@@ -384,7 +392,14 @@ fn invocation_runs_no_conversion_or_initialization(
     let allowed = |operand: Node<'_>, receiver: bool| {
         let own_field = |field| {
             own_plain_field_operand(field, source).is_some_and(|declarator| {
-                source_field_is_own(java, file, source, field, declarator)
+                source_field_is_own(
+                    java,
+                    file,
+                    source,
+                    field,
+                    declarator,
+                    &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
+                )
             })
         };
         call_operand_allowed(

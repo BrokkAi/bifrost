@@ -4397,6 +4397,27 @@ where
     /// seeded at its sources, input ports, and earlier call writebacks,
     /// observing that location. Run once per location. The writeback seeds
     /// let local member copies carry a callee write to a later call's input.
+    /// The live handle of `procedure`, acquired by running its interior when
+    /// no earlier step did. `None` when the procedure has no live handle.
+    fn live_handle(
+        &mut self,
+        procedure: &DurableProcedureKey,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<Option<ProcedureHandle>, ComposeError> {
+        if !self.inputs.handles.contains_key(procedure) {
+            let (_, acquisition) =
+                self.run_interior(procedure, Vec::new(), InteriorObservations::Empty, request)?;
+            if let Some(handle) = self.inputs.handles.get_mut(procedure) {
+                handle.acquisition = acquisition;
+            }
+        }
+        Ok(self
+            .inputs
+            .handles
+            .get(procedure)
+            .map(|input| input.procedure.clone()))
+    }
+
     fn location_interior(
         &mut self,
         procedure: &DurableProcedureKey,
@@ -4411,19 +4432,7 @@ where
             ));
         }
         let (mut seeds, mut seed_ends) = self.interior_seeds(procedure, data, true);
-        if !self.inputs.handles.contains_key(procedure) {
-            let (_, acquisition) =
-                self.run_interior(procedure, Vec::new(), InteriorObservations::Empty, request)?;
-            if let Some(handle) = self.inputs.handles.get_mut(procedure) {
-                handle.acquisition = acquisition;
-            }
-        }
-        let Some(handle) = self
-            .inputs
-            .handles
-            .get(procedure)
-            .map(|input| input.procedure.clone())
-        else {
+        let Some(handle) = self.live_handle(procedure, request)? else {
             self.note(Incompleteness::Interior {
                 cause: super::IncompleteCause::Content,
                 procedure: procedure.clone(),
@@ -4617,6 +4626,21 @@ where
                 }
             }
         }
+        // #12777: a whole call-result seed that reaches this member
+        // observation would lose the observed path, and a suffix-free whole
+        // demand opens every returned member. Seed the result's candidate
+        // member paths too, so the interior itself proves which member the
+        // observation reads; such a whole flow is then dropped below.
+        let mut added_ends = Vec::new();
+        if !location.selectors.is_empty() {
+            for (seed, end) in
+                returned_member_location_seeds(&handle, &data.flows.ports, &seed_ends, location)
+            {
+                seeds.push(seed);
+                added_ends.push(end.clone());
+                seed_ends.push(end);
+            }
+        }
         let observations =
             InteriorObservations::One([InteriorObservation::Location(location.clone())]);
         self.writeback_seeds(
@@ -4628,7 +4652,7 @@ where
             request,
         )?;
         let (flows, mut input) = self.run_interior(procedure, seeds, observations, request)?;
-        let reaching: Reaching = flows
+        let reaching: Vec<Inflow<Endpoint>> = flows
             .into_iter()
             .filter(|(_, flow)| flow.target == InteriorTarget::Observation(0))
             .map(|(function, flow)| Inflow {
@@ -4642,6 +4666,8 @@ where
                 crossed: flow.crossed,
             })
             .collect();
+        let reaching: Reaching =
+            carry_member_suffixes(reaching, &location.selectors, &added_ends).into();
         if let Some(input) = &mut input {
             self.assign_capture_seed_ends(procedure, input, seed_ends);
         }
@@ -5220,7 +5246,23 @@ where
             if key.object_root().is_none() {
                 self.closed_call_edges(id, port, request)?;
             }
-            for flow in data.into.get(port).cloned().unwrap_or_default() {
+            let stored = match carried_return_member(port, &data.flows.ports) {
+                None => data.into.get(port).cloned().unwrap_or_default(),
+                Some((root, selectors, tail)) => {
+                    let mut carried = Vec::new();
+                    for flow in data.into.get(&root).into_iter().flatten() {
+                        match carry_return_suffix(&flow.from, &flow.crossed, selectors, tail) {
+                            Some(from) => carried.push(Inflow {
+                                from,
+                                ..flow.clone()
+                            }),
+                            None => self.note_uncarried_member(&key.procedure),
+                        }
+                    }
+                    carried
+                }
+            };
+            for flow in stored {
                 let (flow_quality, crossed) = self.flow_quality(
                     &key.procedure,
                     data.certified_calls_empty,
@@ -5275,14 +5317,45 @@ where
                 );
             }
         }
-        let reaching = match &key.node {
-            Endpoint::Location(location) => self
+        let carried = match &key.node {
+            Endpoint::Port(port) => carried_return_member(port, &data.flows.ports),
+            _ => None,
+        };
+        let reaching = match (&key.node, carried) {
+            (Endpoint::Location(location), _) => self
                 .location_interior(&key.procedure, &data, location, request)?
                 .to_vec(),
-            _ => self
+            (_, Some((root, selectors, tail))) => {
+                let whole = self
+                    .interior(&key.procedure, &data, request)?
+                    .and_then(|interior| interior.into.get(&Endpoint::Port(root)).cloned())
+                    .unwrap_or_default();
+                let mut carried = Vec::new();
+                for flow in whole.iter() {
+                    let from = match &flow.from {
+                        // A source taints the whole value, members included.
+                        Endpoint::Source(_) => Some(flow.from.clone()),
+                        Endpoint::Port(from) => {
+                            carry_return_suffix(from, &flow.crossed, selectors, tail)
+                                .map(Endpoint::Port)
+                        }
+                        _ => None,
+                    };
+                    match from {
+                        Some(from) => carried.push(Inflow {
+                            from,
+                            ..flow.clone()
+                        }),
+                        None => self.note_uncarried_member(&key.procedure),
+                    }
+                }
+                carried
+            }
+            (_, None) => self
                 .interior(&key.procedure, &data, request)?
                 .and_then(|interior| interior.into.get(&key.node).cloned())
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .to_vec(),
         };
         let sink_annotations = match &key.node {
             Endpoint::Sink(sink) => self.sink_annotations(*sink),
@@ -5410,18 +5483,9 @@ where
                         .iter()
                         .any(|binding| &binding.actual == port)
                 }) {
-                    if !self.inputs.handles.contains_key(&key.procedure) {
-                        let (_, acquisition) = self.run_interior(
-                            &key.procedure,
-                            Vec::new(),
-                            InteriorObservations::Empty,
-                            request,
-                        )?;
-                        if let Some(handle) = self.inputs.handles.get_mut(&key.procedure) {
-                            handle.acquisition = acquisition;
-                        }
-                    }
-                    let handle = self.inputs.handles[&key.procedure].procedure.clone();
+                    let handle = self
+                        .live_handle(&key.procedure, request)?
+                        .expect("a modeled call input's procedure has a live handle");
                     let site = handle
                         .semantics()
                         .call_site(*call)
@@ -5443,12 +5507,7 @@ where
             }
             Endpoint::Port(port) if is_formal_or_heap_input(port) => self.formal(id, request),
             Endpoint::Location(location) => {
-                let Some(handle) = self
-                    .inputs
-                    .handles
-                    .get(&key.procedure)
-                    .map(|input| input.procedure.clone())
-                else {
+                let Some(handle) = self.live_handle(&key.procedure, request)? else {
                     self.note(Incompleteness::Interior {
                         cause: super::IncompleteCause::Content,
                         procedure: key.procedure.clone(),
@@ -5501,6 +5560,15 @@ where
             Endpoint::Port(PartialFlowPort::Capture { .. }) => self.closure(id, request),
             _ => Ok(()),
         }
+    }
+
+    /// A demanded returned member that a whole return's flow cannot carry.
+    fn note_uncarried_member(&mut self, procedure: &DurableProcedureKey) {
+        self.note(Incompleteness::Interior {
+            cause: super::IncompleteCause::Content,
+            procedure: procedure.clone(),
+            reason: "a returned member path cannot be carried through its whole return".into(),
+        });
     }
 
     fn note_model_content_refusal(
@@ -6105,8 +6173,13 @@ where
                     }
                     _ => false,
                 };
+                // A carried member path is answered only by the whole return's
+                // published flows, so an omitted member flow stays open too.
+                let answered = callee_ports
+                    .iter()
+                    .any(|port| carried_return_member(port, &rows.ports).is_none());
                 if demands_result
-                    && callee_ports.is_empty()
+                    && !answered
                     && rows.may_omit_flows()
                     && let Openness::Open {
                         residual,
@@ -6757,12 +6830,7 @@ where
                 )
             {
                 'components: {
-                    let Some(handle) = self
-                        .inputs
-                        .handles
-                        .get(&key.procedure)
-                        .map(|input| input.procedure.clone())
-                    else {
+                    let Some(handle) = self.live_handle(&key.procedure, request)? else {
                         self.note(Incompleteness::Model {
                             cause: super::IncompleteCause::Content,
                             call: call.clone(),
@@ -7703,7 +7771,10 @@ fn is_input_port(port: &PartialFlowPort) -> bool {
 
 /// Match the selected call result to its callee return, preserving the member
 /// path. The return pairing supplies the boundary proof; the path is content,
-/// not an alias certificate for the callee's storage.
+/// not an alias certificate for the callee's storage. A whole-result demand
+/// observes the returned aggregate's contents, so it also opens every member
+/// the callee publishes on that return (#12777); a member demand opens only
+/// its own path, carried into the whole return when no member matches.
 fn returned_member_callee_ports(
     candidate: &DispatchCandidate,
     result: &PartialFlowPort,
@@ -7728,22 +7799,215 @@ fn returned_member_callee_ports(
                     PartialFlowPort::NormalReturn | PartialFlowPort::IndexedNormalReturn { .. }
                 ) =>
             {
-                Some(
-                    ports
-                        .iter()
-                        .filter(|port| {
-                            bound_return_member_matches(result, port, caller, returned, |field| {
-                                canonical_field(field)
-                            })
+                let matched = ports
+                    .iter()
+                    .filter(|port| {
+                        bound_return_member_matches(result, port, caller, returned, |field| {
+                            canonical_field(field)
                         })
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                )
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                // No published member answers this path: the member may
+                // still live inside a whole returned value. Carry the path
+                // into the callee's return (#12777) instead of dropping it.
+                Some(if matched.is_empty() {
+                    vec![PartialFlowPort::Heap {
+                        root: Box::new(returned.clone()),
+                        selectors: selectors.clone(),
+                        tail: *tail,
+                    }]
+                } else {
+                    matched
+                })
             }
-            _ if caller == result => Some(vec![returned.clone()]),
+            _ if caller == result => Some(
+                std::iter::once(returned.clone())
+                    .chain(
+                        ports
+                            .iter()
+                            .filter(|port| super::provider::is_returned_member(port, returned))
+                            .cloned(),
+                    )
+                    .collect(),
+            ),
             _ => None,
         })
         .flatten()
+        .collect()
+}
+
+/// A returned member path the callee does not publish as a port of its own
+/// (#12777). It is answered by the longest published return port whose exact
+/// path prefixes it, the whole return when none does, and the rest of the
+/// path is carried onto that port's inflows.
+fn carried_return_member<'p>(
+    port: &'p PartialFlowPort,
+    published: &[PartialFlowPort],
+) -> Option<(PartialFlowPort, &'p [HeapSelector], AccessPathTail)> {
+    let PartialFlowPort::Heap {
+        root,
+        selectors,
+        tail,
+    } = port
+    else {
+        return None;
+    };
+    if !matches!(
+        root.as_ref(),
+        PartialFlowPort::NormalReturn | PartialFlowPort::IndexedNormalReturn { .. }
+    ) || published.contains(port)
+    {
+        return None;
+    }
+    let prefix = published
+        .iter()
+        .filter_map(|candidate| match candidate {
+            PartialFlowPort::Heap {
+                root: candidate_root,
+                selectors: path,
+                tail: AccessPathTail::Exact,
+            } if candidate_root == root
+                && path.len() < selectors.len()
+                && selectors.starts_with(path) =>
+            {
+                Some((candidate, path.len()))
+            }
+            _ => None,
+        })
+        .max_by_key(|(_, length)| *length);
+    Some(match prefix {
+        Some((base, length)) => (base.clone(), &selectors[length..], *tail),
+        None => (root.as_ref().clone(), selectors.as_ref(), *tail),
+    })
+}
+
+/// A flow into a whole return, re-rooted to carry the demanded member path.
+/// Only a local copy keeps the path: a call result or formal that reaches the
+/// return without crossing another call becomes a member demand of its own.
+/// A crossed call may rebuild the value (a variant re-wrap, a conversion), so
+/// any other flow cannot answer the path and the caller fails closed.
+fn carry_return_suffix(
+    from: &PartialFlowPort,
+    crossed: &CrossedCalls,
+    selectors: &[HeapSelector],
+    tail: AccessPathTail,
+) -> Option<PartialFlowPort> {
+    if crossed.iter().any(|class| !class.is_empty()) {
+        return None;
+    }
+    let carries = |root: &PartialFlowPort| {
+        matches!(
+            root,
+            PartialFlowPort::CallResult { .. }
+                | PartialFlowPort::Parameter { .. }
+                | PartialFlowPort::Receiver
+        )
+    };
+    match from {
+        root if carries(root) => Some(PartialFlowPort::Heap {
+            root: Box::new(root.clone()),
+            selectors: selectors.into(),
+            tail,
+        }),
+        PartialFlowPort::Heap {
+            root,
+            selectors: prefix,
+            tail: AccessPathTail::Exact,
+        } if carries(root) => Some(PartialFlowPort::Heap {
+            root: root.clone(),
+            selectors: prefix.iter().chain(selectors).cloned().collect(),
+            tail,
+        }),
+        _ => None,
+    }
+}
+
+/// The call-result member paths a member observation may read: the observed
+/// path itself, after no prefix (the actual is the result) or after a member
+/// prefix the caller already selects from that result (the actual is that
+/// member). Only calls whose whole result is already a seed qualify; a modeled
+/// call whose whole frontier was dropped stays out.
+fn returned_member_location_seeds(
+    handle: &ProcedureHandle,
+    ports: &[PartialFlowPort],
+    seed_ends: &[Endpoint],
+    location: &CallerLocation,
+) -> Vec<(InteriorSeed, Endpoint)> {
+    let mut added: Vec<(InteriorSeed, Endpoint)> = Vec::new();
+    for end in seed_ends {
+        let Endpoint::Port(result @ PartialFlowPort::CallResult { .. }) = end else {
+            continue;
+        };
+        let prefixes = std::iter::once(&[][..]).chain(ports.iter().filter_map(|port| match port {
+            PartialFlowPort::Heap {
+                root,
+                selectors,
+                tail: AccessPathTail::Exact,
+            } if root.as_ref() == result => Some(selectors.as_ref()),
+            _ => None,
+        }));
+        for prefix in prefixes {
+            let member = PartialFlowPort::Heap {
+                root: Box::new(result.clone()),
+                selectors: prefix.iter().chain(&location.selectors).cloned().collect(),
+                tail: location.tail,
+            };
+            let end = Endpoint::Port(member.clone());
+            if seed_ends.contains(&end) || added.iter().any(|(_, known)| known == &end) {
+                continue;
+            }
+            if let Some(seed) = crate::composition::projected_return_seed(handle, &member) {
+                added.push((seed, end));
+            }
+        }
+    }
+    added
+}
+
+/// Option 1 of #12777: a member observation keeps its path. A whole
+/// call-result flow into it may stand for a sibling member, so it stays but
+/// is never certain.
+fn carry_member_suffixes(
+    reaching: Vec<Inflow<Endpoint>>,
+    selectors: &[HeapSelector],
+    added: &[Endpoint],
+) -> Vec<Inflow<Endpoint>> {
+    if selectors.is_empty() {
+        return reaching;
+    }
+    // An added seed inside another reaching member also reaches the read by
+    // containment. Keeping the shortest reaching path over-approximates the
+    // member read, never narrows it.
+    let extends_another = |root: &PartialFlowPort, path: &[HeapSelector]| {
+        reaching.iter().any(|other| {
+            matches!(&other.from, Endpoint::Port(PartialFlowPort::Heap {
+                root: other_root,
+                selectors: other_path,
+                ..
+            }) if other_root.as_ref() == root
+                && other_path.len() < path.len()
+                && path.starts_with(other_path))
+        })
+    };
+    let keep = reaching
+        .iter()
+        .map(|flow| match &flow.from {
+            Endpoint::Port(PartialFlowPort::CallResult { .. }) => Some(true),
+            Endpoint::Port(PartialFlowPort::Heap {
+                root, selectors, ..
+            }) if added.contains(&flow.from) && extends_another(root, selectors) => None,
+            _ => Some(false),
+        })
+        .collect::<Vec<_>>();
+    reaching
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(mut flow, keep)| {
+            let widened = keep?;
+            flow.uncertain |= widened;
+            Some(flow)
+        })
         .collect()
 }
 

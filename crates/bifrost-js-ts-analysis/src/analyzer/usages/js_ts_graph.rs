@@ -34,8 +34,6 @@ use crate::analyzer::js_ts::providers::resolve_js_ts_source;
 
 use brokk_bifrost_analysis::analyzer::usages::common::analyzed_files_for_language;
 
-use brokk_bifrost_core::analyzer::usages::inverted_edges::CallSite;
-
 use brokk_bifrost_analysis::analyzer::usages::inverted_edges::EdgeNodeDomain;
 
 use brokk_bifrost_core::analyzer::usages::inverted_edges::JsTsScopedNodeStatus;
@@ -44,7 +42,7 @@ use brokk_bifrost_core::analyzer::usages::inverted_edges::JsTsScopedUsageEdges;
 
 use brokk_bifrost_core::analyzer::usages::inverted_edges::UsageEdgeWeights;
 
-use brokk_bifrost_core::analyzer::usages::inverted_edges::UsageEdges;
+use brokk_bifrost_analysis::analyzer::usages::inverted_edges::RootedUsageEdges;
 
 use brokk_bifrost_core::analyzer::usages::inverted_edges::UsageNodeKey;
 
@@ -174,27 +172,22 @@ fn combined_jsts_usage_index(
 /// Build rooted JS/TS usage sites without discarding module identity. The
 /// cross-dialect declaration/import preparation is shared with the ranking
 /// pass; only the common finalizer differs (locations here, kind counts there).
+///
+/// Both dialects fold into one result, so the call-site cap and the name-only
+/// resolution run once over every row.
 pub(crate) fn build_rooted_jsts_scoped_usage_edges<F>(
     analyzer: &dyn IAnalyzer,
     token: QueryToken<'_>,
     callers: &HashSet<UsageNodeKey>,
     keep_file: F,
-) -> Option<UsageEdges<UsageNodeKey>>
+) -> Option<RootedUsageEdges<UsageNodeKey>>
 where
     F: Fn(&ProjectFile) -> bool + Sync + Copy,
 {
     let hosts = js_ts_hosts(analyzer);
     let combined_index = rooted_jsts_usage_index(analyzer, &hosts)?;
     let prep = inverted::prepare_scoped_scan(analyzer, &combined_index, callers);
-    let mut edges: BTreeMap<(UsageNodeKey, UsageNodeKey), Vec<CallSite>> = BTreeMap::new();
-    let mut truncated: BTreeMap<UsageNodeKey, usize> = BTreeMap::new();
-    let mut unproven_inbound: BTreeMap<UsageNodeKey, usize> = BTreeMap::new();
-    let mut unproven_sites: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    let mut unresolved_relative_imports: BTreeMap<
-        String,
-        Vec<brokk_bifrost_core::analyzer::usages::inverted_edges::RelativeImportGap>,
-    > = BTreeMap::new();
-    let mut unproven_sites_complete = true;
+    let mut merged = RootedUsageEdges::<UsageNodeKey>::default();
     let mut any = false;
 
     for language in JS_TS_LANGUAGES {
@@ -206,7 +199,7 @@ where
         let Some(host) = hosts.get(language) else {
             continue;
         };
-        let result: UsageEdges<UsageNodeKey> = build_edge_output(&files, keep_file, |file| {
+        let result: RootedUsageEdges<UsageNodeKey> = build_edge_output(&files, keep_file, |file| {
             prepare_and_scan_jsts_scoped_file(
                 analyzer,
                 file,
@@ -235,46 +228,17 @@ where
                 },
             )
         });
-        unproven_sites_complete &= result.unproven_sites_complete;
-        for (path, targets) in result.unresolved_relative_imports {
-            unresolved_relative_imports
-                .entry(path)
-                .or_default()
-                .extend(targets);
-        }
-        for (key, sites) in result.unproven_sites {
-            unproven_sites.entry(key).or_default().extend(sites);
-        }
-        for (key, sites) in result.edges {
-            edges.entry(key).or_default().extend(sites);
-        }
-        for (callee, total) in result.truncated {
-            *truncated.entry(callee).or_insert(0) += total;
-        }
-        for (callee, total) in result.unproven_inbound {
-            *unproven_inbound.entry(callee).or_insert(0) += total;
-        }
+        merged = merged.merge(result);
     }
-    for sites in edges.values_mut() {
-        sites.sort();
-        sites.dedup();
-    }
-    any.then_some(UsageEdges {
-        edges,
-        truncated,
-        unproven_inbound,
-        unproven_sites,
-        unproven_sites_complete,
-        unresolved_relative_imports,
-        // The edges resolve over what the index was given. Name the inventory it
-        // was built under, so the graph reports what it cannot rule out.
-        incomplete_inventory: match &combined_index.inventory {
+    // The edges resolve over what the index was given. Name the inventory it
+    // was built under, so the graph reports what it cannot rule out.
+    any.then(|| {
+        merged.with_incomplete_inventory(match &combined_index.inventory {
             brokk_bifrost_js_ts::graph::resolver::IndexInventory::Complete => None,
             brokk_bifrost_js_ts::graph::resolver::IndexInventory::Incomplete(reasons) => {
                 Some(reasons.clone())
             }
-        },
-        retention_charge: Default::default(),
+        })
     })
 }
 

@@ -176,6 +176,11 @@ macro_rules! __forward_tree_sitter_wrapper_method {
             self.inner.lookup_declarations_by_identifier(identifier)
         }
     };
+    (CodeUnitIndex lookup_candidates_by_identifiers_for_language) => {
+        $crate::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
+            fn lookup_candidates_by_identifiers_for_language(&self, language: brokk_bifrost_core::analyzer::model::Language, identifiers: &brokk_bifrost_core::hash::HashSet<String>, cancellation: Option<&brokk_bifrost_core::CancellationToken>) -> brokk_bifrost_core::hash::HashMap<String, std::collections::BTreeSet<brokk_bifrost_core::analyzer::model::CodeUnit>>;
+        }
+    };
     (CodeUnitIndex lookup_candidates_by_short_name) => {
         $crate::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
             fn lookup_candidates_by_short_name(&self, symbol: &str) -> std::collections::BTreeSet<brokk_bifrost_core::analyzer::model::CodeUnit>;
@@ -551,7 +556,7 @@ macro_rules! __forward_tree_sitter_wrapper_method {
     };
     (IAnalyzer workspace_declarations_with_primary_ranges) => {
         $crate::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-            fn workspace_declarations_with_primary_ranges(&self, cancellation: &$crate::CancellationToken) -> Option<Vec<(brokk_bifrost_core::analyzer::model::CodeUnit, Option<brokk_bifrost_core::analyzer::model::Range>)>>;
+            fn workspace_declarations_with_primary_ranges(&self, cancellation: &$crate::CancellationToken) -> Option<$crate::analyzer::i_analyzer::DeclarationRangeInventory>;
         }
     };
     (AnalyzerTestHooks mark_workspace_inventory_unaccounted_for_test) => {
@@ -721,6 +726,7 @@ mod tests {
             location_declarations,
             location_ranges,
             lookup_candidates_by_identifier,
+            lookup_candidates_by_identifiers_for_language,
             lookup_candidates_by_short_name,
             materialization_records,
             owns_source_file,

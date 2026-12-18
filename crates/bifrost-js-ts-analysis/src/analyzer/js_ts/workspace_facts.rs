@@ -23,6 +23,8 @@ use brokk_bifrost_core::path_utils::rel_path_string;
 use brokk_bifrost_js_ts::hierarchy::build_direct_descendant_index_by_unit;
 use std::sync::Arc;
 
+pub(crate) const FOLDED_MODULE_PATH_OWNER: &str = "$folded-path";
+
 pub(crate) struct Descendants {
     pub index: DirectDescendantIndex,
     answer: StableDigest,
@@ -316,6 +318,29 @@ fn module_paths_answer(host: &dyn JsTsMemoSource, subject: &FactSubject) -> Opti
             owner,
             member,
             environment: None,
+        } if owner.as_ref() == FOLDED_MODULE_PATH_OWNER && member.is_empty() => {
+            let norm = brokk_bifrost_core::analyzer_owned_paths::normalize_relative(
+                std::path::Path::new(rel_path.as_ref()),
+            )?;
+            let membership = host.analyzer().generation_membership();
+            let super::cache::FoldedModulePathDecision::Folded(kind) =
+                super::cache::decide_folded_module_path(
+                    membership.as_ref(),
+                    host.project(),
+                    host.memo_caches(),
+                    &norm,
+                )
+            else {
+                return None;
+            };
+            return brokk_bifrost_core::analyzer::project_reads::observed_path_kind_digest(kind)
+                .map(StableDigest::from_array);
+        }
+        FactSubject::FileNamedMember {
+            rel_path,
+            owner,
+            member,
+            environment: None,
         } if owner.is_empty() => {
             let file = brokk_bifrost_core::analyzer::ProjectFile::new(root, rel_path.as_ref());
             host.alias_resolver()
@@ -397,6 +422,243 @@ mod tests {
     #[cfg(test)]
     use brokk_bifrost_core::analyzer::pool_memo::PoolSafeMemo;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#21621: config literal paths retain authority over ignored files without admitting wildcard imports"
+    )]
+    fn literal_and_listing_routes_to_same_ignored_file_diverge() {
+        use brokk_bifrost_js_ts::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        let project = InlineTestProject::with_language(Language::TypeScript)
+            .file(".gitignore", "generated/\n")
+            .file("generated/x.ts", "export const hidden = 1;\n")
+            .file("src/fallback.ts", "export const fallback = 1;\n")
+            .file("bad/tsconfig.json", "{}")
+            .file("tsconfig.json", r#"{"compilerOptions":{"paths":{"@gen":["generated/x.ts","src/fallback.ts"],"@/*":["generated/*"]}}}"#)
+            .file("package.json", r#"{"name":"testpkg","exports":{"./gen":"./generated/x.ts"}}"#)
+            .file("app.ts", "export const app = 1;\n")
+            .build();
+        let languages = std::collections::BTreeSet::from([Language::TypeScript]);
+        let mut workspace = WorkspaceAnalyzer::build_persisted_for_languages(
+            project.certified_project_dyn(),
+            AnalyzerConfig::default(),
+            &languages,
+        )
+        .unwrap();
+        let answers = |workspace: &WorkspaceAnalyzer| {
+            let host = resolve_js_ts_source(workspace.analyzer(), Language::TypeScript).unwrap();
+            ["@gen", "testpkg/gen", "./generated/x", "@/x"].map(|specifier| {
+                resolve_js_ts_binder_module(
+                    host.project(),
+                    &project.file("app.ts"),
+                    specifier,
+                    Language::TypeScript,
+                    Some(host.alias_resolver()),
+                )
+            })
+        };
+        let verify = |answers: &[JsTsModuleResolution; 4], present: bool| {
+            if present {
+                for answer in &answers[..2] {
+                    assert!(
+                        matches!(answer, JsTsModuleResolution::Unanalyzed(target) if target.target.rel_path() == std::path::Path::new("generated/x.ts")),
+                        "{answer:?}"
+                    );
+                }
+            } else {
+                assert!(
+                    matches!(&answers[0], JsTsModuleResolution::Resolved(files) if files.contains(&project.file("src/fallback.ts"))),
+                    "{:?}",
+                    answers[0]
+                );
+                assert!(
+                    matches!(
+                        answers[1],
+                        JsTsModuleResolution::Unresolved | JsTsModuleResolution::External
+                    ),
+                    "{:?}",
+                    answers[1]
+                );
+            }
+            for answer in &answers[2..] {
+                assert!(
+                    matches!(
+                        answer,
+                        JsTsModuleResolution::Unresolved | JsTsModuleResolution::External
+                    ),
+                    "{answer:?}"
+                );
+            }
+        };
+        verify(&answers(&workspace), true);
+        let changed = std::collections::BTreeSet::from([project.file("generated/x.ts")]);
+        for present in [false, true] {
+            if present {
+                std::fs::write(
+                    project.root().join("generated/x.ts"),
+                    "export const hidden = 1;",
+                )
+                .unwrap();
+            } else {
+                std::fs::remove_file(project.root().join("generated/x.ts")).unwrap();
+            }
+            workspace = workspace.update(&changed);
+            let warm = answers(&workspace);
+            verify(&warm, present);
+            let reopened = WorkspaceAnalyzer::build_persisted_for_languages(
+                project.certified_project_dyn(),
+                AnalyzerConfig::default(),
+                &languages,
+            )
+            .unwrap();
+            let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+            assert_eq!(warm, answers(&reopened));
+            assert_eq!(warm, answers(&fresh));
+        }
+    }
+
+    #[test]
+    #[hardwon("#21621: alias candidate receipts distinguish literal and substituted authority")]
+    fn alias_candidate_receipt_captures_origin() {
+        let project = InlineTestProject::with_language(Language::TypeScript)
+            .file("app.ts", "export const app = 1;\n")
+            .file(
+                "tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"@gen/*":["generated/*"]}}}"#,
+            )
+            .build();
+        let first = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let first_host = resolve_js_ts_source(first.analyzer(), Language::TypeScript).unwrap();
+        let first_answer = first_host
+            .alias_resolver()
+            .candidate_bases_fact_answer(&project.file("app.ts"), "@gen/x")
+            .unwrap();
+        std::fs::write(
+            project.root().join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@gen/x":["generated/x"]}}}"#,
+        )
+        .unwrap();
+        let second = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let second_host = resolve_js_ts_source(second.analyzer(), Language::TypeScript).unwrap();
+        assert_ne!(
+            first_answer,
+            second_host
+                .alias_resolver()
+                .candidate_bases_fact_answer(&project.file("app.ts"), "@gen/x")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    #[hardwon("#21621: root index and listed assets remain visible to folded module paths")]
+    fn folded_paths_resolve_root_index_and_listed_assets_across_reopen() {
+        use brokk_bifrost_js_ts::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        let project = InlineTestProject::with_language(Language::TypeScript)
+            .file("index.ts", "export const root = 1;\n")
+            .file("app.ts", "import './';\n")
+            .file("src/app.ts", "import '../';\n")
+            .build();
+        let languages = std::collections::BTreeSet::from([Language::TypeScript]);
+        let mut workspace = WorkspaceAnalyzer::build_persisted_for_languages(
+            project.certified_project_dyn(),
+            AnalyzerConfig::default(),
+            &languages,
+        )
+        .unwrap();
+        let check = |workspace: &WorkspaceAnalyzer, present: bool, phase: &str| {
+            let host = resolve_js_ts_source(workspace.analyzer(), Language::TypeScript).unwrap();
+            for (source, specifier, target) in [
+                ("app.ts", "./", "index.ts"),
+                ("src/app.ts", "../", "index.ts"),
+                ("app.ts", "./message.txt", "message.txt"),
+                ("app.ts", "./notes.md", "notes.md"),
+            ] {
+                let got = resolve_js_ts_binder_module(
+                    host.project(),
+                    &project.file(source),
+                    specifier,
+                    Language::TypeScript,
+                    Some(host.alias_resolver()),
+                );
+                assert_eq!(
+                    matches!(&got, JsTsModuleResolution::Resolved(files) if files.contains(&project.file(target))),
+                    target == "index.ts" || present,
+                    "{phase}: {source}: {specifier}: {got:?}"
+                );
+            }
+        };
+        check(&workspace, false, "initial");
+        let changed = std::collections::BTreeSet::from([
+            project.file("message.txt"),
+            project.file("notes.md"),
+        ]);
+        for present in [true, false] {
+            for name in ["message.txt", "notes.md"] {
+                if present {
+                    std::fs::write(project.root().join(name), "asset").unwrap();
+                } else {
+                    std::fs::remove_file(project.root().join(name)).unwrap();
+                }
+            }
+            check(
+                &project.certified_workspace_analyzer(AnalyzerConfig::default()),
+                present,
+                "fresh",
+            );
+            workspace = workspace.update(&changed);
+            check(&workspace, present, "warm");
+            let reopened = WorkspaceAnalyzer::build_persisted_for_languages(
+                project.certified_project_dyn(),
+                AnalyzerConfig::default(),
+                &languages,
+            )
+            .unwrap();
+            check(&reopened, present, "reopened");
+            check(
+                &project.certified_workspace_analyzer(AnalyzerConfig::default()),
+                present,
+                "fresh",
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#21621: unavailable fold cannot admit an ignored wildcard shadow")]
+    fn unavailable_fold_uses_listing_for_wildcard_resolution() {
+        use brokk_bifrost_js_ts::imports::resolve_js_ts_module_specifier;
+        let project = InlineTestProject::with_language(Language::TypeScript)
+            .file(".gitignore", "generated/\n")
+            .file("bad/tsconfig.json", "{}")
+            .file(
+                "tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"@/*":["generated/*","src/*"]}}}"#,
+            )
+            .file("src/x.ts", "export const target = 1;\n")
+            .file("app.ts", "import '@/x';\n")
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        std::fs::write(project.root().join("bad/tsconfig.json"), [0xff, 0]).unwrap();
+        std::fs::create_dir(project.root().join("generated")).unwrap();
+        std::fs::write(
+            project.root().join("generated/x.ts"),
+            "export const shadow = 1;",
+        )
+        .unwrap();
+        let host = resolve_js_ts_source(workspace.analyzer(), Language::TypeScript).unwrap();
+        assert!(
+            host.memo_caches()
+                .resolution_inputs_digest(workspace.analyzer(), host.project())
+                .is_none()
+        );
+        let result = resolve_js_ts_module_specifier(
+            host.project(),
+            &project.file("app.ts"),
+            "@/x",
+            Language::TypeScript,
+            Some(host.alias_resolver()),
+        );
+        assert_eq!(result, vec![project.file("src/x.ts")]);
+    }
 
     #[test]
     #[hardwon("#19331: retained JS/TS resolver was rebuilt from the old membership")]
@@ -2167,23 +2429,27 @@ mod tests {
             brokk_bifrost_core::analyzer::ProjectFile::new(host.project().root(), "src/app.ts");
         let mut captures = Vec::new();
         for specifier in ["@/owner", "./owner"] {
-            let mut expected = js_ts_module_specifier_probed_paths(
+            let paths = js_ts_module_specifier_probed_paths(
                 host.project(),
                 &file,
                 specifier,
                 Language::TypeScript,
                 Some(host.alias_resolver()),
-            )
-            .iter()
-            .map(|path| ReadKey::path_absent(Language::TypeScript, rel_path_string(path)))
-            .collect::<Vec<_>>();
-            // Mode selection also probes the nearest configuration directories.
+            );
+            assert!(
+                paths
+                    .iter()
+                    .any(|path| path.rel_path() == std::path::Path::new("src/owner.ts"))
+            );
+            let mut expected = paths
+                .iter()
+                .map(|path| ReadKey::path_absent(Language::TypeScript, rel_path_string(path)))
+                .collect::<Vec<_>>();
             expected.extend(
                 ["src/tsconfig.json", "src/jsconfig.json"]
                     .into_iter()
                     .map(|path| ReadKey::path_absent(Language::TypeScript, path)),
             );
-            assert!(expected.iter().any(|key| matches!(key, ReadKey::PathAbsent { rel_path, .. } if rel_path.as_ref() == "src/owner.ts")));
             for _ in 0..2 {
                 let (files, reads) = capture_query_reads(base.analyzer(), || {
                     resolve_js_ts_module_specifier(
@@ -2206,7 +2472,11 @@ mod tests {
                 let mut absent = reads
                     .keys()
                     .into_iter()
-                    .filter(|key| matches!(key, ReadKey::PathAbsent { .. }))
+                    .filter(|key| match key {
+                        ReadKey::PathAbsent { .. } => true,
+                        ReadKey::Lookup { question: LookupQuestion::WorkspaceFact { family: WorkspaceFactFamily::JsTsModulePaths, subject: FactSubject::FileNamedMember { owner, .. }, .. }, digest, .. } => owner.as_ref() == FOLDED_MODULE_PATH_OWNER && *digest == StableDigest::from_array(brokk_bifrost_core::analyzer::project_reads::observed_path_kind_digest(brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Absent).unwrap()),
+                        _ => false,
+                    })
                     .collect::<Vec<_>>();
                 absent.sort_by_key(ReadKey::canonical_digest);
                 let mut expected = expected.clone();
@@ -2464,6 +2734,81 @@ mod tests {
         let head = fixture.workspace_analyzer(AnalyzerConfig::default());
         assert_ne!(
             verify(&head, &ChangedFacts::between(&base, &head), &keys),
+            ReadVerdict::Unchanged
+        );
+    }
+
+    #[test]
+    #[hardwon("#21621: a delegated module lookup receipt must not cross omission authorities")]
+    fn omission_certification_receipts_do_not_cross_authorities() {
+        use brokk_bifrost_core::analyzer::project::{FileSetProject, Project};
+        use brokk_bifrost_js_ts::imports::resolve_js_ts_binder_module;
+        use std::sync::Arc;
+
+        let fixture = InlineTestProject::new()
+            .file("app.ts", "import './message.txt';\n")
+            .file("Message.txt", "hello\n")
+            .build();
+        let build = |certified| {
+            let project: Arc<dyn Project> = Arc::new(
+                FileSetProject::from_listing(
+                    fixture.root(),
+                    ["app.ts", "Message.txt"]
+                        .into_iter()
+                        .map(std::path::PathBuf::from),
+                    vec![],
+                )
+                .with_listing_certified(certified),
+            );
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap()
+        };
+        let uncertified = build(false);
+        let certified = build(true);
+        let capture = |workspace: &WorkspaceAnalyzer| {
+            let host = resolve_js_ts_source(workspace.analyzer(), Language::TypeScript).unwrap();
+            let file =
+                brokk_bifrost_core::analyzer::ProjectFile::new(host.project().root(), "app.ts");
+            let (_, reads) = capture_query_reads(workspace.analyzer(), || {
+                resolve_js_ts_binder_module(
+                    host.project(),
+                    &file,
+                    "./message.txt",
+                    Language::TypeScript,
+                    Some(host.alias_resolver()),
+                )
+            });
+            reads.keys()
+        };
+        let uncertified_keys = capture(&uncertified);
+        assert!(
+            uncertified_keys.iter().any(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    question: LookupQuestion::WorkspaceFact {
+                        language: Language::None,
+                        family: WorkspaceFactFamily::WorkspaceOmissionCertification,
+                        subject: FactSubject::Whole,
+                    },
+                    ..
+                }
+            )),
+            "{uncertified_keys:?}"
+        );
+        assert_ne!(
+            verify(
+                &certified,
+                &ChangedFacts::between(&uncertified, &certified),
+                &uncertified_keys
+            ),
+            ReadVerdict::Unchanged
+        );
+        let certified_keys = capture(&certified);
+        assert_ne!(
+            verify(
+                &uncertified,
+                &ChangedFacts::between(&certified, &uncertified),
+                &certified_keys
+            ),
             ReadVerdict::Unchanged
         );
     }

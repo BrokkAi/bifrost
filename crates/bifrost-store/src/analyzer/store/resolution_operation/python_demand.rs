@@ -11,6 +11,12 @@
 //! shadowing outside the already selected MRO is an explicit hole (#7412).
 //! Method receiver mutations also remain in the reverse query obligation for
 //! that hole, as do instances passed to unrelated functions and mutated there.
+//! The first parameter of an ordinary undecorated method is an instance
+//! receiver under this scope: an unbound call such as A.patch(A) is recorded
+//! through that obligation, like passed.f() and StaticOwner.f, and does not
+//! demote every class read (#7362). The first parameter of a classmethod,
+//! __new__, __init_subclass__ or __class_getitem__ is a class object, so its
+//! writes are class receivers that do demote class reads (#21936).
 //!
 //! Deferred module-cell reads consider same-name (exact, prefix or unknown)
 //! reflective writes only through an imported module name or its bounded,
@@ -46,21 +52,28 @@ use crate::analyzer::store::selected_read_memo::RequestReadCache;
 use brokk_bifrost_core::analyzer::model::DispatchExtensibility;
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionBindingEventKind;
 
+use crate::analyzer::resolution::QueryObligation;
 use crate::analyzer::resolution::query_obligations::{NodeQueryObligations, QueryNode};
-use crate::analyzer::resolution::{QueryObligation, QueryObligations};
 
 /// The summary's recorded environment and placement obligations, one extraction
 /// for both query directions; labels retain the reverse contract. The
 /// dynamic-receiver obligation needs the summary-wide structural mutation
 /// inventory, so each direction adds it only where it has that inventory.
+#[derive(Default)]
+pub(super) struct SelectedPythonGaps {
+    pub(super) environment: Vec<QueryObligation>,
+    pub(super) unplaced: HashMap<String, QueryObligation>,
+    pub(super) manifest_unknown: ManifestUnknownIndex,
+}
+
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 pub(super) fn selected_environment_obligations(
     ready: &ReadySelectedResolution<'_, '_>,
     summary: i64,
-) -> Result<QueryObligations> {
-    let mut scope = QueryObligations::empty();
-    let mut statement = ready.inventory.connection().prepare_cached(
-        "SELECT gap_kind,subject,json(detail) FROM resolution_unit_summary_gaps WHERE summary_id=?1 AND gap_kind IN ('python_environment_open','python_unknown_placement') ORDER BY gap_kind,subject")?;
+) -> Result<SelectedPythonGaps> {
+    let mut gaps = SelectedPythonGaps::default();
+    let mut unknown = Vec::new();
+    let mut statement = ready.inventory.connection().prepare_cached("SELECT gap_kind,subject,json(detail) FROM resolution_unit_summary_gaps WHERE summary_id=?1 AND gap_kind IN ('python_environment_open','python_unknown_placement','python_manifest_unknown') ORDER BY gap_kind,subject")?;
     for row in statement.query_map([summary], |row| {
         Ok(QueryObligation::new(
             row.get::<_, String>(0)?,
@@ -68,17 +81,207 @@ pub(super) fn selected_environment_obligations(
             row.get::<_, String>(2)?,
         ))
     })? {
-        scope.insert(row?);
+        let gap = row?;
+        match gap.kind.as_str() {
+            "python_environment_open" => gaps.environment.push(gap),
+            "python_unknown_placement" => {
+                gaps.unplaced.insert(gap.subject.clone(), gap);
+            }
+            "python_manifest_unknown" => unknown.push(gap.subject),
+            _ => unreachable!(),
+        }
     }
-    Ok(scope)
+    gaps.manifest_unknown = ManifestUnknownIndex::new(unknown);
+    Ok(gaps)
+}
+
+pub(super) fn cached_selected_gaps(
+    ready: &ReadySelectedResolution<'_, '_>,
+    summary: i64,
+) -> Result<std::rc::Rc<SelectedPythonGaps>> {
+    if let Some(gaps) = ready
+        .python_module_reads
+        .selected_gaps
+        .borrow()
+        .get(&summary)
+        .cloned()
+    {
+        return Ok(gaps);
+    }
+    let gaps = std::rc::Rc::new(selected_environment_obligations(ready, summary)?);
+    assert!(
+        ready
+            .python_module_reads
+            .selected_gaps
+            .borrow_mut()
+            .insert(summary, gaps.clone())
+            .is_none()
+    );
+    Ok(gaps)
+}
+
+fn manifest_components(path: &str) -> Option<(Vec<String>, bool)> {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    let file = parts.pop()?;
+    if parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    let stem = file
+        .strip_suffix(".py")
+        .or_else(|| file.strip_suffix(".pyi"))?;
+    if stem.is_empty() {
+        return None;
+    }
+    let is_init = stem == "__init__";
+    if !is_init {
+        parts.push(stem);
+    }
+    if parts.is_empty() && !is_init {
+        return None;
+    }
+    Some((
+        parts
+            .into_iter()
+            .map(|part| brokk_bifrost_core::text_utils::nfkc_normalize(part).into_owned())
+            .collect(),
+        is_init,
+    ))
+}
+
+/// Whether an unplaced file can supply a requested module under some ancestor root.
+pub(super) fn manifest_unknown_may_supply(path: &str, module: &str) -> bool {
+    let Some((parts, is_init)) = manifest_components(path) else {
+        return true;
+    };
+    let query: Vec<_> = module
+        .split('.')
+        .map(brokk_bifrost_core::text_utils::nfkc_normalize)
+        .collect();
+    if query.iter().any(|part| part.is_empty()) {
+        return true;
+    }
+    (is_init && query[0].as_ref() == "__init__")
+        || (0..parts.len()).any(|start| {
+            let available = &parts[start..];
+            let shared = available.len().min(query.len());
+            available[..shared]
+                .iter()
+                .map(String::as_str)
+                .eq(query[..shared].iter().map(|part| part.as_ref()))
+        })
+}
+
+#[derive(Default)]
+struct ManifestTrie {
+    children: HashMap<String, ManifestTrie>,
+    terminal: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ManifestUnknownIndex {
+    trie: ManifestTrie,
+    by_component: HashMap<String, Vec<String>>,
+    wildcards: Vec<String>,
+    all: Vec<String>,
+    paths: std::collections::HashSet<String>,
+}
+impl ManifestUnknownIndex {
+    pub(super) fn new(paths: impl IntoIterator<Item = String>) -> Self {
+        let mut index = Self::default();
+        for path in paths {
+            if !index.paths.insert(path.clone()) {
+                continue;
+            }
+            if let Some((parts, is_init)) = manifest_components(&path) {
+                for start in 0..parts.len() {
+                    let mut node = &mut index.trie;
+                    for part in &parts[start..] {
+                        node = node.children.entry(part.clone()).or_default();
+                    }
+                    node.terminal = true;
+                }
+                let mut unique = std::collections::HashSet::new();
+                for part in parts {
+                    if unique.insert(part.clone()) {
+                        index
+                            .by_component
+                            .entry(part)
+                            .or_default()
+                            .push(path.clone());
+                    }
+                }
+                if is_init {
+                    index
+                        .trie
+                        .children
+                        .entry("__init__".to_owned())
+                        .or_default()
+                        .terminal = true;
+                    if unique.insert("__init__".to_owned()) {
+                        index
+                            .by_component
+                            .entry("__init__".to_owned())
+                            .or_default()
+                            .push(path.clone());
+                    }
+                }
+            } else {
+                index.wildcards.push(path.clone());
+            }
+            index.all.push(path);
+        }
+        index
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+    pub(super) fn contains_path(&self, path: &str) -> bool {
+        self.paths.contains(path)
+    }
+    pub(super) fn matching_paths(&self, module: &str) -> Vec<&str> {
+        if !self.any_may_supply(module) {
+            return Vec::new();
+        }
+        if self.all.is_empty() {
+            return Vec::new();
+        }
+        let mut segments = module.split('.');
+        let first = segments.next().unwrap_or_default();
+        if first.is_empty() || segments.any(str::is_empty) {
+            return self.all.iter().map(String::as_str).collect();
+        }
+        let first = brokk_bifrost_core::text_utils::nfkc_normalize(first);
+        self.wildcards
+            .iter()
+            .chain(self.by_component.get(first.as_ref()).into_iter().flatten())
+            .filter(|path| manifest_unknown_may_supply(path, module))
+            .map(String::as_str)
+            .collect()
+    }
+    pub(super) fn any_may_supply(&self, module: &str) -> bool {
+        if self.all.is_empty() {
+            return false;
+        }
+        if module.split('.').any(str::is_empty) || !self.wildcards.is_empty() {
+            return true;
+        }
+        let mut node = &self.trie;
+        for part in module.split('.') {
+            let part = brokk_bifrost_core::text_utils::nfkc_normalize(part);
+            let Some(next) = node.children.get(part.as_ref()) else {
+                return false;
+            };
+            node = next;
+            if node.terminal {
+                return true;
+            }
+        }
+        true
+    }
 }
 
 type SuperContextRows =
     RequestReadCache<(i64, Option<u32>), Option<super_context::SuperContextRow>>;
-type MemberRoleRows = RequestReadCache<
-    (i64, u32),
-    Option<std::rc::Rc<super::python_members::PythonMemberRoleInputs>>,
->;
 
 pub(crate) const PYTHON_IMPORT_STARTS_SQL: &str = "WITH routes AS (
                SELECT imports.*,NOT EXISTS(SELECT 1 FROM resolution_root_import_segments prefix WHERE prefix.blob_id=?4 AND prefix.import_site=imports.import_site) AS binds_head
@@ -143,6 +346,7 @@ type DeferredContainerCache = RequestReadCache<(i64, i64), std::sync::Arc<Vec<St
 /// memo, [`PythonInitializationMemo`].
 #[derive(Default)]
 pub(super) struct PythonModuleReads {
+    selected_gaps: RefCell<RequestReadCache<i64, std::rc::Rc<SelectedPythonGaps>>>,
     root_prefixes: RefCell<RequestReadCache<i64, Vec<PythonRootPrefix>>>,
     module_sites: RefCell<RequestReadCache<i64, Option<ResolutionSiteId>>>,
 }
@@ -249,7 +453,7 @@ pub(super) struct PythonRules<'a, 'store, 'input> {
     pub ready: &'a ReadySelectedResolution<'store, 'input>,
     pub typed: &'a dyn SelectedTypedFactSource,
     pub summary: i64,
-    selected_query_obligations: QueryObligations,
+    gaps: std::rc::Rc<SelectedPythonGaps>,
     pub(super) mutations: &'a super::PythonMutationQuery<'a, 'store>,
     pub profile: PythonBindingProfile,
     /// Declared minimum Python version, not an exact interpreter version. None means undeclared.
@@ -284,7 +488,6 @@ pub(super) struct PythonRules<'a, 'store, 'input> {
     // in this forward operation and dropped with the request.
     conditional_import_sites: RefCell<RequestReadCache<(i64, String), Vec<u32>>>,
     pub(super) super_context_rows: RefCell<SuperContextRows>,
-    pub(super) member_role_rows: RefCell<MemberRoleRows>,
     import_routes: RefCell<ImportRouteCache>,
     summary_imports:
         RefCell<RequestReadCache<(i64, String, u32), std::sync::Arc<SummaryImportRows>>>,
@@ -1248,8 +1451,25 @@ impl crate::analyzer::resolution::QualifiedMemberProvider for PythonRules<'_, '_
                         ])),
                     )));
                 }
-                if let Some(owners) = self
-                    .own_model_dictionaries(&slot.context.values, slot.context.lookup.spelling())?
+                // Preserve the receiver obligation even when no candidate row
+                // exists to carry it through member classification.
+                let completion = if slot
+                    .context
+                    .super_cursor
+                    .as_ref()
+                    .is_some_and(|cursor| cursor.receiver.obligation().is_some())
+                {
+                    completion.combine(&ResolutionCompletion::incomplete([
+                        ResolutionIncompleteReason::UnsupportedSemantic(input.reference.reference),
+                    ]))
+                } else {
+                    completion
+                };
+                if slot.context.super_cursor.is_none()
+                    && let Some(owners) = self.own_model_dictionaries(
+                        &slot.context.values,
+                        slot.context.lookup.spelling(),
+                    )?
                 {
                     self.qualified_members.insert(id, slot);
                     return Ok(CloseProgress::Ready(Outcome::OwnDictionary(owners)));
@@ -1807,22 +2027,12 @@ type PythonModuleBindings = (
 );
 
 impl PythonRules<'_, '_, '_> {
-    pub(super) fn record_query_scope(
+    pub(super) fn record_environment_scope(
         &self,
         reference: SemanticId,
         scope: &RefCell<NodeQueryObligations>,
-        kind: &str,
     ) {
-        debug_assert_ne!(
-            kind, "python_dynamic_receiver_mutation_open",
-            "dynamic-receiver scope is recorded lazily by record_dynamic_receiver_scope"
-        );
-        // The served node is explicit even when its memo was filled by another root.
-        for obligation in self
-            .selected_query_obligations
-            .iter()
-            .filter(|obligation| obligation.kind == kind)
-        {
+        for obligation in &self.gaps.environment {
             scope
                 .borrow_mut()
                 .node(QueryNode::Reference(reference))
@@ -1850,9 +2060,7 @@ impl PythonRules<'_, '_, '_> {
         scope: &RefCell<NodeQueryObligations>,
         path: &str,
     ) {
-        for obligation in self.selected_query_obligations.iter().filter(|obligation| {
-            obligation.kind == "python_unknown_placement" && obligation.subject == path
-        }) {
+        if let Some(obligation) = self.gaps.unplaced.get(path) {
             scope
                 .borrow_mut()
                 .node(QueryNode::Reference(reference))
@@ -1967,24 +2175,30 @@ impl PythonRules<'_, '_, '_> {
                 .query_map(rusqlite::params![blob,authored,role], |row| row.get::<_,u32>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for slot in slots {
-                let seed = super::super::python_member_rows::receiver_seed(
+                let slot =
+                    SemanticId::local(reference.ordinal().expect("mounted Python receiver"), slot);
+                // Only the receiver's structure matters here. The decorator
+                // proof can remove the seed but never makes a receiver less
+                // nominal, and a missing member of a runtime receiver stays
+                // uncertain while the parameter is nominal (#22038).
+                match super::super::python_member_rows::nominal_receiver(
                     &self.ready.inventory,
-                    SemanticId::local(reference.ordinal().expect("mounted Python receiver"), slot),
-                    &crate::analyzer::resolution::ConditionalTypeSeedContext::new(
-                        &self.ready.context_identities,
-                    ),
-                    self.cancellation,
-                )?;
-                match seed {
-                    crate::analyzer::resolution::ConditionalTypeSeedRead::Ready(seed)
-                        if seed.value.obligation().is_none() && seed.prerequisites.is_empty() =>
-                    {
-                        return Ok(Read::ready(true));
-                    }
-                    crate::analyzer::resolution::ConditionalTypeSeedRead::Open {
-                        completion,
-                        ..
-                    } => {
+                    slot,
+                )? {
+                    super::super::python_member_rows::NominalReceiver::NotReceiver => {}
+                    super::super::python_member_rows::NominalReceiver::AmbiguousOwner => {
+                        let context = crate::analyzer::resolution::ConditionalTypeSeedContext::new(
+                            &self.ready.context_identities,
+                        );
+                        let crate::analyzer::resolution::ConditionalTypeSeedRead::Open {
+                            completion,
+                            ..
+                        } = super::super::python_member_rows::receiver_owner_ambiguous(
+                            &context, slot,
+                        )
+                        else {
+                            unreachable!("an ambiguous receiver owner is an open seed");
+                        };
                         return Ok(if self.cancellation.is_cancelled() {
                             Read::Cancelled(completion)
                         } else {
@@ -1994,7 +2208,12 @@ impl PythonRules<'_, '_, '_> {
                             }
                         });
                     }
-                    _ => {}
+                    super::super::python_member_rows::NominalReceiver::Candidate {
+                        unchanged: true,
+                    } => return Ok(Read::ready(true)),
+                    super::super::python_member_rows::NominalReceiver::Candidate {
+                        unchanged: false,
+                    } => {}
                 }
             }
         }
@@ -2529,7 +2748,7 @@ impl PythonRules<'_, '_, '_> {
                 .insert((caller.to_owned(), import.import_site.get()));
         }
         let states = self.ready.inventory.connection().prepare_cached(
-            "SELECT DISTINCT imports.state FROM (SELECT retained.summary_id,retained.member_ordinal,retained.rel_path,selected.blob_id
+            "SELECT DISTINCT imports.state,imports.module_name FROM (SELECT retained.summary_id,retained.member_ordinal,retained.rel_path,selected.blob_id
                  FROM main.resolution_unit_summary_members retained
                  JOIN temp.selected_unit_member_mounts selected
                    ON selected.summary_id=retained.summary_id AND selected.member_ordinal=retained.member_ordinal) member CROSS JOIN (SELECT retained.summary_id,retained.member_ordinal,(SELECT dense.dense_id FROM temp.surface_dense dense WHERE dense.blob_id=selected.blob_id
@@ -2539,9 +2758,21 @@ impl PythonRules<'_, '_, '_> {
                  FROM main.python_unit_summary_imports retained
                  JOIN temp.selected_unit_member_mounts selected
                    ON selected.summary_id=retained.summary_id AND selected.member_ordinal=retained.member_ordinal) imports ON imports.summary_id=member.summary_id AND imports.member_ordinal=member.member_ordinal WHERE member.blob_id=?4 AND member.summary_id=?1 AND member.rel_path=?2 AND imports.import_site=?3",
-        )?.query_map(rusqlite::params![self.summary,caller,import.import_site.get(),blob], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        )?.query_map(rusqlite::params![self.summary,caller,import.import_site.get(),blob], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut completion = ResolutionCompletion::Complete;
-        for state in states {
+        for (state, module) in states {
+            if self.gaps.manifest_unknown.any_may_supply(&module) {
+                completion = completion.combine(
+                    &import_route_obligation(
+                        self.ready,
+                        self.summary,
+                        caller,
+                        import.import_site.get(),
+                        "provider_open",
+                    )?
+                    .0,
+                );
+            }
             if matches!(state.as_str(), "relative_context_open" | "provider_open") {
                 completion = completion.combine(
                     &import_route_obligation(
@@ -3477,10 +3708,7 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
                 .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(
                     source.fragment.ordinal(),
                 ))?;
-        for obligation in self.selected_query_obligations.iter().filter(|obligation| {
-            obligation.kind == "python_unknown_placement"
-                && obligation.subject == requesting.persisted_relative_path()
-        }) {
+        if let Some(obligation) = self.gaps.unplaced.get(requesting.persisted_relative_path()) {
             frame.query_obligations.insert(obligation.clone());
         }
         frame.context = Some(ContextId(0));
@@ -3549,10 +3777,7 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
                     reference.ordinal().expect("source reference mount"),
                 ),
             )?;
-            for obligation in self.selected_query_obligations.iter().filter(|obligation| {
-                obligation.kind == "python_unknown_placement"
-                    && obligation.subject == mount.persisted_relative_path()
-            }) {
+            if let Some(obligation) = self.gaps.unplaced.get(mount.persisted_relative_path()) {
                 frame.query_obligations.insert(obligation.clone());
             }
             if !self.universe_mutations.borrow().contains_key(identity) {
@@ -4382,11 +4607,8 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
 
 impl PythonHalf<'_, '_, '_> {
     fn record_environment(&self, reference: SemanticId) {
-        self.rules.record_query_scope(
-            reference,
-            &self.query_obligations,
-            "python_environment_open",
-        );
+        self.rules
+            .record_environment_scope(reference, &self.query_obligations);
     }
     fn record_mutation(&self, reference: SemanticId) -> Result<()> {
         self.rules
@@ -8474,7 +8696,7 @@ impl SelectedResolutionOperation<'_, '_> {
             "typing" => PythonBindingProfile::Typing,
             _ => return Err(StoreError::corrupt("invalid Python observation profile")),
         };
-        let selected_query_obligations = selected_environment_obligations(&self.ready, summary)?;
+        let gaps = cached_selected_gaps(&self.ready, summary)?;
         let mutations =
             super::PythonMutationQuery::new(&self.ready, summary, profile, session, cancellation)?;
         let implicit_provider = mutations.implicit_inputs_provider(
@@ -8500,7 +8722,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 ready: &self.ready,
                 typed: &typed,
                 summary,
-                selected_query_obligations,
+                gaps,
                 mutations: &mutations,
                 placement_unit: brokk_bifrost_core::analyzer::canonical_hash::hash_domain_bytes(
                     b"bifrost-python-placement-unit-v1",
@@ -8523,7 +8745,6 @@ impl SelectedResolutionOperation<'_, '_> {
                 module_sites: &self.ready.python_module_reads.module_sites,
                 conditional_import_sites: RefCell::new(RequestReadCache::default()),
                 super_context_rows: RefCell::new(RequestReadCache::default()),
-                member_role_rows: RefCell::new(RequestReadCache::default()),
                 import_routes: RefCell::new(RequestReadCache::default()),
                 summary_imports: RefCell::new(RequestReadCache::default()),
                 prefix_providers: RefCell::new(RequestReadCache::default()),
@@ -9445,7 +9666,7 @@ mod capped_constructor_tests {
             ready: &selected.ready,
             typed: &typed,
             summary: 0,
-            selected_query_obligations: QueryObligations::empty(),
+            gaps: std::rc::Rc::new(SelectedPythonGaps::default()),
             mutations: &mutations,
             profile: PythonBindingProfile::Runtime,
             python_version: None,
@@ -9464,7 +9685,6 @@ mod capped_constructor_tests {
             module_sites: &selected.ready.python_module_reads.module_sites,
             conditional_import_sites: RefCell::new(RequestReadCache::default()),
             super_context_rows: RefCell::new(RequestReadCache::default()),
-            member_role_rows: RefCell::new(RequestReadCache::default()),
             import_routes: RefCell::new(RequestReadCache::default()),
             summary_imports: RefCell::new(RequestReadCache::default()),
             prefix_providers: RefCell::new(RequestReadCache::default()),
@@ -9515,5 +9735,108 @@ mod capped_constructor_tests {
             // its required recorder must not cause an unrelated mutation scan.
             assert_eq!(read_reuse.0.load(Ordering::Relaxed), 0);
         });
+    }
+}
+
+#[cfg(test)]
+mod issue_21881_manifest_contender_tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: unknown Python roots retain matching module contenders"
+    )]
+    fn unknown_roots_cover_modules_and_namespace_prefixes() {
+        use super::manifest_unknown_may_supply as may_supply;
+        assert!(may_supply("bad/src/pkg/x.py", "x"));
+        assert!(may_supply("bad/src/pkg/x.py", "pkg.x"));
+        assert!(may_supply("bad/src/pkg/x.py", "pkg"));
+        assert!(may_supply("bad/src/x/__init__.py", "x"));
+        assert!(may_supply("bad/src/pkg/__init__.py", "pkg.sub"));
+        assert!(!may_supply("bad/src/pkg/x.py", "y"));
+        assert!(may_supply("my-repo/bad/src/x.py", "x"));
+        assert!(!may_supply("my-repo/bad/src/x.py", "y"));
+        assert!(may_supply("bad/src/x.pyi", "x"));
+        assert!(!may_supply("bad/src/x.pyi", "y"));
+        assert!(!may_supply("bad/src/foo-bar.py", "y"));
+        assert!(may_supply("bad/src/pkg/foo-bar.py", "pkg"));
+        assert!(!may_supply("bad/src/pkg/foo-bar.py", "y"));
+        assert!(may_supply("bad/src/q\u{0301}.py", "q\u{0301}"));
+        assert!(!may_supply("bad/src/q\u{0301}.py", "y"));
+        assert!(may_supply("bad/src/\u{fb01}.py", "fi"));
+        assert!(may_supply("bad/src/non-python.dat", "anything"));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: indexed contenders match the complete candidate predicate"
+    )]
+    fn index_matches_full_scan() {
+        use super::{ManifestUnknownIndex, manifest_unknown_may_supply};
+        let paths: Vec<String> = (0..100)
+            .map(|n| format!("repo-{n}/src/m{n}.py"))
+            .chain((0..100).map(|n| format!("bad/src/pkg/m{n}.py")))
+            .chain([
+                "bad/src/q\u{0301}.py".to_owned(),
+                "bad/src/\u{fb01}.py".to_owned(),
+                "bad/src/pkg/foo-bar.py".to_owned(),
+                "opaque.bin".to_owned(),
+            ])
+            .collect();
+        let index = ManifestUnknownIndex::new(paths.clone());
+        let without_wildcard = ManifestUnknownIndex::new(
+            paths
+                .iter()
+                .filter(|path| path.as_str() != "opaque.bin")
+                .cloned(),
+        );
+        assert!(!ManifestUnknownIndex::default().any_may_supply(""));
+        for module in [
+            "m15",
+            "absent",
+            "pkg.absent",
+            "pkg.m15",
+            "pkg",
+            "q\u{0301}",
+            "fi",
+            "",
+            "a..b",
+        ] {
+            let expected_without_wildcard = paths
+                .iter()
+                .any(|path| path != "opaque.bin" && manifest_unknown_may_supply(path, module));
+            assert_eq!(
+                without_wildcard.any_may_supply(module),
+                expected_without_wildcard,
+                "{module}"
+            );
+            let expected: std::collections::BTreeSet<_> = paths
+                .iter()
+                .filter(|path| manifest_unknown_may_supply(path, module))
+                .map(String::as_str)
+                .collect();
+            let actual: std::collections::BTreeSet<_> =
+                index.matching_paths(module).into_iter().collect();
+            assert_eq!(actual, expected, "{module}");
+            assert_eq!(index.any_may_supply(module), !expected.is_empty());
+        }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: unplaced initializer can provide its own root spelling"
+    )]
+    fn unknown_initializer_spelling() {
+        use super::{ManifestUnknownIndex, manifest_unknown_may_supply};
+        for path in ["bad/src/__init__.py", "bad/src/__init__.pyi"] {
+            let index = ManifestUnknownIndex::new([path.to_owned()]);
+            for module in ["bad", "bad.src", "src", "__init__", "__init__.sub"] {
+                assert!(manifest_unknown_may_supply(path, module), "{path} {module}");
+                assert!(index.any_may_supply(module), "{path} {module}");
+                assert_eq!(index.matching_paths(module), vec![path]);
+            }
+            assert!(!index.any_may_supply("unrelated"));
+        }
+        let index = ManifestUnknownIndex::new(["__init__.py".to_owned()]);
+        assert!(index.any_may_supply("__init__"));
+        assert!(index.any_may_supply("__init__.sub"));
+        assert!(!index.any_may_supply("foo"));
     }
 }

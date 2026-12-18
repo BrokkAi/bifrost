@@ -1960,7 +1960,7 @@ const ALL_INDEX_FAMILIES: [IndexFamily; 9] = [
 ];
 
 /// Every derived-value lookup kind.
-const ALL_LOOKUP_KINDS: [LookupKind; 39] = [
+const ALL_LOOKUP_KINDS: [LookupKind; 40] = [
     LookupKind::CertifiedDefinitionAnswer,
     LookupKind::StoredSemanticIrPublication,
     LookupKind::SelectedReceiverProof,
@@ -1983,6 +1983,7 @@ const ALL_LOOKUP_KINDS: [LookupKind; 39] = [
     LookupKind::Callees,
     LookupKind::Usages,
     LookupKind::Importers,
+    LookupKind::ExtraPossibleImporters,
     LookupKind::ReferenceCandidates,
     LookupKind::Descendants,
     LookupKind::Dispatch,
@@ -3411,6 +3412,19 @@ mod tests {
             columns.workspace_fact_family,
             Some("dependency_discovery_evidence")
         );
+        assert_eq!(decode_columns(&columns).unwrap(), key);
+    }
+
+    #[test]
+    fn extra_possible_importers_round_trip() {
+        let key = ReadKey::lookup(
+            LookupKind::ExtraPossibleImporters,
+            LookupQuestion::File {
+                rel_path: Box::from("src/Main.java"),
+            },
+            StableDigest::sha256(b"extra importers"),
+        );
+        let columns = ReadKeyColumns::of(&key).unwrap();
         assert_eq!(decode_columns(&columns).unwrap(), key);
     }
 

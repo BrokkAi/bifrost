@@ -9,8 +9,9 @@ use super::return_type::{
     method_anonymous_return_type_for_owner_fqn, method_return_type_for_owner_fqns,
 };
 use crate::java::graph_support::{
-    JavaSource, java_callable_facts, java_method_reference_parts, normalize_java_type_text,
-    resolve_java_usage_type_components_in,
+    JavaSource, JavaUsageTypeResolution, java_callable_facts, java_method_reference_parts,
+    normalize_java_type_text, resolve_java_canonical_type_components_in,
+    resolve_java_usage_type_components_in, resolve_java_usage_type_resolution_in,
 };
 use crate::java::hierarchy::{
     JavaHierarchyFactError, JavaSuperclass, java_nearest_declaring_ancestors,
@@ -1239,31 +1240,67 @@ pub fn resolve_non_nested_type_from_node(
     token: QueryToken<'_>,
     ctx: &ScanCtx<'_>,
 ) -> Option<CodeUnit> {
-    resolve_non_nested_type_for_graph(ctx.java, token, ctx.graph, ctx.file, ctx.source, node)
+    resolve_non_nested_type_resolution_from_node(node, token, ctx).into_unique()
 }
 
-pub(super) fn resolve_non_nested_type_for_graph(
+pub fn resolve_non_nested_type_resolution_from_node(
+    node: Node<'_>,
+    token: QueryToken<'_>,
+    ctx: &ScanCtx<'_>,
+) -> JavaUsageTypeResolution {
+    resolve_non_nested_type_resolution_for_graph(
+        ctx.java, token, ctx.graph, ctx.file, ctx.source, node,
+    )
+}
+
+pub(super) fn resolve_non_nested_type_resolution_for_graph(
     java: &dyn JavaSource,
     token: QueryToken<'_>,
     graph: &JavaGraphSource<'_>,
     file: &ProjectFile,
     source: &str,
     node: Node<'_>,
-) -> Option<CodeUnit> {
+) -> JavaUsageTypeResolution {
+    if is_import_name(node) {
+        let Some(components) = java_type_name_components(node, source) else {
+            return JavaUsageTypeResolution::Missing;
+        };
+        return resolve_java_canonical_type_components_in(
+            graph.relational_definitions,
+            &components,
+        );
+    }
     match java_lexical_type_from_node(java, token, graph, file, source, node) {
-        LexicalTypeResolution::Resolved(unit) => return Some(unit),
-        LexicalTypeResolution::Blocked => return None,
+        LexicalTypeResolution::Resolved(unit) => return JavaUsageTypeResolution::Unique(unit),
+        LexicalTypeResolution::Blocked => return JavaUsageTypeResolution::Missing,
         LexicalTypeResolution::NotFound => {}
     }
 
-    let components = java_type_name_components(node, source)?;
-    resolve_java_usage_type_components_in(
+    let Some(components) = java_type_name_components(node, source) else {
+        return JavaUsageTypeResolution::Missing;
+    };
+    resolve_java_usage_type_resolution_in(
         java,
         graph.token,
         graph.relational_definitions,
         file,
         &components,
     )
+}
+
+/// The segments [`resolve_type_segments_with_ambiguity`] could name.
+#[derive(Default)]
+pub struct TypeSegments<'tree> {
+    /// Segments whose deciding tier bound exactly one class.
+    pub resolved: Vec<(CodeUnit, Node<'tree>)>,
+    /// Each viable reading of a token that competing bindings left open: every
+    /// candidate of the ambiguous head, and each class a later prefix names
+    /// when the head is read as a package (`widget.client.Holder`). Not proven.
+    pub ambiguous: Vec<(CodeUnit, Node<'tree>)>,
+    /// Every token after an ambiguous prefix, whatever it resolves to. No owner
+    /// is known for them, so each may name any member type of that spelling.
+    /// Not proven.
+    pub open: Vec<Node<'tree>>,
 }
 
 /// Resolves each semantic class segment in a Java type reference, preserving the
@@ -1278,10 +1315,39 @@ pub fn resolve_type_segments<'tree, ResolveNode, ResolveNested>(
     node: Node<'tree>,
     source: &str,
     mut resolve_node: ResolveNode,
-    mut resolve_nested: ResolveNested,
+    resolve_nested: ResolveNested,
 ) -> Vec<(CodeUnit, Node<'tree>)>
 where
     ResolveNode: FnMut(Node<'tree>) -> Option<CodeUnit>,
+    ResolveNested: FnMut(&CodeUnit, &str) -> Option<CodeUnit>,
+{
+    resolve_type_segments_with_ambiguity(
+        node,
+        source,
+        |prefix| match resolve_node(prefix) {
+            Some(unit) => JavaUsageTypeResolution::Unique(unit),
+            None => JavaUsageTypeResolution::Missing,
+        },
+        resolve_nested,
+    )
+    .resolved
+}
+
+/// [`resolve_type_segments`], additionally keeping the readings of a prefix
+/// that competing bindings left ambiguous (`import p.*; import q.*;` naming
+/// `Widget`), so a usage scan can report them as unproven instead of losing
+/// the reference. Once a prefix is ambiguous no single owner is known, so every
+/// later token is kept as an open token. The head may instead be a package, so
+/// each later prefix is also resolved as written and its classes join
+/// `ambiguous`, never `resolved`.
+pub fn resolve_type_segments_with_ambiguity<'tree, ResolveNode, ResolveNested>(
+    node: Node<'tree>,
+    source: &str,
+    mut resolve_node: ResolveNode,
+    mut resolve_nested: ResolveNested,
+) -> TypeSegments<'tree>
+where
+    ResolveNode: FnMut(Node<'tree>) -> JavaUsageTypeResolution,
     ResolveNested: FnMut(&CodeUnit, &str) -> Option<CodeUnit>,
 {
     let mut prefixes = Vec::new();
@@ -1292,7 +1358,7 @@ where
             "array_type" | "annotated_type" | "generic_type"
         ) {
             let Some(nominal) = nominal_type_child(current) else {
-                return Vec::new();
+                return TypeSegments::default();
             };
             current = nominal;
         }
@@ -1308,10 +1374,10 @@ where
                     .filter(|child| is_java_nominal_type_node(child.kind()))
                     .collect();
                 let Some((name, qualifier)) = typed_children.split_last() else {
-                    return Vec::new();
+                    return TypeSegments::default();
                 };
                 let Some(terminal) = terminal_type_node(*name) else {
-                    return Vec::new();
+                    return TypeSegments::default();
                 };
                 prefixes.push((current, terminal));
                 let Some(qualifier) = qualifier.last().copied() else {
@@ -1319,35 +1385,68 @@ where
                 };
                 current = qualifier;
             }
-            _ => return Vec::new(),
+            _ => return TypeSegments::default(),
         }
     }
     prefixes.reverse();
 
     let mut segments = Vec::new();
+    let mut ambiguous = Vec::new();
+    let mut open = Vec::new();
+    let mut ambiguous_prefix = false;
     for (prefix, terminal) in prefixes {
         let name = node_text(terminal, source);
         if name.is_empty() {
             continue;
         }
-        let resolved = segments
+        if ambiguous_prefix {
+            open.push(terminal);
+            // An ambiguous head may also read as a package, so a later prefix
+            // can be a written qualified name (`widget.client.Holder`). It
+            // stays unproven: the head's other reading is still possible.
+            match resolve_node(prefix) {
+                JavaUsageTypeResolution::Unique(unit) => ambiguous.push((unit, terminal)),
+                JavaUsageTypeResolution::Ambiguous(candidates) => {
+                    ambiguous.extend(candidates.into_iter().map(|unit| (unit, terminal)));
+                }
+                JavaUsageTypeResolution::Missing => {}
+            }
+            continue;
+        }
+        let resolution = match segments
             .last()
             .and_then(|(owner, _)| resolve_nested(owner, name))
-            .or_else(|| resolve_node(prefix));
-        if let Some(resolved) = resolved {
-            if segments.last().is_none_or(|(owner, _)| *owner != resolved) {
-                segments.push((resolved, terminal));
+        {
+            Some(unit) => JavaUsageTypeResolution::Unique(unit),
+            None => resolve_node(prefix),
+        };
+        match resolution {
+            JavaUsageTypeResolution::Unique(resolved) => {
+                if segments.last().is_none_or(|(owner, _)| *owner != resolved) {
+                    segments.push((resolved, terminal));
+                }
             }
-        } else if !segments.is_empty() {
-            // Initial unresolved prefixes may be package components (for
-            // example, `app` in `app.Service.Repository`), but an unresolved
-            // segment after a class identity invalidates the remaining nested
-            // path. Continuing would let a later name resolve from the stale
-            // owner and create a false edge.
-            break;
+            JavaUsageTypeResolution::Ambiguous(candidates) => {
+                ambiguous.extend(candidates.into_iter().map(|unit| (unit, terminal)));
+                ambiguous_prefix = true;
+            }
+            JavaUsageTypeResolution::Missing => {
+                // Initial unresolved prefixes may be package components (for
+                // example, `app` in `app.Service.Repository`), but an
+                // unresolved segment after a class identity invalidates the
+                // remaining nested path. Continuing would let a later name
+                // resolve from the stale owner and create a false edge.
+                if !segments.is_empty() {
+                    break;
+                }
+            }
         }
     }
-    segments
+    TypeSegments {
+        resolved: segments,
+        ambiguous,
+        open,
+    }
 }
 
 pub(super) fn resolve_full_type_from_node<'tree, ResolveNode, ResolveNested>(
@@ -1379,8 +1478,8 @@ where
 pub fn resolve_field_access_type<ResolveBase, ResolveQualified, ResolveNested>(
     node: Node<'_>,
     source: &str,
-    resolve_base: ResolveBase,
-    resolve_qualified: ResolveQualified,
+    mut resolve_base: ResolveBase,
+    mut resolve_qualified: ResolveQualified,
     resolve_nested: ResolveNested,
 ) -> Option<CodeUnit>
 where
@@ -1392,10 +1491,19 @@ where
     resolve_field_access_type_segments(
         node,
         source,
-        resolve_base,
-        resolve_qualified,
+        |base| {
+            resolve_base(base).map(|resolved| match resolved {
+                Some(unit) => JavaUsageTypeResolution::Unique(unit),
+                None => JavaUsageTypeResolution::Missing,
+            })
+        },
+        |qualified| match resolve_qualified(qualified) {
+            Some(unit) => JavaUsageTypeResolution::Unique(unit),
+            None => JavaUsageTypeResolution::Missing,
+        },
         resolve_nested,
     )
+    .resolved
     .into_iter()
     .last()
     .filter(|(_, segment)| segment.id() == terminal.id())
@@ -1408,79 +1516,114 @@ where
 /// method member. The exact identifier node paired with each type lets callers
 /// report `Feature` in `JSONWriter.Feature.FieldBased` without misclassifying
 /// `FieldBased` itself as a type.
+///
+/// A base or qualified prefix that competing bindings left ambiguous keeps its
+/// candidates, and every later component is an open token, like
+/// [`resolve_type_segments_with_ambiguity`].
 pub fn resolve_field_access_type_segments<'tree, ResolveBase, ResolveQualified, ResolveNested>(
     node: Node<'tree>,
     source: &str,
     mut resolve_base: ResolveBase,
     mut resolve_qualified: ResolveQualified,
     mut resolve_nested: ResolveNested,
-) -> Vec<(CodeUnit, Node<'tree>)>
+) -> TypeSegments<'tree>
 where
-    ResolveBase: FnMut(Node<'tree>) -> Result<Option<CodeUnit>, ()>,
-    ResolveQualified: FnMut(&[String]) -> Option<CodeUnit>,
+    ResolveBase: FnMut(Node<'tree>) -> Result<JavaUsageTypeResolution, ()>,
+    ResolveQualified: FnMut(&[String]) -> JavaUsageTypeResolution,
     ResolveNested: FnMut(&CodeUnit, &str) -> Option<CodeUnit>,
 {
     if node.kind() != "field_access" {
-        return Vec::new();
+        return TypeSegments::default();
     }
 
     let mut components = Vec::new();
     let mut current = node;
     while current.kind() == "field_access" {
         let Some(field) = current.child_by_field_name("field") else {
-            return Vec::new();
+            return TypeSegments::default();
         };
         if field.kind() != "identifier" {
-            return Vec::new();
+            return TypeSegments::default();
         }
         components.push(field);
         let Some(object) = current.child_by_field_name("object") else {
-            return Vec::new();
+            return TypeSegments::default();
         };
         current = object;
     }
     if !matches!(current.kind(), "identifier" | "type_identifier") {
-        return Vec::new();
+        return TypeSegments::default();
     }
     components.push(current);
     components.reverse();
 
     let first = node_text(components[0], source);
     if first.is_empty() {
-        return Vec::new();
+        return TypeSegments::default();
     }
     let mut qualified = vec![first.to_string()];
-    let Ok(mut owner) = resolve_base(components[0]) else {
-        return Vec::new();
+    let Ok(base) = resolve_base(components[0]) else {
+        return TypeSegments::default();
     };
     let mut segments = Vec::new();
+    let mut ambiguous = Vec::new();
+    let mut owner = None;
+    let mut ambiguous_prefix = false;
     let mut consumed = 1;
-    if let Some(resolved) = owner.as_ref() {
-        segments.push((resolved.clone(), components[0]));
+    match base {
+        JavaUsageTypeResolution::Unique(resolved) => {
+            segments.push((resolved.clone(), components[0]));
+            owner = Some(resolved);
+        }
+        JavaUsageTypeResolution::Ambiguous(candidates) => {
+            ambiguous.extend(candidates.into_iter().map(|unit| (unit, components[0])));
+            ambiguous_prefix = true;
+        }
+        JavaUsageTypeResolution::Missing => {}
     }
-    if owner.is_none() {
+    if owner.is_none() && !ambiguous_prefix {
         for (index, component) in components[1..].iter().enumerate() {
             let name = node_text(*component, source);
             if name.is_empty() {
-                return Vec::new();
+                return TypeSegments::default();
             }
             qualified.push(name.to_string());
-            if let Some(resolved) = resolve_qualified(&qualified) {
-                segments.push((resolved.clone(), *component));
-                owner = Some(resolved);
-                consumed = index + 2;
-                break;
+            match resolve_qualified(&qualified) {
+                JavaUsageTypeResolution::Unique(resolved) => {
+                    segments.push((resolved.clone(), *component));
+                    owner = Some(resolved);
+                    consumed = index + 2;
+                    break;
+                }
+                JavaUsageTypeResolution::Ambiguous(candidates) => {
+                    ambiguous.extend(candidates.into_iter().map(|unit| (unit, *component)));
+                    ambiguous_prefix = true;
+                    consumed = index + 2;
+                    break;
+                }
+                JavaUsageTypeResolution::Missing => {}
             }
         }
     }
-
+    if ambiguous_prefix {
+        let open = components[consumed..]
+            .iter()
+            .copied()
+            .filter(|component| !node_text(*component, source).is_empty())
+            .collect();
+        return TypeSegments {
+            resolved: segments,
+            ambiguous,
+            open,
+        };
+    }
     let Some(mut owner) = owner else {
-        return Vec::new();
+        return TypeSegments::default();
     };
     for component in &components[consumed..] {
         let name = node_text(*component, source);
         if name.is_empty() {
-            return Vec::new();
+            return TypeSegments::default();
         }
         let Some(nested) = resolve_nested(&owner, name) else {
             break;
@@ -1488,7 +1631,11 @@ where
         owner = nested;
         segments.push((owner.clone(), *component));
     }
-    segments
+    TypeSegments {
+        resolved: segments,
+        ambiguous,
+        open: Vec::new(),
+    }
 }
 
 fn nominal_type_child(node: Node<'_>) -> Option<Node<'_>> {
@@ -1756,14 +1903,33 @@ fn enclosing_owner(node: Node<'_>, ctx: &ScanCtx<'_>) -> Option<CodeUnit> {
     class_definition(ctx, owner)
 }
 
+/// Whether `node` is, or is a component of, the name an import declaration
+/// spells.
+fn is_import_name(node: Node<'_>) -> bool {
+    let mut name = node;
+    while let Some(parent) = name.parent() {
+        match parent.kind() {
+            "scoped_identifier" => name = parent,
+            "import_declaration" => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub fn is_ignored_type_context(node: Node<'_>) -> bool {
     let Some(parent) = node.parent() else {
         return false;
     };
-    matches!(
-        parent.kind(),
-        "package_declaration" | "import_declaration" | "class_declaration"
-    ) && parent.child_by_field_name("name") == Some(node)
+    match parent.kind() {
+        // tree-sitter-java gives `package_declaration` no `name` field; its only
+        // identifier child is the package name, which never names a type.
+        "package_declaration" => true,
+        "import_declaration" | "class_declaration" => {
+            parent.child_by_field_name("name") == Some(node)
+        }
+        _ => false,
+    }
 }
 
 /// Whether an identifier is the type position of a Java record pattern.

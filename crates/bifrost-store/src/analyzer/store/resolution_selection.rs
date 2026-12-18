@@ -39,7 +39,14 @@ type PythonModuleSites = super::selected_read_memo::RequestReadCache<
     i64,
     Option<brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId>,
 >;
-type PythonReceiverRows = super::selected_read_memo::RequestReadCache<(i64, u32), Vec<(u32, u32)>>;
+type PythonReceiverRows = super::selected_read_memo::RequestReadCache<
+    (i64, u32),
+    std::rc::Rc<super::python_member_rows::PythonReceiverFacts>,
+>;
+type PythonMemberRoleRows = super::selected_read_memo::RequestReadCache<
+    (i64, u32),
+    Option<std::rc::Rc<super::python_member_rows::PythonMemberRoleInputs>>,
+>;
 type SelectedUnitReadMemo = super::selected_read_memo::ExactReadMemo<
     (
         u8,
@@ -1383,6 +1390,7 @@ pub struct SelectedResolutionMountInventory<'store> {
         >,
     >,
     pub(super) python_receiver_rows: RefCell<PythonReceiverRows>,
+    pub(super) python_member_role_rows: RefCell<PythonMemberRoleRows>,
     pub(super) python_module_sites: RefCell<PythonModuleSites>,
     pub(super) python_unit_metadata:
         RefCell<super::selected_read_memo::RequestReadCache<i64, (Vec<u8>, String)>>,
@@ -6261,6 +6269,7 @@ impl AnalyzerStore {
                             closed_reason_reads: RefCell::default(),
                             identity_recipe_memo: RefCell::default(),
                             python_receiver_rows: RefCell::default(),
+                            python_member_role_rows: RefCell::default(),
                             python_module_sites: RefCell::default(),
                             python_unit_metadata: RefCell::default(),
                             path_endpoint_header_memo: RefCell::default(),
@@ -6545,6 +6554,7 @@ impl AnalyzerStore {
                         closed_reason_reads: RefCell::default(),
                         identity_recipe_memo: RefCell::default(),
                         python_receiver_rows: RefCell::default(),
+                        python_member_role_rows: RefCell::default(),
                             python_module_sites: RefCell::default(),
                         python_unit_metadata: RefCell::default(),
                         path_endpoint_header_memo: RefCell::default(),

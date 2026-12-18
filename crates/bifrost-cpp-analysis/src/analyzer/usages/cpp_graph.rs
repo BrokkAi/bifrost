@@ -20,6 +20,7 @@ use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
 use brokk_bifrost_analysis::analyzer::usages::common::language_for_target;
+use brokk_bifrost_analysis::analyzer::usages::inverted_edges::RootedUsageEdges;
 use brokk_bifrost_analysis::analyzer::usages::traits::GraphUsageAnalyzer;
 use brokk_bifrost_analysis::analyzer::usages::traits::GraphUsageDispatchSpec;
 use brokk_bifrost_core::analyzer::model::CodeUnit;
@@ -253,13 +254,28 @@ where
 pub(crate) fn build_rooted_cpp_usage_edges<F>(
     analyzer: &dyn IAnalyzer,
     callers: &HashSet<String>,
+    cancellation: &brokk_bifrost_core::CancellationToken,
     keep_file: F,
 ) -> Option<UsageEdges>
 where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let resolver = CppEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_rooted_edges(analyzer, callers, keep_file))
+    Some(resolver.build_rooted_edges(
+        analyzer,
+        callers,
+        keep_file,
+        |output: RootedUsageEdges, dispatch, visibility| {
+            let source = dispatch.source();
+            output.resolve_with(analyzer, cancellation, |filter, key| {
+                Some(
+                    brokk_bifrost_cpp::graph::inverted::keep_pack_arity_candidate(
+                        &source, visibility, filter, key,
+                    ),
+                )
+            })
+        },
+    ))
 }
 
 pub(crate) fn build_cpp_usage_edge_weights<F>(
@@ -380,6 +396,78 @@ mod bare_implicit_this_inverted_edge_tests {
 
     use brokk_bifrost_core::hash::HashSet;
     use std::sync::Arc;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22202: qualified argument-pack calls made rooted withheld references incomplete"
+    )]
+    fn rooted_pack_sites_match_closed_inventory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = ProjectFile::new(root.clone(), "main.cpp");
+        file.write(r#"
+namespace ns { struct T {}; void adl(T, int) {} void kept(int, int) {} void refuted() {} void same(int, int) {} }
+namespace other { void adl() {} void same() {} }
+struct collision {}; void collision(int, int) {}
+#define PARAM int
+void macro_fn(PARAM, int = 0);
+template<class... A> void caller(ns::T t, A... args) {
+    ns::kept(1, args...); ns::refuted(1, args...);
+    ns::same(1, args...); collision(1, args...);
+    adl(t, args...); macro_fn(1, args...);
+}
+template<class... A> void recursive(A... args) { recursive(args...); }
+"#).unwrap();
+        let project = Arc::new(TestProject::new(&root, Language::Cpp));
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap();
+        let analyzer = workspace.analyzer();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        use brokk_bifrost_analysis::analyzer::usages::workspace_graph::is_selected_graph_declaration;
+        let nodes = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .filter(|unit| is_selected_graph_declaration(analyzer, unit))
+            .map(|unit| unit.fq_name())
+            .collect::<HashSet<_>>();
+        let closed = build_cpp_usage_edges(analyzer, &nodes, |_| true).unwrap();
+        let resolver = CppEdgeResolver::try_new(analyzer).unwrap();
+        let plain = resolver.build_rooted_edges(
+            analyzer,
+            &nodes,
+            |_| true,
+            |pending, _, _| {
+                pending.resolve(analyzer, &brokk_bifrost_core::CancellationToken::default())
+            },
+        );
+        assert!(!plain.unproven_sites_complete);
+        assert!(!plain.unproven_sites.keys().any(|(_, name)| name == "kept"));
+        let rooted = build_rooted_cpp_usage_edges(
+            analyzer,
+            &nodes,
+            &brokk_bifrost_core::CancellationToken::default(),
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(closed.unproven_sites, rooted.unproven_sites);
+        assert_eq!(
+            closed.unproven_sites_complete,
+            rooted.unproven_sites_complete
+        );
+        assert!(rooted.unproven_sites_complete);
+        let names: HashSet<_> = rooted
+            .unproven_sites
+            .keys()
+            .map(|(_, name)| name.as_str())
+            .collect();
+        assert!(names.contains("kept"), "{names:?}");
+        assert!(names.contains("adl"), "{names:?}");
+        assert!(names.contains("same"), "{names:?}");
+        assert!(names.contains("collision"), "{names:?}");
+        assert!(names.contains("macro_fn"), "{names:?}");
+        assert!(!names.contains("refuted"), "{names:?}");
+        assert!(!names.contains("recursive"), "{names:?}");
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(

@@ -1248,11 +1248,19 @@ pub struct CallEffectReport {
     pub site_ast_id: String,
     /// The site's candidate coverage, met with every arm's own gaps.
     pub coverage: EffectCoverage,
+    /// Site-wide reason, including gaps alongside declared effect rows.
+    pub reason: Option<EffectReason>,
     /// How many dispatch arms the site published.
     pub arm_count: usize,
     /// How many arms a unique activated summary modeled.
     pub modeled_arm_count: usize,
     pub rows: Vec<CallEffectRow>,
+}
+
+impl CallEffectReport {
+    pub fn reason(&self) -> Option<EffectReason> {
+        self.reason
+    }
 }
 
 /// The site-level status the caller already knows before any arm is examined.
@@ -1389,6 +1397,7 @@ pub fn call_effect_report(
         site_id: site_id.to_owned(),
         site_ast_id: site_ast_id.to_owned(),
         coverage,
+        reason: gap,
         arm_count: arms.len(),
         modeled_arm_count,
         rows,
@@ -1648,6 +1657,7 @@ impl ProcedureEffectRow {
 pub struct ProcedureEffectReport {
     pub procedure_declaration_id: String,
     pub coverage: EffectCoverage,
+    pub reason: Option<EffectReason>,
     pub rows: Vec<ProcedureEffectRow>,
 }
 
@@ -2063,6 +2073,7 @@ pub fn project_procedure_effect_report<'a>(
     ProcedureEffectReport {
         procedure_declaration_id: declaration_id.to_owned(),
         coverage,
+        reason,
         rows,
     }
 }
@@ -2821,6 +2832,85 @@ mod tests {
         assert_eq!(report.coverage, EffectCoverage::Exhaustive);
         assert!(!row.terminal);
     }
+    #[test]
+    #[hardwon("#22096: call reports retain site gaps beside declared effect rows")]
+    fn call_effect_report_preserves_site_reason() {
+        let modeled = arm(
+            "modeled",
+            EffectProof::Proven,
+            ArmLookup::Declared(vec![declared(
+                "acme.effect",
+                ExecutionTiming::SameInvocation,
+                EffectCertainty::Definite,
+            )]),
+        );
+        let missing = arm(
+            "missing",
+            EffectProof::Proven,
+            ArmLookup::Unmodeled { analyzable: false },
+        );
+        let report = call_effect_report(
+            &file(),
+            "site",
+            "ast",
+            range(),
+            CallEffectSiteStatus::Answered {
+                coverage: EffectCoverage::Exhaustive,
+            },
+            &[modeled.clone(), missing],
+        );
+        assert_eq!(report.reason(), Some(EffectReason::CalleeUnmodeled));
+        assert_eq!(report.rows.len(), 1);
+        assert!(!report.rows[0].terminal);
+        assert_eq!(report.rows[0].reason, None);
+        for (status, expected) in [
+            (
+                CallEffectSiteStatus::Answered {
+                    coverage: EffectCoverage::Open,
+                },
+                Some(EffectReason::DispatchUnresolved),
+            ),
+            (
+                CallEffectSiteStatus::Interrupted {
+                    reason: EffectReason::DispatchUnsupported,
+                },
+                Some(EffectReason::DispatchUnsupported),
+            ),
+            (
+                CallEffectSiteStatus::Answered {
+                    coverage: EffectCoverage::Truncated,
+                },
+                Some(EffectReason::DispatchUnresolved),
+            ),
+        ] {
+            let report = call_effect_report(&file(), "site", "ast", range(), status, &[]);
+            assert_eq!(report.reason(), expected);
+            assert_eq!(report.rows[0].reason, expected);
+        }
+        let exhaustive = call_effect_report(
+            &file(),
+            "site",
+            "ast",
+            range(),
+            CallEffectSiteStatus::Answered {
+                coverage: EffectCoverage::Exhaustive,
+            },
+            std::slice::from_ref(&modeled),
+        );
+        assert_eq!(exhaustive.reason(), None);
+        let open = call_effect_report(
+            &file(),
+            "site",
+            "ast",
+            range(),
+            CallEffectSiteStatus::Answered {
+                coverage: EffectCoverage::Open,
+            },
+            &[modeled],
+        );
+        assert_eq!(open.reason(), None);
+    }
+
     #[test]
     fn a_site_with_no_declared_effect_still_states_its_status() {
         let report = call_effect_report(

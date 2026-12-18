@@ -724,7 +724,16 @@ impl ResolverOwnedExternalCalleeIdentity {
             && self.ruby_is_static == target.ruby_is_static
             && self
                 .declared_shape
-                .is_none_or(|shape| shape == (target.arity(), target.has_receiver()));
+                .is_none_or(|(declared_arity, has_receiver)| {
+                    has_receiver == target.has_receiver()
+                        && if target.is_possible_runtime_target() {
+                            target.call_arguments().is_some_and(|arguments| {
+                                usize::try_from(target.arity()).ok() == Some(arguments.len())
+                            })
+                        } else {
+                            declared_arity == target.arity()
+                        }
+                });
         let python_constructor = self.language == Language::Python
             && target.language().language() == Language::Python
             && target.has_resolver_owned_call_shape()
@@ -1089,8 +1098,12 @@ impl DispatchBoundary {
                                 || (target.is_target_identity_only()
                                     && self.external_callee_identity.as_ref().is_some_and(
                                         |identity| {
-                                            identity.declared_shape()
-                                                == Some((target.arity(), target.has_receiver()))
+                                            identity.declared_shape().is_some_and(
+                                                |(_, has_receiver)| {
+                                                    has_receiver == target.has_receiver()
+                                                },
+                                            ) && usize::try_from(target.arity()).ok()
+                                                == Some(row.arguments.len())
                                         },
                                     ))
                                 || call_receiver_admits_target(

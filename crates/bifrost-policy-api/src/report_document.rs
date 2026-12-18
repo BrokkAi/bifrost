@@ -2247,6 +2247,11 @@ pub struct PolicyBudgetTelemetry {
     pub effective_grant: BTreeMap<String, u64>,
     pub census: Option<PolicySourceCensus>,
     pub policy_deadlines_ms: BTreeMap<String, u64>,
+    /// The pipeline row lane of each policy whose own languages hold fewer
+    /// source bytes than the census, which `effective_grant` states for the
+    /// whole batch (#16267). Policies at the batch lane are omitted.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub policy_pipeline_rows: BTreeMap<String, u64>,
     pub batch_remaining_ms: Option<u64>,
     pub batch_refusals: PolicyBatchBudgetRefusals,
 }
@@ -2258,17 +2263,21 @@ impl PolicyBudgetTelemetry {
             effective_grant,
             census,
             policy_deadlines_ms,
+            policy_pipeline_rows,
             batch_remaining_ms,
             batch_refusals,
         } = self;
+        let own = |map: &BTreeMap<String, u64>| {
+            map.get_key_value(policy_id)
+                .map(|(id, value)| (id.clone(), *value))
+                .into_iter()
+                .collect()
+        };
         Self {
             effective_grant: effective_grant.clone(),
             census: *census,
-            policy_deadlines_ms: policy_deadlines_ms
-                .get_key_value(policy_id)
-                .map(|(id, deadline)| (id.clone(), *deadline))
-                .into_iter()
-                .collect(),
+            policy_deadlines_ms: own(policy_deadlines_ms),
+            policy_pipeline_rows: own(policy_pipeline_rows),
             batch_remaining_ms: *batch_remaining_ms,
             batch_refusals: *batch_refusals,
         }
@@ -2282,6 +2291,7 @@ impl crate::RetainedSize for PolicyBudgetTelemetry {
                 .effective_grant
                 .iter()
                 .chain(self.policy_deadlines_ms.iter())
+                .chain(self.policy_pipeline_rows.iter())
                 .map(|(key, _)| key.capacity() + std::mem::size_of::<(String, u64)>())
                 .sum::<usize>()
     }

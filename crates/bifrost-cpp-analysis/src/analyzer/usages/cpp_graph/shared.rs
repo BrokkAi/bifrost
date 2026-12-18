@@ -1,5 +1,6 @@
 use brokk_bifrost_analysis::analyzer::common::BudgetedArcCell;
 use brokk_bifrost_analysis::analyzer::read_ledger::WorkspaceFactFamily;
+use brokk_bifrost_analysis::analyzer::usages::inverted_edges::RootedUsageEdges;
 use brokk_bifrost_analysis::analyzer::workspace_authority::{
     AuthorityInputs, CaptureScopedMemo, WorkspaceAuthorityMemo, memo_attribution,
 };
@@ -845,12 +846,13 @@ impl<'a> CppEdgeResolver<'a> {
         Some(Self { cpp, files })
     }
 
-    fn build_edges_for_domain<Output, F>(
+    fn with_edges_for_domain<Output, F, R>(
         &self,
         analyzer: &dyn IAnalyzer,
         domain: EdgeNodeDomain<'_>,
         keep_file: F,
-    ) -> Output
+        finish: impl FnOnce(Output, &CppDispatch<'_>, &VisibilityIndex<'_>) -> R,
+    ) -> R
     where
         Output: UsageEdgeBuildOutput<String>,
         F: Fn(&ProjectFile) -> bool + Sync,
@@ -871,7 +873,21 @@ impl<'a> CppEdgeResolver<'a> {
             &dispatch.source(),
             &roots,
         );
-        build_cpp_edges(analyzer, token, &self.files, &visibility, domain, keep_file)
+        let output = build_cpp_edges(analyzer, token, &self.files, &visibility, domain, keep_file);
+        finish(output, &dispatch, &visibility)
+    }
+
+    fn build_edges_for_domain<Output, F>(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        domain: EdgeNodeDomain<'_>,
+        keep_file: F,
+    ) -> Output
+    where
+        Output: UsageEdgeBuildOutput<String>,
+        F: Fn(&ProjectFile) -> bool + Sync,
+    {
+        self.with_edges_for_domain(analyzer, domain, keep_file, |output, _, _| output)
     }
 
     pub(crate) fn build_edges<F>(
@@ -886,16 +902,17 @@ impl<'a> CppEdgeResolver<'a> {
         self.build_edges_for_domain(analyzer, EdgeNodeDomain::Closed(nodes), keep_file)
     }
 
-    pub(crate) fn build_rooted_edges<F>(
+    pub(crate) fn build_rooted_edges<F, R>(
         &self,
         analyzer: &dyn IAnalyzer,
         callers: &HashSet<String>,
         keep_file: F,
-    ) -> UsageEdges
+        finish: impl FnOnce(RootedUsageEdges, &CppDispatch<'_>, &VisibilityIndex<'_>) -> R,
+    ) -> R
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
-        self.build_edges_for_domain(analyzer, EdgeNodeDomain::Rooted(callers), keep_file)
+        self.with_edges_for_domain(analyzer, EdgeNodeDomain::Rooted(callers), keep_file, finish)
     }
 
     pub(crate) fn build_edge_weights<F>(

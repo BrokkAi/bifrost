@@ -557,20 +557,21 @@ pub fn insert_semantic_ir_tx(
                blob_id, procedure, locator, lexical_parent, kind, is_async, is_generator,
                is_static, is_synthetic, invocation, dispatch_extensibility, call_boundary,
                receiver_binding, construction_return, source, evidence, has_declared_results,
-               body, partial_flows, coverage
+               body, partial_flows, coverage, go_predeclared_builtins
              ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                      ?17, jsonb(?18), jsonb(?19), jsonb(?20))",
+                      ?17, jsonb(?18), jsonb(?19), jsonb(?20), jsonb(?21))",
         )?;
         for procedure in &prepared.stored.procedures {
             if cancellation.is_cancelled() {
                 return Ok(false);
             }
-            let mut values = Vec::<&dyn ToSql>::with_capacity(20);
+            let mut values = Vec::<&dyn ToSql>::with_capacity(21);
             values.push(&blob_id);
             values.extend(procedure.header.iter().map(|cell| cell as &dyn ToSql));
             values.push(&procedure.body);
             values.push(&procedure.partial_flows);
             values.push(&procedure.coverage);
+            values.push(&procedure.go_predeclared_builtins);
             statement.execute(values.as_slice())?;
         }
     }
@@ -646,6 +647,13 @@ pub fn insert_semantic_ir_tx(
                 .procedures
                 .iter()
                 .map(|row| row.body.as_str()),
+        )
+        .chain(
+            prepared
+                .stored
+                .procedures
+                .iter()
+                .filter_map(|row| row.go_predeclared_builtins.as_deref()),
         );
         let nodes = documents.try_fold(0usize, |total, document| {
             let count = stored::json_node_count(document).map_err(|error| {
@@ -657,7 +665,7 @@ pub fn insert_semantic_ir_tx(
         })?;
         let (text_bytes, procedures): (i64, i64) = tx.query_row(
             "SELECT length(go_predeclared_builtins) + length(texts) + length(declaration_segments) + length(locators) + coalesce(length(exceeded_partial_flow_procedures), 0) +
-                    (SELECT coalesce(sum(length(body)), 0) FROM semantic_ir_procedures WHERE blob_id=?1),
+                    (SELECT coalesce(sum(length(body) + coalesce(length(go_predeclared_builtins), 0)), 0) FROM semantic_ir_procedures WHERE blob_id=?1),
                     (SELECT count(*) FROM semantic_ir_procedures WHERE blob_id=?1)
                FROM semantic_ir_publications WHERE blob_id=?1",
             [blob_id],
@@ -802,7 +810,9 @@ fn sealed_publication_digest(tx: &rusqlite::Connection, blob_id: i64) -> Result<
     digest.push(b"semantic_ir_publications");
     hash_stored_rows(tx, &head_sql, blob_id, &head_columns, &mut digest)?;
     digest.push(b"semantic_ir_procedures");
-    let procedure_columns = format!("{PROCEDURE_HEADER_COLUMNS}, body, partial_flows, coverage");
+    let procedure_columns = format!(
+        "{PROCEDURE_HEADER_COLUMNS}, body, partial_flows, coverage, go_predeclared_builtins"
+    );
     hash_stored_rows(
         tx,
         &format!(
@@ -1612,8 +1622,7 @@ impl AnalyzerStore {
     }
 
     /// Every row of one blob, read in one transaction and decoded into the
-    /// procedures the lowerer produced. Go builtin assumptions are restored
-    /// onto procedure 0.
+    /// procedures the lowerer produced, including their own Go assumptions.
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn read_semantic_ir(

@@ -378,14 +378,12 @@ impl JavaAnalyzer {
                     self.memo_caches.budget_bytes(),
                 ),
                 java_config: self.java_config.clone(),
-                selection_authority: Arc::new(
-                    crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority {
-                        config: self.java_config.clone(),
-                        project: self.inner.shared_project(),
-                        digests: self.inner.analyzer_store().content_digests(),
-                        verifications: self.inner.analyzer_store().toolchain_verifications(),
-                    },
-                ),
+                selection_authority:
+                    crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority::new(
+                        self.java_config.clone(),
+                        self.inner.shared_project(),
+                        self.inner.analyzer_store(),
+                    ),
                 inner,
                 external_index: crate::analyzer::jvm::authority::JvmExternalIndexSlot::new(
                     self.inner.analyzer_store().retention_budget(),
@@ -481,14 +479,12 @@ impl JavaAnalyzer {
             self.inner.analyzer_store().retention_budget(),
             self.memo_caches.budget_bytes(),
         );
-        clone.selection_authority = Arc::new(
-            crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority {
-                config: clone.java_config.clone(),
-                project: clone.inner.shared_project(),
-                digests: clone.inner.analyzer_store().content_digests(),
-                verifications: clone.inner.analyzer_store().toolchain_verifications(),
-            },
-        );
+        clone.selection_authority =
+            crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority::new(
+                clone.java_config.clone(),
+                clone.inner.shared_project(),
+                clone.inner.analyzer_store(),
+            );
         clone.import_inventory =
             fresh_import_inventory(clone.inner.analyzer_store().retention_budget());
         clone.external_index = crate::analyzer::jvm::authority::JvmExternalIndexSlot::new(
@@ -516,14 +512,12 @@ impl JavaAnalyzer {
             self.inner.analyzer_store().retention_budget(),
             self.memo_caches.budget_bytes(),
         );
-        clone.selection_authority = Arc::new(
-            crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority {
-                config: clone.java_config.clone(),
-                project: clone.inner.shared_project(),
-                digests: clone.inner.analyzer_store().content_digests(),
-                verifications: clone.inner.analyzer_store().toolchain_verifications(),
-            },
-        );
+        clone.selection_authority =
+            crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority::new(
+                clone.java_config.clone(),
+                clone.inner.shared_project(),
+                clone.inner.analyzer_store(),
+            );
         clone
     }
 
@@ -537,13 +531,10 @@ impl JavaAnalyzer {
         java_config: brokk_bifrost_core::analyzer::config::JvmAnalyzerConfig,
         memo_budget: u64,
     ) -> Self {
-        let selection_authority = Arc::new(
-            crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority {
-                config: java_config.clone(),
-                project: inner.shared_project(),
-                digests: inner.analyzer_store().content_digests(),
-                verifications: inner.analyzer_store().toolchain_verifications(),
-            },
+        let selection_authority = crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority::new(
+            java_config.clone(),
+            inner.shared_project(),
+            inner.analyzer_store(),
         );
         let memo_caches = Arc::new(JavaMemoCaches::new(
             inner.analyzer_store().retention_budget(),
@@ -1476,6 +1467,15 @@ impl CodeUnitIndex for JavaAnalyzer {
     fn lookup_candidates_by_identifier(&self, identifier: &str) -> BTreeSet<CodeUnit> {
         self.inner.lookup_declarations_by_identifier(identifier)
     }
+
+    delegate_inner_methods! {
+        fn lookup_candidates_by_identifiers_for_language(
+            &self,
+            language: Language,
+            identifiers: &brokk_bifrost_core::hash::HashSet<String>,
+            cancellation: Option<&brokk_bifrost_core::CancellationToken>,
+        ) -> brokk_bifrost_core::hash::HashMap<String, BTreeSet<CodeUnit>>;
+    }
 }
 
 impl IAnalyzer for JavaAnalyzer {
@@ -1894,14 +1894,12 @@ impl IAnalyzer for JavaAnalyzer {
                         self.memo_caches.budget_bytes(),
                     ),
                     java_config: self.java_config.clone(),
-                    selection_authority: Arc::new(
-                        crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority {
-                            config: self.java_config.clone(),
-                            project: self.inner.shared_project(),
-                            digests: self.inner.analyzer_store().content_digests(),
-                            verifications: self.inner.analyzer_store().toolchain_verifications(),
-                        },
-                    ),
+                    selection_authority:
+                        crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority::new(
+                            self.java_config.clone(),
+                            self.inner.shared_project(),
+                            self.inner.analyzer_store(),
+                        ),
                     inner,
                     external_index,
                 },
@@ -1979,15 +1977,10 @@ impl IAnalyzer for JavaAnalyzer {
     ) -> Option<
         Arc<dyn brokk_bifrost_analysis::analyzer::store::model_catalog::RequestRowReaderSource>,
     > {
-        Some(Arc::new(
-            crate::analyzer::jvm::catalog_reader::JvmRequestRowReaderSource {
-                questions_digest: Default::default(),
-                authority: Arc::clone(&self.selection_authority) as Arc<dyn brokk_bifrost_core::analyzer::external_selection::ExternalSelectionAuthority>,
-                project: Arc::clone(&self.selection_authority.project),
-                catalog: catalog.clone(),
-                store: Arc::clone(self.inner.analyzer_store()),
-            },
-        ))
+        Some(
+            self.selection_authority
+                .request_row_reader_source(catalog, self.inner.analyzer_store()),
+        )
     }
 
     delegate_inner_methods! {
@@ -2555,12 +2548,7 @@ impl JavaWorkspaceImportResolver<'_> {
         cache.entry(name.to_owned()).or_insert_with(|| {
             brokk_bifrost_jvm::realm::JvmRealmMember::forward_definition_fqn(self.kotlin, name)
                 .into_iter()
-                .filter(|unit| {
-                    unit.is_class()
-                        && !unit.is_synthetic()
-                        && unit.fq_name() == name
-                        && !brokk_bifrost_core::analyzer::capabilities::TypeAliasProvider::is_type_alias(self.kotlin, unit)
-                })
+                .filter(|unit| crate::analyzer::jvm::peer_types::eligible(unit, name, self.kotlin))
                 .collect()
         })
     }
@@ -3936,8 +3924,10 @@ impl LanguageEdgePass for JavaEdgePass {
     }
 
     fn edge_sites(&self, ctx: &EdgeSiteScanCtx<'_>) -> Option<LanguageEdgeSites> {
-        build_rooted_java_usage_edges(ctx.analyzer, ctx.fqns, ctx.keep_file)
-            .map(LanguageEdgeSites::Fqn)
+        brokk_bifrost_analysis::analyzer::languages::resolved_fqn_edge_sites(
+            ctx,
+            build_rooted_java_usage_edges(ctx.analyzer, ctx.fqns, ctx.keep_file),
+        )
     }
 
     fn edge_weights(&self, ctx: &EdgeWeightScanCtx<'_>) -> Option<LanguageEdgeWeights> {

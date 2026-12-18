@@ -787,6 +787,7 @@ impl CodeUnitIndex for RubyAnalyzer {
         location_declarations,
         location_ranges,
         lookup_candidates_by_identifier,
+        lookup_candidates_by_identifiers_for_language,
         lookup_candidates_by_short_name,
         materialization_records,
         owns_source_file,
@@ -1503,8 +1504,10 @@ impl LanguageEdgePass for RubyEdgePass {
     }
 
     fn edge_sites(&self, ctx: &EdgeSiteScanCtx<'_>) -> Option<LanguageEdgeSites> {
-        build_rooted_ruby_usage_edges(ctx.analyzer, ctx.fqns, ctx.keep_file)
-            .map(LanguageEdgeSites::Fqn)
+        brokk_bifrost_analysis::analyzer::languages::resolved_fqn_edge_sites(
+            ctx,
+            build_rooted_ruby_usage_edges(ctx.analyzer, ctx.fqns, ctx.keep_file),
+        )
     }
 
     fn edge_weights(&self, ctx: &EdgeWeightScanCtx<'_>) -> Option<LanguageEdgeWeights> {

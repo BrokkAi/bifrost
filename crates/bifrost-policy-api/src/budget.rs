@@ -413,15 +413,7 @@ impl PolicyBudget {
         );
         let scaled_files = total_files.saturating_mul(SCALED_SCAN_HEADROOM as usize);
 
-        self.query.max_pipeline_rows = self
-            .query
-            .max_pipeline_rows
-            .max(scaled_fact_nodes)
-            .min(MAX_PIPELINE_ROWS_HARD_CAP);
-        self.max_selector_results = self
-            .max_selector_results
-            .max(self.query.max_pipeline_rows)
-            .min(MAX_PIPELINE_ROWS_HARD_CAP);
+        self = self.with_pipeline_rows_scaled_from(self, total_source_bytes);
         self.query.max_fact_nodes = self
             .query
             .max_fact_nodes
@@ -478,6 +470,40 @@ impl PolicyBudget {
             .max_findings
             .max(total_files.saturating_mul(SCALED_FINDINGS_PER_FILE))
             .min(MAX_FINDINGS_HARD_CAP);
+        self
+    }
+
+    /// Re-derive the pipeline row and selector-result lanes for one policy
+    /// from the source bytes of the languages it can match (#16267).
+    ///
+    /// `self` is the workspace-scaled budget and `caller` the budget before
+    /// scaling, so an explicitly widened caller lane survives while the
+    /// workspace-wide byte count no longer raises a single-language rule's
+    /// row grant. The fixed floors and hard caps are unchanged, and the result
+    /// never exceeds the workspace-scaled lanes.
+    pub fn with_policy_source_bytes(self, caller: PolicyBudget, policy_source_bytes: u64) -> Self {
+        let narrowed = self.with_pipeline_rows_scaled_from(caller, policy_source_bytes);
+        assert!(
+            narrowed.query.max_pipeline_rows <= self.query.max_pipeline_rows
+                && narrowed.max_selector_results <= self.max_selector_results,
+            "a policy's own source bytes cannot exceed the workspace census"
+        );
+        narrowed
+    }
+
+    /// The pipeline row lane follows the fact-node density (#6420), and the
+    /// selector-result lane follows the row lane.
+    fn with_pipeline_rows_scaled_from(mut self, base: PolicyBudget, source_bytes: u64) -> Self {
+        let scaled_rows = saturating_usize(source_bytes / SOURCE_BYTES_PER_SCALED_FACT_NODE);
+        self.query.max_pipeline_rows = base
+            .query
+            .max_pipeline_rows
+            .max(scaled_rows)
+            .min(MAX_PIPELINE_ROWS_HARD_CAP);
+        self.max_selector_results = base
+            .max_selector_results
+            .max(self.query.max_pipeline_rows)
+            .min(MAX_PIPELINE_ROWS_HARD_CAP);
         self
     }
 

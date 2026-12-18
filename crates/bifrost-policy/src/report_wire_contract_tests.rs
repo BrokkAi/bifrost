@@ -536,6 +536,7 @@ fn budget_telemetry_survives_diagnostic_family_folding() {
         effective_grant: grant.replay_caps(crate::registry::PolicyRegistryLimits::default()),
         census: Some(census),
         policy_deadlines_ms: [("test.report-wire".to_string(), 1234)].into(),
+        policy_pipeline_rows: [("test.report-wire".to_string(), 50_000)].into(),
         batch_remaining_ms: None,
         batch_refusals: Default::default(),
     };
@@ -623,6 +624,10 @@ fn budget_telemetry_survives_diagnostic_family_folding() {
     assert_eq!(
         json["evaluation"]["budget"]["policy_deadlines_ms"]["test.report-wire"],
         1234
+    );
+    assert_eq!(
+        json["evaluation"]["budget"]["policy_pipeline_rows"]["test.report-wire"],
+        50_000
     );
     assert_eq!(
         json["runs"][0]["budget_refusals"],

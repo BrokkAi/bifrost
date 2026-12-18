@@ -9895,13 +9895,12 @@ pub(crate) fn synthetic_external_identity_target(
     identity: &crate::analyzer::semantic::ResolverOwnedExternalCalleeIdentity,
     semantic_call: &SemanticCallSite,
 ) -> Option<UnmaterializedExternalTarget> {
-    let (arity, has_receiver) = match identity.declared_shape() {
-        Some(shape) => shape,
-        None => (
-            u32::try_from(semantic_call.arguments.len()).ok()?,
-            semantic_call.receiver.is_some(),
-        ),
-    };
+    let arity = u32::try_from(semantic_call.arguments.len()).ok()?;
+    let has_receiver = identity
+        .declared_shape()
+        .map_or(semantic_call.receiver.is_some(), |(_, has_receiver)| {
+            has_receiver
+        });
     let language = SemanticLanguage::Standard(identity.language());
     let anchor = zero_source_anchor();
     let locator_owner = match identity.ruby_is_static() {

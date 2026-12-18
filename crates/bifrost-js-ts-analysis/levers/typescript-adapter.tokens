@@ -74,3 +74,5 @@
 21800-js-ts-string-switch-selector
 21809-implicit-conversion-call-points
 21809-computed-key-and-delete-call-points
+22031-typescript-literal-stores-2026-12-17
+21899-ts-erased-wrappers-eval-primitives

@@ -3880,6 +3880,18 @@ pub fn replay_lookup(
                 &answers.remove(&file)?,
             ))
         }
+        LookupKind::ExtraPossibleImporters => {
+            let file = replayed_file(analyzer, question)?;
+            let provider = analyzer.import_analysis_provider()?;
+            let probe = crate::analyzer::common::QueryCacheFill::new(analyzer);
+            let extras = provider.extra_possible_referencing_files_of(&file);
+            if !probe.is_read_complete() {
+                return None;
+            }
+            Some(crate::analyzer::read_ledger::importer_answer_digest(
+                &extras,
+            ))
+        }
         LookupKind::Dispatch | LookupKind::ProcedureDispatch => {
             replay_dispatch(head, kind, question, limits)
         }
@@ -5349,6 +5361,7 @@ pub fn verify_read_key(
             | LookupKind::ReferenceCandidates
             | LookupKind::Descendants
             | LookupKind::Importers
+            | LookupKind::ExtraPossibleImporters
             | LookupKind::Dispatch
             | LookupKind::ProcedureDispatch
             | LookupKind::ArgumentClasses

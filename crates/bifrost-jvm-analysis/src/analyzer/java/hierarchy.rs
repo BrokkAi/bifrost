@@ -747,6 +747,7 @@ impl JavaAnalyzer {
                                 &name,
                                 None,
                                 None,
+                                &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
                             )
                             .ok()?
                         {

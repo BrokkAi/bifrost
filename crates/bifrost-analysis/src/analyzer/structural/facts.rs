@@ -748,14 +748,14 @@ impl FileFacts {
                 ));
             }
             previous = Some(pair);
-            let owner_kind = persisted
+            let (owner_kind, secondary_kind) = persisted
                 .nodes
                 .get(owner as usize)
-                .and_then(|node| NormalizedKind::from_code(node.kind))
+                .and_then(PersistedStructuralNode::decoded_kinds)
                 .ok_or_else(|| {
                     StructuralFactsPersistenceError::invalid("coverage owner node is invalid")
                 })?;
-            if !role.has_coverage() || !role.valid_for(owner_kind) {
+            if !role.has_coverage() || !role.valid_for_fact_kinds(owner_kind, secondary_kind) {
                 return Err(StructuralFactsPersistenceError::invalid(
                     "coverage role is invalid for owner kind",
                 ));
@@ -1613,6 +1613,29 @@ mod tests {
                 .as_deref(),
             Some("is not")
         );
+    }
+
+    #[test]
+    #[hardwon(
+        "#21741: secondary-kind role coverage must hydrate and malformed kinds must fail closed"
+    )]
+    fn persisted_secondary_kind_role_coverage() {
+        let fixture = relational_fixture();
+        let mut rows = fixture.persisted_rows().unwrap();
+        rows.nodes[0].kind = NormalizedKind::Assignment.code();
+        rows.nodes[0].secondary_kind = Some(NormalizedKind::Declaration.code());
+        rows.role_coverage.push((0, Role::Members.code(), 0, None));
+        let hydrated =
+            FileFacts::from_persisted_rows(fixture.source().into(), rows.clone()).unwrap();
+        assert_eq!(
+            hydrated.role_coverage(0, Role::Members),
+            Some(crate::analyzer::structural::kinds::RoleCoverage::Complete)
+        );
+        let mut invalid_role = rows.clone();
+        invalid_role.role_coverage[0].1 = Role::Element.code();
+        assert!(FileFacts::from_persisted_rows(fixture.source().into(), invalid_role).is_err());
+        rows.nodes[0].secondary_kind = Some(u8::MAX);
+        assert!(FileFacts::from_persisted_rows(fixture.source().into(), rows).is_err());
     }
 
     #[test]

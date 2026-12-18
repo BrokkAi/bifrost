@@ -1677,7 +1677,7 @@ impl LanguageEdgePass for JsTsEdgePass {
             ctx.scoped_callers,
             ctx.keep_file,
         )
-        .map(LanguageEdgeSites::Scoped)
+        .map(|rooted| LanguageEdgeSites::Scoped(rooted.resolve(ctx.analyzer, ctx.cancellation)))
     }
 
     fn edge_weights(&self, ctx: &EdgeWeightScanCtx<'_>) -> Option<LanguageEdgeWeights> {

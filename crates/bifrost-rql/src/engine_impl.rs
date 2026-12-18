@@ -1041,11 +1041,33 @@ mod tests {
         let merged = continuation.into_merged_rows(&query);
         assert!(merged.truncated);
         assert!(merged.items.is_empty());
+        let union = CodeQuery::from_sexp("(union (enclosing-decl (function :name \"a\")) (enclosing-decl (function :name \"a\")))").unwrap();
+        let engine = brokk_bifrost_rql_api::engine::engine();
+        assert_ne!(
+            engine.ordinary_plan_step_output_caps(&union).len(),
+            engine.unit_step_output_caps(&union).len()
+        );
+        let union_merged = SelectorContinuationResult {
+            detailed: None,
+            gap_sites: Default::default(),
+            completion: CodeQueryCompletion::Complete,
+            depth_bound_status: None,
+            diagnostics: QueryDiagnostics::default(),
+            work: CodeQueryExecutionWork::default(),
+            budgeted_work: CodeQueryBudgetedWork::default(),
+            reuse: ReuseVerdict::Content,
+        }
+        .into_merged_rows(&union);
         assert_eq!(
-            merged.step_output_caps.len(),
-            brokk_bifrost_rql_api::engine::engine()
-                .unit_step_output_caps(&query)
-                .len()
+            format!("{:?}", union_merged.step_output_caps),
+            format!("{:?}", engine.ordinary_plan_step_output_caps(&union))
+        );
+        assert_eq!(
+            format!("{:?}", merged.step_output_caps),
+            format!(
+                "{:?}",
+                brokk_bifrost_rql_api::engine::engine().ordinary_plan_step_output_caps(&query)
+            )
         );
     }
 

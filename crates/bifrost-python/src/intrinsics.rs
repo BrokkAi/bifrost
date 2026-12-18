@@ -130,6 +130,70 @@ pub const MEMBER_PRESERVING_CLASS_DECORATORS: &[MemberPreservingClassDecorator] 
     },
 ];
 
+/// What an admitted stdlib function decorator does to the function it wraps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FunctionDecoratorEffect {
+    /// Returns its argument object unchanged, so method binding is unchanged.
+    PreservesFunction,
+    /// `functools.cached_property`: a non-data descriptor. The function still
+    /// receives the instance as its first argument, but the member is not a
+    /// data descriptor and no accessor chains off it.
+    CachedProperty,
+}
+
+/// One admitted stdlib function decorator, identified by the selected model
+/// declaration's qualified name, never by source spelling.
+#[derive(Clone, Copy, Debug)]
+pub struct BindingPreservingFunctionDecorator {
+    pub module: &'static str,
+    pub member: &'static str,
+    pub effect: FunctionDecoratorEffect,
+    /// Whether the model declares the decorator as a class (not a function).
+    pub class: bool,
+}
+
+/// Bare stdlib decorators that keep the decorated function's first-argument
+/// binding. Called forms (for example `functools.wraps(f)`) are never listed:
+/// a call decorator is an unmodelled factory.
+pub const BINDING_PRESERVING_FUNCTION_DECORATORS: &[BindingPreservingFunctionDecorator] = &[
+    BindingPreservingFunctionDecorator {
+        module: "abc",
+        member: "abstractmethod",
+        effect: FunctionDecoratorEffect::PreservesFunction,
+        class: false,
+    },
+    BindingPreservingFunctionDecorator {
+        module: "typing",
+        member: "override",
+        effect: FunctionDecoratorEffect::PreservesFunction,
+        class: false,
+    },
+    BindingPreservingFunctionDecorator {
+        module: "typing_extensions",
+        member: "override",
+        effect: FunctionDecoratorEffect::PreservesFunction,
+        class: false,
+    },
+    BindingPreservingFunctionDecorator {
+        module: "typing",
+        member: "final",
+        effect: FunctionDecoratorEffect::PreservesFunction,
+        class: false,
+    },
+    BindingPreservingFunctionDecorator {
+        module: "typing_extensions",
+        member: "final",
+        effect: FunctionDecoratorEffect::PreservesFunction,
+        class: false,
+    },
+    BindingPreservingFunctionDecorator {
+        module: "functools",
+        member: "cached_property",
+        effect: FunctionDecoratorEffect::CachedProperty,
+        class: true,
+    },
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PythonVersion {
     pub major: u16,

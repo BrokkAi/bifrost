@@ -669,26 +669,41 @@ fn check_head(head: &Head, blob_id: i64, scope: &SemanticIrMountScope) -> Result
     Ok(())
 }
 
-/// Restore the Go builtin assumptions onto procedure 0.
-fn restore_builtins(
-    blob_id: i64,
-    builtins: &str,
-    first: Option<&mut ProcedureSemanticsParts>,
-) -> Result<()> {
-    let names: Vec<String> = serde_json::from_str(builtins)
+/// Parse a canonical stored builtin list.
+fn parse_builtins(blob_id: i64, text: &str) -> Result<Vec<GoPredeclaredBuiltin>> {
+    let names: Vec<String> = serde_json::from_str(text)
         .map_err(|error| corrupt(blob_id, format!("go_predeclared_builtins: {error}")))?;
-    if names.is_empty() {
-        return Ok(());
+    if names.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(corrupt(
+            blob_id,
+            "go_predeclared_builtins are not canonical",
+        ));
     }
-    let first =
-        first.ok_or_else(|| corrupt(blob_id, "has Go builtin assumptions but no procedure"))?;
-    first.go_predeclared_builtin_assumptions = names
+    names
         .iter()
         .map(|name| {
             GoPredeclaredBuiltin::from_name(name)
                 .ok_or_else(|| corrupt(blob_id, format!("stores unknown Go builtin {name:?}")))
         })
-        .collect::<Result<_>>()?;
+        .collect()
+}
+
+fn restore_procedure_builtins(
+    blob_id: i64,
+    image: &BlobImage,
+    parts: &mut [ProcedureSemanticsParts],
+) -> Result<()> {
+    if image.procedures.len() != parts.len() {
+        return Err(corrupt(blob_id, "procedure builtin row count mismatch"));
+    }
+    for (part, row) in parts.iter_mut().zip(&image.procedures) {
+        if row.procedure != part.id.get() {
+            return Err(corrupt(blob_id, "procedure builtin row order mismatch"));
+        }
+        if let Some(text) = &row.go_predeclared_builtins {
+            part.go_predeclared_builtin_assumptions = parse_builtins(blob_id, text)?;
+        }
+    }
     Ok(())
 }
 
@@ -703,10 +718,20 @@ fn load_image(
 ) -> Result<BlobImage> {
     let (_, procedures) = layout.relations();
     let width = super::PROCEDURE_HEADER_COLUMNS.split(", ").count();
+    let builtin_columns = match layout {
+        Layout::Ordinary => {
+            "CASE WHEN go_predeclared_builtins IS NULL THEN NULL WHEN json_valid(go_predeclared_builtins, 8) THEN json(go_predeclared_builtins) ELSE NULL END, go_predeclared_builtins IS NOT NULL AND NOT json_valid(go_predeclared_builtins, 8)"
+        }
+        Layout::Candidate => "NULL, 0",
+    };
     let collect = |mut rows: rusqlite::Rows<'_>| -> Result<BlobImage> {
         let mut image = BlobImage::default();
         while let Some(row) = rows.next()? {
             let mut procedure = ProcedureImage::with_row(row)?;
+            if row.get::<_, bool>(width + 2)? {
+                return Err(corrupt(blob_id, "invalid go_predeclared_builtins JSONB"));
+            }
+            procedure.go_predeclared_builtins = row.get(width + 1)?;
             if let Some(body) = row.get::<_, Option<String>>(width)? {
                 procedure = procedure.with_place(Place::Body, &body)?;
             }
@@ -717,7 +742,7 @@ fn load_image(
     match selected {
         Some(id) => {
             let mut statement = tx.prepare_cached(&format!(
-                "SELECT {}, json(body)
+                "SELECT {}, json(body), {builtin_columns}
                    FROM {procedures} WHERE blob_id = ?1 AND procedure = ?2",
                 super::PROCEDURE_HEADER_COLUMNS
             ))?;
@@ -726,7 +751,7 @@ fn load_image(
         }
         None => {
             let mut statement = tx.prepare_cached(&format!(
-                "SELECT {}, json(body)
+                "SELECT {}, json(body), {builtin_columns}
                    FROM {procedures} WHERE blob_id = ?1 ORDER BY procedure",
                 super::PROCEDURE_HEADER_COLUMNS
             ))?;
@@ -839,7 +864,20 @@ fn decode_checked_head(
             ),
         ));
     }
-    restore_builtins(blob_id, &head.builtins, parts.first_mut())?;
+    let head_builtins = parse_builtins(blob_id, &head.builtins)?;
+    restore_procedure_builtins(blob_id, &image, &mut parts)?;
+    let mut union: Vec<_> = parts
+        .iter()
+        .flat_map(|p| p.go_predeclared_builtin_assumptions.iter().copied())
+        .collect();
+    union.sort_unstable_by_key(|builtin| builtin.name());
+    union.dedup();
+    if union != head_builtins {
+        return Err(corrupt(
+            blob_id,
+            "procedure builtin union differs from head",
+        ));
+    }
     Ok(Some(parts))
 }
 
@@ -1052,9 +1090,7 @@ pub(super) fn read_one_procedure(
         procedure,
         "a selected read decodes only the selected header"
     );
-    if procedure == 0 {
-        restore_builtins(blob_id, &head.builtins, Some(&mut selected))?;
-    }
+    restore_procedure_builtins(blob_id, &image, std::slice::from_mut(&mut selected))?;
     Ok(Some(selected))
 }
 

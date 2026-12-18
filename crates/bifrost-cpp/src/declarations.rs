@@ -7787,43 +7787,86 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
         stack: &mut Vec<CppWork<'tree>>,
         ancestry: &ParentIndex<'tree>,
     ) {
-        let Some(body) = cpp_body_node(function) else {
-            return;
+        let mut cursor = function.walk();
+        let function_try = function
+            .named_children(&mut cursor)
+            .find(|child| child.kind() == "try_statement");
+        let bodies = if let Some(try_node) = function_try {
+            let mut bodies = Vec::new();
+            if let Some(body) = try_node.child_by_field_name("body")
+                && body.kind() == "compound_statement"
+            {
+                bodies.push(body);
+            }
+            let mut cursor = try_node.walk();
+            for catch in try_node
+                .named_children(&mut cursor)
+                .filter(|n| n.kind() == "catch_clause")
+            {
+                if let Some(body) = catch.child_by_field_name("body")
+                    && body.kind() == "compound_statement"
+                {
+                    bodies.push(body);
+                }
+            }
+            bodies
+        } else {
+            cpp_body_node(function)
+                .filter(|body| body.kind() == "compound_statement")
+                .into_iter()
+                .collect()
         };
-        // A body opens a block scope, so nothing declared in it is a member of
-        // the class the definition may be written inside. Dropping the
-        // aggregate carrier gives an inline member function's body the same
-        // block scope an out-of-line `void C::f()` body already has; without
-        // it a C++ header, where member bodies are usually inline, would keep
-        // none of these owners (#3301).
-        let block_scope = ScopeInfo {
+        // Function-try blocks have separate scopes for the try body and each
+        // handler. Ordinary functions retain their existing anonymous-owner scope.
+        let mut block_scope = ScopeInfo {
             class_unit: None,
             declarations_are_fields: false,
-            local_block: Some(CppLocalBlock::new(callable, body)),
+            local_block: None,
             ..scope.clone()
         };
-        let scope = &block_scope;
-        let mut pending = vec![body];
-        while let Some(node) = pending.pop() {
-            if matches!(node.kind(), "function_definition" | "lambda_expression") {
-                continue;
+        let mut last_block_id = None;
+        for body in bodies {
+            let mut pending = vec![(body, body)];
+            while let Some((node, enclosing_block)) = pending.pop() {
+                if matches!(node.kind(), "function_definition" | "lambda_expression") {
+                    continue;
+                }
+                if node.kind() == "declaration"
+                    && Self::anonymous_aggregate_declaration_parts(node).is_some()
+                {
+                    if last_block_id != Some(enclosing_block.id()) {
+                        block_scope.local_block =
+                            Some(CppLocalBlock::new(callable, enclosing_block));
+                        last_block_id = Some(enclosing_block.id());
+                    }
+                    if self.visit_anonymous_local_aggregate_declaration(
+                        node,
+                        &block_scope,
+                        stack,
+                        ancestry,
+                    ) {
+                        continue;
+                    }
+                }
+                if matches!(
+                    node.kind(),
+                    "class_specifier" | "struct_specifier" | "union_specifier"
+                ) {
+                    self.visit_function_local_class(node, callable, &block_scope, stack, ancestry);
+                    continue;
+                }
+                let mut cursor = node.walk();
+                let mut children = node.named_children(&mut cursor).collect::<Vec<_>>();
+                children.reverse();
+                for child in children {
+                    let block = if function_try.is_some() && child.kind() == "compound_statement" {
+                        child
+                    } else {
+                        enclosing_block
+                    };
+                    pending.push((child, block));
+                }
             }
-            if node.kind() == "declaration"
-                && self.visit_anonymous_local_aggregate_declaration(node, scope, stack, ancestry)
-            {
-                continue;
-            }
-            if matches!(
-                node.kind(),
-                "class_specifier" | "struct_specifier" | "union_specifier"
-            ) {
-                self.visit_function_local_class(node, callable, scope, stack, ancestry);
-                continue;
-            }
-            let mut cursor = node.walk();
-            let mut children = node.named_children(&mut cursor).collect::<Vec<_>>();
-            children.reverse();
-            pending.extend(children);
         }
     }
 
@@ -22988,6 +23031,181 @@ mod tests {
         let tree = crate::diagnostics::parse_cpp_tree(source);
         let file = ProjectFile::new(std::env::temp_dir(), name);
         parse_cpp_file(&file, source, &tree)
+    }
+
+    #[test]
+    #[hardwon("#21884: function-try handlers need distinct local block owners")]
+    fn function_try_blocks_keep_local_types_in_their_lexical_blocks() {
+        let source = "void f() try { struct A { int x; }; struct { int t; } a; } catch (int) { struct A { int y; }; struct { int u; } b; } catch (...) { struct A { int z; }; struct { int v; } c; }";
+        let parsed = parse_cpp_declarations(source, "try.cpp");
+        let units = parsed.declarations();
+        let function = units
+            .iter()
+            .find(|unit| unit.is_function() && unit.fq_name() == "f")
+            .unwrap();
+        let owner = format!("f$owner${}$block$", function.declaration_id());
+        for (rank, field, anon_field) in [(0, "x", "t"), (1, "y", "u"), (2, "z", "v")] {
+            let class = format!("{owner}{rank}$A");
+            assert!(
+                units.iter().any(|u| u.is_class() && u.fq_name() == class),
+                "{units:?}"
+            );
+            assert!(
+                units
+                    .iter()
+                    .any(|u| u.fq_name() == format!("{class}.{field}")),
+                "{units:?}"
+            );
+            assert!(
+                units.iter().any(|u| u
+                    .fq_name()
+                    .starts_with(&format!("{owner}{rank}$anonymous@"))
+                    && u.fq_name().ends_with(&format!(".{anon_field}"))),
+                "{units:?}"
+            );
+        }
+        let second = parse_cpp_declarations(source, "try.cpp");
+        let mut first_names = units.iter().map(|u| u.fq_name()).collect::<Vec<_>>();
+        let mut second_names = second
+            .declarations()
+            .iter()
+            .map(|u| u.fq_name())
+            .collect::<Vec<_>>();
+        first_names.sort();
+        second_names.sort();
+        assert_eq!(first_names, second_names);
+        parse_cpp_declarations("void f() try {} catch (...) {}", "empty.cpp");
+    }
+
+    #[test]
+    #[hardwon(
+        "#21884: empty try blocks must not repeatedly rescan the callable for synthetic owners"
+    )]
+    fn wide_function_try_blocks_keep_local_owner_ranks() {
+        let empty = "{}".repeat(500);
+        let source = format!(
+            "void f() try {{ {empty} {{ struct {{ int x; }} a; struct A {{ int y; }}; }} }} catch (...) {{ {empty} {{ struct {{ int u; }} b; struct B {{ int v; }}; }} }}"
+        );
+        let parsed = parse_cpp_declarations(&source, "wide.cpp");
+        let units = parsed.declarations();
+        let callable = units
+            .iter()
+            .find(|u| u.is_function() && u.fq_name() == "f")
+            .unwrap();
+        let prefix = format!("f$owner${}$block$", callable.declaration_id());
+        for (rank, anon, member, class, class_member) in
+            [(501, 0, "x", "A", "y"), (1003, 1, "u", "B", "v")]
+        {
+            let anonymous = format!("{prefix}{rank}$anonymous@{anon}.{member}");
+            let named = format!("{prefix}{rank}${class}.{class_member}");
+            assert!(
+                units.iter().any(|u| u.fq_name() == anonymous),
+                "{anonymous}: {units:?}"
+            );
+            assert!(
+                units.iter().any(|u| u.fq_name() == named),
+                "{named}: {units:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#21884: constructor try bodies and handlers must both publish local classes")]
+    fn constructor_function_try_blocks_index_both_scopes() {
+        let source = "struct S { int x; S() try : x(1) { struct A { int p; }; } catch (...) { struct A { int q; }; } }; struct T { int x; T(); }; T::T() try : x(1) { struct A { int p; }; } catch (...) { struct A { int q; }; }";
+        let parsed = parse_cpp_declarations(source, "construct.cpp");
+        let units = parsed.declarations();
+        for callable_name in ["S.S", "T.T"] {
+            let callable = units
+                .iter()
+                .find(|u| u.is_function() && u.fq_name() == callable_name)
+                .unwrap_or_else(|| panic!("{units:?}"));
+            let owner = format!(
+                "{}$owner${}$block$",
+                callable.fq_name(),
+                callable.declaration_id()
+            );
+            for (rank, field) in [(0, "p"), (1, "q")] {
+                let class = format!("{owner}{rank}$A");
+                assert!(
+                    units.iter().any(|u| u.is_class() && u.fq_name() == class),
+                    "{class}: {units:?}"
+                );
+                assert!(
+                    units
+                        .iter()
+                        .any(|u| u.fq_name() == format!("{class}.{field}")),
+                    "{units:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#21884: recovered function try bodies must not panic or alter ordinary block ranks")]
+    fn function_try_variants_and_normal_try_block_ranks() {
+        for source in [
+            "struct C { void f() try {} catch (...) {} ~C() try {} catch (...) {} C() = default; C(int) = delete; };",
+            "template<class T> void f(T) try { try {} catch (...) {} } catch (...) {}",
+            "void broken() try { struct A {}; catch (...) { struct B {}; }",
+            "void f() try {} catch (struct { int v; } e) {}",
+            "struct C { int x; C() try : x([] { struct A {}; return 1; }()) {} catch (...) {} };",
+        ] {
+            parse_cpp_declarations(source, "variant.cpp");
+        }
+        let source = "void g() { try { struct A {}; } catch (...) { struct A {}; } }";
+        let parsed = parse_cpp_declarations(source, "ordinary.cpp");
+        let units = parsed.declarations();
+        let callable = units
+            .iter()
+            .find(|u| u.is_function() && u.fq_name() == "g")
+            .unwrap();
+        for rank in [1, 2] {
+            let expected = format!("g$owner${}$block${rank}$A", callable.declaration_id());
+            assert!(
+                units
+                    .iter()
+                    .any(|u| u.is_class() && u.fq_name() == expected),
+                "{units:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#21884: nested function-try blocks retain their own anonymous local owner")]
+    fn function_try_nested_block_keeps_anonymous_owner() {
+        let source = "void h() try { { struct { int w; } q; } } catch (...) {}";
+        let parsed = parse_cpp_declarations(source, "nested.cpp");
+        let units = parsed.declarations();
+        let callable = units
+            .iter()
+            .find(|u| u.is_function() && u.fq_name() == "h")
+            .unwrap();
+        let prefix = format!("h$owner${}$block$1$anonymous@", callable.declaration_id());
+        assert!(
+            units
+                .iter()
+                .any(|u| u.fq_name().starts_with(&prefix) && u.fq_name().ends_with(".w")),
+            "{units:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#21884: ordinary try blocks preserve anonymous owner identity")]
+    fn ordinary_try_preserves_anonymous_owner() {
+        let source =
+            "void g() { try { struct { int x; } a; } catch (...) { struct { int y; } b; } }";
+        let parsed = parse_cpp_declarations(source, "ordinary.cpp");
+        let units = parsed.declarations();
+        let callable = units
+            .iter()
+            .find(|u| u.is_function() && u.fq_name() == "g")
+            .unwrap();
+        let prefix = format!("g$owner${}$block$0$anonymous@", callable.declaration_id());
+        for (rank, field) in [(0, "x"), (1, "y")] {
+            let expected = format!("{prefix}{rank}.{field}");
+            assert!(units.iter().any(|u| u.fq_name() == expected), "{units:?}");
+        }
     }
 
     #[test]

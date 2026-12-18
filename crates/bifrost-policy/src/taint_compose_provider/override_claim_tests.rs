@@ -134,7 +134,7 @@ fn override_claim_binding_and_external_continuations() {
             key.dependencies(),
             UnmodeledCallBehavior::Paranoid,
         );
-        let binding = brokk_bifrost_analysis::analyzer::semantic_model::UnmaterializedExternalSummaryCallShapeBinding { actual_locator:target.clone(), formal_locator: target.clone(), actual_to_formal:None, receiver_binds_first_formal:false, model_id:origin.model().as_str().into(), content:origin.content().digest(),contract_version:1,covers_overrides:false };
+        let binding = brokk_bifrost_analysis::analyzer::semantic_model::UnmaterializedExternalSummaryCallShapeBinding { actual_locator:target.clone(), formal_locator: target.clone(), actual_to_formal:None, receiver_binds_first_formal:false, model_id:origin.model().as_str().into(), content:origin.content().digest(),contract_version:1,covers_overrides:false, possible_runtime_target:false };
         let summaries =
             ExternalSemanticSummarySet::try_new_with_unmaterialized_call_shape_bindings(
                 vec![],

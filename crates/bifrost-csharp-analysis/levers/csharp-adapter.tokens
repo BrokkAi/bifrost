@@ -36,3 +36,5 @@
 18913-csharp-untyped-positional-pattern-gap
 19036-constructor-preserves-allocation
 19291-constructor-chaining-special-dispatch
+22026-csharp-coalesce-and-aggregate-value-flow
+22167-csharp-deconstructing-assignment-result-gap

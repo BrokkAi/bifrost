@@ -43,16 +43,14 @@ impl<'a> Index<'a> {
         Some(index)
     }
 
-    pub(super) fn reason(
+    /// Earliest named site applicable to a member or a type.
+    pub(super) fn first_match(
         &self,
         names: &CandidateNames,
         field: bool,
         method: bool,
-    ) -> Option<String> {
-        if !field && !method {
-            return None;
-        }
-        let rank = [
+    ) -> Option<usize> {
+        [
             self.exact.find(names.spellings()),
             field
                 .then(|| self.accessors.find(names.spellings()))
@@ -63,7 +61,19 @@ impl<'a> Index<'a> {
         ]
         .into_iter()
         .flatten()
-        .min()?;
+        .min()
+    }
+
+    pub(super) fn reason(
+        &self,
+        names: &CandidateNames,
+        field: bool,
+        method: bool,
+    ) -> Option<String> {
+        if !field && !method {
+            return None;
+        }
+        let rank = self.first_match(names, field, method)?;
         let (site_names, location) = &self.sites[rank];
         Some(if site_names.is_some() && names.is_known() {
             format!(

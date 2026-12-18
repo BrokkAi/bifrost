@@ -6,8 +6,9 @@ use crate::graph::hits::{
 };
 use crate::graph::resolver::{
     ExplicitReceiverLookup, FactoryInferenceFrame, FactoryInferenceKey, FactoryMethodOutcome,
-    ReceiverMode, ReceiverType, RubyMethodLookupMode, RubySemanticIndex, RubyTargetKind,
-    RubyTargetSpec, resolve_constant_reference, ruby_method_lookup_mode_matches,
+    ReceiverMode, ReceiverType, RubyConstantOutcome, RubyMethodLookupMode, RubySemanticIndex,
+    RubyTargetKind, RubyTargetSpec, SharedConstantsIndex, resolve_constant_reference,
+    ruby_method_lookup_mode_matches,
 };
 use crate::graph::scope::{RubyScopeStack, ruby_type_body_declaration};
 use crate::graph::syntax::{
@@ -31,6 +32,7 @@ use tree_sitter::Node;
 pub struct RubyFileScan<'a, A: MemoAttribution> {
     pub index: &'a dyn CodeUnitIndex,
     pub semantic: &'a RubySemanticIndex<'a, A>,
+    pub constants_by_identifier: &'a SharedConstantsIndex,
     pub support: &'a dyn BoundedDefinitionLookup,
     pub file: &'a ProjectFile,
     pub source: &'a str,
@@ -181,23 +183,46 @@ impl<A: MemoAttribution> RubyWalkState<'_, '_, A> {
     }
 
     fn record_constant_reference(&mut self, node: Node<'_>) {
-        let Some(reference) = resolve_constant_reference(
+        let hit_node = |is_autoload_symbol| {
+            if is_autoload_symbol {
+                node
+            } else {
+                constant_hit_node(node)
+            }
+        };
+        match resolve_constant_reference(
             self.scan.semantic,
             self.scan.file,
             &self.scan.visible_files,
             self.scope.lexical(),
             node,
             self.scan.source,
-        ) else {
-            return;
-        };
-        if self.scan.semantic.target_matches_constant(&reference.unit) {
-            let hit_node = if reference.is_autoload_symbol {
-                node
-            } else {
-                constant_hit_node(node)
-            };
-            self.record_hit(hit_node);
+        ) {
+            RubyConstantOutcome::Resolved(reference) => {
+                if self.scan.semantic.target_matches_constant(&reference.unit) {
+                    self.record_hit(hit_node(reference.is_autoload_symbol));
+                }
+            }
+            // The load closure did not reach the declaration, which proves
+            // neither a use nor an absence (#22088).
+            RubyConstantOutcome::MayDenote {
+                terminal,
+                is_autoload_symbol,
+            } => {
+                let index = self
+                    .scan
+                    .constants_by_identifier
+                    .get(|| self.scan.semantic.constants_by_identifier());
+                if index
+                    .get(&terminal)
+                    .into_iter()
+                    .flatten()
+                    .any(|unit| self.scan.semantic.target_matches_constant(unit))
+                {
+                    self.record_unproven_hit(hit_node(is_autoload_symbol));
+                }
+            }
+            RubyConstantOutcome::NoMatch => {}
         }
     }
 

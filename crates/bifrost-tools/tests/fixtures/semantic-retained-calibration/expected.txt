@@ -3,6 +3,6 @@ root: estimate 293792 estimate/usable 1.2 estimate/jemalloc 1.1
 alternates: 2
 alternate child: estimate 158624 estimate/usable 1.1 estimate/jemalloc 1.1
 == go sample.go
-root: estimate 232344 estimate/usable 1.1 estimate/jemalloc 1.1
+root: estimate 232544 estimate/usable 1.1 estimate/jemalloc 1.1
 == python sample.py
 materialized: estimate 284280 estimate/usable 1.2 estimate/jemalloc 1.2

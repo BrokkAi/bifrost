@@ -295,7 +295,8 @@ impl<A: JsTsAdapterKind> JsTsAnalyzer<A> {
                 memo_caches: Arc::clone(&memo_caches),
             },
         ));
-        let alias_resolver = crate::analyzer::js_ts::providers::alias_resolver(&inner);
+        let alias_resolver =
+            crate::analyzer::js_ts::providers::alias_resolver(&inner, Arc::clone(&memo_caches));
         Self {
             inner,
             memo_budget,
@@ -805,6 +806,7 @@ impl<A: JsTsAdapterKind> CodeUnitIndex for JsTsAnalyzer<A> {
         location_ranges,
         ranges_with_body_normalized_token_counts,
         lookup_candidates_by_identifier,
+        lookup_candidates_by_identifiers_for_language,
         lookup_candidates_by_short_name,
         materialization_records,
         owns_source_file,
@@ -1262,6 +1264,7 @@ where
         self.inner.has_probed_path(file)
             || self.alias_resolver.read_config_path(file)
             || brokk_bifrost_js_ts::imports::is_js_ts_module_candidate(file.rel_path())
+            || file.rel_path().extension().is_none()
             || self
                 .memo_caches
                 .js_ts_resolution_inputs

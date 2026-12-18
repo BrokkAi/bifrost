@@ -120,6 +120,27 @@ pub(crate) fn coverage(
         return Ok(coverage);
     }
     let mut cache = FileCache::default();
+    // Build the vocabulary from declarations before walking peers. This bounds
+    // retained mention evidence by the requested candidates, not workspace size.
+    let mut wanted = HashSet::new();
+    for candidate in candidates {
+        if scan_cancelled() {
+            return Ok(cancelled_coverage(analyzer, candidates));
+        }
+        let language = language_for_file(candidate.source());
+        let facts = decl_facts_of(analyzer, &mut cache, language, candidate);
+        for names in peer_candidate_names(analyzer, &mut cache, candidate, language, &facts) {
+            if let Some(spellings) = names.spellings() {
+                wanted.extend(spellings.iter().cloned());
+            }
+            if let Some(spellings) = names.structural_properties() {
+                wanted.extend(spellings.iter().cloned());
+            }
+        }
+    }
+    let mut mentions: [Vec<(Option<Vec<String>>, String)>; 3] = Default::default();
+    let mut seen: [HashSet<String>; 3] = Default::default();
+    let mut peer_present = [false; 3];
     let mut reflection = Vec::new();
     let mut conversions = Vec::new();
     let mut structural = Vec::new();
@@ -137,12 +158,23 @@ pub(crate) fn coverage(
             continue;
         }
         let path = file.rel_path().to_string_lossy().into_owned();
+        let peer_index = jvm_language_index(file_language).expect("JVM language");
+        peer_present[peer_index] = true;
         // Selection scanning needs only owned reach evidence. Drop each source
         // and tree before loading the next; the candidate cache stays separate.
         // Sharing this evidence across language hook calls is tracked by #20824.
         let mut scan_cache = FileCache::default();
         let facts = scan_cache.with_file(analyzer, file, |source, root| {
             (!root.has_error()).then(|| {
+                collect_peer_mentions(
+                    root,
+                    source,
+                    &path,
+                    file_language,
+                    &wanted,
+                    &mut mentions[peer_index],
+                    &mut seen[peer_index],
+                );
                 (
                     super::reflection::scan(root, source, file_language, &path),
                     super::sam::scan(root, source, file_language, &path),
@@ -197,7 +229,14 @@ pub(crate) fn coverage(
     else {
         return Ok(cancelled_coverage(analyzer, candidates));
     };
-    coverage.note = Some("JVM reflection: Scala package scopes at scala, scala.reflect, scala.reflect.runtime or scala.reflect.api, Kotlin package scopes in kotlin.reflect.full/jvm, and imports or qualified uses of scala.reflect.runtime/api or kotlin.reflect.full/jvm veto all declarations, including production declarations when the trigger is in a test file (#20780); Java root names use the JDK 21 API and overload arities use the union of JDK 8, 11, 17, 21 and 25 APIs. Later names and overloads are outside this coverage for unresolved receivers. Other unresolved receivers use the known non-safe name table. Selected Kotlin or Scala sources may contain SAM conversions; possible interface slots and Scala SAM-class slots remain vetoed (#20750, #21056). External class-literal consumers, java.beans.Introspector, PropertyDescriptor, and ServiceLoader are outside coverage (#20752, #20753); class and JVM-name narrowing are tracked by #20748 and #20749".to_string());
+    let Some(mention_indexes) = mentions
+        .iter()
+        .map(|sites| super::structural_calls::Index::new(sites, scan_cancelled))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(cancelled_coverage(analyzer, candidates));
+    };
+    coverage.note = Some("JVM reflection: Scala package scopes at scala, scala.reflect, scala.reflect.runtime or scala.reflect.api, Kotlin package scopes in kotlin.reflect.full/jvm, and imports or qualified uses of scala.reflect.runtime/api or kotlin.reflect.full/jvm veto all declarations, including production declarations when the trigger is in a test file (#20780); Java root names use the JDK 21 API and overload arities use the union of JDK 8, 11, 17, 21 and 25 APIs. Later names and overloads are outside this coverage for unresolved receivers. Other unresolved receivers use the known non-safe name table. Selected Kotlin or Scala sources may contain SAM conversions; possible interface slots and Scala SAM-class slots remain vetoed (#20750, #21056). External class-literal consumers, java.beans.Introspector, PropertyDescriptor, and ServiceLoader are outside coverage (#20752, #20753); class and JVM-name narrowing are tracked by #20748 and #20749. Scala 3 _N and unapply results, Kotlin @JvmRecord record patterns, value-class mangled names, Scala name-expanded members, and Groovy remain outside coverage (#22217)".to_string());
     for candidate in candidates {
         if scan_cancelled() {
             return Ok(cancelled_coverage(analyzer, candidates));
@@ -244,14 +283,70 @@ pub(crate) fn coverage(
                 reason.map(|reason| format!("dead-code veto: {reason}"))
             })
             .or_else(|| {
-                veto_reason(
+                let reason = veto_reason(
                     analyzer,
                     language,
                     &mut cache,
                     candidate,
                     &facts,
                     &candidate_names,
-                )
+                );
+                // @JvmName itself makes the spelling unknown; describe this
+                // evidence without inventing a site in the peer source.
+                if matches!(reason.as_deref(), Some("dead-code veto: member-generating annotation @JvmName" | "dead-code veto: annotation @JvmName is not known inert"))
+                    && jvm_language_index(language).is_some_and(|own| peer_present.iter().enumerate().any(|(peer, present)| peer != own && *present))
+                {
+                    Some("unknown JVM name; peer-language sources are present; cross-language references are not proven".to_string())
+                } else {
+                    reason
+                }
+            })
+            .or_else(|| {
+                let kotlin_top_level_type = language == Language::Kotlin
+                    && candidate.is_class()
+                    && analyzer.parent_of(candidate).is_none_or(|parent| parent.is_file_scope());
+                if matches!(language, Language::Java | Language::Kotlin)
+                    && facts.has_private && !kotlin_top_level_type
+                {
+                    return None;
+                }
+                let own = jvm_language_index(language)?;
+                let names = peer_candidate_names(analyzer, &mut cache, candidate, language, &facts);
+                let mut peers = peer_present;
+                peers[own] = false;
+                if names.iter().any(|name| !name.is_known()) && peers.iter().any(|present| *present) {
+                    return Some("unknown JVM name; peer-language sources are present; cross-language references are not proven".to_string());
+                }
+                for peer in 0..3 {
+                    if peer == own {
+                        continue;
+                    }
+                    let rank = names.iter().filter_map(|name| mention_indexes[peer].first_match(
+                        name,
+                        candidate.is_field(),
+                        candidate.is_function() && !facts.is_constructor,
+                    )).min();
+                    if let Some(rank) = rank {
+                        let peer_name = ["Java", "Kotlin", "Scala"][peer];
+                        let component = facts.kotlin_data_component_index
+                            .map(|index| format!("component{index}"))
+                            .filter(|name| mentions[peer][rank].0.as_ref().is_some_and(|tokens| tokens.contains(name)));
+                        let spelling = component.map_or_else(String::new, |name| format!(" (as {name})"));
+                        return Some(format!(
+                            "named in {peer_name} {}{spelling}; cross-language references are not proven",
+                            mentions[peer][rank].1
+                        ));
+                    }
+                }
+                if let Some((reason, peer)) = super::convention_calls::peer_convention(
+                    analyzer, &mut cache, candidate, &facts, peers[0], peers[1], peers[2],
+                ) {
+                    let peer_name = ["Java", "Kotlin", "Scala"][peer];
+                    return Some(format!(
+                        "{peer_name} convention {reason}; cross-language references are not proven"
+                    ));
+                }
+                None
             })
         {
             coverage.vetoes.insert(candidate.declaration_id(), reason);
@@ -409,6 +504,173 @@ impl FileCache {
     }
 }
 
+// Groovy is not an analyzed language and is outside this coverage.
+fn jvm_language_index(language: Language) -> Option<usize> {
+    match language {
+        Language::Java => Some(0),
+        Language::Kotlin => Some(1),
+        Language::Scala => Some(2),
+        _ => None,
+    }
+}
+
+fn peer_candidate_names(
+    analyzer: &dyn IAnalyzer,
+    cache: &mut FileCache,
+    candidate: &CodeUnit,
+    language: Language,
+    facts: &DeclFacts,
+) -> Vec<super::member_names::CandidateNames> {
+    let owner = facts
+        .is_constructor
+        .then(|| analyzer.parent_of(candidate))
+        .flatten();
+    let raw = owner
+        .as_ref()
+        .map_or_else(|| candidate.terminal_name(), |owner| owner.terminal_name());
+    let raw = brokk_bifrost_core::analyzer::symbol_path::strip_backtick_quotes(raw);
+    // Internal Kotlin members use $-suffixed JVM names. The collector indexes
+    // that prefix, so internal alone is not an unknown name here.
+    let mut peer_facts = facts.clone();
+    peer_facts.has_internal = false;
+    let unknown = match language {
+        Language::Kotlin => kotlin_jvm_name_unknown(analyzer, cache, candidate, &peer_facts),
+        Language::Scala => scala_jvm_name_unknown(analyzer, cache, candidate, facts),
+        _ => false,
+    };
+    let scala_var = language == Language::Scala && candidate.is_field() && facts.scala_var;
+    let mut names = vec![super::member_names::CandidateNames::new(
+        raw, language, unknown, scala_var,
+    )];
+    if language == Language::Scala
+        && candidate.is_class()
+        && facts.is_object
+        && let Some(authored) = raw.strip_suffix('$')
+    {
+        names.push(super::member_names::CandidateNames::new(
+            authored, language, unknown, false,
+        ));
+    }
+    if let Some(index) = facts.kotlin_data_component_index {
+        names.push(super::member_names::CandidateNames::new(
+            &format!("component{index}"),
+            language,
+            unknown,
+            false,
+        ));
+    }
+    names
+}
+
+fn collect_peer_mentions(
+    root: tree_sitter::Node<'_>,
+    source: &str,
+    path: &str,
+    language: Language,
+    wanted: &HashSet<String>,
+    mentions: &mut Vec<(Option<Vec<String>>, String)>,
+    seen: &mut HashSet<String>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if brokk_bifrost_core::analyzer::tree_walk::is_comment_kind(node.kind())
+            || node.kind() == "character_literal"
+        {
+            continue;
+        }
+        use brokk_bifrost_core::analyzer::structural::occurrences::OccurrenceRole;
+        let role = match language {
+            Language::Java => brokk_bifrost_jvm::java::structural::java_occurrence_role(node),
+            Language::Kotlin => brokk_bifrost_jvm::kotlin::structural::kotlin_occurrence_role(node),
+            Language::Scala => {
+                brokk_bifrost_jvm::scala::structural::scala_occurrence_role(node, source)
+            }
+            _ => None,
+        };
+        // Without scope resolution, same-named local reads and statement labels
+        // still veto candidates. Other non-reference roles remain mentions.
+        let introduced = matches!(
+            role,
+            Some(
+                OccurrenceRole::DeclarationName
+                    | OccurrenceRole::Binder
+                    | OccurrenceRole::ImportAlias
+            )
+        ) || (language == Language::Kotlin
+            && brokk_bifrost_jvm::kotlin::syntax::kotlin_is_declaration_name(node));
+        // Backquoted lookup identity remains unresolved (#18786).
+        let stable_pattern = language == Language::Scala
+            && role == Some(OccurrenceRole::Binder)
+            && brokk_bifrost_jvm::scala::structural::scala_binder_is_backquoted_pattern(node);
+        let package = match language {
+            Language::Java => node.kind() == "package_declaration",
+            Language::Kotlin => node.kind() == "package_header",
+            Language::Scala => node.parent().is_some_and(|parent| {
+                parent.kind() == "package_clause"
+                    && parent.child_by_field_name("name") == Some(node)
+            }),
+            _ => false,
+        };
+        if package || (introduced && !stable_pattern) {
+            continue;
+        }
+        if node.kind() == "string_literal" {
+            let mut cursor = node.walk();
+            let children: Vec<_> = node
+                .named_children(&mut cursor)
+                .filter(|child| match language {
+                    Language::Java => child.kind() == "string_interpolation",
+                    Language::Kotlin => matches!(
+                        child.kind(),
+                        "interpolated_expression" | "interpolated_identifier"
+                    ),
+                    _ => false,
+                })
+                .collect();
+            stack.extend(children.into_iter().rev());
+            continue;
+        }
+        if node.kind() == "string" {
+            continue;
+        }
+        if node.kind() == "interpolated_string" {
+            let mut cursor = node.walk();
+            let children: Vec<_> = node
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() == "interpolation")
+                .collect();
+            stack.extend(children.into_iter().rev());
+            continue;
+        }
+        if node.child_count() != 0 {
+            let mut cursor = node.walk();
+            let children: Vec<_> = node.children(&mut cursor).collect();
+            stack.extend(children.into_iter().rev());
+            continue;
+        }
+        let text = brokk_bifrost_core::analyzer::symbol_path::strip_backtick_quotes(node_text(
+            node, source,
+        ));
+        for name in
+            std::iter::once(text).chain(text.match_indices('$').map(|(index, _)| &text[..index]))
+        {
+            if name.is_empty() {
+                continue;
+            }
+            let relevant = wanted.contains(name)
+                || super::member_names::structural_property_spellings(name)
+                    .iter()
+                    .any(|property| wanted.contains(property));
+            if relevant && seen.insert(name.to_owned()) {
+                mentions.push((
+                    Some(vec![name.to_owned()]),
+                    format!("{path}:{}", node.start_position().row + 1),
+                ));
+            }
+        }
+    }
+}
+
 /// Owned AST facts read from one declaration node. Keeping these owned lets
 /// the file cache lend parse trees one file at a time without lifetime
 /// plumbing through the rule checks.
@@ -448,6 +710,8 @@ pub(super) struct DeclFacts {
     pub(super) kotlin_override_member: bool,
     pub(super) kotlin_member: bool,
     pub(super) kotlin_data_component: bool,
+    kotlin_data_component_index: Option<usize>,
+    pub(super) kotlin_annotation_component: bool,
     pub(super) scala_symbolic: bool,
     pub(super) jvm_parameter_count: Option<usize>,
     pub(super) jvm_return_type: Option<String>,
@@ -1568,11 +1832,25 @@ pub(super) fn decl_facts_of(
                     _ => {}
                 }
             }
-            if language == Language::Kotlin && unit.is_field() && node.kind() == "class_parameter" {
+            if language == Language::Kotlin
+                && unit.is_field()
+                && node.kind() == "class_parameter"
+                && let Some(owner) = node.parent().and_then(|p| p.parent())
+            {
                 facts.kotlin_data_component =
-                    node.parent().and_then(|p| p.parent()).is_some_and(|owner| {
-                        brokk_bifrost_jvm::kotlin::declarations::kotlin_is_data_class(owner, source)
+                    brokk_bifrost_jvm::kotlin::declarations::kotlin_is_data_class(owner, source);
+                if facts.kotlin_data_component {
+                    facts.kotlin_data_component_index = node.parent().and_then(|constructor| {
+                        named_children(constructor).into_iter()
+                            .filter(|child| child.kind() == "class_parameter")
+                            .position(|child| child.id() == node.id())
+                            .map(|index| index + 1)
                     });
+                }
+                facts.kotlin_annotation_component = matches!(
+                    brokk_bifrost_jvm::kotlin::declarations::kotlin_class_like_kind(owner),
+                    Some(brokk_bifrost_jvm::kotlin::declarations::KotlinClassLikeKind::Annotation)
+                );
             }
             facts.scala_primary_constructor = language == Language::Scala
                 && unit.is_function()

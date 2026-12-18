@@ -783,6 +783,22 @@ impl ContainedRoot {
         self.beneath(parent, |path| self.read_link_beneath_root(&path.join(name)))
     }
 
+    fn absolute_target_inside<'a>(&self, target: &'a Path) -> Option<&'a Path> {
+        self.canonical_root
+            .as_deref()
+            .and_then(|root| target.strip_prefix(root).ok())
+            .or_else(|| target.strip_prefix(&self.root).ok())
+    }
+
+    /// Prove that the first link hop is an absolute target outside both known
+    /// spellings of this held root. Relative links can leave and re-enter it.
+    pub fn proves_closed_refused_link(&self, rel_path: &Path) -> bool {
+        self.canonical_root.is_some()
+            && self.read_link(rel_path).is_ok_and(|target| {
+                target.is_absolute() && self.absolute_target_inside(&target).is_none()
+            })
+    }
+
     /// The names and types of the entries of the directory at `rel_path`
     /// (empty for the root itself), listed through the held directory handle.
     /// A link in `rel_path` is followed only while it stays in the root. The
@@ -945,11 +961,7 @@ impl ContainedRoot {
                         require_dir = true;
                     }
                     if target.has_root() {
-                        let Some(inside) = canonical_root
-                            .as_deref()
-                            .and_then(|root| target.strip_prefix(root).ok())
-                            .or_else(|| target.strip_prefix(&self.root).ok())
-                        else {
+                        let Some(inside) = self.absolute_target_inside(&target) else {
                             return Ok(None);
                         };
                         resolved = PathBuf::new();
@@ -1736,6 +1748,28 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use brokk_bifrost_test_macros::hardwon;
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#21975: relative links can re-enter a workspace and do not prove a closed prefix")]
+    fn closed_refused_link_excludes_relative_reentry() {
+        use std::os::unix::fs::symlink;
+        let parent = tempfile::tempdir().unwrap();
+        let workspace = parent.path().join("repo");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("file.js"), "source").unwrap();
+        symlink("..", workspace.join("up")).unwrap();
+        symlink(parent.path().join("outside"), workspace.join("outside")).unwrap();
+        let root = ContainedRoot::open(&workspace).unwrap();
+        assert!(!root.proves_closed_refused_link(Path::new("up")));
+        assert!(
+            root.metadata(Path::new("up/repo/file.js"))
+                .unwrap()
+                .is_file()
+        );
+        assert!(root.proves_closed_refused_link(Path::new("outside")));
+        assert!(!root.proves_closed_refused_link(Path::new("file.js")));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

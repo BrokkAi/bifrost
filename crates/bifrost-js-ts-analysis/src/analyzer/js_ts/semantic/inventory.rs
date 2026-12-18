@@ -283,14 +283,9 @@ pub(in crate::analyzer::js_ts::semantic) fn enumerate_procedures<'tree>(
             // escaped callee identifier counts as a possible direct eval. An
             // optional call `eval?.(...)` is an indirect eval, but it still
             // runs in the global environment and can rebind global and `var`
-            // bindings, so it stays in this fail-closed set.
-            let possible_direct_eval = node.kind() == "call_expression"
-                && node.child_by_field_name("function").is_some_and(|callee| {
-                    let callee = ts_unwrap_expression(callee).unwrap_or(callee);
-                    callee.kind() == "identifier"
-                        && (node_text(prepared.source(), callee) == Some("eval")
-                            || has_unindexed_identifier_escape(prepared.source(), callee))
-                });
+            // bindings, so it stays in this fail-closed set. The shared
+            // predicate also sees through erased wrappers such as `eval!(...)`.
+            let possible_direct_eval = ts_call_may_be_direct_eval(node, prepared.source());
             has_direct_eval |= possible_direct_eval;
             has_with_statement |= node.kind() == "with_statement";
             if node.kind() == "with_statement" || possible_direct_eval {

@@ -111,10 +111,33 @@ pub fn python_module_components_from_root(
     components
 }
 
+/// Availability of a selected packaging configuration source.
+pub enum PythonImportRootConfigSource<'a> {
+    Absent,
+    Present(Cow<'a, str>),
+    Unavailable,
+}
+
 /// Structured, selected inputs to the shared Python packaging-root algorithm.
 pub trait PythonImportRootInputs {
     fn contains(&self, relative_path: &Path) -> bool;
     fn configuration_source(&self, relative_path: &Path) -> std::io::Result<Option<Cow<'_, str>>>;
+    fn configuration_roots(
+        &self,
+        path: &Path,
+        source: &str,
+    ) -> Result<Vec<String>, PythonImportRootUnknownCause> {
+        parse_python_packaging_roots(path, source)
+    }
+    fn configuration_source_status(
+        &self,
+        relative_path: &Path,
+    ) -> std::io::Result<PythonImportRootConfigSource<'_>> {
+        Ok(match self.configuration_source(relative_path)? {
+            Some(source) => PythonImportRootConfigSource::Present(source),
+            None => PythonImportRootConfigSource::Absent,
+        })
+    }
 }
 
 pub struct ProjectImportRootInputs<'a>(pub &'a dyn Project);
@@ -128,6 +151,21 @@ impl PythonImportRootInputs for ProjectImportRootInputs<'_> {
             .file_by_rel_path(relative_path)
             .and_then(|file| self.0.read_source(&file).ok())
             .map(Cow::Owned))
+    }
+    fn configuration_source_status(
+        &self,
+        relative_path: &Path,
+    ) -> std::io::Result<PythonImportRootConfigSource<'_>> {
+        let Some(file) = self.0.file_by_rel_path(relative_path) else {
+            return Ok(PythonImportRootConfigSource::Absent);
+        };
+        Ok(match self.0.read_source(&file) {
+            Ok(source) => PythonImportRootConfigSource::Present(Cow::Owned(source)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                PythonImportRootConfigSource::Absent
+            }
+            Err(_) => PythonImportRootConfigSource::Unavailable,
+        })
     }
 }
 
@@ -149,6 +187,555 @@ pub fn python_import_root(project: &dyn Project, file: &ProjectFile) -> PathBuf 
         &ProjectImportRootInputs(project),
     )
     .expect("raw project import-root inputs are infallible")
+}
+
+/// Why a selected packaging manifest cannot establish a Python import root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PythonImportRootUnknownCause {
+    Unavailable,
+    InvalidToml,
+    InvalidTomlShape,
+    InvalidSetupSyntax,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PythonImportRootUnknown {
+    pub manifest: PathBuf,
+    pub cause: PythonImportRootUnknownCause,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PythonImportRootSelection {
+    pub canonical: PathBuf,
+    pub declared: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PythonImportRootOutcome {
+    Selected(PythonImportRootSelection),
+    Unknown(PythonImportRootUnknown),
+}
+
+/// Select from one snapshot, preserving unavailable packaging evidence.
+pub fn python_import_root_selection_typed(
+    workspace_root: &Path,
+    relative_path: &Path,
+    inputs: &impl PythonImportRootInputs,
+) -> PythonImportRootOutcome {
+    use PythonImportRootOutcome::{Selected, Unknown};
+    let Some(parent) = relative_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Selected(PythonImportRootSelection {
+            canonical: PathBuf::new(),
+            declared: None,
+        });
+    };
+    for directory in parent.ancestors() {
+        for name in ["pyproject.toml", "setup.py"] {
+            let path = directory.join(name);
+            let source = match inputs.configuration_source_status(&path) {
+                Ok(PythonImportRootConfigSource::Present(source)) => source,
+                Ok(PythonImportRootConfigSource::Absent) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(PythonImportRootConfigSource::Unavailable) | Err(_) => {
+                    return Unknown(PythonImportRootUnknown {
+                        manifest: path,
+                        cause: PythonImportRootUnknownCause::Unavailable,
+                    });
+                }
+            };
+            let roots = match inputs.configuration_roots(&path, &source) {
+                Ok(roots) => roots,
+                Err(cause) => {
+                    return Unknown(PythonImportRootUnknown {
+                        manifest: path,
+                        cause,
+                    });
+                }
+            };
+            let mut roots = roots
+                .iter()
+                .map(|entry| workspace_root.join(directory).join(entry).normalize())
+                .filter_map(|root| {
+                    root.strip_prefix(workspace_root)
+                        .ok()
+                        .map(Path::to_path_buf)
+                })
+                .filter(|root| parent.starts_with(root))
+                .collect::<Vec<_>>();
+            roots.sort_by_key(|root| root.components().count());
+            if let Some(canonical) = roots.pop() {
+                return Selected(PythonImportRootSelection {
+                    declared: Some(canonical.clone()),
+                    canonical,
+                });
+            }
+        }
+    }
+    let canonical = parent
+        .ancestors()
+        .filter(|p| inputs.contains(&p.join("__init__.py")))
+        .last()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new(""))
+        .to_path_buf();
+    Selected(PythonImportRootSelection {
+        canonical,
+        declared: None,
+    })
+}
+
+/// Interpret one selected manifest without applying file-relative precedence.
+pub fn parse_python_packaging_roots(
+    path: &Path,
+    source: &str,
+) -> Result<Vec<String>, PythonImportRootUnknownCause> {
+    if path
+        .file_name()
+        .is_some_and(|name| name == "pyproject.toml")
+    {
+        return parse_setuptools_where_entries_checked(source);
+    }
+    let tree = parse_python_tree(source).ok_or(PythonImportRootUnknownCause::InvalidSetupSyntax)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return Err(PythonImportRootUnknownCause::InvalidSetupSyntax);
+    }
+    let mut chosen = None;
+    let mut uninformative = false;
+    for (call, bindings) in setup_py_setup_calls(source, root) {
+        let args = setup_root_arguments(call, source, &bindings);
+        let candidate = args
+            .checked_root()
+            .map_err(|_| PythonImportRootUnknownCause::Unavailable)?;
+        if let Some(candidate) = candidate {
+            if uninformative || chosen.as_ref().is_some_and(|old| old != &candidate) {
+                uninformative = true;
+            }
+            chosen = Some(candidate);
+        } else {
+            uninformative = true;
+        }
+    }
+    if uninformative {
+        return Ok(Vec::new());
+    }
+    Ok(chosen
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect())
+}
+
+#[derive(Clone, Copy)]
+enum SetupString<'a> {
+    Text(&'a str),
+    Unevaluated,
+    NotAString,
+}
+#[derive(Clone, Copy, Debug)]
+struct MalformedSetupArgument;
+type RootReading = Result<Option<PathBuf>, MalformedSetupArgument>;
+#[derive(Default)]
+struct SetupRootArguments {
+    packages: Option<RootReading>,
+    package_dir: Option<RootReading>,
+    malformed: bool,
+    ambiguous: bool,
+}
+impl SetupRootArguments {
+    fn root(&self) -> Option<PathBuf> {
+        if self.ambiguous {
+            return None;
+        }
+        self.packages.as_ref()?;
+        if let Some(directory) = &self.package_dir {
+            return directory.as_ref().ok()?.clone();
+        }
+        self.packages.as_ref()?.as_ref().ok()?.clone()
+    }
+    fn checked_root(&self) -> RootReading {
+        if self.malformed {
+            return Err(MalformedSetupArgument);
+        }
+        for reading in [&self.packages, &self.package_dir].into_iter().flatten() {
+            let path = reading.as_ref().map_err(|_| MalformedSetupArgument)?;
+            if path
+                .as_ref()
+                .is_some_and(|path| invalid_setup_root(&path.to_string_lossy()))
+            {
+                return Err(MalformedSetupArgument);
+            }
+        }
+        Ok(self.root())
+    }
+}
+
+fn invalid_setup_root(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    text.contains('\0')
+        || text.contains('\u{fffd}')
+        || text.starts_with('\\')
+        || Path::new(text).is_absolute()
+        || Path::new(text).has_root()
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+fn invalid_setup_literal_root(node: Node<'_>, source: &str) -> bool {
+    let node = setup_py_unwrap_parenthesized(node);
+    matches!(node.kind(), "string" | "concatenated_string")
+        && crate::decode_python_string_value(node, source)
+            .is_ok_and(|text| invalid_setup_root(&text))
+}
+
+fn classify_setup_string<'a>(node: Node<'_>, source: &'a str) -> SetupString<'a> {
+    let node = setup_py_unwrap_parenthesized(node);
+    let is_bytes = |item: Node<'_>| {
+        let mut cursor = item.walk();
+        item.children(&mut cursor).any(|part| {
+            part.kind() == "string_start"
+                && py_node_text(part, source)
+                    .chars()
+                    .take_while(|c| *c != '\'' && *c != '"')
+                    .any(|c| c == 'b' || c == 'B')
+        })
+    };
+    if node.kind() == "string" && is_bytes(node) {
+        return SetupString::NotAString;
+    }
+    if node.kind() == "concatenated_string" {
+        let mut cursor = node.walk();
+        if node
+            .named_children(&mut cursor)
+            .any(|child| child.kind() == "string" && is_bytes(child))
+        {
+            return SetupString::NotAString;
+        }
+    }
+    if let Some(text) = python_plain_string_literal(node, source) {
+        return SetupString::Text(text);
+    }
+    match node.kind() {
+        "integer"
+        | "float"
+        | "true"
+        | "false"
+        | "none"
+        | "ellipsis"
+        | "list"
+        | "tuple"
+        | "set"
+        | "dictionary"
+        | "list_comprehension"
+        | "dictionary_comprehension"
+        | "set_comprehension"
+        | "generator_expression"
+        | "lambda"
+        | "not_operator" => SetupString::NotAString,
+        "unary_operator"
+            if node.child_by_field_name("argument").is_some_and(|child| {
+                matches!(
+                    setup_py_unwrap_parenthesized(child).kind(),
+                    "integer" | "float" | "true" | "false"
+                )
+            }) =>
+        {
+            SetupString::NotAString
+        }
+        _ => SetupString::Unevaluated,
+    }
+}
+
+fn setup_root_arguments(
+    call: Node<'_>,
+    source: &str,
+    bindings: &HashMap<Vec<String>, String>,
+) -> SetupRootArguments {
+    let mut result = SetupRootArguments::default();
+    let Some(arguments) = call.child_by_field_name("arguments") else {
+        return result;
+    };
+    let mut cursor = arguments.walk();
+    let args = arguments
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment")
+        .collect::<Vec<_>>();
+    for argument in args {
+        if argument.kind() != "keyword_argument" {
+            result.ambiguous = true;
+            continue;
+        }
+        let (Some(name), Some(value)) = (
+            argument.child_by_field_name("name"),
+            argument.child_by_field_name("value"),
+        ) else {
+            continue;
+        };
+        let name = py_node_text(name, source).trim();
+        let value = setup_py_unwrap_parenthesized(value);
+        if name == "packages" {
+            let reading = if value.kind() == "none" {
+                Ok(None)
+            } else if matches!(value.kind(), "list" | "tuple" | "set") {
+                let mut cursor = value.walk();
+                let mut count = 0;
+                let mut legacy_valid = true;
+                let mut malformed = false;
+                for node in value
+                    .named_children(&mut cursor)
+                    .filter(|n| n.kind() != "comment")
+                {
+                    count += 1;
+                    malformed |=
+                        matches!(classify_setup_string(node, source), SetupString::NotAString);
+                    legacy_valid &= python_plain_string_literal(node, source)
+                        .is_some_and(|name| !name.is_empty());
+                }
+                if malformed {
+                    Err(MalformedSetupArgument)
+                } else {
+                    Ok((count > 0 && legacy_valid).then(PathBuf::new))
+                }
+            } else if value.kind() == "call"
+                && matches!(
+                    setup_py_call_imported_function(value, source, bindings),
+                    Some("find_packages" | "find_namespace_packages")
+                )
+            {
+                let mut bad = false;
+                let mut valid = true;
+                let mut seen_where = false;
+                let mut seen_include = false;
+                let mut seen_exclude = false;
+                let mut positional = 0;
+                let mut root: Option<Option<PathBuf>> = None;
+                if let Some(args) = value.child_by_field_name("arguments") {
+                    let mut cursor = args.walk();
+                    for arg in args
+                        .named_children(&mut cursor)
+                        .filter(|n| n.kind() != "comment")
+                    {
+                        let slot = if arg.kind() == "keyword_argument" {
+                            let name = arg
+                                .child_by_field_name("name")
+                                .map(|n| py_node_text(n, source).trim());
+                            let node = arg.child_by_field_name("value");
+                            match name {
+                                Some("where") => {
+                                    if seen_where {
+                                        valid = false;
+                                    }
+                                    seen_where = true;
+                                    node
+                                }
+                                Some("include") => {
+                                    if seen_include {
+                                        valid = false;
+                                    }
+                                    seen_include = true;
+                                    None
+                                }
+                                Some("exclude") => {
+                                    if seen_exclude {
+                                        valid = false;
+                                    }
+                                    seen_exclude = true;
+                                    None
+                                }
+                                _ => {
+                                    valid = false;
+                                    None
+                                }
+                            }
+                        } else if matches!(arg.kind(), "list_splat" | "dictionary_splat") {
+                            valid = false;
+                            None
+                        } else {
+                            let number = positional;
+                            positional += 1;
+                            match number {
+                                0 => {
+                                    if seen_where {
+                                        valid = false;
+                                    }
+                                    seen_where = true;
+                                    Some(arg)
+                                }
+                                1 => {
+                                    if seen_exclude {
+                                        valid = false;
+                                    }
+                                    seen_exclude = true;
+                                    None
+                                }
+                                2 => {
+                                    if seen_include {
+                                        valid = false;
+                                    }
+                                    seen_include = true;
+                                    None
+                                }
+                                _ => {
+                                    valid = false;
+                                    None
+                                }
+                            }
+                        };
+                        if let Some(node) = slot {
+                            bad |= match classify_setup_string(node, source) {
+                                SetupString::Text(text) => {
+                                    result.malformed |= invalid_setup_root(text);
+                                    false
+                                }
+                                SetupString::NotAString => true,
+                                SetupString::Unevaluated => {
+                                    result.malformed |= invalid_setup_literal_root(node, source);
+                                    false
+                                }
+                            };
+                            root = Some(
+                                python_plain_string_literal(node, source)
+                                    .filter(|text| !invalid_setup_root(text))
+                                    .map(PathBuf::from),
+                            );
+                        }
+                    }
+                } else {
+                    valid = false;
+                }
+                if bad {
+                    Err(MalformedSetupArgument)
+                } else if valid {
+                    Ok(root.unwrap_or_else(|| Some(PathBuf::new())))
+                } else {
+                    Ok(None)
+                }
+            } else if matches!(
+                value.kind(),
+                "list_comprehension" | "set_comprehension" | "generator_expression"
+            ) {
+                Ok(None)
+            } else if matches!(value.kind(), "string" | "concatenated_string") {
+                Err(MalformedSetupArgument)
+            } else {
+                match classify_setup_string(value, source) {
+                    SetupString::Text(_) | SetupString::NotAString => Err(MalformedSetupArgument),
+                    SetupString::Unevaluated => Ok(None),
+                }
+            };
+            if result.packages.is_some() {
+                result.ambiguous = true;
+                result.malformed |= reading.is_err();
+                continue;
+            }
+            result.packages = Some(reading);
+        } else if name == "package_dir" {
+            let reading = if value.kind() == "none" {
+                Ok(None)
+            } else if value.kind() == "dictionary" {
+                let mut bad = false;
+                let mut cursor = value.walk();
+                let mut count = 0;
+                let mut legacy_root = None;
+                for pair in value
+                    .named_children(&mut cursor)
+                    .filter(|n| n.kind() != "comment")
+                {
+                    count += 1;
+                    if pair.kind() != "pair" {
+                        continue;
+                    }
+                    for field in ["key", "value"] {
+                        if let Some(node) = pair.child_by_field_name(field) {
+                            bad |= match classify_setup_string(node, source) {
+                                SetupString::Text(text) => {
+                                    result.malformed |=
+                                        field == "value" && invalid_setup_root(text);
+                                    false
+                                }
+                                SetupString::NotAString => true,
+                                SetupString::Unevaluated => {
+                                    result.malformed |= field == "value"
+                                        && invalid_setup_literal_root(node, source);
+                                    false
+                                }
+                            };
+                        }
+                    }
+                    if let (Some(key), Some(root)) = (
+                        pair.child_by_field_name("key")
+                            .and_then(|n| python_plain_string_literal(n, source)),
+                        pair.child_by_field_name("value")
+                            .and_then(|n| python_plain_string_literal(n, source)),
+                    ) && key.is_empty()
+                        && !invalid_setup_root(root)
+                    {
+                        legacy_root = Some(PathBuf::from(root));
+                    }
+                }
+                if bad {
+                    Err(MalformedSetupArgument)
+                } else if count == 0 {
+                    Ok(Some(PathBuf::new()))
+                } else if count == 1 {
+                    Ok(legacy_root)
+                } else {
+                    Ok(None)
+                }
+            } else if value.kind() == "dictionary_comprehension" {
+                Ok(None)
+            } else if matches!(value.kind(), "string" | "concatenated_string") {
+                Err(MalformedSetupArgument)
+            } else {
+                match classify_setup_string(value, source) {
+                    SetupString::Text(_) | SetupString::NotAString => Err(MalformedSetupArgument),
+                    SetupString::Unevaluated => Ok(None),
+                }
+            };
+            if result.package_dir.is_some() {
+                result.ambiguous = true;
+                result.malformed |= reading.is_err();
+                continue;
+            }
+            result.package_dir = Some(reading);
+        }
+    }
+    result
+}
+
+fn parse_setuptools_where_entries_checked(
+    source: &str,
+) -> Result<Vec<String>, PythonImportRootUnknownCause> {
+    let document: toml::Value = source
+        .parse()
+        .map_err(|_| PythonImportRootUnknownCause::InvalidToml)?;
+    let mut node = &document;
+    for key in ["tool", "setuptools", "packages", "find", "where"] {
+        let table = node
+            .as_table()
+            .ok_or(PythonImportRootUnknownCause::InvalidTomlShape)?;
+        let Some(next) = table.get(key) else {
+            return Ok(Vec::new());
+        };
+        node = next;
+        if key == "packages"
+            && let Some(packages) = node.as_array()
+        {
+            if packages.iter().any(|value| value.as_str().is_none()) {
+                return Err(PythonImportRootUnknownCause::InvalidTomlShape);
+            }
+            return Ok(Vec::new());
+        }
+    }
+    node.as_array()
+        .ok_or(PythonImportRootUnknownCause::InvalidTomlShape)?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|text| !text.contains('\0'))
+                .map(str::to_owned)
+                .ok_or(PythonImportRootUnknownCause::InvalidTomlShape)
+        })
+        .collect()
 }
 
 /// Select a root using configuration bytes and membership from one snapshot.
@@ -319,9 +906,13 @@ fn parse_setuptools_setup_py_import_root(source: &str) -> Option<PathBuf> {
     if root.has_error() {
         return None;
     }
+    setuptools_setup_py_import_root_from_tree(source, root)
+}
+
+fn setuptools_setup_py_import_root_from_tree(source: &str, root: Node<'_>) -> Option<PathBuf> {
     let mut import_root = None;
     for (call, setup_bindings) in setup_py_setup_calls(source, root) {
-        let candidate = setup_py_import_root_from_call(call, source, &setup_bindings)?;
+        let candidate = setup_root_arguments(call, source, &setup_bindings).root()?;
         if import_root
             .replace(candidate.clone())
             .is_some_and(|root| root != candidate)
@@ -601,154 +1192,6 @@ fn setup_py_call_imported_function<'a>(
     path.push(py_node_text(function, source).to_string());
     path.reverse();
     setup_bindings.get(&path).map(String::as_str)
-}
-
-fn setup_py_import_root_from_call(
-    call: Node<'_>,
-    source: &str,
-    setup_bindings: &HashMap<Vec<String>, String>,
-) -> Option<PathBuf> {
-    let arguments = call.child_by_field_name("arguments")?;
-    if arguments.kind() != "argument_list" {
-        return None;
-    }
-
-    let mut packages = None;
-    let mut package_dir = None;
-    let mut cursor = arguments.walk();
-    for argument in arguments.named_children(&mut cursor) {
-        if argument.kind() == "comment" {
-            continue;
-        }
-        // Positional dictionaries and expansions can supply packaging options.
-        if argument.kind() != "keyword_argument" {
-            return None;
-        }
-        let name = argument.child_by_field_name("name")?;
-        let value = argument.child_by_field_name("value")?;
-        match py_node_text(name, source).trim() {
-            "packages" if packages.is_none() => packages = Some(value),
-            "packages" => return None,
-            "package_dir" if package_dir.is_none() => package_dir = Some(value),
-            "package_dir" => return None,
-            _ => {}
-        }
-    }
-
-    let packages = packages?;
-    if let Some(package_dir) = package_dir {
-        return setup_py_static_package_dir(package_dir, source);
-    }
-    if setup_py_nonempty_literal_packages(packages, source) {
-        return Some(PathBuf::new());
-    }
-    setup_py_discovery_root_from_call(packages, source, setup_bindings)
-}
-
-fn setup_py_discovery_root_from_call(
-    call: Node<'_>,
-    source: &str,
-    setup_bindings: &HashMap<Vec<String>, String>,
-) -> Option<PathBuf> {
-    let function = setup_py_call_imported_function(call, source, setup_bindings)?;
-    if !matches!(function, "find_packages" | "find_namespace_packages") {
-        return None;
-    }
-    let arguments = call.child_by_field_name("arguments")?;
-    if arguments.kind() != "argument_list" {
-        return None;
-    }
-
-    let mut where_value = None;
-    let mut seen_exclude = false;
-    let mut seen_include = false;
-    let mut positional_index = 0;
-    let mut cursor = arguments.walk();
-    for argument in arguments.named_children(&mut cursor) {
-        if argument.kind() == "comment" {
-            continue;
-        }
-        if matches!(argument.kind(), "list_splat" | "dictionary_splat") {
-            return None;
-        }
-        if argument.kind() == "keyword_argument" {
-            let name = py_node_text(argument.child_by_field_name("name")?, source).trim();
-            let value = argument.child_by_field_name("value")?;
-            match name {
-                "where" if where_value.is_none() => where_value = Some(value),
-                "where" => return None,
-                "exclude" if !seen_exclude => seen_exclude = true,
-                "exclude" => return None,
-                "include" if !seen_include => seen_include = true,
-                "include" => return None,
-                _ => return None,
-            }
-            continue;
-        }
-
-        let slot = positional_index;
-        positional_index += 1;
-        match slot {
-            0 if where_value.is_none() => where_value = Some(argument),
-            0 => return None,
-            1 if !seen_exclude => seen_exclude = true,
-            1 => return None,
-            2 if !seen_include => seen_include = true,
-            2 => return None,
-            _ => return None,
-        }
-    }
-
-    where_value
-        .map(|value| python_plain_string_literal(value, source))
-        .unwrap_or(Some(""))
-        .map(PathBuf::from)
-}
-
-fn setup_py_nonempty_literal_packages(value: Node<'_>, source: &str) -> bool {
-    let value = setup_py_unwrap_parenthesized(value);
-    if !matches!(value.kind(), "list" | "set" | "tuple") {
-        return false;
-    }
-    let mut cursor = value.walk();
-    let mut nonempty = false;
-    for element in value.named_children(&mut cursor) {
-        if element.kind() == "comment" {
-            continue;
-        }
-        let Some(package) = python_plain_string_literal(element, source) else {
-            return false;
-        };
-        if package.is_empty() {
-            return false;
-        }
-        nonempty = true;
-    }
-    nonempty
-}
-
-fn setup_py_static_package_dir(value: Node<'_>, source: &str) -> Option<PathBuf> {
-    let value = setup_py_unwrap_parenthesized(value);
-    if value.kind() != "dictionary" {
-        return None;
-    }
-    let mut cursor = value.walk();
-    let mut pairs = value
-        .named_children(&mut cursor)
-        .filter(|node| node.kind() != "comment");
-    let Some(pair) = pairs.next() else {
-        return Some(PathBuf::new());
-    };
-    if pairs.next().is_some() || pair.kind() != "pair" {
-        return None;
-    }
-    let key = python_plain_string_literal(pair.child_by_field_name("key")?, source)?;
-    if !key.is_empty() {
-        return None;
-    }
-    let root = python_plain_string_literal(pair.child_by_field_name("value")?, source)?;
-    let root = PathBuf::from(root);
-    (!root.is_absolute()).then_some(root)
 }
 
 fn setup_py_unwrap_parenthesized(node: Node<'_>) -> Node<'_> {
@@ -4664,5 +5107,328 @@ mod callable_modifier_tests {
                 .all(|unit| unit.terminal_name() != "inner"),
             "a function nested in another function is a local binding, not a declaration"
         );
+    }
+}
+
+#[cfg(test)]
+mod issue_21881_typed_root_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct Inputs(HashMap<PathBuf, String>);
+    impl PythonImportRootInputs for Inputs {
+        fn contains(&self, path: &Path) -> bool {
+            self.0.contains_key(path)
+        }
+        fn configuration_source(&self, path: &Path) -> std::io::Result<Option<Cow<'_, str>>> {
+            Ok(self.0.get(path).map(|value| Cow::Borrowed(value.as_str())))
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: malformed packaging must not select a fallback root"
+    )]
+    fn malformed_manifest_does_not_fall_back() {
+        let inputs = Inputs(HashMap::from([(
+            PathBuf::from("pkg/pyproject.toml"),
+            "[tool.setuptools.packages.find]\nwhere = ['src', 7]".into(),
+        )]));
+        assert_eq!(
+            python_import_root_selection_typed(
+                Path::new("/workspace"),
+                Path::new("pkg/src/x.py"),
+                &inputs
+            ),
+            PythonImportRootOutcome::Unknown(PythonImportRootUnknown {
+                manifest: PathBuf::from("pkg/pyproject.toml"),
+                cause: PythonImportRootUnknownCause::InvalidTomlShape,
+            })
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: nearest manifest controls uncertain Python placement"
+    )]
+    fn manifest_precedence_and_syntax() {
+        fn decide(files: &[(&str, &str)], source: &str) -> PythonImportRootOutcome {
+            let inputs = Inputs(
+                files
+                    .iter()
+                    .map(|(path, content)| (PathBuf::from(path), (*content).to_owned()))
+                    .collect(),
+            );
+            python_import_root_selection_typed(Path::new("/workspace"), Path::new(source), &inputs)
+        }
+        assert!(matches!(
+            decide(
+                &[("pkg/pyproject.toml", "[tool.setuptools]\npackages=['pkg']")],
+                "pkg/src/x.py"
+            ),
+            PythonImportRootOutcome::Selected(_)
+        ));
+        let valid = "[tool.setuptools.packages.find]\nwhere = ['src']";
+        let bad = "[bad";
+        assert!(matches!(
+            decide(
+                &[("pyproject.toml", bad), ("pkg/pyproject.toml", valid)],
+                "pkg/src/x.py"
+            ),
+            PythonImportRootOutcome::Selected(_)
+        ));
+        assert!(matches!(
+            decide(
+                &[("pyproject.toml", valid), ("pkg/pyproject.toml", bad)],
+                "pkg/src/x.py"
+            ),
+            PythonImportRootOutcome::Unknown(_)
+        ));
+        assert!(matches!(
+            decide(
+                &[
+                    ("pkg/pyproject.toml", bad),
+                    (
+                        "pkg/setup.py",
+                        "from setuptools import setup; setup(packages=['x'])"
+                    )
+                ],
+                "pkg/src/x.py"
+            ),
+            PythonImportRootOutcome::Unknown(_)
+        ));
+        assert!(matches!(
+            decide(&[("pyproject.toml", bad)], "x.py"),
+            PythonImportRootOutcome::Selected(_)
+        ));
+        assert!(matches!(
+            decide(&[("pkg/setup.py", "def broken(:")], "pkg/src/x.py"),
+            PythonImportRootOutcome::Unknown(_)
+        ));
+        assert!(matches!(
+            decide(
+                &[(
+                    "pkg/setup.py",
+                    "from setuptools import setup\nsetup(packages=discover(), package_dir=locations)\n"
+                )],
+                "pkg/src/x.py"
+            ),
+            PythonImportRootOutcome::Selected(_)
+        ));
+        assert!(matches!(
+            decide(
+                &[("pkg/pyproject.toml", "[tool]\nsetuptools = 'bad'")],
+                "pkg/src/x.py"
+            ),
+            PythonImportRootOutcome::Unknown(_)
+        ));
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: malformed static setup arguments cannot certify roots"
+    )]
+    fn malformed_static_setup_arguments() {
+        for call in [
+            "setup(packages=42, package_dir={'': 'src'})",
+            "setup(package_dir=42)",
+            "setup(package_dir='src')",
+            "setup(packages='pkg')",
+            "setup(packages=find_packages(where=42))",
+            "setup(packages=find_packages(where='/abs'))",
+        ] {
+            let source = format!("from setuptools import setup, find_packages\n{call}\n");
+            assert_eq!(
+                parse_python_packaging_roots(Path::new("setup.py"), &source),
+                Err(PythonImportRootUnknownCause::Unavailable),
+                "{call}"
+            );
+        }
+        let source =
+            "from setuptools import setup\nsetup(packages=discover(), package_dir=locations)\n";
+        assert_eq!(
+            parse_python_packaging_roots(Path::new("setup.py"), source),
+            Ok(vec![])
+        );
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: setup string evidence distinguishes malformed literals from dynamic inputs"
+    )]
+    fn setup_root_checked_literal_matrix() {
+        let prefix = "from setuptools import setup, find_packages\n";
+        for (call, expected) in [
+            ("setup(packages=[b'x'], package_dir={'': 'src'})", false),
+            ("setup(packages=['x'], package_dir={'': b'src'})", false),
+            ("setup(packages=find_packages(where=b'src'))", false),
+            ("setup(packages=[b'x'])", false),
+            ("setup(packages=None, package_dir={'': 'src'})", true),
+            ("setup(packages=[''], package_dir={'': 'src'})", true),
+            (
+                "setup(packages=['\u{fffd}'], package_dir={'': 'src'})",
+                true,
+            ),
+            ("setup(packages=[u'x'], package_dir={'': 'src'})", true),
+            ("setup(packages=['x'], package_dir={b'': 'src'})", false),
+            ("setup(packages=find_packages(b'src'))", false),
+            ("setup(packages=find_packages(where='/abs'))", false),
+            ("setup(packages=find_packages(where='\\\\abs'))", false),
+            ("setup(packages=find_packages(where='C:dir'))", false),
+        ] {
+            let source = format!("{prefix}{call}\n");
+            let answer = parse_python_packaging_roots(Path::new("setup.py"), &source);
+            if expected {
+                assert_eq!(answer, Ok(vec!["src".to_owned()]), "{call}");
+            } else {
+                assert_eq!(
+                    answer,
+                    Err(PythonImportRootUnknownCause::Unavailable),
+                    "{call}"
+                );
+            }
+        }
+        assert!(
+            parse_python_packaging_roots(
+                Path::new("pyproject.toml"),
+                "[tool.setuptools.packages.find]\nwhere=[\"a\\u0000b\"]"
+            )
+            .is_err()
+        );
+        let absolute = "from setuptools import setup, find_packages\nsetup(packages=find_packages(where='/abs'))\n";
+        assert_eq!(parse_setuptools_setup_py_import_root(absolute), None);
+        assert!(matches!(
+            parse_python_packaging_roots(Path::new("setup.py"), absolute),
+            Err(PythonImportRootUnknownCause::Unavailable)
+        ));
+        let damaged =
+            "from setuptools import setup\nsetup(packages=['x'], package_dir={'': 's\u{fffd}'})\n";
+        assert_eq!(parse_setuptools_setup_py_import_root(damaged), None);
+        assert!(matches!(
+            parse_python_packaging_roots(Path::new("setup.py"), damaged),
+            Err(PythonImportRootUnknownCause::Unavailable)
+        ));
+        for call in [
+            "setup(packages=['pkg'], package_dir={'pkg': 'src'})",
+            "setup(packages=['pkg'], package_dir=locations)",
+            "setup(package_dir={'': 'src'})",
+            "setup(packages=['x'], **kwargs)",
+            "setup(packages=[p for p in xs])",
+            "setup(packages={p for p in xs})",
+            "setup(packages=(p for p in xs))",
+            "setup(package_dir={k: v for k, v in xs})",
+        ] {
+            assert_eq!(
+                parse_python_packaging_roots(Path::new("setup.py"), &format!("{prefix}{call}\n")),
+                Ok(vec![]),
+                "{call}"
+            );
+        }
+        for call in [
+            "setup(packages=42, **kwargs)",
+            "setup(*args, packages=[b'x'])",
+            "setup(packages=r'pkg')",
+            "setup(packages=u'pkg')",
+            "setup(packages=f'{x}')",
+            "setup(packages='a' 'b')",
+            "setup(package_dir=r'src')",
+            "setup(package_dir=f'{x}')",
+        ] {
+            assert!(
+                matches!(
+                    parse_python_packaging_roots(
+                        Path::new("setup.py"),
+                        &format!("{prefix}{call}\n")
+                    ),
+                    Err(PythonImportRootUnknownCause::Unavailable)
+                ),
+                "{call}"
+            );
+        }
+        let later =
+            "from setuptools import setup\nsetup(packages=discover())\nsetup(packages=[b'x'])\n";
+        assert!(matches!(
+            parse_python_packaging_roots(Path::new("setup.py"), later),
+            Err(PythonImportRootUnknownCause::Unavailable)
+        ));
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: setup string classifier distinguishes Python expression kinds"
+    )]
+    fn setup_string_expression_matrix() {
+        let expressions = [
+            ("'x'", 0),
+            ("b'x'", 2),
+            ("B'x'", 2),
+            ("b'x' 'y'", 2),
+            ("1", 2),
+            ("1.0", 2),
+            ("True", 2),
+            ("False", 2),
+            ("None", 2),
+            ("...", 2),
+            ("[]", 2),
+            ("(1,)", 2),
+            ("{1}", 2),
+            ("{}", 2),
+            ("[x for x in xs]", 2),
+            ("{x: x for x in xs}", 2),
+            ("{x for x in xs}", 2),
+            ("(x for x in xs)", 2),
+            ("lambda: x", 2),
+            ("-1", 2),
+            ("+1", 2),
+            ("~True", 2),
+            ("x", 1),
+            ("x.y", 1),
+            ("f()", 1),
+            ("x[0]", 1),
+            ("x + y", 1),
+            ("x if y else z", 1),
+            ("not x", 2),
+            ("x or y", 1),
+            ("x == y", 1),
+            ("(y := x)", 1),
+            ("u'x'", 1),
+            ("r'x'", 1),
+            ("f'{x}'", 1),
+            ("'x' 'y'", 1),
+        ];
+        let mut kinds = std::collections::HashSet::new();
+        for (expression, expected) in expressions {
+            let source = format!("x = {expression}\n");
+            let tree = parse_python_tree(&source).unwrap();
+            let statement = tree.root_node().named_child(0).unwrap();
+            let assignment = statement.named_child(0).unwrap();
+            let value = assignment.child_by_field_name("right").unwrap();
+            kinds.insert(setup_py_unwrap_parenthesized(value).kind().to_owned());
+            let actual = match classify_setup_string(value, &source) {
+                SetupString::Text(_) => 0,
+                SetupString::Unevaluated => 1,
+                SetupString::NotAString => 2,
+            };
+            assert_eq!(actual, expected, "{expression}: {}", value.kind());
+        }
+        for kind in [
+            "not_operator",
+            "boolean_operator",
+            "comparison_operator",
+            "named_expression",
+        ] {
+            assert!(
+                kinds.contains(kind),
+                "missing expression kind {kind}: {kinds:?}"
+            );
+        }
+        let source = "async def f():\n    x = await y\n";
+        let tree = parse_python_tree(source).unwrap();
+        let function = tree.root_node().named_child(0).unwrap();
+        let body = function.child_by_field_name("body").unwrap();
+        let assignment = body.named_child(0).unwrap().named_child(0).unwrap();
+        let value = assignment.child_by_field_name("right").unwrap();
+        assert_eq!(value.kind(), "await");
+        assert!(matches!(
+            classify_setup_string(value, source),
+            SetupString::Unevaluated
+        ));
     }
 }

@@ -8103,9 +8103,7 @@ impl AnalyzerStore {
                         ))
                     })?;
                 use brokk_bifrost_core::analyzer::structural::code::VocabularyCode;
-                use brokk_bifrost_core::analyzer::structural::kinds::{
-                    NormalizedKind, Role, RoleCoverageGap,
-                };
+                use brokk_bifrost_core::analyzer::structural::kinds::{Role, RoleCoverageGap};
                 let span_only_edges = roles
                     .iter()
                     .filter(|edge| edge.node.is_none())
@@ -8122,11 +8120,11 @@ impl AnalyzerStore {
                         ));
                     }
                     previous = Some(pair);
-                    let kind = nodes
+                    let (kind, secondary_kind) = nodes
                         .get(owner as usize)
-                        .and_then(|node| NormalizedKind::from_code(node.kind))
+                        .and_then(PersistedStructuralNode::decoded_kinds)
                         .ok_or_else(|| StoreError::corrupt("invalid role coverage owner"))?;
-                    if !role.has_coverage() || !role.valid_for(kind) {
+                    if !role.has_coverage() || !role.valid_for_fact_kinds(kind, secondary_kind) {
                         return Err(StoreError::corrupt(
                             "role coverage role invalid for owner kind",
                         ));
@@ -8181,7 +8179,94 @@ impl AnalyzerStore {
         }
         result
     }
+}
 
+#[cfg(test)]
+mod secondary_role_coverage_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::structural::code::VocabularyCode;
+    use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
+    use brokk_bifrost_store_api::structural_vocabulary::structural_format_identity_from_tokens;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21741: persisted coverage may be valid only for a secondary kind"
+    )]
+    fn secondary_kind_role_coverage_loads_and_rejects_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AnalyzerStore::open_persistent(&dir.path().join("coverage.db")).unwrap();
+        let key = BlobKey::unvaried(
+            git2::Oid::hash_object(git2::ObjectType::Blob, b"x").unwrap(),
+            "python",
+        );
+        let identity =
+            structural_format_identity_from_tokens(61, "python", "21741-coverage\n").unwrap();
+        let generation = store
+            .ensure_language_epoch_value("python", &identity.epoch_frame())
+            .unwrap();
+        let blob = super::structural_format_isolation_tests::publish_facts(
+            &store, &key, generation, identity, 1,
+        );
+        let member = Role::Members.code();
+        let assignment = NormalizedKind::Assignment.code();
+        let declaration = NormalizedKind::Declaration.code();
+        let node = serde_json::json!([[
+            assignment,
+            null,
+            null,
+            0,
+            1,
+            null,
+            null,
+            null,
+            1,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            declaration
+        ]])
+        .to_string();
+        store.conn.execute(move |conn| {
+            // This isolated fixture replaces the published empty payload with one row.
+            conn.execute("DROP TRIGGER source_fact_manifests_declared_fields_are_immutable", []).unwrap();
+            conn.execute("UPDATE source_structural_facts SET nodes=jsonb(?1), role_coverage=jsonb(?2) WHERE blob_id=?3", params![node, format!("[[0,{member},0,null]]"), blob]).unwrap();
+            conn.execute("UPDATE source_fact_manifests SET node_count=1 WHERE blob_id=?1", [blob]).unwrap();
+        });
+        let read = || store.load_structural_facts_rows_with_identity(&key, generation, identity);
+        assert_eq!(
+            read().unwrap().unwrap().role_coverage,
+            vec![(0, member, 0, None)]
+        );
+        let invalid = Role::Element.code();
+        store.conn.execute(move |conn| {
+            conn.execute(
+                "UPDATE source_structural_facts SET role_coverage=jsonb(?1) WHERE blob_id=?2",
+                params![format!("[[0,{invalid},0,null]]"), blob],
+            )
+            .unwrap();
+        });
+        assert_eq!(read().unwrap_err().kind(), StoreErrorKind::Corrupt);
+        store.conn.execute(move |conn| { conn.execute("UPDATE source_structural_facts SET role_coverage=jsonb(?1), nodes=jsonb_set(nodes, '$[0][27]', 255) WHERE blob_id=?2", params![format!("[[0,{member},0,null]]"), blob]).unwrap(); });
+        assert_eq!(read().unwrap_err().kind(), StoreErrorKind::Corrupt);
+    }
+}
+
+impl AnalyzerStore {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn reset_parsed_blob_point_contains_queries_for_test(&self) {
@@ -11072,7 +11157,7 @@ impl AnalyzerStore {
         workspace_snapshots: &WorkspaceSnapshots,
         langs: &[String],
         generations: &HashMap<String, GenerationId>,
-    ) -> Result<Vec<HydratedMountedCandidateRow>> {
+    ) -> Result<(Vec<HydratedMountedCandidateRow>, Vec<String>)> {
         #[cfg(any(test, feature = "test-support"))]
         self.check_declaration_read_failure_for_test(|_| true)?;
         let mut conn = self.read_conn_for_workspace(workspace_snapshots)?;
@@ -11096,8 +11181,10 @@ impl AnalyzerStore {
         #[cfg(any(test, feature = "test-support"))]
         self.mounted_declarations_hydrated
             .fetch_add(out.len(), Ordering::SeqCst);
+        let partial = partial_inventory_paths_for_langs(&tx, langs, None)?
+            .expect("uncancelled inventory read completes");
         tx.commit()?;
-        Ok(out)
+        Ok((out, partial))
     }
 
     /// The size of the selected workspace's index, per storage language: the
@@ -11175,7 +11262,7 @@ impl AnalyzerStore {
         langs: &[String],
         generations: &HashMap<String, GenerationId>,
         entries: &[(String, BlobKey)],
-    ) -> Result<Vec<HydratedMountedCandidateRow>> {
+    ) -> Result<(Vec<HydratedMountedCandidateRow>, Vec<String>)> {
         #[cfg(any(test, feature = "test-support"))]
         self.check_declaration_read_failure_for_test(|path| {
             entries.iter().any(|(asked, _)| asked == path)
@@ -11188,6 +11275,7 @@ impl AnalyzerStore {
         let mut unavailable = tx.prepare_cached(mounted_declaration_files_unavailable_sql())?;
         require_selected_file_publications(&tx, entries)?;
         let mut out = Vec::new();
+        let mut partial = Vec::new();
         for lang in langs {
             for (path, _) in entries {
                 // Missing alternate readings are failures, not proof that the
@@ -11197,6 +11285,7 @@ impl AnalyzerStore {
                         "selected declaration reading unavailable: {lang}:{path}"
                     )));
                 }
+                partial.extend(partial_inventory_paths_conn(&tx, lang, Some(path))?);
                 let rows = statement.query_map([lang, path], |row| {
                     Ok(MountedCandidateRow {
                         candidate: candidate_row_from_row(row)?,
@@ -11213,13 +11302,15 @@ impl AnalyzerStore {
         #[cfg(any(test, feature = "test-support"))]
         self.mounted_declarations_hydrated
             .fetch_add(out.len(), Ordering::SeqCst);
+        partial.sort();
+        partial.dedup();
         tx.commit()?;
-        Ok(out)
+        Ok((out, partial))
     }
 
     /// Enumerate mounted declarations and their primary ranges through one
-    /// cancellation-aware read transaction. `None` is an incomplete answer,
-    /// never a partial prefix of the workspace inventory.
+    /// cancellation-aware read transaction, along with paths whose declaration
+    /// inventories are partial. `None` denotes a stopped read, never a prefix.
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn mounted_declaration_rows_with_primary_ranges_for_langs(
@@ -11228,7 +11319,7 @@ impl AnalyzerStore {
         langs: &[String],
         generations: &HashMap<String, GenerationId>,
         cancellation: &CancellationToken,
-    ) -> Result<Option<Vec<HydratedMountedCandidatePrimaryRangeRow>>> {
+    ) -> Result<Option<(Vec<HydratedMountedCandidatePrimaryRangeRow>, Vec<String>)>> {
         if cancellation.is_cancelled() {
             return Ok(None);
         }
@@ -11261,11 +11352,15 @@ impl AnalyzerStore {
         let Some(out) = hydrate_candidate_rows(&tx, out, Some(cancellation))? else {
             return Ok(None);
         };
+        let Some(partial) = partial_inventory_paths_for_langs(&tx, langs, Some(cancellation))?
+        else {
+            return Ok(None);
+        };
         if cancellation.is_cancelled() {
             return Ok(None);
         }
         tx.commit()?;
-        Ok(Some(out))
+        Ok(Some((out, partial)))
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -13306,6 +13401,59 @@ fn declaration_candidate_sql(predicate: &str) -> String {
 /// `ORDER BY`: both callers sort and dedup the hydrated units in Rust
 /// (`resolve_mounted_candidate_rows`), and sorting a workspace-sized result in
 /// SQLite only bought a TEMP B-TREE.
+// The witness and rows share the selected transaction and its cancellation boundary.
+fn partial_inventory_paths_for_langs(
+    conn: &Connection,
+    langs: &[String],
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<Vec<String>>> {
+    let read = |conn: &Connection| {
+        let mut partial = Vec::new();
+        for lang in langs {
+            partial.extend(partial_inventory_paths_conn(conn, lang, None)?);
+        }
+        Ok(Some(partial))
+    };
+    if let Some(cancellation) = cancellation {
+        resolution::read_resolution_statement(conn, cancellation, read)
+    } else {
+        read(conn)
+    }
+}
+
+// Read the metadata from the same selected transaction as the inventory rows.
+fn partial_inventory_paths_conn(
+    conn: &Connection,
+    lang: &str,
+    path: Option<&str>,
+) -> Result<Vec<String>> {
+    let sql = if path.is_some() {
+        "SELECT files.rel_path, meta.parse_completeness FROM live_workspace_files AS files JOIN main.blob_meta AS meta ON meta.blob_id = files.blob_id WHERE files.lang = ?1 AND files.rel_path = ?2 AND meta.parse_completeness != 'complete'"
+    } else {
+        "SELECT files.rel_path, meta.parse_completeness FROM live_workspace_files AS files JOIN main.blob_meta AS meta ON meta.blob_id = files.blob_id WHERE files.lang = ?1 AND meta.parse_completeness != 'complete'"
+    };
+    let mut statement = conn.prepare_cached(sql)?;
+    let mut rows = if let Some(path) = path {
+        statement.query(params![lang, path])?
+    } else {
+        statement.query(params![lang])?
+    };
+    let mut partial = Vec::new();
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        let label: String = row.get(1)?;
+        match crate::analyzer::ParseCompleteness::from_label(&label) {
+            Some(crate::analyzer::ParseCompleteness::Partial) => partial.push(name),
+            _ => {
+                return Err(StoreError::corrupt(format!(
+                    "unknown persisted parse completeness {label:?}"
+                )));
+            }
+        }
+    }
+    Ok(partial)
+}
+
 fn mounted_declaration_sql() -> String {
     candidate_rows_sql_with_membership_projection_and_completeness(
         "units",
@@ -18631,6 +18779,7 @@ pub struct BlobMetaRow {
 
 #[derive(Debug, Clone, Copy)]
 struct SummaryProjectionMeta {
+    completeness: crate::analyzer::ParseCompleteness,
     stored_unit_count: usize,
     range_count: usize,
     signature_count: usize,
@@ -18895,6 +19044,7 @@ fn summary_file_projection_conn<A: StoreLanguageAdapter + ?Sized>(
     }
 
     let mut projection = SummaryFileProjection {
+        parse_completeness: meta.completeness,
         top_level_declarations: top_level.into_iter().map(|(_, unit)| unit).collect(),
         declarations,
         signatures,
@@ -19319,12 +19469,12 @@ fn read_summary_projection_meta(
 
     let sql = format!(
         "SELECT stored_unit_count, range_count, signature_count, child_count,
-                import_statement_count
+                import_statement_count, parse_completeness
          FROM blob_meta AS meta
          WHERE meta.blob_id = (SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?3)
            AND {PARSED_BLOB_COMPLETE_CONDITION}"
     );
-    let row: Option<(i64, i64, i64, i64, i64)> = conn
+    let row: Option<(i64, i64, i64, i64, i64, String)> = conn
         .query_row(&sql, params![oid, lang, key.variant], |row| {
             Ok((
                 row.get(0)?,
@@ -19332,12 +19482,26 @@ fn read_summary_projection_meta(
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
             ))
         })
         .optional()?;
     row.map(
-        |(stored_unit_count, range_count, signature_count, child_count, import_statement_count)| {
+        |(
+            stored_unit_count,
+            range_count,
+            signature_count,
+            child_count,
+            import_statement_count,
+            completeness,
+        )| {
             Ok(SummaryProjectionMeta {
+                completeness: crate::analyzer::ParseCompleteness::from_label(&completeness)
+                    .ok_or_else(|| {
+                        StoreError::corrupt(format!(
+                            "unknown persisted parse completeness {completeness:?}"
+                        ))
+                    })?,
                 stored_unit_count: i64_to_usize(stored_unit_count)?,
                 range_count: i64_to_usize(range_count)?,
                 signature_count: i64_to_usize(signature_count)?,
@@ -31491,6 +31655,76 @@ pub mod tests {
             params![blob_id, units.len()],
         )
         .unwrap();
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21944: a single-file partial inventory probe must not scan its whole language"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only selected SQL work measurement"
+    )]
+    fn selected_partial_inventory_probe_has_bounded_sql_work() {
+        fn steps(extra_files: usize) -> usize {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let oid = test_blob_oid(b"empty inventory");
+            {
+                let conn = store.conn.lock().unwrap();
+                seed_definition_fixture_blob(&conn, oid, &[]);
+            }
+            let mut files = vec![WorkspaceFileRow {
+                decision: None,
+                rel_path: "target.py".into(),
+                blob_oid: oid,
+            }];
+            files.extend((0..extra_files).map(|index| WorkspaceFileRow {
+                decision: None,
+                rel_path: format!("other/{index:05}.py"),
+                blob_oid: oid,
+            }));
+            let snapshot = store
+                .sync_workspace_snapshot_for_workspace(
+                    &WorkspaceId("a".repeat(64)),
+                    "python",
+                    GenerationId::BOOTSTRAP,
+                    &files,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                )
+                .unwrap();
+            let snapshots = WorkspaceSnapshots::from_iter([("python".to_string(), snapshot)]);
+            let conn = store.read_conn_for_workspace(&snapshots).unwrap();
+            let count = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&count);
+            conn.progress_handler(
+                1,
+                Some(move || {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+            assert!(
+                partial_inventory_paths_conn(&conn, "python", Some("target.py"))
+                    .unwrap()
+                    .is_empty()
+            );
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+            count.load(Ordering::Relaxed)
+        }
+        let small = steps(0);
+        let large = steps(1000);
+        eprintln!("selected inventory SQLite steps: small={small}, large={large}");
+        assert!(
+            large <= small + 250,
+            "one selected file: small={small}, large={large}"
+        );
     }
 
     /// Batches (arity two or more) must answer each request exactly as the

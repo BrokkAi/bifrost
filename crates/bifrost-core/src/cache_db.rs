@@ -324,6 +324,11 @@ const POST_BASELINE_MIGRATIONS: &[CacheMigration] = &[
         sql: include_str!("../migrations/cache/0605-workspace-import-graph-gaps.sql"),
         foreign_key_precheck: None,
     },
+    CacheMigration {
+        version: 607,
+        sql: include_str!("../migrations/cache/0607-22039-per-procedure-go-predeclared-builtins.sql"),
+        foreign_key_precheck: None,
+    },
 ];
 
 static CACHE_DB_FILE_NAME: Lazy<String> =
@@ -349,8 +354,8 @@ static CURRENT_SCHEMA_OBJECTS: Lazy<Vec<(String, String, String)>> = Lazy::new(|
 // in-memory database on every process start. The regression test below derives
 // the value through SQLite and forces this constant to move with a migration.
 pub(crate) const CURRENT_SCHEMA_OBJECTS_SHA256: [u8; 32] = [
-    5, 30, 0, 45, 46, 155, 207, 15, 250, 186, 41, 227, 130, 183, 219, 105, 146, 106, 107, 205, 81,
-    147, 33, 123, 222, 71, 138, 30, 137, 152, 23, 190,
+    125, 136, 19, 10, 107, 177, 243, 76, 117, 130, 55, 13, 124, 214, 35, 81, 159, 75, 121, 99, 246,
+    140, 93, 236, 157, 249, 179, 15, 22, 185, 121, 223,
 ];
 pub const SQLITE_MIN_VERSION: (u32, u32, u32) = (3, 43, 0);
 // One primary-repository cache is intentionally shared by every linked worktree.
@@ -10613,5 +10618,29 @@ mod tests {
             busy_timeout_ms >= 60_000,
             "shared-cache writers need a substantial serialization budget, got {busy_timeout_ms}ms"
         );
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22039: legacy semantic procedure rows upgrade with unknown ownership"
+    )]
+    fn go_procedure_builtins_migration_preserves_legacy_null() {
+        let mut conn = test_connection_through_migration(605);
+        conn.execute_batch("INSERT INTO blobs(id, blob_oid, lang, generation) VALUES (1, printf('%040x', 1), 'go', 1);
+            INSERT INTO semantic_ir_publications(blob_id,lang,producer_epoch,content_digest,source_bytes,outcome,procedure_count,logical_rows,payload_bytes,publication_state,go_predeclared_builtins,texts,declaration_segments,locators)
+            VALUES(1,'go','legacy',zeroblob(32),0,0,1,0,0,'complete',jsonb('[\"len\"]'),jsonb('[]'),jsonb('[]'),jsonb('[]'));
+            INSERT INTO semantic_ir_procedures(blob_id,procedure,locator,lexical_parent,kind,is_async,is_generator,is_static,is_synthetic,invocation,dispatch_extensibility,call_boundary,receiver_binding,construction_return,source,evidence,has_declared_results,body)
+            VALUES(1,0,0,NULL,0,0,0,0,0,0,0,0,0,0,0,0,0,jsonb('[]'));").unwrap();
+        migrate(&mut conn).unwrap();
+        verify_upgraded_store(&conn, Path::new("go-procedure-builtins-0607")).unwrap();
+        let unknown: bool = conn.query_row("SELECT go_predeclared_builtins IS NULL FROM semantic_ir_procedures WHERE blob_id=1 AND procedure=0", [], |row| row.get(0)).unwrap();
+        assert!(unknown);
+        let epoch: String = conn
+            .query_row(
+                "SELECT producer_epoch FROM semantic_ir_publications WHERE blob_id=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(epoch, "legacy");
     }
 }

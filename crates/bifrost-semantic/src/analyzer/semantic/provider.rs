@@ -4792,7 +4792,7 @@ impl SemanticArtifactSourceSnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FootprintAdmission {
     Admitted {
         call_target_obligations: Vec<crate::analyzer::semantic::CallTargetObligation>,
@@ -4854,7 +4854,593 @@ impl FootprintAdmission {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Compact live coverage for one procedure's independent full and scoped
+/// call/control admission decisions.
+#[doc(hidden)]
+#[derive(Debug, Hash)]
+pub struct LiveInvocationCoverage {
+    footprint: FootprintAdmission,
+    call_control: FootprintAdmission,
+}
+
+impl LiveInvocationCoverage {
+    /// Cheap precondition used before constructing coverage indexes.
+    pub(crate) fn candidate(parts: &crate::analyzer::semantic::ProcedureSemanticsParts) -> bool {
+        use crate::analyzer::semantic::FootprintRefusal;
+        use brokk_bifrost_core::analyzer::model::Language;
+
+        let language = parts.locator.language().language();
+        if !matches!(
+            language,
+            Language::JavaScript | Language::TypeScript | Language::Python
+        ) || live_coverage_source_bounds(parts).is_none()
+        {
+            return false;
+        }
+        let footprint_unclassified = parts.footprint_coverage.boundary
+            == Err(FootprintRefusal::UnclassifiedBranch)
+            && parts.footprint_coverage.classes.iter().all(|class| {
+                matches!(
+                    class,
+                    crate::analyzer::semantic::FootprintDisposition::Refused(
+                        FootprintRefusal::UnclassifiedBranch
+                    )
+                )
+            });
+        let call_control_unclassified = parts.call_control_coverage.source_boundary
+            == Err(FootprintRefusal::UnclassifiedBranch)
+            && parts.call_control_coverage.admission == Err(FootprintRefusal::UnclassifiedBranch)
+            && parts.call_control_coverage.branches.is_empty();
+        !footprint_unclassified || !call_control_unclassified
+    }
+
+    /// Conservative peak scratch for the source-span and gap indexes built by
+    /// `from_source_parts`, including the scoped accounting helper's own index
+    /// and temporary obligation/gap sets.
+    pub(crate) fn scratch_bytes(parts: &crate::analyzer::semantic::ProcedureSemanticsParts) -> u64 {
+        if !Self::candidate(parts) {
+            return 0;
+        }
+        live_invocation_scratch_bytes(parts)
+    }
+
+    /// Capture validated live coverage. Unsupported or wholly unclassified
+    /// procedures have no compact live entry.
+    pub(crate) fn from_source_parts(
+        parts: &mut crate::analyzer::semantic::ProcedureSemanticsParts,
+    ) -> Option<Box<Self>> {
+        use crate::analyzer::semantic::CallTargetGapIndex;
+
+        if !Self::candidate(parts) {
+            return None;
+        }
+        let language = parts.locator.language().language();
+        let bounds = live_coverage_source_bounds(parts)?;
+        let call_spans = live_call_span_index(parts, bounds);
+        let mut scoped = crate::analyzer::semantic::lowering::scoped_call_control_accounting(
+            &parts.call_sites,
+            &parts.gaps,
+        );
+        let gap_index = CallTargetGapIndex::new(&parts.gaps);
+        let call_control =
+            validate_live_call_control(parts, bounds, language, &call_spans, &gap_index, &scoped);
+        let footprint = validate_live_footprint(
+            parts,
+            bounds,
+            language,
+            &call_spans,
+            &gap_index,
+            &mut scoped,
+        );
+        drop(gap_index);
+        drop(call_spans);
+        drop(scoped);
+
+        fn decision(
+            verdict: Result<bool, FootprintAdmissionRefusal>,
+            obligations: &mut Vec<crate::analyzer::semantic::CallTargetObligation>,
+            sites: &mut Vec<crate::analyzer::semantic::ResidualConversionSite>,
+        ) -> FootprintAdmission {
+            match verdict {
+                Ok(true) => FootprintAdmission::DeferredCallResultConversion {
+                    call_target_obligations: std::mem::take(obligations),
+                    residual_conversions: std::mem::take(sites),
+                },
+                Ok(false) => FootprintAdmission::Admitted {
+                    call_target_obligations: std::mem::take(obligations),
+                },
+                Err(reason) => FootprintAdmission::Refused(reason),
+            }
+        }
+        let footprint = decision(
+            footprint,
+            &mut parts.footprint_coverage.call_target_obligations,
+            &mut parts.footprint_coverage.residual_conversions,
+        );
+        let call_control = decision(
+            call_control,
+            &mut parts.call_control_coverage.call_target_obligations,
+            &mut parts.call_control_coverage.residual_conversions,
+        );
+        if matches!(footprint, FootprintAdmission::Refused(_))
+            && matches!(call_control, FootprintAdmission::Refused(_))
+        {
+            return None;
+        }
+        Some(Box::new(Self {
+            footprint,
+            call_control,
+        }))
+    }
+
+    pub(crate) fn hash_into<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
+
+    /// Conservative charge for the box and owned vector capacities.
+    pub fn heap_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::conservative_heap_bytes;
+        conservative_heap_bytes(std::mem::size_of::<Self>())
+            .saturating_add(footprint_admission_heap_bytes(&self.footprint))
+            .saturating_add(footprint_admission_heap_bytes(&self.call_control))
+    }
+
+    /// Materialize the selected decision after charging its output rows.
+    /// Existing typed budget stops remain on the request ledger.
+    pub fn admission(
+        &self,
+        fresh: bool,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<FootprintAdmission, SemanticProviderError> {
+        if request.stop_observed() {
+            return Ok(FootprintAdmission::Refused(
+                FootprintAdmissionRefusal::CoverageUnavailable,
+            ));
+        }
+        let selected = if fresh {
+            &self.footprint
+        } else {
+            &self.call_control
+        };
+        let rows = footprint_admission_rows(selected);
+        if rows > 0
+            && request
+                .budget
+                .admit(SemanticWork {
+                    nested_entries: rows,
+                    ..SemanticWork::default()
+                })
+                .is_err()
+        {
+            // SemanticBudget::admit recorded the exact refused dimension.
+            return Ok(FootprintAdmission::Refused(
+                FootprintAdmissionRefusal::CoverageUnavailable,
+            ));
+        }
+        Ok(selected.clone())
+    }
+}
+
+fn live_coverage_source_bounds(
+    parts: &crate::analyzer::semantic::ProcedureSemanticsParts,
+) -> Option<(usize, usize)> {
+    use crate::analyzer::semantic::SourceMappingKind;
+    let mapping = parts.source_mappings.get(parts.source.index())?;
+    let span = mapping.locator.anchor().span();
+    let bounds = (span.start_byte() as usize, span.end_byte() as usize);
+    (mapping.id == parts.source
+        && mapping.kind == SourceMappingKind::Exact
+        && mapping.locator.mount() == parts.locator.mount()
+        && mapping.locator.path() == parts.locator.path()
+        && mapping.locator.language() == parts.locator.language()
+        && bounds.0 < bounds.1)
+        .then_some(bounds)
+}
+
+fn live_invocation_scratch_bytes(
+    parts: &crate::analyzer::semantic::ProcedureSemanticsParts,
+) -> u64 {
+    use crate::analyzer::semantic::{CallSiteId, SemanticGap, SemanticGapId, ValueId};
+    use brokk_bifrost_core::allocation_size::{conservative_heap_bytes, hash_table_heap_bytes};
+
+    fn upper_table(entries: usize, entry_size: usize) -> u64 {
+        if entries == 0 {
+            return 0;
+        }
+        let buckets = entries
+            .saturating_mul(2)
+            .max(8)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX);
+        hash_table_heap_bytes(buckets, entry_size) as u64
+    }
+
+    fn grouped_gap_vectors(groups: usize, values: usize) -> u64 {
+        if groups == 0 {
+            return 0;
+        }
+        let pointer = std::mem::size_of::<&SemanticGap>();
+        let requested = groups
+            .saturating_mul(4)
+            .saturating_add(values.saturating_mul(2))
+            .saturating_mul(pointer);
+        conservative_heap_bytes(requested)
+            .saturating_add(groups.saturating_mul(conservative_heap_bytes(1))) as u64
+    }
+
+    let calls = parts.call_sites.len();
+    let gaps = parts.gaps.len();
+    let gap_index = upper_table(
+        gaps,
+        std::mem::size_of::<(
+            (
+                crate::analyzer::semantic::ProgramPointId,
+                crate::analyzer::semantic::SemanticGapSubject,
+                crate::analyzer::semantic::SemanticCapability,
+            ),
+            Option<&SemanticGap>,
+        )>(),
+    )
+    .saturating_add(upper_table(
+        gaps,
+        std::mem::size_of::<(ValueId, Vec<&SemanticGap>)>(),
+    ))
+    .saturating_add(upper_table(
+        gaps,
+        std::mem::size_of::<(CallSiteId, Vec<&SemanticGap>)>(),
+    ))
+    .saturating_add(grouped_gap_vectors(gaps, gaps))
+    .saturating_add(grouped_gap_vectors(gaps, gaps));
+
+    let call_span_index = upper_table(
+        calls,
+        std::mem::size_of::<((usize, usize), Option<CallSiteId>)>(),
+    );
+    let scoped_accounting = upper_table(gaps, std::mem::size_of::<SemanticGapId>())
+        .saturating_mul(2)
+        .saturating_add(upper_table(calls, std::mem::size_of::<ValueId>()))
+        .saturating_add(conservative_heap_bytes(
+            calls
+                .saturating_add(gaps)
+                .max(4)
+                .saturating_mul(2)
+                .saturating_mul(std::mem::size_of::<
+                    crate::analyzer::semantic::CallTargetObligation,
+                >()),
+        ) as u64);
+    // The class contradiction check builds a set even on a call-free leaf.
+    let classes = upper_table(
+        parts.footprint_coverage.classes.len(),
+        std::mem::size_of::<crate::analyzer::semantic::FootprintClass>(),
+    );
+    call_span_index
+        .saturating_add(classes)
+        .saturating_add(gap_index)
+        .saturating_add(scoped_accounting)
+}
+
+fn live_call_span_index(
+    parts: &crate::analyzer::semantic::ProcedureSemanticsParts,
+    bounds: (usize, usize),
+) -> HashMap<(usize, usize), Option<crate::analyzer::semantic::CallSiteId>> {
+    use crate::analyzer::semantic::SourceMappingKind;
+    let mut spans = HashMap::with_capacity(parts.call_sites.len());
+    for call in &parts.call_sites {
+        let Some(mapping) = parts.source_mappings.get(call.source.index()) else {
+            continue;
+        };
+        let span = mapping.locator.anchor().span();
+        let key = (span.start_byte() as usize, span.end_byte() as usize);
+        if mapping.id != call.source
+            || mapping.kind != SourceMappingKind::Exact
+            || mapping.locator.mount() != parts.locator.mount()
+            || mapping.locator.path() != parts.locator.path()
+            || mapping.locator.language() != parts.locator.language()
+            || key.0 < bounds.0
+            || key.1 > bounds.1
+            || key.0 >= key.1
+        {
+            continue;
+        }
+        spans
+            .entry(key)
+            .and_modify(|call_id| *call_id = None)
+            .or_insert(Some(call.id));
+    }
+    spans
+}
+
+fn live_residuals_valid(
+    parts: &crate::analyzer::semantic::ProcedureSemanticsParts,
+    bounds: (usize, usize),
+    language: brokk_bifrost_core::analyzer::model::Language,
+    call_spans: &HashMap<(usize, usize), Option<crate::analyzer::semantic::CallSiteId>>,
+    gap_index: &crate::analyzer::semantic::CallTargetGapIndex<'_>,
+    residuals: &[crate::analyzer::semantic::ResidualConversionSite],
+    deferred: bool,
+) -> bool {
+    use crate::analyzer::semantic::{
+        CallInvocationMode, ResidualConversionKind, SemanticGapDischarge, SemanticGapImpact,
+        SemanticGapImpacts, SemanticGapKind,
+    };
+    use brokk_bifrost_core::analyzer::model::Language;
+    if !deferred {
+        return residuals.is_empty();
+    }
+    if !matches!(language, Language::JavaScript | Language::TypeScript) || residuals.is_empty() {
+        return false;
+    }
+    let mut previous: Option<crate::analyzer::semantic::ResidualConversionSite> = None;
+    for site in residuals {
+        if site.kind != ResidualConversionKind::Call
+            || site.start >= site.end
+            || site.start < bounds.0
+            || site.end > bounds.1
+            || previous.is_some_and(|prior| {
+                prior >= *site || (prior.start == site.start && prior.end == site.end)
+            })
+        {
+            return false;
+        }
+        previous = Some(*site);
+        let Some(Some(call_id)) = call_spans.get(&(site.start, site.end)) else {
+            return false;
+        };
+        let Some(call) = parts.call_sites.get(call_id.index()) else {
+            return false;
+        };
+        if call.id != *call_id
+            || call.invocation_mode != CallInvocationMode::Ordinary
+            || gap_index.pair(call).is_none()
+        {
+            return false;
+        }
+        let dynamic = gap_index.dynamic_gaps(call.id);
+        if !dynamic.is_empty()
+            && (dynamic.len() != 1
+                || dynamic[0].point != call.point
+                || dynamic[0].kind != SemanticGapKind::Unknown
+                || dynamic[0].budget.is_some()
+                || dynamic[0].impacts
+                    != SemanticGapImpacts::single(SemanticGapImpact::DispatchCoverage)
+                || dynamic[0].control_flow_discharge() != SemanticGapDischarge::None)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_full_obligations(
+    parts: &crate::analyzer::semantic::ProcedureSemanticsParts,
+    coverage: &crate::analyzer::semantic::ProcedureFootprintCoverage,
+    deferred: bool,
+    call_spans: &HashMap<(usize, usize), Option<crate::analyzer::semantic::CallSiteId>>,
+    gap_index: &crate::analyzer::semantic::CallTargetGapIndex<'_>,
+    scoped: &mut crate::analyzer::semantic::lowering::ScopedCallControlAccounting,
+) -> bool {
+    use crate::analyzer::semantic::SemanticGapKind;
+    if scoped.missing_unknown_pair || !scoped.unaccounted_gap_ids.is_empty() {
+        return false;
+    }
+    let standalone_calls = deferred
+        && !coverage.residual_conversions.is_empty()
+        && coverage
+            .residual_conversions
+            .iter()
+            .all(|site| site.kind == crate::analyzer::semantic::ResidualConversionKind::Call);
+
+    // The shared scoped accounting supplies both the call/gap relation and
+    // the complete gap census. Full coverage may keep its dynamic-dispatch
+    // rows only for exact same-site deferred JS/TS calls.
+    for obligation in &scoped.obligations {
+        let Some(call) = parts.call_sites.get(obligation.call.index()) else {
+            return false;
+        };
+        if call.id != obligation.call {
+            return false;
+        }
+        if gap_index.pair(call).is_some_and(|(call_gap, _)| {
+            call_gap.id == obligation.gap && call_gap.impacts == obligation.impacts
+        }) {
+            continue;
+        }
+        let dynamic = gap_index.dynamic_gaps(call.id);
+        if !standalone_calls || dynamic.len() != 1 {
+            return false;
+        }
+        let dispatch = dynamic[0];
+        let Some(mapping) = parts.source_mappings.get(call.source.index()) else {
+            return false;
+        };
+        let span = mapping.locator.anchor().span();
+        let call_span = (span.start_byte() as usize, span.end_byte() as usize);
+        let residual = crate::analyzer::semantic::ResidualConversionSite {
+            start: call_span.0,
+            end: call_span.1,
+            kind: crate::analyzer::semantic::ResidualConversionKind::Call,
+        };
+        if obligation.gap != dispatch.id
+            || obligation.impacts != dispatch.impacts
+            || mapping.id != call.source
+            || mapping.kind != crate::analyzer::semantic::SourceMappingKind::Exact
+            || call_spans.get(&call_span) != Some(&Some(call.id))
+            || coverage
+                .residual_conversions
+                .binary_search(&residual)
+                .is_err()
+            || dispatch.point != call.point
+            || dispatch.kind != SemanticGapKind::Unknown
+            || dispatch.budget.is_some()
+            || dispatch.impacts
+                != crate::analyzer::semantic::SemanticGapImpacts::single(
+                    crate::analyzer::semantic::SemanticGapImpact::DispatchCoverage,
+                )
+            || dispatch.control_flow_discharge()
+                != crate::analyzer::semantic::SemanticGapDischarge::None
+        {
+            return false;
+        }
+    }
+    scoped
+        .obligations
+        .sort_unstable_by_key(|obligation| (obligation.call, obligation.gap));
+    coverage.call_target_obligations == scoped.obligations
+}
+
+fn validate_live_footprint(
+    parts: &crate::analyzer::semantic::ProcedureSemanticsParts,
+    bounds: (usize, usize),
+    language: brokk_bifrost_core::analyzer::model::Language,
+    call_spans: &HashMap<(usize, usize), Option<crate::analyzer::semantic::CallSiteId>>,
+    gap_index: &crate::analyzer::semantic::CallTargetGapIndex<'_>,
+    scoped: &mut crate::analyzer::semantic::lowering::ScopedCallControlAccounting,
+) -> Result<bool, FootprintAdmissionRefusal> {
+    use crate::analyzer::semantic::{
+        FootprintAdmissionRefusal as Refusal, FootprintClass, FootprintDisposition,
+        FootprintRefusal,
+    };
+    let coverage = &parts.footprint_coverage;
+    if coverage.contract_version != crate::analyzer::semantic::FOOTPRINT_COVERAGE_CONTRACT_VERSION {
+        return Err(Refusal::OldContract);
+    }
+    let deferred = coverage.boundary == Err(FootprintRefusal::DeferredCallResultConversion);
+    if coverage.boundary.is_err() && !deferred {
+        return Err(Refusal::RefusedCoverage);
+    }
+    let conversion_index = (FootprintClass::ConversionInitialization.code() - 1) as usize;
+    let mut conversion_deferred = false;
+    for (index, disposition) in coverage.classes.iter().enumerate() {
+        match disposition {
+            FootprintDisposition::Represented | FootprintDisposition::Excluded(_) => {}
+            FootprintDisposition::Refused(FootprintRefusal::DeferredCallResultConversion)
+                if deferred && index == conversion_index =>
+            {
+                conversion_deferred = true
+            }
+            FootprintDisposition::Refused(_) => return Err(Refusal::RefusedCoverage),
+        }
+    }
+    if conversion_deferred != deferred
+        || !crate::analyzer::semantic::present_footprint_classes(parts)
+            .into_iter()
+            .all(|class| {
+                coverage.classes[(class.code() - 1) as usize] == FootprintDisposition::Represented
+            })
+        || !live_residuals_valid(
+            parts,
+            bounds,
+            language,
+            call_spans,
+            gap_index,
+            &coverage.residual_conversions,
+            deferred,
+        )
+        || !valid_full_obligations(parts, coverage, deferred, call_spans, gap_index, scoped)
+    {
+        return Err(Refusal::RefusedCoverage);
+    }
+    if coverage.classes[(FootprintClass::CallTarget.code() - 1) as usize]
+        != FootprintDisposition::Represented
+        && !coverage.call_target_obligations.is_empty()
+    {
+        return Err(Refusal::RefusedCoverage);
+    }
+    Ok(deferred)
+}
+
+fn validate_live_call_control(
+    parts: &crate::analyzer::semantic::ProcedureSemanticsParts,
+    bounds: (usize, usize),
+    language: brokk_bifrost_core::analyzer::model::Language,
+    call_spans: &HashMap<(usize, usize), Option<crate::analyzer::semantic::CallSiteId>>,
+    gap_index: &crate::analyzer::semantic::CallTargetGapIndex<'_>,
+    scoped: &crate::analyzer::semantic::lowering::ScopedCallControlAccounting,
+) -> Result<bool, FootprintAdmissionRefusal> {
+    use crate::analyzer::semantic::{FootprintAdmissionRefusal as Refusal, FootprintRefusal};
+    let coverage = &parts.call_control_coverage;
+    if coverage.source_boundary.is_err() {
+        return Err(Refusal::RefusedCoverage);
+    }
+    let deferred = coverage.admission == Err(FootprintRefusal::DeferredCallResultConversion);
+    if coverage.admission.is_err() && !deferred {
+        return Err(Refusal::RefusedCoverage);
+    }
+    if coverage.branches.iter().any(|branch| {
+        branch.start >= branch.end
+            || branch.start < bounds.0
+            || branch.end > bounds.1
+            || matches!(
+                branch.disposition,
+                crate::analyzer::semantic::CallControlDisposition::Refused(_)
+            )
+    }) || !live_residuals_valid(
+        parts,
+        bounds,
+        language,
+        call_spans,
+        gap_index,
+        &coverage.residual_conversions,
+        deferred,
+    ) {
+        return Err(Refusal::RefusedCoverage);
+    }
+    if scoped.missing_unknown_pair
+        || !scoped.unaccounted_gap_ids.is_empty()
+        || coverage.call_target_obligations != scoped.obligations
+    {
+        return Err(Refusal::RefusedCoverage);
+    }
+    Ok(deferred)
+}
+
+fn footprint_admission_rows(admission: &FootprintAdmission) -> usize {
+    match admission {
+        FootprintAdmission::Admitted {
+            call_target_obligations,
+        } => call_target_obligations.len(),
+        FootprintAdmission::DeferredCallResultConversion {
+            call_target_obligations,
+            residual_conversions,
+        } => call_target_obligations
+            .len()
+            .saturating_add(residual_conversions.len()),
+        FootprintAdmission::Refused(_) => 0,
+    }
+}
+
+fn footprint_admission_heap_bytes(admission: &FootprintAdmission) -> usize {
+    use brokk_bifrost_core::allocation_size::conservative_heap_bytes;
+    let vector_bytes = |capacity: usize, element_size: usize| {
+        if capacity == 0 {
+            0
+        } else {
+            conservative_heap_bytes(capacity.saturating_mul(element_size))
+        }
+    };
+    match admission {
+        FootprintAdmission::Admitted {
+            call_target_obligations,
+        } => vector_bytes(
+            call_target_obligations.capacity(),
+            std::mem::size_of::<crate::analyzer::semantic::CallTargetObligation>(),
+        ),
+        FootprintAdmission::DeferredCallResultConversion {
+            call_target_obligations,
+            residual_conversions,
+        } => vector_bytes(
+            call_target_obligations.capacity(),
+            std::mem::size_of::<crate::analyzer::semantic::CallTargetObligation>(),
+        )
+        .saturating_add(vector_bytes(
+            residual_conversions.capacity(),
+            std::mem::size_of::<crate::analyzer::semantic::ResidualConversionSite>(),
+        )),
+        FootprintAdmission::Refused(_) => 0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FootprintAdmissionRefusal {
     CoverageUnavailable,
     OldContract,
@@ -9314,5 +9900,316 @@ mod demand_admission_peak_tests {
             "a warm body must fall back to cold admission"
         );
         assert_eq!(baseline.refusal_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod live_invocation_tests {
+    use super::*;
+    use crate::analyzer::semantic::*;
+    use brokk_bifrost_core::analyzer::model::Language;
+
+    fn invocation_anchor(start: u32, end: u32) -> SourceAnchor {
+        SourceAnchor::new(
+            SourceSpan::new(
+                SourcePosition::new(start, 0, start),
+                SourcePosition::new(end, 0, end),
+            )
+            .unwrap(),
+            0,
+        )
+    }
+
+    fn invocation_parts(language: Language, deferred: bool) -> ProcedureSemanticsParts {
+        let file_anchor = invocation_anchor(0, 100);
+        let call_anchor = invocation_anchor(20, 30);
+        let declaration = DeclarationLocator::new(vec![
+            DeclarationSegment::named(DeclarationSegmentKind::Function, "run", file_anchor, 0)
+                .unwrap(),
+        ])
+        .unwrap();
+        let locator = SemanticLocator::new(
+            WorkspaceMountId::hash_bytes(b"live-invocation-coverage"),
+            WorkspaceRelativePath::new("fixture.js").unwrap(),
+            SemanticLanguage::Standard(language),
+            declaration,
+            SemanticRole::Procedure,
+            file_anchor,
+        );
+        let source = SourceMappingId::new(0);
+        let evidence = EvidenceId::new(0);
+        let call_source = SourceMappingId::new(1);
+        let mut parts = ProcedureSemanticsParts::new(
+            ProcedureId::new(0),
+            locator.clone(),
+            ProcedureKind::Function,
+            source,
+            evidence,
+            ProcedureSemanticsParts::may_replace_properties(),
+        );
+        parts.source_mappings.push(SourceMapping {
+            id: source,
+            locator: locator.clone(),
+            kind: SourceMappingKind::Exact,
+            ast_identity: None,
+        });
+        parts.source_mappings.push(SourceMapping {
+            id: call_source,
+            locator: locator.with_declaration_role_anchor(
+                locator.declaration().clone(),
+                SemanticRole::CallSite,
+                call_anchor,
+            ),
+            kind: SourceMappingKind::Exact,
+            ast_identity: None,
+        });
+        let call_id = CallSiteId::new(0);
+        let call = SemanticCallSite {
+            id: call_id,
+            point: ProgramPointId::new(0),
+            invocation_mode: CallInvocationMode::Ordinary,
+            execution_timing: ExecutionTiming::SameInvocation,
+            callee: ValueId::new(0),
+            receiver: None,
+            member_selection: None,
+            arguments: Box::new([]),
+            normal_results: Box::new([]),
+            result: None,
+            thrown: None,
+            declared_targets: CallableTargetResolution::Unknown,
+            target_evidence: evidence,
+            normal_continuation: ControlContinuation::Unknown,
+            exceptional_continuation: ControlContinuation::Unknown,
+            source: call_source,
+            evidence,
+        };
+        let calls_gap = SemanticGap {
+            id: SemanticGapId::new(0),
+            point: call.point,
+            subject: SemanticGapSubject::CallSite(call_id),
+            capability: SemanticCapability::Calls,
+            impacts: SemanticGapImpacts::single(SemanticGapImpact::CallEvaluation),
+            kind: SemanticGapKind::Unknown,
+            budget: None,
+            discharge: SemanticGapDischarge::None,
+            dispatch: CallTargetDispatch::Unspecified,
+            detail: Arc::from("unknown call target"),
+            source: call_source,
+            evidence,
+        };
+        let callable_gap = SemanticGap {
+            id: SemanticGapId::new(1),
+            point: call.point,
+            subject: SemanticGapSubject::Value(call.callee),
+            capability: SemanticCapability::CallableReferences,
+            impacts: SemanticGapImpacts::single(SemanticGapImpact::ValueFlow),
+            kind: SemanticGapKind::Unknown,
+            budget: None,
+            discharge: SemanticGapDischarge::None,
+            dispatch: CallTargetDispatch::Unspecified,
+            detail: Arc::from("unknown callable reference"),
+            source: call_source,
+            evidence,
+        };
+        let mut obligations = vec![CallTargetObligation {
+            call: call_id,
+            gap: calls_gap.id,
+            impacts: calls_gap.impacts,
+        }];
+        parts.gaps.extend([calls_gap, callable_gap]);
+        if deferred {
+            let dispatch = SemanticGap {
+                id: SemanticGapId::new(2),
+                point: call.point,
+                subject: SemanticGapSubject::CallSite(call_id),
+                capability: SemanticCapability::DynamicDispatch,
+                impacts: SemanticGapImpacts::single(SemanticGapImpact::DispatchCoverage),
+                kind: SemanticGapKind::Unknown,
+                budget: None,
+                discharge: SemanticGapDischarge::None,
+                dispatch: CallTargetDispatch::Unspecified,
+                detail: Arc::from("dynamic dispatch"),
+                source: call_source,
+                evidence,
+            };
+            obligations.push(CallTargetObligation {
+                call: call_id,
+                gap: dispatch.id,
+                impacts: dispatch.impacts,
+            });
+            parts.gaps.push(dispatch);
+        }
+        parts.call_sites.push(call);
+        parts.footprint_coverage.contract_version = FOOTPRINT_COVERAGE_CONTRACT_VERSION;
+        parts.footprint_coverage.boundary = if deferred {
+            Err(FootprintRefusal::DeferredCallResultConversion)
+        } else {
+            Ok(())
+        };
+        parts.footprint_coverage.classes = [FootprintDisposition::Represented; 15];
+        if deferred {
+            parts.footprint_coverage.classes
+                [(FootprintClass::ConversionInitialization.code() - 1) as usize] =
+                FootprintDisposition::Refused(FootprintRefusal::DeferredCallResultConversion);
+            parts
+                .footprint_coverage
+                .residual_conversions
+                .push(ResidualConversionSite {
+                    start: 20,
+                    end: 30,
+                    kind: ResidualConversionKind::Call,
+                });
+        }
+        parts.footprint_coverage.call_target_obligations = obligations.clone();
+        parts.call_control_coverage.source_boundary = Ok(());
+        parts.call_control_coverage.admission = if deferred {
+            Err(FootprintRefusal::DeferredCallResultConversion)
+        } else {
+            Ok(())
+        };
+        parts
+            .call_control_coverage
+            .branches
+            .push(CallControlBranch {
+                start: 20,
+                end: 30,
+                kind: CallControlKind::ExplicitCall,
+                disposition: CallControlDisposition::Represented,
+            });
+        parts.call_control_coverage.call_target_obligations = obligations;
+        if deferred {
+            parts
+                .call_control_coverage
+                .residual_conversions
+                .push(ResidualConversionSite {
+                    start: 20,
+                    end: 30,
+                    kind: ResidualConversionKind::Call,
+                });
+        }
+        parts
+    }
+
+    #[test]
+    fn live_coverage_keeps_full_and_scoped_decisions_independent() {
+        let mut parts = invocation_parts(Language::JavaScript, false);
+        parts.call_control_coverage.admission = Err(FootprintRefusal::RelevantGap);
+        parts.call_control_coverage.branches[0].disposition =
+            CallControlDisposition::Refused(FootprintRefusal::RelevantGap);
+        let coverage = LiveInvocationCoverage::from_source_parts(&mut parts)
+            .expect("full coverage remains independently available");
+        let mut budget = SemanticBudget::default();
+        let cancellation = CancellationToken::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        assert!(matches!(
+            coverage.admission(true, &mut request).unwrap(),
+            FootprintAdmission::Admitted { .. }
+        ));
+        assert_eq!(
+            coverage.admission(false, &mut request).unwrap(),
+            FootprintAdmission::Refused(FootprintAdmissionRefusal::RefusedCoverage)
+        );
+    }
+
+    #[test]
+    fn live_coverage_rejects_unclassified_python_and_mismatched_rows() {
+        let mut unclassified = invocation_parts(Language::Python, false);
+        unclassified.footprint_coverage = ProcedureFootprintCoverage::unclassified();
+        unclassified.call_control_coverage = ProcedureCallControlCoverage::default();
+        assert!(!LiveInvocationCoverage::candidate(&unclassified));
+        assert!(LiveInvocationCoverage::from_source_parts(&mut unclassified).is_none());
+
+        let mut wrong_pair = invocation_parts(Language::JavaScript, false);
+        wrong_pair.footprint_coverage.call_target_obligations[0].gap = SemanticGapId::new(1);
+        wrong_pair.call_control_coverage.call_target_obligations[0].gap = SemanticGapId::new(1);
+        assert!(LiveInvocationCoverage::from_source_parts(&mut wrong_pair).is_none());
+
+        let mut wrong_span = invocation_parts(Language::JavaScript, true);
+        wrong_span.footprint_coverage.residual_conversions[0].start = 21;
+        wrong_span.call_control_coverage.residual_conversions[0].start = 21;
+        assert!(LiveInvocationCoverage::from_source_parts(&mut wrong_span).is_none());
+    }
+
+    #[test]
+    fn live_coverage_refuses_missing_obligations_and_ambiguous_call_anchors() {
+        let mut missing = invocation_parts(Language::TypeScript, true);
+        missing.footprint_coverage.call_target_obligations.clear();
+        missing
+            .call_control_coverage
+            .call_target_obligations
+            .clear();
+        assert!(LiveInvocationCoverage::from_source_parts(&mut missing).is_none());
+
+        let mut ambiguous = invocation_parts(Language::JavaScript, true);
+        let mut second = ambiguous.call_sites[0].clone();
+        second.id = CallSiteId::new(1);
+        ambiguous.call_sites.push(second);
+        let bounds = live_coverage_source_bounds(&ambiguous).unwrap();
+        let spans = live_call_span_index(&ambiguous, bounds);
+        assert_eq!(spans.get(&(20, 30)), Some(&None));
+        assert!(LiveInvocationCoverage::from_source_parts(&mut ambiguous).is_none());
+    }
+
+    #[test]
+    fn live_coverage_accepts_only_exact_js_ts_call_only_deferrals() {
+        for language in [Language::JavaScript, Language::TypeScript] {
+            let mut parts = invocation_parts(language, true);
+            let coverage = LiveInvocationCoverage::from_source_parts(&mut parts)
+                .expect("exact same-site call and dispatch gaps are admitted");
+            let mut budget = SemanticBudget::default();
+            let cancellation = CancellationToken::default();
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+            assert!(matches!(
+                coverage.admission(true, &mut request).unwrap(),
+                FootprintAdmission::DeferredCallResultConversion { .. }
+            ));
+            assert!(matches!(
+                coverage.admission(false, &mut request).unwrap(),
+                FootprintAdmission::DeferredCallResultConversion { .. }
+            ));
+        }
+
+        let mut python = invocation_parts(Language::Python, true);
+        assert!(LiveInvocationCoverage::from_source_parts(&mut python).is_none());
+
+        let mut with_write = invocation_parts(Language::JavaScript, true);
+        let write = ResidualConversionSite {
+            start: 40,
+            end: 45,
+            kind: ResidualConversionKind::Write,
+        };
+        with_write
+            .footprint_coverage
+            .residual_conversions
+            .push(write);
+        with_write
+            .call_control_coverage
+            .residual_conversions
+            .push(write);
+        assert!(LiveInvocationCoverage::from_source_parts(&mut with_write).is_none());
+    }
+
+    #[test]
+    fn live_coverage_budget_refusal_keeps_its_typed_stop() {
+        let mut parts = invocation_parts(Language::JavaScript, true);
+        let coverage = LiveInvocationCoverage::from_source_parts(&mut parts).unwrap();
+        let mut budget = SemanticBudget::uniform(1).unwrap();
+        let refusal_mark = budget.refusal_mark();
+        let cancellation = CancellationToken::default();
+        let mut request =
+            SemanticRequest::new(&mut budget, &cancellation).observing_refusals_since(refusal_mark);
+        let (judged, refusal) = request.judged_with_refusal(|request| {
+            let result = coverage.admission(true, request).unwrap();
+            assert!(request.stop_observed());
+            result
+        });
+        assert!(matches!(
+            judged.value,
+            FootprintAdmission::Refused(FootprintAdmissionRefusal::CoverageUnavailable)
+        ));
+        assert_eq!(
+            refusal.unwrap().exceeded.dimension(),
+            SemanticBudgetDimension::NestedEntries
+        );
     }
 }

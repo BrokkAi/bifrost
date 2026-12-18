@@ -23,3 +23,5 @@
 19553-cpp-unknown-arity-compatible
 21735-cpp-auto-declaration
 21734-cpp-compound-operand
+22007-cpp-declarator-allocation-identity
+22018-cpp-reference-alias-gap

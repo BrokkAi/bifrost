@@ -1,7 +1,7 @@
 use super::JavaGraphSource;
 use super::hits;
 use super::resolver::{
-    ReceiverTargetMatch, SuperReceiver, TargetKind, TargetSpec, argument_list_arity,
+    ReceiverTargetMatch, SuperReceiver, TargetKind, TargetSpec, TypeSegments, argument_list_arity,
     bare_field_context_matches_target, bare_method_context_matches_target,
     constructor_method_reference_receiver, has_proven_static_import,
     has_proven_static_method_import, infer_type_from_value, is_declaration_name,
@@ -9,9 +9,9 @@ use super::resolver::{
     java_call_has_competing_overload, java_call_receiver_scope, java_method_signatures_match,
     java_owner_declares_same_arity_overload, method_reference_parts, nested_type_for_owner,
     node_text, receiver_matches_target, receiver_type_matches_target, resolve_field_access_type,
-    resolve_field_access_type_segments, resolve_non_nested_type_from_node, resolve_type_from_node,
-    resolve_type_segments, same_owner_context, seed_class_binding, super_receiver,
-    super_receiver_matches_target,
+    resolve_field_access_type_segments, resolve_non_nested_type_resolution_from_node,
+    resolve_type_from_node, resolve_type_segments_with_ambiguity, same_owner_context,
+    seed_class_binding, super_receiver, super_receiver_matches_target,
 };
 use super::return_type::{
     FileReturnCache, MethodAnonymousReturnCache, MethodReturnCache, java_type_name_components,
@@ -21,7 +21,8 @@ use crate::java::declarations::{
     java_scope_declarations,
 };
 use crate::java::graph_support::{
-    JavaSource, java_switch_selector_expression, resolve_java_usage_type_components_in,
+    JavaSource, JavaUsageTypeResolution, is_java_member_type, java_switch_selector_expression,
+    resolve_java_usage_type_components_in, resolve_java_usage_type_resolution_in,
 };
 use crate::java::structural::expression_name_node;
 use brokk_bifrost_core::CancellationToken;
@@ -180,6 +181,16 @@ impl ScanCtx<'_> {
     /// an import (#1239 milestone 4).
     pub fn resolve_realm_type_components(&self, components: &[String]) -> Option<CodeUnit> {
         resolve_java_usage_type_components_in(
+            self.java,
+            self.graph.token,
+            self.graph.relational_definitions,
+            self.file,
+            components,
+        )
+    }
+
+    fn resolve_realm_type_resolution(&self, components: &[String]) -> JavaUsageTypeResolution {
+        resolve_java_usage_type_resolution_in(
             self.java,
             self.graph.token,
             self.graph.relational_definitions,
@@ -559,12 +570,26 @@ fn seed_inline_declarations(node: Node<'_>, token: QueryToken<'_>, ctx: &mut Sca
 }
 
 fn seed_variable_declaration(node: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanCtx<'_>) {
-    let Some(type_node) = node.child_by_field_name("type") else {
-        return;
-    };
-    let mut resolved_type = (ctx.spec.kind != TargetKind::Type)
-        .then(|| resolve_type_from_node(type_node, token, ctx))
-        .flatten();
+    let type_node = node.child_by_field_name("type");
+    let inferred = node.kind() == "local_variable_declaration"
+        && type_node
+            .is_some_and(|ty| ty.kind() == "type_identifier" && node_text(ty, ctx.source) == "var");
+    let resolved_type = type_node
+        .filter(|ty| {
+            !inferred
+                && !(ty.kind() == "type_identifier"
+                    && crate::java::graph_support::java_type_parameter_in_scope(
+                        *ty,
+                        ctx.source,
+                        node_text(*ty, ctx.source),
+                    )
+                    .is_some())
+        })
+        .and_then(|ty| {
+            (ctx.spec.kind != TargetKind::Type)
+                .then(|| resolve_type_from_node(ty, token, ctx))
+                .flatten()
+        });
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if child.kind() != "variable_declarator" {
@@ -578,12 +603,13 @@ fn seed_variable_declaration(node: Node<'_>, token: QueryToken<'_>, ctx: &mut Sc
             continue;
         }
 
-        if ctx.spec.kind != TargetKind::Type
-            && resolved_type.is_none()
-            && let Some(value) = child.child_by_field_name("value")
-        {
-            resolved_type = infer_type_from_value(value, token, ctx);
-        }
+        let resolved_type = if inferred && ctx.spec.kind != TargetKind::Type {
+            child
+                .child_by_field_name("value")
+                .and_then(|value| infer_type_from_value(value, token, ctx))
+        } else {
+            resolved_type.clone()
+        };
 
         // Record the type this declaration resolved to, whatever it is. Only a
         // type target skips the resolution entirely, so that a value binding
@@ -666,11 +692,11 @@ fn maybe_record_type_hit(node: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanCt
     if is_ignored_type_context(type_node) {
         return;
     }
-    record_resolved_type_segments(
-        resolve_type_segments(
+    record_type_segments(
+        resolve_type_segments_with_ambiguity(
             type_node,
             ctx.source,
-            |candidate| resolve_non_nested_type_from_node(candidate, token, ctx),
+            |candidate| resolve_non_nested_type_resolution_from_node(candidate, token, ctx),
             |owner, name| nested_type_for_owner(owner, name, ctx),
         ),
         ctx,
@@ -686,47 +712,82 @@ fn record_selector_type_segments(node: Node<'_>, token: QueryToken<'_>, ctx: &mu
             node,
             ctx.source,
             |base| Ok(resolve_selector_root_type(base, token, ctx)),
-            |qualified| ctx.resolve_realm_type_components(qualified),
+            |qualified| ctx.resolve_realm_type_resolution(qualified),
             |owner, name| nested_type_for_owner(owner, name, ctx),
         ),
         "identifier"
         | "type_identifier"
         | "scoped_identifier"
         | "scoped_type_identifier"
-        | "generic_type" => resolve_type_segments(
+        | "generic_type" => resolve_type_segments_with_ambiguity(
             node,
             ctx.source,
             |candidate| resolve_selector_root_type(candidate, token, ctx),
             |owner, name| nested_type_for_owner(owner, name, ctx),
         ),
-        _ => Vec::new(),
+        _ => TypeSegments::default(),
     };
-    record_resolved_type_segments(segments, ctx);
+    record_type_segments(segments, ctx);
 }
 
-fn record_resolved_type_segments(segments: Vec<(CodeUnit, Node<'_>)>, ctx: &mut ScanCtx<'_>) {
-    for (resolved, segment) in segments {
-        if resolved.fq_name() == ctx.spec.owner.fq_name() {
-            hits::push_hit(segment, ctx);
+/// Segments the target's declaring type names are hits. Unproven evidence is
+/// the head token of an ambiguous prefix when the target is among its
+/// candidates, and every open token after it spelled like the target: no owner
+/// is known there, so the token may name the target or not.
+fn record_type_segments(segments: TypeSegments<'_>, ctx: &mut ScanCtx<'_>) {
+    let owner = ctx.spec.owner.fq_name();
+    for (resolved, segment) in &segments.resolved {
+        if resolved.fq_name() == owner {
+            hits::push_hit(*segment, ctx);
         }
     }
+    for node in unproven_type_tokens(&segments, ctx) {
+        hits::push_unproven_hit(node, ctx);
+    }
+}
+
+/// See [`record_type_segments`]. A token after a type prefix can only name a
+/// member type, so a top-level target is never an open token's reading.
+fn unproven_type_tokens<'tree>(
+    segments: &TypeSegments<'tree>,
+    ctx: &ScanCtx<'_>,
+) -> Vec<Node<'tree>> {
+    let owner = ctx.spec.owner.fq_name();
+    let mut tokens: Vec<Node<'tree>> = Vec::new();
+    let heads = segments
+        .ambiguous
+        .iter()
+        .filter(|(candidate, _)| candidate.fq_name() == owner)
+        .map(|(_, node)| *node);
+    let open = segments.open.iter().copied().filter(|node| {
+        is_java_member_type(&ctx.spec.owner) && node_text(*node, ctx.source) == ctx.spec.member_name
+    });
+    for node in heads.chain(open) {
+        if !tokens.iter().any(|seen| seen.id() == node.id()) {
+            tokens.push(node);
+        }
+    }
+    tokens
 }
 
 fn resolve_selector_root_type(
     node: Node<'_>,
     token: QueryToken<'_>,
     ctx: &ScanCtx<'_>,
-) -> Option<CodeUnit> {
+) -> JavaUsageTypeResolution {
     let name = node_text(node, ctx.source);
-    let direct = || {
-        java_type_name_components(node, ctx.source)
-            .and_then(|components| ctx.resolve_realm_type_components(&components))
-            .or_else(|| resolve_non_nested_type_from_node(node, token, ctx))
+    let direct = || match java_type_name_components(node, ctx.source)
+        .map(|components| ctx.resolve_realm_type_resolution(&components))
+    {
+        Some(JavaUsageTypeResolution::Unique(unit)) => JavaUsageTypeResolution::Unique(unit),
+        _ => resolve_non_nested_type_resolution_from_node(node, token, ctx),
     };
     match ctx.bindings.resolve_symbol(name) {
         SymbolResolution::Precise(_) => direct(),
-        SymbolResolution::Ambiguous => None,
-        SymbolResolution::Unknown if ctx.bindings.is_shadowed(name) => None,
+        SymbolResolution::Ambiguous => JavaUsageTypeResolution::Missing,
+        SymbolResolution::Unknown if ctx.bindings.is_shadowed(name) => {
+            JavaUsageTypeResolution::Missing
+        }
         SymbolResolution::Unknown => direct(),
     }
 }

@@ -217,6 +217,17 @@ pub type JsTsCaptureIdentity = Arc<
 
 /// Selected source membership from the analyzer's current workspace snapshot.
 pub type JsTsSourceAdmission = Arc<dyn Fn(&ProjectFile) -> Option<bool> + Send + Sync>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsTsModulePathLookup {
+    Kind(brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind),
+    DelegateToProject,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModulePathOrigin {
+    Listing,
+    ConfigLiteral,
+}
+pub type JsTsModulePathAuthority = Arc<dyn Fn(&Path) -> JsTsModulePathLookup + Send + Sync>;
 
 /// Config file names consulted when walking up from an importing file, in priority
 /// order. `tsconfig.json` wins over `jsconfig.json` when both sit in the same directory.
@@ -317,6 +328,7 @@ pub struct AliasResolver {
     read_capability: Option<brokk_bifrost_core::analyzer::project_reads::ReadCapability>,
     capture_identity: Option<JsTsCaptureIdentity>,
     source_admission: Option<JsTsSourceAdmission>,
+    module_path_authority: Option<JsTsModulePathAuthority>,
     /// The workspace this resolver answers for. Held rather than listed eagerly so
     /// constructing a resolver never forces a workspace walk; the listing is the
     /// project's own cached one, so the index inherits its ignore rules.
@@ -502,6 +514,7 @@ impl AliasResolver {
             read_capability: None,
             capture_identity: None,
             source_admission: None,
+            module_path_authority: None,
             project,
             nearest: budget.region("jsts.alias.nearest", None),
             maps: budget.region("jsts.alias.maps", None),
@@ -579,6 +592,17 @@ impl AliasResolver {
     pub fn with_source_admission(mut self, source_admission: JsTsSourceAdmission) -> Self {
         self.source_admission = Some(source_admission);
         self
+    }
+
+    pub fn with_module_path_authority(mut self, authority: JsTsModulePathAuthority) -> Self {
+        self.module_path_authority = Some(authority);
+        self
+    }
+
+    pub(crate) fn module_path_kind(&self, path: &Path) -> Option<JsTsModulePathLookup> {
+        self.module_path_authority
+            .as_ref()
+            .map(|authority| authority(path))
     }
 
     /// The outer option says whether an analyzer installed a snapshot reader.
@@ -740,6 +764,9 @@ impl AliasResolver {
     pub fn candidate_bases(&self, source_file: &ProjectFile, specifier: &str) -> Vec<PathBuf> {
         self.candidate_bases_with_availability(source_file, specifier)
             .0
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
     }
 
     pub fn import_config_state(&self, source_file: &ProjectFile) -> ImportConfigState {
@@ -893,7 +920,7 @@ impl AliasResolver {
         if availability == ConfigInputAvailability::Unavailable {
             Err(())
         } else {
-            Ok(bases)
+            Ok(bases.into_iter().map(|(path, _)| path).collect())
         }
     }
 
@@ -901,7 +928,7 @@ impl AliasResolver {
         &self,
         source_file: &ProjectFile,
         specifier: &str,
-    ) -> (Vec<PathBuf>, ConfigInputAvailability) {
+    ) -> (Vec<(PathBuf, ModulePathOrigin)>, ConfigInputAvailability) {
         let bases =
             with_precise_config_answer(|| self.candidate_bases_inner(source_file, specifier));
         self.record_authority_read(JsTsReadAuthority::ModulePathCandidates {
@@ -933,7 +960,7 @@ impl AliasResolver {
         &self,
         source_file: &ProjectFile,
         specifier: &str,
-    ) -> ConfigAnswer<Vec<PathBuf>> {
+    ) -> ConfigAnswer<Vec<(PathBuf, ModulePathOrigin)>> {
         let nearest = self.nearest_config(source_file);
         let Some(config_path) = nearest.value else {
             return ConfigAnswer {
@@ -951,17 +978,26 @@ impl AliasResolver {
             .value
             .as_ref()
             .map(|map| {
-                let mut bases: Vec<_> = best_match(&map.entries, specifier)
+                let mut bases: Vec<_> = best_match_tagged(&map.entries, specifier)
                     .into_iter()
                     .flatten()
-                    .map(|replacement| map.base_dir.join(replacement).normalize())
+                    .map(|(replacement, origin)| {
+                        (map.base_dir.join(replacement).normalize(), origin)
+                    })
                     .collect();
                 if let Some(base_url) = &map.base_url {
-                    bases.push(base_url.join(specifier).normalize());
+                    bases.push((
+                        base_url.join(specifier).normalize(),
+                        ModulePathOrigin::Listing,
+                    ));
                 }
                 bases
                     .into_iter()
-                    .filter_map(|base| base.strip_prefix(&self.root).ok().map(Path::to_path_buf))
+                    .filter_map(|(base, origin)| {
+                        base.strip_prefix(&self.root)
+                            .ok()
+                            .map(|path| (path.to_path_buf(), origin))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -1412,7 +1448,11 @@ impl AliasResolver {
         &self,
         source: &ProjectFile,
         specifier: &str,
-    ) -> Vec<(PathBuf, crate::workspace_packages::PackageTargetKind)> {
+    ) -> Vec<(
+        PathBuf,
+        crate::workspace_packages::PackageTargetKind,
+        ModulePathOrigin,
+    )> {
         self.workspace_packages()
             .0
             .bases_with_kinds(source, specifier)
@@ -1783,13 +1823,36 @@ pub fn effective_library_selection_for_project_config_with_reads(
 /// matches win over wildcards; among wildcards the longest matching prefix wins (TS
 /// semantics). Wildcard replacements have their `*` substituted with the matched segment.
 fn best_match(entries: &[AliasEntry], specifier: &str) -> Option<Vec<String>> {
+    best_match_tagged(entries, specifier)
+        .map(|values| values.into_iter().map(|(value, _)| value).collect())
+}
+
+fn best_match_tagged(
+    entries: &[AliasEntry],
+    specifier: &str,
+) -> Option<Vec<(String, ModulePathOrigin)>> {
     let mut best: Option<(usize, &AliasEntry, Option<String>)> = None;
     for entry in entries {
         match &entry.pattern {
             Pattern::Exact(pattern) => {
                 if pattern == specifier {
                     // Exact match is unbeatable; return immediately.
-                    return Some(entry.replacements.clone());
+                    return Some(
+                        entry
+                            .replacements
+                            .iter()
+                            .map(|replacement| {
+                                (
+                                    replacement.clone(),
+                                    if replacement.contains('*') {
+                                        ModulePathOrigin::Listing
+                                    } else {
+                                        ModulePathOrigin::ConfigLiteral
+                                    },
+                                )
+                            })
+                            .collect(),
+                    );
                 }
             }
             Pattern::Wildcard { prefix, suffix } => {
@@ -1813,7 +1876,16 @@ fn best_match(entries: &[AliasEntry], specifier: &str) -> Option<Vec<String>> {
         entry
             .replacements
             .iter()
-            .map(|replacement| replacement.replacen('*', &matched, 1))
+            .map(|replacement| {
+                (
+                    replacement.replacen('*', &matched, 1),
+                    if replacement.contains('*') {
+                        ModulePathOrigin::Listing
+                    } else {
+                        ModulePathOrigin::ConfigLiteral
+                    },
+                )
+            })
             .collect(),
     )
 }
@@ -3343,11 +3415,15 @@ fn preceded_by_odd_backslashes(bytes: &[u8], index: usize) -> bool {
 }
 
 /// Ordered alias bases, before extension and index probing.
-fn module_path_candidates_answer(bases: &[PathBuf]) -> [u8; 32] {
+fn module_path_candidates_answer(bases: &[(PathBuf, ModulePathOrigin)]) -> [u8; 32] {
     use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
     let mut hash = CanonicalHasher::new(b"js-ts-module-path-candidates-v1");
-    hash.sequence("bases", bases, |hash, path| {
+    hash.sequence("bases", bases, |hash, (path, origin)| {
         hash.value(brokk_bifrost_core::path_utils::workspace_relative_slash_path(path).as_bytes());
+        hash.value(match origin {
+            ModulePathOrigin::Listing => b"listing",
+            ModulePathOrigin::ConfigLiteral => b"literal",
+        });
     });
     hash.finish()
 }

@@ -331,6 +331,7 @@ mod tests {
                         &name,
                         None,
                         Some(&site),
+                        &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
                     )
                     .expect("external provider available")
                     .map(|target| match target {
@@ -440,6 +441,7 @@ mod tests {
                 &name,
                 None,
                 Some(&site),
+                &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
             )
             .expect("external provider available");
         assert!(
@@ -534,6 +536,7 @@ mod tests {
                             &name,
                             None,
                             Some(&site),
+                            &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
                         )
                         .expect("external provider available");
                     }
@@ -586,6 +589,7 @@ mod tests {
             &name,
             None,
             None,
+            &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
         )
         .expect("external provider available");
         assert!(

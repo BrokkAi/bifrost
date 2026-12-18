@@ -28,6 +28,28 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// Declaration rows and the files whose parse left their inventories partial.
+#[derive(Debug, Default)]
+pub struct DeclarationRangeInventory {
+    pub rows: Vec<(CodeUnit, Option<Range>)>,
+    pub completeness: DeclarationInventoryCompleteness,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeclarationInventoryCompleteness {
+    pub partial_files: Vec<ProjectFile>,
+}
+
+pub fn declaration_inventory_gap(file: &ProjectFile) -> crate::analyzer::QueryReadIncomplete {
+    crate::analyzer::QueryReadIncomplete::SemanticEvidenceGap(
+        format!(
+            "declaration inventory for `{}` is partial",
+            crate::path_utils::rel_path_string(file)
+        )
+        .into(),
+    )
+}
+
 /// Map the complete known dependency-evidence vocabulary to publisher domains.
 /// Unknown or empty selections must retain every delegate.
 pub fn dependency_evidence_languages_for_ecosystems(
@@ -404,9 +426,18 @@ macro_rules! forward_relational_definition_batch {
         fn workspace_declarations_with_primary_ranges(
             &self,
             cancellation: &$crate::CancellationToken,
-        ) -> Option<Vec<($crate::analyzer::CodeUnit, Option<$crate::analyzer::Range>)>> {
+        ) -> Option<$crate::analyzer::i_analyzer::DeclarationRangeInventory> {
             self.inner
                 .workspace_declarations_with_primary_ranges(cancellation)
+        }
+
+        fn workspace_declarations_with_primary_ranges_for_languages(
+            &self,
+            languages: &[$crate::analyzer::Language],
+            cancellation: &$crate::CancellationToken,
+        ) -> Option<$crate::analyzer::i_analyzer::DeclarationRangeInventory> {
+            self.inner
+                .workspace_declarations_with_primary_ranges_for_languages(languages, cancellation)
         }
 
         fn active_query_cancellation(&self) -> Option<$crate::CancellationToken> {
@@ -6201,19 +6232,52 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         Vec::new()
     }
 
-    /// Return the complete declaration inventory for this workspace snapshot,
-    /// retaining each declaration's optional primary source range. `None`
-    /// distinguishes an incomplete answer (for example cancellation or a
-    /// store failure) from a successful inventory, including an empty one.
+    /// Return declaration rows, optional primary ranges, and the affected files
+    /// when an inventory is partial. Empty partial inventories are meaningful.
+    /// `None` means no usable inventory, for example cancellation or failure.
     fn workspace_declarations_with_primary_ranges(
         &self,
         cancellation: &CancellationToken,
-    ) -> Option<Vec<(CodeUnit, Option<crate::analyzer::Range>)>> {
+    ) -> Option<DeclarationRangeInventory> {
         if cancellation.is_cancelled() {
             return None;
         }
-        let declarations = self.all_declarations_with_primary_ranges();
-        (!cancellation.is_cancelled()).then_some(declarations)
+        let rows = self.all_declarations_with_primary_ranges();
+        let partial_files = self
+            .analyzed_files()
+            .into_iter()
+            .filter(|file| {
+                self.parse_completeness(file) == crate::analyzer::ParseCompleteness::Partial
+            })
+            .collect();
+        (!cancellation.is_cancelled()).then_some(DeclarationRangeInventory {
+            rows,
+            completeness: DeclarationInventoryCompleteness { partial_files },
+        })
+    }
+
+    /// Select language delegates before they can observe their inventories.
+    fn workspace_declarations_with_primary_ranges_for_languages(
+        &self,
+        languages: &[crate::analyzer::Language],
+        cancellation: &CancellationToken,
+    ) -> Option<DeclarationRangeInventory> {
+        if !self
+            .languages()
+            .iter()
+            .any(|language| languages.contains(language))
+        {
+            return (!cancellation.is_cancelled()).then(DeclarationRangeInventory::default);
+        }
+        let mut inventory = self.workspace_declarations_with_primary_ranges(cancellation)?;
+        inventory
+            .rows
+            .retain(|(unit, _)| languages.contains(&unit.source().declaration_language()));
+        inventory
+            .completeness
+            .partial_files
+            .retain(|file| languages.contains(&file.declaration_language()));
+        Some(inventory)
     }
 
     /// Execute a sequential batch with any available shared route reader.

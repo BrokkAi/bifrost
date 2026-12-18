@@ -575,20 +575,202 @@ pub fn mapping_reorders_fixed_formals(
             .enumerate()
             .any(|(actual, formal)| actual != *formal as usize);
     }
+    let first_variadic = formals
+        .iter()
+        .position(|formal| formal.variadic_kind.is_some());
     let mut previous_fixed_formal = None;
-    for formal in mapping {
-        let Some(formal_shape) = formals.get(*formal as usize) else {
+    let mut seen_variadic = false;
+    for &formal in mapping {
+        let Some(shape) = formals.get(formal as usize) else {
             return true;
         };
-        if formal_shape.variadic_kind.is_some() {
+        if shape.variadic_kind.is_some() {
+            seen_variadic = true;
             continue;
         }
-        if previous_fixed_formal.is_some_and(|previous| *formal < previous) {
+        if seen_variadic
+            || first_variadic.is_some_and(|first| formal as usize > first)
+            || previous_fixed_formal.is_some_and(|previous| formal <= previous)
+        {
             return true;
         }
-        previous_fixed_formal = Some(*formal);
+        previous_fixed_formal = Some(formal);
     }
     false
+}
+
+/// Whether a non-transfer claim depends on a fixed formal after a rest slot.
+#[doc(hidden)]
+pub fn summary_has_non_transfer_post_rest_formal_claim(summary: &CompiledProcedureSummary) -> bool {
+    use crate::analyzer::semantic_model::{
+        CompiledConcurrencyEffect as C, CompiledSummaryEffect as E, CompiledSummaryInput as I,
+        CompiledSummaryOutput as O, CompiledSummaryPort as P,
+    };
+    let CompiledProcedureSummary {
+        id: _,
+        model_id: _,
+        contract_version: _,
+        content_sha256: _,
+        target,
+        completeness: _,
+        ordinary_heap_unchanged: _,
+        no_concurrency_effects: _,
+        covers_overrides: _,
+        normal_continuation_absent: _,
+        normal_result_count: _,
+        locations: _,
+        transfers: _,
+        transfer_partitions: _,
+        effects,
+        concurrency_effects,
+        returned_callables,
+        declared_effects: _,
+        subject_effects: _,
+        lifecycle_coverage: _,
+        preconditions,
+        result_contracts: _,
+        result_use_obligations: _,
+        conditional_result_refinements,
+        conditional_indirect_writes,
+        normal_return_refinements,
+        normal_return_type_refinements,
+        class_decorator_identity: _,
+    } = summary;
+    let Some(first) = target
+        .formals
+        .iter()
+        .position(|formal| formal.variadic_kind.is_some())
+    else {
+        return false;
+    };
+    let post = |ordinal: u32| ordinal as usize > first;
+    let input = |value: &I| match value {
+        I::Receiver { path: _ } => false,
+        I::Parameter { ordinal, path: _ } => post(*ordinal),
+    };
+    let output = |value: &O| match value {
+        O::NormalReturn { path: _ }
+        | O::IndexedNormalReturn {
+            ordinal: _,
+            path: _,
+        }
+        | O::Receiver { path: _ }
+        | O::Capture {
+            location: _,
+            path: _,
+        }
+        | O::Heap {
+            location: _,
+            path: _,
+        }
+        | O::ExceptionalReturn { path: _ } => false,
+    };
+    let port = |value: &P| match value {
+        P::Input { input: value } => input(value),
+        P::Output { output: value } => output(value),
+    };
+    let concurrency = |effect: &C| match effect {
+        C::Unsupported { protocol: _ } => false,
+        C::TaskSpawn {
+            callable,
+            group,
+            condition: _,
+            timer,
+        } => {
+            input(callable)
+                || group.as_ref().is_some_and(input)
+                || timer.as_ref().is_some_and(output)
+        }
+        C::TaskJoin { group } | C::WaitGroupDone { group } | C::WaitGroupWait { group } => {
+            input(group)
+        }
+        C::OnceDo { once, callable } => input(once) || input(callable),
+        C::LockAcquire {
+            lock,
+            mode: _,
+            condition: _,
+        }
+        | C::LockRelease { lock, mode: _ } => input(lock),
+        C::WaitGroupAdd { group, delta } => input(group) || input(delta),
+        C::Atomic {
+            location,
+            operation: _,
+        } => input(location),
+        C::CondBind { condition, lock } => output(condition) || input(lock),
+        C::CondWait { condition }
+        | C::CondNotify {
+            condition,
+            waiters: _,
+        } => input(condition),
+        C::SyncMap {
+            map,
+            key,
+            operation: _,
+        } => input(map) || key.as_ref().is_some_and(input),
+        C::TimerStop { timer } | C::TimerReset { timer } => input(timer),
+        C::ChannelClose { channel, fresh: _ } | C::ChannelCloseAsync { channel, fresh: _ } => {
+            port(channel)
+        }
+        C::ChannelClosePropagate {
+            source,
+            target,
+            target_fresh: _,
+        } => port(source) || port(target),
+        C::SubtestRun { callable, group } | C::SubtestCleanup { callable, group } => {
+            input(callable) || input(group)
+        }
+        C::SubtestParallel { receiver } => input(receiver),
+    };
+    effects.iter().any(|effect| match effect {
+        E::Allocation {
+            event: _,
+            output: value,
+        } => output(value),
+        E::Call {
+            event: _,
+            callee: _,
+        }
+        | E::UnknownCallBoundary { event: _ } => false,
+        E::Escape {
+            event: _,
+            input: value,
+        }
+        | E::UnknownCall {
+            event: _,
+            input: value,
+        }
+        | E::AmbiguousCall {
+            event: _,
+            input: value,
+            candidates: _,
+        } => input(value),
+        E::Sanitize {
+            input: value,
+            output: result,
+            removes: _,
+        } => input(value) || output(result),
+    }) || concurrency_effects.iter().any(&concurrency)
+        || returned_callables
+            .iter()
+            .any(|callable| callable.concurrency_effects.iter().any(&concurrency))
+        || preconditions
+            .as_ref()
+            .is_some_and(|claims| claims.iter().any(|claim| input(&claim.input)))
+        || conditional_result_refinements
+            .iter()
+            .any(|claim| post(claim.parameter_ordinal))
+        || conditional_indirect_writes
+            .iter()
+            .any(|claim| post(claim.parameter_ordinal))
+        || normal_return_refinements
+            .iter()
+            .any(|claim| post(claim.parameter_ordinal))
+        || normal_return_type_refinements
+            .iter()
+            .any(|claim| post(claim.parameter_ordinal) || post(claim.class_parameter_ordinal))
+    // Locations name capture/heap storage, outputs name results or storage,
+    // subject/lifecycle claims name the receiver, and result-contract member
+    // preconditions name the returned member's inputs, not this call's.
 }
 
 #[doc(hidden)]
@@ -1034,6 +1216,7 @@ pub struct UnmaterializedExternalSummaryCallShapeBinding {
     pub contract_version: u32,
     #[doc(hidden)]
     pub covers_overrides: bool,
+    pub possible_runtime_target: bool,
 }
 
 impl UnmaterializedExternalSummaryCallShapeBinding {
@@ -3920,5 +4103,124 @@ mod family_open_merge_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rest_formal_mapping_tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22119: variadic actuals must not occupy fixed formal indices"
+    )]
+    fn positional_summary_claims_require_fixed_slot_identity() {
+        let fixed = || serde_json::json!({"name":"fixed"});
+        let rest = |kind| serde_json::json!({"name":"rest","variadic_kind":kind});
+        let shapes = [
+            (
+                vec![rest("positional"), fixed(), fixed(), fixed(), fixed()],
+                vec![
+                    (vec![0], false),
+                    (vec![0, 1], true),
+                    (vec![0, 4], true),
+                    (vec![0, 0, 0, 0, 4], true),
+                    (vec![0, 0, 0, 0, 0], false),
+                    (vec![4], true),
+                ],
+            ),
+            (
+                vec![fixed(), rest("positional"), rest("keyword")],
+                vec![
+                    (vec![0, 1, 1], false),
+                    (vec![0, 1, 1, 2], false),
+                    (vec![1, 0], true),
+                ],
+            ),
+            (
+                vec![fixed(), rest("positional"), fixed()],
+                vec![
+                    (vec![0, 1, 1], false),
+                    (vec![0, 1, 2], true),
+                    (vec![0, 2], true),
+                    (vec![1, 0], true),
+                ],
+            ),
+            (
+                vec![fixed(), fixed()],
+                vec![
+                    (vec![0, 1], false),
+                    (vec![0], false),
+                    (vec![1, 0], true),
+                    (vec![1], false),
+                    (vec![0, 0], true),
+                    (vec![99], true),
+                ],
+            ),
+            (
+                vec![],
+                vec![(vec![0, 1], false), (vec![1, 0], true), (vec![0, 2], true)],
+            ),
+        ];
+        for (shape, cases) in shapes {
+            let formals: Vec<AuthoredProcedureFormal> =
+                serde_json::from_value(serde_json::Value::Array(shape)).unwrap();
+            for (mapping, expected) in cases {
+                assert_eq!(
+                    mapping_reorders_fixed_formals(&mapping, &formals),
+                    expected,
+                    "{mapping:?} {formals:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22119: post-rest non-transfer claims cannot use positional actuals"
+    )]
+    fn post_rest_claims_and_optional_fixed_gaps() {
+        let fixed = || serde_json::json!({"name":"fixed"});
+        let rest = serde_json::json!({"name":"rest", "variadic_kind":"positional"});
+        let shape: Vec<AuthoredProcedureFormal> =
+            serde_json::from_value(serde_json::json!([fixed(), rest, fixed()])).unwrap();
+        assert!(!mapping_reorders_fixed_formals(&[0, 1, 1], &shape));
+        assert!(mapping_reorders_fixed_formals(&[0, 1, 1, 2], &shape));
+        let plain: Vec<AuthoredProcedureFormal> =
+            serde_json::from_value(serde_json::json!([fixed(), fixed(), fixed()])).unwrap();
+        assert!(!mapping_reorders_fixed_formals(&[0, 2], &plain));
+        assert!(mapping_reorders_fixed_formals(&[2, 0], &plain));
+        let mut summary: CompiledProcedureSummary = serde_json::from_value(serde_json::json!({
+            "id":"x", "model_id":"x", "contract_version":1, "content_sha256":"0", "target": {"path":"x", "symbol":"x", "has_receiver":false, "parameter_count":3, "formals":shape},
+            "completeness":"complete", "locations":[], "transfers":[], "effects":[]
+        })).unwrap();
+        assert!(!summary_has_non_transfer_post_rest_formal_claim(&summary));
+        summary.transfers = serde_json::from_value(serde_json::json!([{ "input":{"kind":"parameter", "ordinal":2}, "exit_kind":"normal", "output":{"kind":"normal_return"} }])).unwrap();
+        assert!(!summary_has_non_transfer_post_rest_formal_claim(&summary));
+        summary.effects = serde_json::from_value(serde_json::json!([{ "kind":"escape", "event":"e", "input":{"kind":"parameter", "ordinal":0} }])).unwrap();
+        assert!(!summary_has_non_transfer_post_rest_formal_claim(&summary));
+        summary.effects = serde_json::from_value(serde_json::json!([{ "kind":"escape", "event":"e", "input":{"kind":"parameter", "ordinal":2} }])).unwrap();
+        assert!(summary_has_non_transfer_post_rest_formal_claim(&summary));
+        summary.effects.clear();
+        summary.preconditions = Some(serde_json::from_value(serde_json::json!([{ "input":{"kind":"parameter", "ordinal":2}, "predicate":"non_null" }])).unwrap());
+        assert!(summary_has_non_transfer_post_rest_formal_claim(&summary));
+        summary.preconditions = None;
+        summary.normal_return_refinements = serde_json::from_value(
+            serde_json::json!([{ "parameter_ordinal":2, "predicate":"non_null" }]),
+        )
+        .unwrap();
+        assert!(summary_has_non_transfer_post_rest_formal_claim(&summary));
+        summary.normal_return_refinements.clear();
+        summary.locations =
+            serde_json::from_value(serde_json::json!([{ "id":"local", "location_kind":"heap" }]))
+                .unwrap();
+        assert!(!summary_has_non_transfer_post_rest_formal_claim(&summary));
+        summary.locations.clear();
+        summary.concurrency_effects = serde_json::from_value(
+            serde_json::json!([{ "kind":"task_join", "group":{"kind":"parameter", "ordinal":2} }]),
+        )
+        .unwrap();
+        assert!(summary_has_non_transfer_post_rest_formal_claim(&summary));
+        summary.target.formals.clear();
+        assert!(!summary_has_non_transfer_post_rest_formal_claim(&summary));
     }
 }

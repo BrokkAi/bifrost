@@ -2490,7 +2490,14 @@ pub(crate) mod graph_boundary_tests {
                 brokk_bifrost_core::analyzer::usages::inverted_edges::terminal_index(
                     &crate::PhpKnowledge,
                     &nodes,
-                    |key| self.definitions(key).map(|unit| unit.kind()).collect(),
+                    |key| {
+                        let declared: Vec<_> =
+                            self.definitions(key).map(|unit| unit.kind()).collect();
+                        brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge::terminal_catalog_kinds(
+                            &crate::PhpKnowledge,
+                            &declared,
+                        )
+                    },
                 );
             let input = FileEdgeScanInput::new(
                 brokk_bifrost_core::analyzer::usages::inverted_edges::FileEdgeSyntax {

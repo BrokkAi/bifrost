@@ -552,6 +552,12 @@ impl MemoizedLexicalAnswer {
 }
 
 pub trait LexicalAnswerFinalizer {
+    /// Stable authority for completed-root reuse.
+    /// Called for every root at lookup and retention; must not record reads, gaps, or perform I/O.
+    fn finalizer_authority(&self) -> Option<[u8; 32]> {
+        None
+    }
+
     fn refuse_consumed_walk(&self, consumed_walk: bool) -> StoreResult<()> {
         if consumed_walk {
             return Err(brokk_bifrost_store_api::error::StoreError::new(
@@ -572,6 +578,10 @@ pub trait LexicalAnswerFinalizer {
 pub struct NoopLexicalAnswerFinalizer;
 
 impl LexicalAnswerFinalizer for NoopLexicalAnswerFinalizer {
+    fn finalizer_authority(&self) -> Option<[u8; 32]> {
+        Some(*b"bifrost-noop-finalizer-v1.......")
+    }
+
     fn finalize(
         &self,
         _reference: SemanticId,
@@ -2723,6 +2733,7 @@ impl GeneratedSurfaceReasons {
 /// endpoint decisions from the immutable selected policy; these decisions do
 /// not depend on, or retain, binding/type fixed-point state.
 pub struct FactReadSession<'a> {
+    completed_root_retention_blocked: Cell<bool>,
     #[allow(dead_code)]
     lexical_answer_finalizer: &'a dyn LexicalAnswerFinalizer,
     lexical_source: &'a dyn BatchResolutionFragmentSource,
@@ -2802,7 +2813,15 @@ pub struct FactReadSession<'a> {
     cached_evidence_recombinations: usize,
 }
 
-struct SessionConditionalReader<'a, 'source>(RefCell<&'a mut FactReadSession<'source>>);
+struct SessionConditionalReader<'a, 'source> {
+    session: RefCell<&'a mut FactReadSession<'source>>,
+    /// The evaluating round's answers. A hook reads them only inside the slot's
+    /// read scope, so every read becomes an input of that slot.
+    answers: Option<&'a AnswerMap>,
+    /// Every reference a hook read, in first-read order. The round demands
+    /// them from the scheduler before it settles.
+    requested: RefCell<(Vec<SemanticId>, HashSet<SemanticId>)>,
+}
 
 impl super::fact_source::ConditionalOwnerApplicationReader for SessionConditionalReader<'_, '_> {
     fn owner_application(
@@ -2812,7 +2831,9 @@ impl super::fact_source::ConditionalOwnerApplicationReader for SessionConditiona
     ) -> StoreResult<
         super::fact_source::ReceiptUse<super::fact_source::ConditionalOwnerApplicationInputs>,
     > {
-        self.0.borrow_mut().consume_owner_application_proof(slot)
+        self.session
+            .borrow_mut()
+            .consume_owner_application_proof(slot)
     }
 
     fn owner_static_authority(
@@ -2823,7 +2844,24 @@ impl super::fact_source::ConditionalOwnerApplicationReader for SessionConditiona
         if cancellation.is_cancelled() {
             return Ok(super::fact_source::OwnerStaticAuthority::Unknown);
         }
-        self.0.borrow_mut().read_owner_static_authority(owner)
+        self.session.borrow_mut().read_owner_static_authority(owner)
+    }
+
+    fn reference_answer(
+        &self,
+        reference: SemanticId,
+    ) -> Option<super::fact_source::SettledReferenceAnswer> {
+        let answers = self.answers?;
+        let (order, seen) = &mut *self.requested.borrow_mut();
+        if seen.insert(reference) {
+            order.push(reference);
+        }
+        answers
+            .get(&reference)
+            .map(|answer| super::fact_source::SettledReferenceAnswer {
+                completion: answer.completion().clone(),
+                targets: answer.targets().to_vec(),
+            })
     }
 }
 
@@ -2836,9 +2874,32 @@ impl FactReadSession<'_> {
         let cancellation = self.cancellation;
         source.conditional_type_seeds(
             slots,
-            &SessionConditionalReader(RefCell::new(self)),
+            &SessionConditionalReader {
+                session: RefCell::new(self),
+                answers: None,
+                requested: RefCell::default(),
+            },
             cancellation,
         )
+    }
+
+    /// Evaluates the seeds of `slots` with read access to this round's answers.
+    /// The second result lists every reference the hooks read; the caller must
+    /// have them settled before the round can finish.
+    fn conditional_type_seeds_with_answers(
+        &mut self,
+        slots: &[SemanticId],
+        answers: &AnswerMap,
+    ) -> StoreResult<(Vec<super::ConditionalTypeSeedRead>, Vec<SemanticId>)> {
+        let source = self.typed_source;
+        let cancellation = self.cancellation;
+        let reader = SessionConditionalReader {
+            session: RefCell::new(self),
+            answers: Some(answers),
+            requested: RefCell::default(),
+        };
+        let seeds = source.conditional_type_seeds(slots, &reader, cancellation)?;
+        Ok((seeds, reader.requested.into_inner().0))
     }
 }
 
@@ -2995,6 +3056,16 @@ fn refine_answer_after_discharging_reasons(
     ))
 }
 
+impl FactReadSession<'_> {
+    pub(super) fn block_completed_root_retention(&self) {
+        self.completed_root_retention_blocked.set(true);
+    }
+
+    pub(super) fn completed_root_retention_blocked(&self) -> bool {
+        self.completed_root_retention_blocked.get()
+    }
+}
+
 impl crate::resolution::selected_type_reads::SelectedTypeHeadSource for FactReadSession<'_> {
     fn is_model_token(&self, identity: SemanticId) -> Option<bool> {
         self.typed_source
@@ -3004,6 +3075,7 @@ impl crate::resolution::selected_type_reads::SelectedTypeHeadSource for FactRead
     fn rust_deref_models(
         &self,
     ) -> Option<crate::resolution::selected_type_reads::SelectedDerefModels> {
+        self.block_completed_root_retention();
         self.typed_source.selected_type_heads()?.rust_deref_models()
     }
     fn nominal_head_identity(
@@ -3443,6 +3515,7 @@ impl<'a> FactReadSession<'a> {
             cancellation,
             resolution_session: None,
             cache: FactReadCache::default(),
+            completed_root_retention_blocked: Cell::new(false),
             read_memo_bytes: Cell::new(0),
             semantic_state: FactSemanticState::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -9082,6 +9155,8 @@ fn model_probe_without_context_consumer_never_reads_context() {
 #[cfg(any(test, feature = "test-support"))]
 pub struct PreloadedFactResolutionService {
     #[doc(hidden)]
+    pub typed_authority: Option<[u8; 32]>,
+    #[doc(hidden)]
     pub source: PreloadedFragmentSource,
     fragment_languages: HashMap<BindingFragmentId, Language>,
     #[doc(hidden)]
@@ -9266,6 +9341,7 @@ impl PreloadedFactResolutionService {
     /// a new one cannot silently leave the weight behind.
     pub fn estimated_retained_bytes(&self) -> usize {
         let Self {
+            typed_authority: _,
             source,
             fragment_languages,
             typed,
@@ -9617,6 +9693,7 @@ impl PreloadedFactResolutionService {
             "selected reverse inventory cannot persist operation cancellation"
         );
         Self {
+            typed_authority: None,
             source,
             fragment_languages,
             typed,
@@ -13467,10 +13544,8 @@ impl<'a> FactResolutionOperation<'a> {
         }
     }
 
-    /// Opt in to completed-root reuse. The caller vouches that the typed
-    /// source, lexical finalizer, demand-root provider and closure environment
-    /// are fixed for the lifetime of `state` under the root memo key inputs.
-    /// Callers unable to vouch must leave reuse disabled.
+    /// Opt in to completed-root reuse. Reuse requires matching live typed,
+    /// lexical, finalizer and demand-provider authority at lookup and retention.
     pub fn enable_completed_root_reuse(
         &mut self,
         state: &Arc<SelectedDemandState>,
@@ -18604,6 +18679,10 @@ impl BatchResolutionFragmentSource for PreloadedFactResolutionService {
 
 #[cfg(any(test, feature = "test-support"))]
 impl SelectedTypedFactSource for PreloadedFactResolutionService {
+    fn typed_selection_authority(&self) -> Option<[u8; 32]> {
+        self.typed_authority
+    }
+
     #[cfg(test)]
     fn selected_type_heads(
         &self,
@@ -26993,6 +27072,18 @@ impl<'source> DemandFactEvaluationTask<'source> {
             return self.poll_round(evaluation, _receiver_uses);
         }
         if matches!(self.phase, DemandFactEvaluationPhase::Round) {
+            // A pass that found several unsettled prerequisites awaits each in
+            // turn without evaluating the round again in between.
+            if let Some(reference) = evaluation.slot_prep.as_mut().and_then(|prep| {
+                prep.next_unsettled_conditional_prerequisite(&self.typed_reference_answers)
+            }) {
+                if evaluation.poll_cancelled() {
+                    return Ok(DemandFactEvaluationPoll::ready(
+                        evaluation.cancelled_answer(None),
+                    ));
+                }
+                return Ok(DemandFactEvaluationPoll::AwaitingTypedReference(reference));
+            }
             // The asynchronous driver starts rounds without begin_evaluation_round.
             evaluation.flush_query_node_changes();
             evaluation.typed_worklist.external_input_woke_reader = false;
@@ -27246,11 +27337,8 @@ impl<'source> DemandFactEvaluationTask<'source> {
                 evaluation.cancelled_answer(None),
             ));
         }
-        if let Some(reference) = evaluation.slot_prep.as_ref().and_then(|prep| {
-            prep.conditional_prerequisites
-                .iter()
-                .map(|&(reference, _)| reference)
-                .find(|reference| !self.typed_reference_answers.contains_key(reference))
+        if let Some(reference) = evaluation.slot_prep.as_mut().and_then(|prep| {
+            prep.next_unsettled_conditional_prerequisite(&self.typed_reference_answers)
         }) {
             // Resume the ordinary fixed point only after the scheduler supplies
             // the exhausted selected binding, including builtin replacement.
@@ -29105,6 +29193,8 @@ struct CallResultEvidence {
 struct SlotPrep {
     // Scheduling prerequisites from the current pass, never evaluated seeds.
     conditional_prerequisites: Vec<(SemanticId, SemanticId)>,
+    /// Every earlier prerequisite is settled; settled references stay settled.
+    next_conditional_prerequisite: usize,
     construction_projections: Vec<(LoweredBindingProjection, Language)>,
     conditional_productions: Vec<super::fact_source::ConditionalTypeProduction>,
     closure_binders: Vec<super::fact_source::ClosureBinderContext>,
@@ -29123,6 +29213,27 @@ struct SlotPrep {
     frontier_completions:
         SelectedFrontierCompletions<InternedFactRow<SelectedTypeFrontierCompletion>>,
     transfer_cycles: TransferCycleClassification,
+}
+
+impl SlotPrep {
+    /// The next prerequisite whose selected binding has not been supplied.
+    /// The cursor only moves forward, so a pass of `K` prerequisites costs
+    /// `O(K)` over all its awaits.
+    fn next_unsettled_conditional_prerequisite(
+        &mut self,
+        settled: &AnswerMap,
+    ) -> Option<SemanticId> {
+        while let Some(&(reference, _)) = self
+            .conditional_prerequisites
+            .get(self.next_conditional_prerequisite)
+        {
+            if !settled.contains_key(&reference) {
+                return Some(reference);
+            }
+            self.next_conditional_prerequisite += 1;
+        }
+        None
+    }
 }
 
 // Selected definition metadata is immutable for one query. Exhausted misses
@@ -55759,6 +55870,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
 
         Ok(Some(SlotPrep {
             conditional_prerequisites: Vec::new(),
+            next_conditional_prerequisite: 0,
             construction_projections,
             conditional_productions,
             closure_binders,
@@ -57171,6 +57283,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         };
         let SlotPrep {
             conditional_prerequisites: _,
+            next_conditional_prerequisite: _,
             construction_projections: _,
             conditional_productions,
             closure_binders,
@@ -57190,6 +57303,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         } = &*prep;
         let mut conditional_seeds = Vec::new();
         let mut open_conditional_seeds = Vec::new();
+        // References a language hook read while deciding a seed. Their selected
+        // bindings must be settled before the round finishes (#22038).
+        let mut conditional_requests = Vec::<SemanticId>::new();
+        let mut conditional_request_seen = HashSet::<SemanticId>::default();
         let mut receiver_transfer_rules = HashMap::<SemanticId, TypeTransferRule>::default();
         if self.session.typed_source.supports_conditional_type_seeds() {
             // Reused structural preparation carries no evaluated seed. Consuming
@@ -57202,7 +57319,14 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     [slot],
                     &mut slot_reads,
                 );
-                let outcomes = self.session.conditional_type_seeds(&[slot])?;
+                let (outcomes, requested) = self
+                    .session
+                    .conditional_type_seeds_with_answers(&[slot], answers)?;
+                for reference in requested {
+                    if conditional_request_seen.insert(reference) {
+                        conditional_requests.push(reference);
+                    }
+                }
                 for digest in self.session.pending_receiver_proof_nodes.drain(..) {
                     self.session
                         .receiver_proof_consumers
@@ -57622,6 +57746,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             if !dirty_slots.contains(&operation.output) {
                 continue;
             }
+            self.session.block_completed_root_retention();
             let _reads = TypedSlotReadScope::new(
                 answers,
                 previous_states,
@@ -59463,10 +59588,20 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         self.flush_query_node_changes();
         self.call_result_facts = Some(call_result_projections);
         self.target_metadata = Some(metadata);
+        let mut prerequisite_seen = HashSet::<SemanticId>::default();
         prep.conditional_prerequisites = conditional_seeds
             .iter()
             .flat_map(|seed| seed.prerequisites.iter().copied())
+            // The awaiter reads only the reference; a hook-read reference has
+            // no expected identity, so it carries itself in that position.
+            .chain(
+                conditional_requests
+                    .iter()
+                    .map(|&reference| (reference, reference)),
+            )
+            .filter(|&(reference, _)| prerequisite_seen.insert(reference))
             .collect();
+        prep.next_conditional_prerequisite = 0;
         self.slot_prep = Some(prep);
         Ok(Some(states))
     }
@@ -72729,6 +72864,9 @@ pub mod tests {
         }
         struct Provider;
         impl DemandRootProvider for Provider {
+            fn provider_authority(&self) -> Option<[u8; 32]> {
+                Some([0x31; 32])
+            }
             fn discover(
                 &mut self,
                 _: &DemandRelationKey,
@@ -72751,7 +72889,8 @@ pub mod tests {
             crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
                 Language::Java,
             ]);
-        let fixture = java_fixture();
+        let mut fixture = java_fixture();
+        fixture.service.typed_authority = Some([0x51; 32]);
         let root = fixture.references[&8];
         let cancellation = CancellationToken::new();
         let mut observed = ObservedBatchSource::new(&fixture.service.source);
@@ -72815,6 +72954,9 @@ pub mod tests {
     fn completed_root_disabled_bypasses_lookup_and_fill() {
         struct Provider;
         impl DemandRootProvider for Provider {
+            fn provider_authority(&self) -> Option<[u8; 32]> {
+                Some([0x31; 32])
+            }
             fn discover(
                 &mut self,
                 _: &DemandRelationKey,
@@ -72836,7 +72978,8 @@ pub mod tests {
         let _hooks =
             crate::resolution::language_hooks::neutral_fixture::exact_type_links_java_rules_fixture(
             );
-        let original = java_fixture();
+        let mut original = java_fixture();
+        original.service.typed_authority = Some([0x51; 32]);
         let mut changed = java_fixture();
         let typed = &mut changed.service.typed;
         typed.qualified_routes.clear();
@@ -72900,6 +73043,97 @@ pub mod tests {
             before,
             "changed typed source must miss"
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21342: independent typed sources must not reuse completed roots"
+    )]
+    fn completed_root_does_not_reuse_across_independent_typed_sources() {
+        struct Provider;
+        impl DemandRootProvider for Provider {
+            fn provider_authority(&self) -> Option<[u8; 32]> {
+                Some([0x31; 32])
+            }
+            fn discover(
+                &mut self,
+                _: &DemandRelationKey,
+                _: &mut dyn crate::resolution::DemandFactReads,
+            ) -> StoreResult<DemandRootDiscovery> {
+                Ok(DemandRootDiscovery::AlreadyReady {
+                    completion: ResolutionCompletion::Complete,
+                })
+            }
+            fn close(
+                &mut self,
+                _: &DemandRelationKey,
+                _: &[(DemandReferenceKey, &FactResolutionAnswer)],
+                _: &mut dyn crate::resolution::DemandFactReads,
+            ) -> StoreResult<demand_scheduler::RootClosure> {
+                panic!("fixture does not close a relation")
+            }
+        }
+        let _hooks =
+            crate::resolution::language_hooks::neutral_fixture::exact_type_links_java_rules_fixture(
+            );
+        let mut original = java_fixture();
+        original.service.typed_authority = Some([0x51; 32]);
+        let mut changed = java_fixture();
+        let typed = &mut changed.service.typed;
+        typed.qualified_routes.clear();
+        typed.qualified_route_inventory.clear();
+        typed.qualified_route_ids_by_reference.clear();
+        typed.qualified_route_ids_by_slot_lookup.clear();
+        typed.qualified_route_ids_by_qualifier_slot.clear();
+        typed.qualified_route_ids_by_completion_lookup.clear();
+        typed.qualified_route_ids_by_gap_owner.clear();
+        let root = original.references[&9];
+        let cancellation = CancellationToken::new();
+        let mut lexical = ObservedBatchSource::new(&original.service.source);
+        lexical.selection_authority = Some(PRELOADED_FIXTURE_AUTHORITY);
+        let resolve = |state: &Arc<SelectedDemandState>,
+                       typed: &PreloadedFactResolutionService,
+                       enable: bool| {
+            let mut operation = FactResolutionOperation::new(&lexical, typed, &cancellation);
+            operation.hierarchy.operation_identities = Arc::clone(&state.identities);
+            operation.hierarchy.service_reasons = Arc::clone(&state.service_reasons);
+            operation.root_context = Some([0x76; 32]);
+            if enable {
+                operation.enable_completed_root_reuse(state, 0);
+            }
+            let DemandAcyclicOutcome::Ready(answer) = operation
+                .resolve_reference_acyclic_with_provider(root, &mut Provider)
+                .unwrap()
+            else {
+                panic!("fixture must finish");
+            };
+            answer
+        };
+        for authority in [None, Some([0x52; 32])] {
+            changed.service.typed_authority = authority;
+            let shared = Arc::new(SelectedDemandState::default());
+            let original_answer = resolve(&shared, &original.service, true);
+            let before = shared.hits_for_test();
+            let changed_warm = resolve(&shared, &changed.service, true);
+            let changed_cold = resolve(
+                &Arc::new(SelectedDemandState::default()),
+                &changed.service,
+                true,
+            );
+            assert_ne!(
+                operation_minted_invariant(&original_answer),
+                operation_minted_invariant(&changed_cold)
+            );
+            assert_eq!(
+                operation_minted_invariant(&changed_warm),
+                operation_minted_invariant(&changed_cold)
+            );
+            assert_eq!(
+                shared.hits_for_test(),
+                before,
+                "changed typed source must miss"
+            );
+        }
     }
 
     #[test]
@@ -79929,10 +80163,11 @@ pub mod tests {
     fn saved_call_reply_keeps_its_argument_discharge_identities() {
         let _neutral_rules =
             crate::resolution::language_hooks::neutral_fixture::discharging_java_rules_fixture();
-        let fixture = parsed_java_service_fixture(
+        let mut fixture = parsed_java_service_fixture(
             "import example.Factory; class Fixture { void run() { Factory.make(); } }",
             b"saved-call-argument-obligations",
         );
+        fixture.service.typed_authority = Some([0x51; 32]);
         let root = lowered_semantics_named(
             &fixture.facts,
             &fixture.lexical,
@@ -79945,6 +80180,9 @@ pub mod tests {
         let state = Arc::new(SelectedDemandState::default());
         struct Provider;
         impl DemandRootProvider for Provider {
+            fn provider_authority(&self) -> Option<[u8; 32]> {
+                Some([0x31; 32])
+            }
             fn discover(
                 &mut self,
                 _: &DemandRelationKey,
@@ -80052,7 +80290,8 @@ pub mod tests {
     #[test]
     fn selected_head_records_survive_completed_root_memo_replay() {
         let source = INHERITED_OPEN_HEAD_SOURCE;
-        let fixture = parsed_java_service_fixture(source, b"9002-completed-head-replay");
+        let mut fixture = parsed_java_service_fixture(source, b"9002-completed-head-replay");
+        fixture.service.typed_authority = Some([0x51; 32]);
         let at = source.find("return positive.api.Owner.value").unwrap() + "return ".len();
         let reference_at = |at| {
             fixture
@@ -80078,6 +80317,9 @@ pub mod tests {
         let state = Arc::new(SelectedDemandState::default());
         struct Provider;
         impl DemandRootProvider for Provider {
+            fn provider_authority(&self) -> Option<[u8; 32]> {
+                Some([0x31; 32])
+            }
             fn discover(
                 &mut self,
                 _: &DemandRelationKey,
@@ -80146,10 +80388,11 @@ pub mod tests {
         "#9002: unpublished own prefix erased a resolved JVM target before memo replay"
     )]
     fn unpublished_own_prefix_preserves_target_and_atom_through_completed_root_replay() {
-        let fixture = parsed_java_service_fixture(
+        let mut fixture = parsed_java_service_fixture(
             "public class Fixture { public int x; public int f(Fixture a) { return a.x; } }",
             b"9002-unpublished-own-prefix-replay",
         );
+        fixture.service.typed_authority = Some([0x51; 32]);
         let reference = lowered_semantics_named(
             &fixture.facts,
             &fixture.lexical,
@@ -80169,6 +80412,9 @@ pub mod tests {
         let state = Arc::new(SelectedDemandState::default());
         struct Provider;
         impl DemandRootProvider for Provider {
+            fn provider_authority(&self) -> Option<[u8; 32]> {
+                Some([0x31; 32])
+            }
             fn discover(
                 &mut self,
                 _: &DemandRelationKey,

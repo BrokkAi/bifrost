@@ -1323,3 +1323,42 @@ mod diagnostic_prose_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod multi_root_exhaustive_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::project::{MultiRootProject, Project};
+
+    fn exhaustive(project: &MultiRootProject) -> bool {
+        let (_, omissions, _) = project.all_files_with_omissions().unwrap().into_parts();
+        configuration_listing_exhaustive(
+            project,
+            &omissions,
+            &[],
+            &crate::query::QueryPathScope::from_flat(Vec::new()),
+            &CancellationToken::default(),
+            true,
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sibling_roots_are_exhaustive_until_a_child_row_may_hide_a_document() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (first, second) = (root.join("first"), root.join("second"));
+        std::fs::create_dir_all(second.join("sub")).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::write(first.join("settings.json"), "{}").unwrap();
+        std::fs::write(second.join("sub/app.toml"), "a = 1\n").unwrap();
+        let project = MultiRootProject::new([first, second.clone()]).unwrap();
+        assert!(project.configuration_listing_omissions_complete());
+        assert!(exhaustive(&project));
+        // A directory link in one child hides files the listing never entered.
+        std::os::unix::fs::symlink(second.join("sub"), second.join("linked")).unwrap();
+        let project = MultiRootProject::new([root.join("first"), second]).unwrap();
+        assert!(project.configuration_listing_omissions_complete());
+        assert!(!exhaustive(&project));
+    }
+}

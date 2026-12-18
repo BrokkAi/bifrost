@@ -91,6 +91,7 @@ use crate::analyzer::usages::get_definition::ExactExternalCallProof;
 use crate::analyzer::usages::get_type::TypeLookupOutcome;
 
 use crate::analyzer::usages::inverted_edges::JsTsScopedUsageEdges;
+use crate::analyzer::usages::inverted_edges::RootedUsageEdges;
 use crate::analyzer::usages::inverted_edges::UsageEdgeBuildResult;
 use crate::analyzer::usages::inverted_edges::UsageEdgeWeights;
 use crate::analyzer::usages::inverted_edges::UsageEdges;
@@ -4903,10 +4904,19 @@ pub struct EdgeWeightScanCtx<'a> {
 #[doc(hidden)]
 pub fn fqn_edge_sites(
     ctx: &EdgeSiteScanCtx<'_>,
-    build: impl FnOnce(QueryToken<'_>) -> Option<UsageEdges>,
+    build: impl FnOnce(QueryToken<'_>) -> Option<RootedUsageEdges<String>>,
 ) -> Option<LanguageEdgeSites> {
     let scope = crate::analyzer::AnalyzerQueryScope::new(ctx.analyzer);
-    build(scope.token()).map(LanguageEdgeSites::Fqn)
+    resolved_fqn_edge_sites(ctx, build(scope.token()))
+}
+
+/// Resolve a rooted scan's name-only sites; see [`RootedUsageEdges::resolve`].
+#[doc(hidden)]
+pub fn resolved_fqn_edge_sites(
+    ctx: &EdgeSiteScanCtx<'_>,
+    rooted: Option<RootedUsageEdges<String>>,
+) -> Option<LanguageEdgeSites> {
+    rooted.map(|rooted| LanguageEdgeSites::Fqn(rooted.resolve(ctx.analyzer, ctx.cancellation)))
 }
 
 #[doc(hidden)]

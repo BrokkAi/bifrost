@@ -1143,6 +1143,8 @@ pub enum LookupKind {
     Usages,
     /// The files that import one file, from the import topology.
     Importers,
+    /// Additional import-reachable candidate files beyond confirmed importers.
+    ExtraPossibleImporters,
     /// The candidate reference sites of one declaration.
     ReferenceCandidates,
     /// The direct descendants of one type.
@@ -1615,6 +1617,7 @@ impl LookupKind {
             Self::Callees => "callees",
             Self::Usages => "usages",
             Self::Importers => "importers",
+            Self::ExtraPossibleImporters => "extra_possible_importers",
             Self::ReferenceCandidates => "reference_candidates",
             Self::Descendants => "descendants",
             Self::Dispatch => "dispatch",

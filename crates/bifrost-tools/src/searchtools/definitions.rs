@@ -257,7 +257,18 @@ fn record_lookup_read_incomplete(
             ),
         ),
     };
-    *completion = Completion::incomplete(incomplete_reason);
+    // An interruption always names the reason. Otherwise a cause the lookup's
+    // own diagnostics already name outranks a later read gap; a reason taken
+    // only from the generic status fallback yields to the read's cause.
+    if matches!(
+        incomplete_reason,
+        DefinitionLookupIncompleteReason::Cancelled | DefinitionLookupIncompleteReason::TimeBudget
+    ) || definition_lookup_incomplete_reason(diagnostics).is_none()
+    {
+        *completion = Completion::incomplete(incomplete_reason);
+    } else {
+        completion.mark_incomplete(incomplete_reason);
+    }
     if !diagnostics.iter().any(|diagnostic| diagnostic.kind == kind) {
         diagnostics.push(DefinitionDiagnostic {
             claim: None,

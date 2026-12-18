@@ -3348,8 +3348,14 @@ Schema 18 adds `evaluation.budget` to evaluated batches. `effective_grant` is
 an object mapping each named per-policy, query, semantic, registry and batch
 limit to the integer actually used after workspace scaling. `census` names the
 source `bytes` and `files` used to scale those limits; null means no analyzer
-snapshot was available. `policy_deadlines_ms` records configured per-policy
-time limits. `batch_remaining_ms` samples the inherited hard request time
+snapshot was available. `policy_pipeline_rows` maps each policy whose
+selectors all name their languages to the pipeline row limit it actually ran
+under: a rule's row limit is scaled from the source bytes of its own languages,
+not from every analyzed file, so a JavaScript rule's limit does not grow with
+the Rust files beside it. Taint and flow rules, and rules with an unscoped
+selector, use `query.max_pipeline_rows`; policies at that limit are omitted,
+and the map is omitted when empty. `policy_deadlines_ms` records configured
+per-policy time limits. `batch_remaining_ms` samples the inherited hard request time
 allowance when the grant is established; null means no hard deadline. This
 sample is telemetry and is not part of finding identity. `batch_refusals` is
 an array naming batch-wide deadline or report-byte refusals, including a

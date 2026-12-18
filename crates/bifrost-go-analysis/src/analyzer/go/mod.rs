@@ -2648,6 +2648,10 @@ impl CodeUnitIndex for GoAnalyzer {
         fn retain_analyzed(&self, candidates: &[ProjectFile]) -> Vec<ProjectFile>;
     }
 
+    delegate_inner_methods! {
+        fn parse_completeness(&self, file: &ProjectFile) -> brokk_bifrost_core::analyzer::model::ParseCompleteness;
+    }
+
     fn all_declarations(&self) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
         self.inner.all_declarations()
     }

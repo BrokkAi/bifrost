@@ -2319,6 +2319,7 @@ fn execute_seed_in_scope(
 
     let mut supported = BTreeSet::new();
     let mut provider_scopes = Vec::new();
+    let needs_legacy_kwarg = plan.features().constrains_role(Role::Kwarg);
     for provider in providers {
         let language = provider.structural_language();
         supported.insert(language);
@@ -2328,9 +2329,23 @@ fn execute_seed_in_scope(
             && provider.structural_inventory_complete()
             && provider.structural_selection_authority().is_some()
             && certified_name_term(&plan).is_some();
+        let provider_caps = super::super::matcher::MatcherProviderCapabilities::from_provider(
+            provider,
+            needs_legacy_kwarg,
+        );
+        let cached_unsupported = std::cell::OnceCell::new();
+        let unsupported = || {
+            cached_unsupported.get_or_init(|| {
+                render::provider_unsupported_features_with_kwarg(
+                    provider,
+                    plan.features(),
+                    needs_legacy_kwarg.then_some(provider_caps.legacy_kwarg_supported),
+                )
+            })
+        };
         let unsupported_features = || {
-            plan.features()
-                .unsupported_by(|feature| provider_supports_feature(provider, feature))
+            unsupported()
+                .clone()
                 .into_diagnostics(language)
                 .into_iter()
                 .map(|diagnostic| {
@@ -2416,7 +2431,7 @@ fn execute_seed_in_scope(
             };
             files.sort();
             files.dedup();
-            provider_scopes.push((language, provider, files, access));
+            provider_scopes.push((language, provider, files, access, provider_caps));
             continue;
         }
         // Select from a complete posting before enumerating the provider's whole
@@ -2425,8 +2440,7 @@ fn execute_seed_in_scope(
         // was requested explicitly: whether it reports the unsupported feature
         // depends on whether it has scoped files, which only the scan can tell,
         // and the posting cannot hold matches its adapter cannot represent.
-        if certified_selection && (explicitly_requested || unsupported_features().next().is_none())
-        {
+        if certified_selection && (explicitly_requested || unsupported().is_empty()) {
             let access = prepare_seed_access(
                 provider,
                 0,
@@ -2462,7 +2476,7 @@ fn execute_seed_in_scope(
                     .collect();
                 files.sort();
                 files.dedup();
-                provider_scopes.push((language, provider, files, access));
+                provider_scopes.push((language, provider, files, access, provider_caps));
                 continue;
             }
         }
@@ -2518,7 +2532,7 @@ fn execute_seed_in_scope(
                 limits,
             )
         };
-        provider_scopes.push((language, provider, files, access));
+        provider_scopes.push((language, provider, files, access, provider_caps));
     }
     for language in state.analyzer.languages() {
         let explicitly_requested = seed.languages.contains(&language);
@@ -2569,10 +2583,10 @@ fn execute_seed_in_scope(
 
     let selected_index_content = provider_scopes
         .iter()
-        .filter_map(|(_, _, _, access)| access.workspace_content_guard())
+        .filter_map(|(_, _, _, access, _)| access.workspace_content_guard())
         .collect::<Vec<_>>();
     let mut candidates = Vec::new();
-    for (language, provider, files, access) in provider_scopes {
+    for (language, provider, files, access, provider_caps) in provider_scopes {
         candidates.extend(files.into_iter().map(|file| {
             (
                 rel_path_string(&file),
@@ -2580,6 +2594,7 @@ fn execute_seed_in_scope(
                 provider,
                 file,
                 access.clone(),
+                provider_caps,
             )
         }));
     }
@@ -2594,14 +2609,14 @@ fn execute_seed_in_scope(
     let seed_value_local = super::execution::seed_is_value_local(seed);
     let signature_incomplete = super::super::matcher::CallableSignatureIncomplete::default();
     let mut unresolved_local_value_languages = (false, false);
-    'candidates: for (_path, language, provider, file, access) in candidates {
+    'candidates: for (_path, language, provider, file, access, provider_caps) in candidates {
         if signature_incomplete.stop_state() == super::super::matcher::MatcherStop::ExaminedFacts {
             truncated = true;
             cache_complete = cache_complete.map(|_| false);
             break;
         }
         let _candidate_gap_sites = signature_incomplete.candidate_gap_sites(&file);
-        signature_incomplete.set_provider(provider);
+        signature_incomplete.set_provider_capabilities(provider_caps);
         if state
             .cancellation
             .is_some_and(CancellationToken::is_cancelled)

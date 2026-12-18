@@ -668,6 +668,31 @@ impl ProcedureCfgBuilder {
         &self.parts.gaps
     }
 
+    pub(crate) fn point_count(&self) -> usize {
+        self.points.len()
+    }
+    pub(crate) fn events_at(&self, point: ProgramPointId) -> &[SemanticEvent] {
+        &self.points[point.index()].events
+    }
+    pub(crate) fn control_edges(&self) -> &[ControlEdge] {
+        &self.parts.control_edges
+    }
+    pub(crate) fn evidence(&self, id: EvidenceId) -> &Evidence {
+        &self.parts.evidence_rows[id.index()]
+    }
+    pub(crate) fn new_tracked_reservation(&self) -> ConstructionReservation {
+        ConstructionReservation::tracked(
+            self.budget_snapshot.execution_memory(),
+            self.lowering_memory.clone(),
+        )
+    }
+    pub(crate) fn obligation_memory_stop(
+        &self,
+        error: MemoryBudgetExceeded,
+    ) -> BuilderAdmissionError {
+        self.memory_stop(error)
+    }
+
     /// Values with an intrinsic identity, producer, or explicit value gap.
     /// Call only after lowering has finished scheduling the procedure.
     #[doc(hidden)]
@@ -1227,7 +1252,8 @@ impl ProcedureCfgBuilder {
             .map_err(|_| BuilderAdmissionError::IndexOverflow("value"))?;
         assert_eq!(value.id, id, "values must use dense builder IDs");
         let owned_text_bytes = match &value.kind {
-            crate::analyzer::semantic::SemanticValueKind::LanguageDefined(name) => name.len(),
+            crate::analyzer::semantic::SemanticValueKind::LanguageDefined(text)
+            | crate::analyzer::semantic::SemanticValueKind::ConstantString(text) => text.len(),
             crate::analyzer::semantic::SemanticValueKind::Parameter {
                 multiplicity, name, ..
             } => name
@@ -4676,9 +4702,16 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22065: the CFG builder retained constant strings without charging their UTF-8 bytes"
+    )]
     fn builder_budget_charges_owned_value_kind_and_rest_domain_text() {
         let baseline = builder().prospective_work().owned_text_bytes;
         for (kind, text_bytes) in [
+            (
+                SemanticValueKind::ConstantString("a\u{1f600}".into()),
+                "a\u{1f600}".len(),
+            ),
             (
                 SemanticValueKind::LanguageDefined("language-value".into()),
                 "language-value".len(),
@@ -4704,19 +4737,27 @@ mod tests {
                 "parameter-name".len(),
             ),
         ] {
+            let value = SemanticValue {
+                actual_borrow: Default::default(),
+                static_type_origin: None,
+                static_type_class: Default::default(),
+                id: ValueId::new(0),
+                kind,
+                source: SourceMappingId::new(0),
+                evidence: EvidenceId::new(0),
+            };
+            let mut exact = builder_with_owned_text_limit(baseline + text_bytes);
+            exact.add_value(value.clone()).expect("exact text budget");
+            assert_eq!(
+                exact.prospective_work().owned_text_bytes,
+                baseline + text_bytes
+            );
+
             let limit = baseline + text_bytes - 1;
             let mut builder = builder_with_owned_text_limit(limit);
             let before = builder.prospective_work();
             let error = builder
-                .add_value(SemanticValue {
-                    actual_borrow: Default::default(),
-                    static_type_origin: None,
-                    static_type_class: Default::default(),
-                    id: ValueId::new(0),
-                    kind,
-                    source: SourceMappingId::new(0),
-                    evidence: EvidenceId::new(0),
-                })
+                .add_value(value)
                 .expect_err("owned value text must be checked before retention");
 
             let BuilderAdmissionError::Rows(error) = error else {

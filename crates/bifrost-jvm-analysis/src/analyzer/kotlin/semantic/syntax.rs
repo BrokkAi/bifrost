@@ -421,15 +421,15 @@ pub(in crate::analyzer::kotlin::semantic) fn is_compound_assignment(node: Node<'
 pub(in crate::analyzer::kotlin::semantic) enum AssignmentTarget<'tree> {
     /// A bare name: a local, a parameter, or an implicit-receiver member.
     Name(Node<'tree>),
-    /// `base.member = …`
+    /// `base.member = ...`
     Field {
         base: Node<'tree>,
         member: Node<'tree>,
     },
-    /// `base[index] = …`
+    /// `base[index, ...] = ...`
     Index {
         base: Node<'tree>,
-        index: Option<Node<'tree>>,
+        suffix: Node<'tree>,
     },
     /// A target with more than one suffix after its head (`a.b[i].c = ...`).
     /// Its member steps are not lowered yet (#17512); the whole target is
@@ -466,10 +466,9 @@ pub(in crate::analyzer::kotlin::semantic) fn assignment_target(
             .map_or(AssignmentTarget::Opaque(node), |member| {
                 AssignmentTarget::Field { base, member }
             }),
-        Some(suffix) if suffix.kind() == "indexing_suffix" => AssignmentTarget::Index {
-            base,
-            index: first_named_child(suffix),
-        },
+        Some(suffix) if suffix.kind() == "indexing_suffix" => {
+            AssignmentTarget::Index { base, suffix }
+        }
         Some(_) => AssignmentTarget::Opaque(node),
     }
 }
@@ -586,17 +585,26 @@ pub(in crate::analyzer::kotlin::semantic) fn enclosing_property<'tree>(
     })
 }
 
-/// The base and index of an `indexing_expression`.
+/// The runtime indices written in a bracket suffix, in source order.
+pub(in crate::analyzer::kotlin::semantic) fn indexing_suffix_expressions<'tree>(
+    suffix: Node<'tree>,
+) -> Vec<Node<'tree>> {
+    named_children(suffix)
+        .into_iter()
+        .filter(|child| !child.is_extra())
+        .collect()
+}
+
+/// The base and all indices of an `indexing_expression`.
 pub(in crate::analyzer::kotlin::semantic) fn indexing_parts<'tree>(
     node: Node<'tree>,
-) -> Option<(Node<'tree>, Option<Node<'tree>>)> {
+) -> Option<(Node<'tree>, Vec<Node<'tree>>)> {
     let children = named_children(node);
     let base = *children.first()?;
-    let index = children
+    let suffix = children
         .into_iter()
-        .find(|child| child.kind() == "indexing_suffix")
-        .and_then(first_named_child);
-    Some((base, index))
+        .find(|child| child.kind() == "indexing_suffix")?;
+    Some((base, indexing_suffix_expressions(suffix)))
 }
 
 /// The trailing lambda a call passes outside its parentheses.

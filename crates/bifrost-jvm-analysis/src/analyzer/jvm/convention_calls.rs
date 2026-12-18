@@ -1005,6 +1005,89 @@ fn groovy_operator(name: &str) -> bool {
     )
 }
 
+/// Conventions callable from peer JVM languages without a written member name.
+/// Pure respellings are handled by the peer-name index instead.
+pub(super) fn peer_convention(
+    analyzer: &dyn IAnalyzer,
+    cache: &mut FileCache,
+    candidate: &CodeUnit,
+    facts: &DeclFacts,
+    peer_java: bool,
+    peer_kotlin: bool,
+    peer_scala: bool,
+) -> Option<(&'static str, usize)> {
+    let decl = match language_for_file(candidate.source()) {
+        Language::Java => DeclarationLanguage::Java,
+        Language::Kotlin => DeclarationLanguage::Kotlin,
+        Language::Scala => DeclarationLanguage::Scala,
+        _ => return None,
+    };
+    if !(candidate.is_function() || candidate.is_field()) {
+        return None;
+    }
+    let name = if matches!(decl, DeclarationLanguage::Scala) {
+        brokk_bifrost_jvm::scala::resolution::scala_identifier_spelling(candidate.terminal_name())
+    } else {
+        candidate.terminal_name()
+    };
+    if peer_scala && !matches!(decl, DeclarationLanguage::Scala) && name.contains('$') {
+        return Some(("scala-foreign-convention", 2));
+    }
+    if peer_java
+        && matches!(decl, DeclarationLanguage::Kotlin)
+        && candidate.is_field()
+        && name == "value"
+        && facts.kotlin_annotation_component
+    {
+        return Some(("java-annotation-value", 0));
+    }
+    for convention in CONVENTIONS {
+        if matches!(
+            convention,
+            Convention::KotlinBean
+                | Convention::KotlinProperty
+                | Convention::ScalaBean
+                | Convention::KotlinJvmName
+                | Convention::ScalaTargetName
+                | Convention::ScalaEncoded
+                | Convention::GroovyBean
+                | Convention::GroovyOperator
+        ) {
+            continue;
+        }
+        let callers = if matches!(convention, Convention::JavaAnnotation) {
+            Callers {
+                java: true,
+                kotlin: true,
+                scala: true,
+                groovy: false,
+            }
+        } else {
+            convention.callers()
+        };
+        if !((callers.java && peer_java)
+            || (callers.kotlin && peer_kotlin)
+            || (callers.scala && peer_scala))
+        {
+            continue;
+        }
+        if !matches!(
+            convention.admit(decl, analyzer, cache, candidate, facts, name),
+            Admission::Impossible
+        ) {
+            let peer = if callers.java && peer_java {
+                0
+            } else if callers.kotlin && peer_kotlin {
+                1
+            } else {
+                2
+            };
+            return Some((convention.reason(decl, name, facts), peer));
+        }
+    }
+    None
+}
+
 pub(crate) fn classify(
     analyzer: &dyn IAnalyzer,
     cache: &mut FileCache,
@@ -1060,4 +1143,63 @@ pub(crate) fn classify(
         };
     }
     ConventionCall::NotApplicable
+}
+
+#[cfg(test)]
+mod multi_root_caller_language_tests {
+    use super::*;
+    use crate::analyzer::JavaAnalyzer;
+    use brokk_bifrost_core::analyzer::project::MultiRootProject;
+
+    fn presence(roots: &[(&str, &[(&str, &str)])]) -> (bool, bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let mut paths = Vec::new();
+        for (name, files) in roots {
+            let root = base.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            for (file, contents) in *files {
+                std::fs::write(root.join(file), contents).unwrap();
+            }
+            paths.push(root);
+        }
+        let analyzer = JavaAnalyzer::from_project(MultiRootProject::new(paths).unwrap());
+        let present = LanguagePresence::from_analyzer(&analyzer);
+        (present.java, present.kotlin)
+    }
+
+    #[test]
+    fn sibling_roots_report_the_caller_languages_they_hold() {
+        // Certified and row-free: only the roots' own files count.
+        assert_eq!(
+            presence(&[
+                ("first", &[("A.java", "class A {}")]),
+                ("second", &[("notes.txt", "x")]),
+            ]),
+            (true, false)
+        );
+        assert_eq!(
+            presence(&[
+                ("first", &[("A.java", "class A {}")]),
+                ("second", &[("B.kt", "class B")]),
+            ]),
+            (true, true)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_omission_keeps_every_caller_language_possible() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        for name in ["first", "second"] {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+        }
+        std::fs::write(base.join("first/A.java"), "class A {}").unwrap();
+        std::os::unix::fs::symlink(base.join("first/A.java"), base.join("second/link.kt")).unwrap();
+        let project = MultiRootProject::new([base.join("first"), base.join("second")]).unwrap();
+        let analyzer = JavaAnalyzer::from_project(project);
+        let present = LanguagePresence::from_analyzer(&analyzer);
+        assert!(present.java && present.kotlin && present.scala && present.groovy);
+    }
 }

@@ -1351,6 +1351,7 @@ fn class_kind_from_grammar(words: &[&str]) -> LspSymbolKind {
 /// that is a file scope or synthetic is not listed, and its children move up
 /// one level.
 fn document_symbols(analyzer: &dyn IAnalyzer, file: &ProjectFile) -> LspResponse {
+    let query = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(analyzer);
     let by_position = |units: Vec<CodeUnit>| {
         let mut keyed: Vec<(usize, String, CodeUnit)> = units
             .into_iter()
@@ -1397,7 +1398,14 @@ fn document_symbols(analyzer: &dyn IAnalyzer, file: &ProjectFile) -> LspResponse
                 .map(|child| (child, child_depth)),
         );
     }
-    LspResponse::new(LspBody::DocumentSymbols(symbols))
+    let mut response = LspResponse::new(LspBody::DocumentSymbols(symbols));
+    if let Err(reason) = query.read_completion() {
+        response.notes.push(format!(
+            "Note: incomplete ({}); document symbols may be missing.",
+            reason.label()
+        ));
+    }
+    response
 }
 
 const WORKSPACE_SYMBOL_LIMIT: usize = 100;

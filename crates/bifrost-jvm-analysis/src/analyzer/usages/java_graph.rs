@@ -6,6 +6,7 @@
 //! traits), the inverted pass's fan-out and its two `FileState` decoders, the
 //! Java-to-Scala cross-language scan, and the dead-code bulk routing predicate.
 
+use brokk_bifrost_analysis::analyzer::usages::inverted_edges::RootedUsageEdges;
 use brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec;
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
@@ -396,7 +397,7 @@ pub(crate) fn build_rooted_java_usage_edges<F>(
     analyzer: &dyn IAnalyzer,
     callers: &HashSet<String>,
     keep_file: F,
-) -> Option<UsageEdges>
+) -> Option<RootedUsageEdges>
 where
     F: Fn(&ProjectFile) -> bool + Sync,
 {

@@ -141,17 +141,6 @@ impl brokk_bifrost_resolution::store_declaration_api::AnalyzerStoreDeclarationIn
             kind,
         )
     }
-    fn declaration_candidate_rows_with_primary_ranges_for_langs(
-        &self,
-        langs: &[String],
-        generations: &HashMap<String, GenerationId>,
-    ) -> Result<Vec<(HydratedCandidateRow, Option<Range>)>> {
-        AnalyzerStore::declaration_candidate_rows_with_primary_ranges_for_langs(
-            self,
-            langs,
-            generations,
-        )
-    }
     fn declaration_member_rows_for_owner_for_langs_limited(
         &self,
         langs: &[String],
@@ -251,7 +240,7 @@ impl brokk_bifrost_resolution::store_declaration_api::AnalyzerStoreDeclarationIn
         langs: &[String],
         generations: &HashMap<String, GenerationId>,
         entries: &[(String, BlobKey)],
-    ) -> Result<Vec<HydratedMountedCandidateRow>> {
+    ) -> Result<(Vec<HydratedMountedCandidateRow>, Vec<String>)> {
         AnalyzerStore::mounted_declaration_rows_for_files(
             self,
             workspace_snapshots,
@@ -265,7 +254,7 @@ impl brokk_bifrost_resolution::store_declaration_api::AnalyzerStoreDeclarationIn
         workspace_snapshots: &WorkspaceSnapshots,
         langs: &[String],
         generations: &HashMap<String, GenerationId>,
-    ) -> Result<Vec<HydratedMountedCandidateRow>> {
+    ) -> Result<(Vec<HydratedMountedCandidateRow>, Vec<String>)> {
         AnalyzerStore::mounted_declaration_rows_for_langs(
             self,
             workspace_snapshots,
@@ -279,13 +268,24 @@ impl brokk_bifrost_resolution::store_declaration_api::AnalyzerStoreDeclarationIn
         langs: &[String],
         generations: &HashMap<String, GenerationId>,
         cancellation: &CancellationToken,
-    ) -> Result<Option<Vec<HydratedMountedCandidatePrimaryRangeRow>>> {
+    ) -> Result<Option<(Vec<HydratedMountedCandidatePrimaryRangeRow>, Vec<String>)>> {
         AnalyzerStore::mounted_declaration_rows_with_primary_ranges_for_langs(
             self,
             workspace_snapshots,
             langs,
             generations,
             cancellation,
+        )
+    }
+    fn declaration_candidate_rows_with_primary_ranges_for_langs(
+        &self,
+        langs: &[String],
+        generations: &HashMap<String, GenerationId>,
+    ) -> Result<Vec<(HydratedCandidateRow, Option<Range>)>> {
+        AnalyzerStore::declaration_candidate_rows_with_primary_ranges_for_langs(
+            self,
+            langs,
+            generations,
         )
     }
     fn path_symbol_rows_by_fqns_set_at_snapshots(

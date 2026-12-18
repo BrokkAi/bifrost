@@ -1003,6 +1003,13 @@ impl<'a> AnalyzerDefinitionLookup<'a> {
         identifiers: &[String],
         values: Vec<RelationalDefinitionValue>,
     ) -> Vec<CodeUnit> {
+        // Set membership on the two spellings `identifier_addresses_target`
+        // compares keeps this linear in rows plus identifiers; a batch can
+        // carry many identifiers and many returned rows at once.
+        let wanted = identifiers
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<&str>>();
         let mut units = values
             .into_iter()
             .flat_map(|value| match value {
@@ -1010,9 +1017,8 @@ impl<'a> AnalyzerDefinitionLookup<'a> {
                 _ => panic!("an identifier query returned the wrong result shape"),
             })
             .filter(|unit| {
-                identifiers.iter().any(|identifier| {
-                    crate::analyzer::common::identifier_addresses_target(unit, identifier)
-                })
+                wanted.contains(unit.identifier())
+                    || wanted.contains(crate::analyzer::common::source_identifier_for_target(unit))
             })
             .collect::<Vec<_>>();
         sort_units(&mut units);
@@ -1559,6 +1565,22 @@ impl BoundedDefinitionLookup for AnalyzerDefinitionLookup<'_> {
         sort_units(&mut units);
         units.dedup();
         units
+    }
+
+    fn identifiers_in_language(
+        &self,
+        language: Language,
+        identifiers: &[String],
+    ) -> std::io::Result<Vec<CodeUnit>> {
+        if identifiers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let questions = Self::identifier_queries(language, identifiers, None);
+        let values = self.query_values(language, questions);
+        if !self.can_publish() {
+            return Err(std::io::Error::other("identifier batch did not complete"));
+        }
+        Ok(Self::identifier_units_from_values(identifiers, values))
     }
 
     fn identifier(&self, ident: &str) -> Vec<CodeUnit> {

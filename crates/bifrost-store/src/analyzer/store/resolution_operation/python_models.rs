@@ -568,6 +568,7 @@ pub(super) fn classify(
     } else {
         row.completion.clone()
     };
+    completion = context.super_receiver_completion(&completion);
     if matches!(row.receiver, ResolutionSlotValue::Runtime { .. }) {
         context.apply_super_class_replacements(
             access,
@@ -592,7 +593,7 @@ pub(super) fn classify(
     Ok(AccessRowPoll::Ready(super::demand_closure::Read::ready(
         Box::new(AccessFacts {
             member_owner: None,
-            ordered_range: None,
+            ordered_range: context.super_ordered_range(access, row.receiver),
             alternative: super::python_members::receiver_world_alternative(row.receiver),
             group: AccessGroupId(0),
             within_group: Box::new([key]),

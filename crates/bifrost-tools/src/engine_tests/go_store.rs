@@ -442,6 +442,7 @@ mod tests {
                         &[(path.into(), key.clone())],
                     )
                     .unwrap()
+                    .0
                     .is_empty()
             );
             #[expect(

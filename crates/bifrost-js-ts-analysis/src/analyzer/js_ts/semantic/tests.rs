@@ -60,7 +60,9 @@ fn wrapped_member_calls_keep_bound_receiver() {
                 ("(obj[k] as Fn)()", true),
                 ("(0, obj.m)()", false),
                 ("(obj.m as )()", false),
-                ("(obj.m!)()", false),
+                ("(obj.m!)()", true),
+                ("obj.m!()", true),
+                ("(obj.m<Fn>)()", true),
             ],
         ),
     ] {
@@ -3249,6 +3251,11 @@ fn array_index_keys_normalize_decimal_integer_tokens_only() {
         values[00];
         values[1];
         values[1.0];
+        values[010];
+        values[08];
+        values[0o10];
+        values[0x10];
+        values[0b10];
         values["0"];
     "#;
     let mut parser = tree_sitter::Parser::new();
@@ -3265,11 +3272,16 @@ fn array_index_keys_normalize_decimal_integer_tokens_only() {
                 .is_some_and(|parent| parent.kind() == "subscript_expression")
         })
         .collect::<Vec<_>>();
-    assert_eq!(indices.len(), 4);
+    assert_eq!(indices.len(), 9);
     assert_eq!(constant_array_index(source, indices[0]), Some(0));
     assert_eq!(constant_array_index(source, indices[1]), Some(0));
     assert_eq!(constant_array_index(source, indices[2]), Some(1));
     assert_eq!(constant_array_index(source, indices[3]), None);
+    assert_eq!(constant_array_index(source, indices[4]), None);
+    assert_eq!(constant_array_index(source, indices[5]), None);
+    assert_eq!(constant_array_index(source, indices[6]), Some(8));
+    assert_eq!(constant_array_index(source, indices[7]), Some(16));
+    assert_eq!(constant_array_index(source, indices[8]), Some(2));
     assert_eq!(
         stable_member_key(source, indices[0]).as_deref(),
         Some("number:0")
@@ -3277,6 +3289,12 @@ fn array_index_keys_normalize_decimal_integer_tokens_only() {
     assert_eq!(
         stable_member_key(source, indices[1]).as_deref(),
         Some("number:0")
+    );
+    assert_eq!(stable_member_key(source, indices[4]), None);
+    assert_eq!(stable_member_key(source, indices[5]), None);
+    assert_eq!(
+        stable_member_key(source, indices[6]).as_deref(),
+        Some("number:8")
     );
 }
 
@@ -4032,6 +4050,105 @@ fn js_ts_update_conversion_stays_open_unless_the_binding_holds_only_primitives()
             "{flavor:?}: a program binding is writable from other scripts"
         );
     }
+}
+
+#[test]
+#[hardwon(
+    "#21899: a direct eval or with statement can write a binding the primitive proof trusted"
+)]
+fn dynamic_scope_keeps_update_conversion_open() {
+    fn conversion_gaps(parts: &ProcedureSemanticsParts) -> usize {
+        parts
+            .gaps
+            .iter()
+            .filter(|gap| {
+                gap.capability == SemanticCapability::Calls
+                    && gap.impacts.contains(SemanticGapImpact::CallEvaluation)
+            })
+            .count()
+    }
+    // The update's own conversion gaps: lower the body with and without it.
+    let update_gaps = |flavor: NumericFlavor, body: &str| {
+        let lower = |tail: &str| {
+            let source = format!("function f(o) {{ let i = 0; {body} {tail} }}");
+            conversion_gaps(&flavor.lower(&source))
+        };
+        lower("i++;") - lower("")
+    };
+    let javascript_forms = [
+        // Control: no dynamic scope keeps the proof (the first case of the
+        // update conversion test above).
+        ("", 0),
+        // An indirect eval cannot see function locals.
+        ("(0, eval)(\"i = o\");", 0),
+        ("eval(\"i = o\");", 2),
+        ("(eval)(\"i = o\");", 2),
+        // A sibling closure's eval still writes the shared binding.
+        ("function a() { eval(\"i = o\"); }", 2),
+        ("with (o) { i++; }", 2),
+    ];
+    let typescript_forms = [
+        ("eval!(\"i = o\");", 2),
+        ("(eval<string>)(\"i = o\");", 2),
+        ("(eval as any)(\"i = o\");", 2),
+    ];
+    for flavor in NumericFlavor::ALL {
+        for (body, expected) in javascript_forms {
+            assert_eq!(update_gaps(flavor, body), expected, "{flavor:?}: {body}");
+        }
+    }
+    for flavor in [NumericFlavor::TypeScript, NumericFlavor::Tsx] {
+        for (body, expected) in typescript_forms {
+            assert_eq!(update_gaps(flavor, body), expected, "{flavor:?}: {body}");
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21899: a runtime instantiation expression dropped its operand during lowering")]
+fn runtime_instantiation_expression_lowers_its_operand() {
+    for source in [
+        "function make() {} function f() { (make())<string>; }",
+        "function make() {} function f() { make()<string>; }",
+    ] {
+        let parts = lower_typescript_source(source);
+        let f = parts
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+            .expect("f lowered");
+        assert!(
+            f.call_sites
+                .iter()
+                .any(|site| mapped_text(f, source, site.source) == "make()"),
+            "{source}: {:?}",
+            f.call_sites
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21899: an optional chain ended at a runtime instantiation expression")]
+fn optional_chain_continues_through_runtime_instantiation_expression() {
+    let source = "a?.b<T>.c;";
+    let prepared = prepare_typescript_source(source);
+    let root = prepared.tree().root_node();
+    let member = root
+        .named_child(0)
+        .and_then(|statement| statement.named_child(0))
+        .filter(|node| node.kind() == "member_expression")
+        .unwrap_or_else(|| panic!("{}", root.to_sexp()));
+    assert!(
+        member
+            .child_by_field_name("object")
+            .is_some_and(|object| object.kind() == "instantiation_expression"),
+        "{}",
+        root.to_sexp()
+    );
+    assert!(
+        crate::analyzer::js_ts::semantic::syntax::continuous_optional_chain(member),
+        "{}",
+        root.to_sexp()
+    );
 }
 
 #[test]
@@ -7612,6 +7729,41 @@ fn module_const_tdz_edges_reach_catch_in_functions_and_closures() {
 }
 
 #[test]
+#[hardwon("#21899: erased wrappers hid a direct eval from module binding stability")]
+fn wrapped_direct_eval_makes_module_bindings_unstable() {
+    for source in [
+        "const a='safe'; function g(){(eval)(''); sink(a)}",
+        "const a='safe'; function g(){eval!(''); sink(a)}",
+        "const a='safe'; function g(){(eval<string>)(''); sink(a)}",
+        "const a='safe'; function g(){(eval as any)(''); sink(a)}",
+        "const a='safe'; function outer(){eval!(''); return ()=>sink(a)}",
+    ] {
+        let parts = lower_typescript_source(source);
+        assert!(
+            parts.iter().any(|p| p.gaps.iter().any(|g| matches!(
+                g.capability,
+                SemanticCapability::StaticMemory | SemanticCapability::LocalFlow
+            ))),
+            "{source}: {parts:?}"
+        );
+    }
+    // A comma-form indirect eval stays stable.
+    let source = "const a='safe'; function g(){(0, eval)(''); return a}";
+    let parts = lower_typescript_source(source);
+    let g = parts
+        .iter()
+        .find(|p| p.locator.declaration().last_segment_name() == Some("g"))
+        .unwrap();
+    assert!(
+        !g.gaps
+            .iter()
+            .any(|gap| gap.detail.as_ref() == "module binding read has no modeled value"),
+        "{:?}",
+        g.gaps
+    );
+}
+
+#[test]
 fn module_const_qualification_rejects_nonliteral_and_dynamic_bindings() {
     for lower in [
         lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
@@ -8802,5 +8954,290 @@ fn nonthrowing_property_reference_controls() {
                 || g.detail.as_ref().starts_with("property deletion")),
             "{body}"
         );
+    }
+}
+
+#[test]
+#[hardwon("#22031: literal array holes and spreads lost element stores and effects")]
+fn literal_array_stores_keep_indices_and_spread_gap() {
+    for procedures in [
+        lower_javascript_parts("function f(a,b,x) { return [a, /*hole*/, b, ...x, a]; }"),
+        lower_typescript_source("function f(a,b,x) { return [a, /*hole*/, b, ...x, a]; }"),
+    ] {
+        let mut indices = Vec::new();
+        let mut found_gap = false;
+        let mut found_calls = false;
+        for procedure in procedures {
+            for point in &procedure.points {
+                for event in &point.events {
+                    if let SemanticEffect::MemoryStore {
+                        location,
+                        kind: MemoryAccessKind::Index,
+                        ..
+                    } = event.effect
+                        && let MemoryLocationKind::Index {
+                            index: Some(value),
+                            constant_index: Some(index),
+                            ..
+                        } = procedure.memory_locations[location.index()].kind
+                    {
+                        assert!(
+                            matches!(procedure.values[value.index()].kind, SemanticValueKind::UnsignedInteger(n) if n == index)
+                        );
+                        indices.push(index);
+                    }
+                }
+            }
+            found_gap |= procedure.gaps.iter().any(|gap| {
+                gap.capability == SemanticCapability::IndexMemory
+                    && gap.impacts == brokk_bifrost_analysis::analyzer::semantic::SemanticGapImpacts::single(brokk_bifrost_analysis::analyzer::semantic::SemanticGapImpact::HeapWrite)
+                    && gap.discharge == SemanticGapDischarge::ModeledEffectPartition
+                    && gap.kind == SemanticGapKind::Unsupported
+                    && matches!(gap.subject, SemanticGapSubject::Value(_))
+            });
+            found_calls |= procedure.gaps.iter().any(|gap| {
+                gap.capability == SemanticCapability::Calls
+                    && gap.detail.as_ref() == "literal spread may invoke user code and mutate state"
+                    && procedure.control_edges.iter().any(|edge| {
+                        edge.source_point == gap.point && edge.kind == ControlEdgeKind::Exceptional
+                    })
+            });
+        }
+        assert_eq!(indices, vec![0, 2]);
+        assert!(found_gap && found_calls);
+    }
+}
+
+#[test]
+#[hardwon("#22031: non-plain object writes lacked an incomplete result and throwing effects")]
+fn non_plain_object_literals_record_unmodeled_writes_and_calls() {
+    for expression in [
+        "{a:'clean', a:t}",
+        "{[k]:t}",
+        "{...xs}",
+        "{get a(){return t;}}",
+    ] {
+        let source = format!("function f(t,k,xs) {{ return {expression}; }}");
+        for procedures in [
+            lower_javascript_parts(&source),
+            lower_typescript_source(&source),
+        ] {
+            assert!(
+                procedures
+                    .iter()
+                    .flat_map(|p| &p.gaps)
+                    .any(|g| g.capability == SemanticCapability::Values
+                        && g.discharge == SemanticGapDischarge::DataDependency
+                        && g.impacts == brokk_bifrost_analysis::analyzer::semantic::SemanticGapImpacts::for_gap_with_discharge(g.capability, g.subject, g.discharge)
+                        && g.kind == SemanticGapKind::Unsupported
+                        && matches!(g.subject, SemanticGapSubject::Value(_))),
+                "{expression}"
+            );
+            if expression.starts_with("{[") || expression.starts_with("{...") {
+                assert!(
+                    procedures.iter().any(|p| p.gaps.iter().any(|g| g.capability
+                        == SemanticCapability::Calls
+                        && p.control_edges
+                            .iter()
+                            .any(|e| e.source_point == g.point
+                                && e.kind == ControlEdgeKind::Exceptional))),
+                    "{expression}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon(
+    "#22031: synthetic array literal indices shared element AST identities and subscript values"
+)]
+fn synthetic_array_literal_indices_stay_separate_from_elements_and_subscripts() {
+    let source = "function f(x) { const a = [x]; return a[0]; }";
+    let elem_start = source.find("[x]").expect("array literal") + 1;
+    let elem_end = elem_start + 1;
+    let sub_start = source.find("a[0]").expect("subscript") + 2;
+    let sub_end = sub_start + 1;
+    for procedures in [
+        lower_javascript_parts(source),
+        lower_typescript_source(source),
+    ] {
+        let proc = procedures
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+            .expect("function f");
+        let (store_index, store_value) = proc
+            .points
+            .iter()
+            .flat_map(|point| &point.events)
+            .find_map(|event| {
+                let SemanticEffect::MemoryStore {
+                    location,
+                    value,
+                    kind: MemoryAccessKind::Index,
+                } = event.effect
+                else {
+                    return None;
+                };
+                let MemoryLocationKind::Index {
+                    index: Some(index),
+                    constant_index: Some(0),
+                    ..
+                } = proc.memory_locations[location.index()].kind
+                else {
+                    return None;
+                };
+                Some((index, value))
+            })
+            .expect("array literal element store");
+        let load_index = proc
+            .points
+            .iter()
+            .flat_map(|point| &point.events)
+            .find_map(|event| {
+                let SemanticEffect::MemoryLoad {
+                    location,
+                    kind: MemoryAccessKind::Index,
+                    ..
+                } = event.effect
+                else {
+                    return None;
+                };
+                let MemoryLocationKind::Index {
+                    index: Some(index),
+                    constant_index: Some(0),
+                    ..
+                } = proc.memory_locations[location.index()].kind
+                else {
+                    return None;
+                };
+                Some(index)
+            })
+            .expect("subscript load");
+        assert_ne!(
+            store_index, load_index,
+            "synthetic literal index must stay distinct from explicit subscript literal"
+        );
+        let synthetic_mapping =
+            &proc.source_mappings[proc.values[store_index.index()].source.index()];
+        assert_eq!(
+            synthetic_mapping.kind,
+            SourceMappingKind::Synthetic,
+            "synthetic literal index must use a Synthetic source mapping"
+        );
+        assert!(
+            synthetic_mapping.ast_identity.is_none(),
+            "synthetic literal index must not carry an AST identity"
+        );
+        let synthetic_span = synthetic_mapping.locator.anchor().span();
+        assert_eq!(
+            synthetic_span.start_byte(),
+            synthetic_span.end_byte(),
+            "synthetic literal index must use a zero-width anchor so neither the array nor element selects it"
+        );
+        assert_ne!(
+            (
+                synthetic_span.start_byte() as usize,
+                synthetic_span.end_byte() as usize
+            ),
+            (elem_start, elem_end),
+            "synthetic literal index must not share the element expression's span"
+        );
+        let elem_mapping = &proc.source_mappings[proc.values[store_value.index()].source.index()];
+        let elem_span = elem_mapping.locator.anchor().span();
+        assert_eq!(
+            (
+                elem_span.start_byte() as usize,
+                elem_span.end_byte() as usize
+            ),
+            (elem_start, elem_end)
+        );
+        let sub_mapping = &proc.source_mappings[proc.values[load_index.index()].source.index()];
+        assert_eq!(sub_mapping.kind, SourceMappingKind::Exact);
+        let sub_span = sub_mapping.locator.anchor().span();
+        assert_eq!(
+            (sub_span.start_byte() as usize, sub_span.end_byte() as usize),
+            (sub_start, sub_end)
+        );
+    }
+}
+
+#[test]
+#[hardwon(
+    "#22031: interning constant subscript values dropped source mappings for equivalent numeric literals"
+)]
+fn equivalent_numeric_subscript_literals_keep_distinct_source_mappings() {
+    let source = "function f(a) { return a[16] + a[0x10] + a[0] + a[0x0]; }";
+    let expected_tokens = [
+        ("16", 16u128),
+        ("0x10", 16u128),
+        ("0", 0u128),
+        ("0x0", 0u128),
+    ];
+    let expected_spans: Vec<_> = expected_tokens
+        .iter()
+        .map(|(tok, idx)| {
+            let needle = format!("a[{tok}]");
+            let start = source.find(&needle).expect(&needle) + 2;
+            (start, start + tok.len(), *idx)
+        })
+        .collect();
+    for procedures in [
+        lower_javascript_parts(source),
+        lower_typescript_source(source),
+    ] {
+        let proc = procedures
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+            .expect("function f");
+        let load_indices: Vec<_> = proc
+            .points
+            .iter()
+            .flat_map(|point| &point.events)
+            .filter_map(|event| {
+                let SemanticEffect::MemoryLoad {
+                    location,
+                    kind: MemoryAccessKind::Index,
+                    ..
+                } = event.effect
+                else {
+                    return None;
+                };
+                let MemoryLocationKind::Index {
+                    index: Some(index),
+                    constant_index: Some(constant_index),
+                    ..
+                } = proc.memory_locations[location.index()].kind
+                else {
+                    return None;
+                };
+                Some((index, constant_index))
+            })
+            .collect();
+        assert_eq!(
+            load_indices.len(),
+            expected_spans.len(),
+            "expected one index load per subscript literal: {load_indices:?}"
+        );
+        let unique_values: std::collections::HashSet<_> =
+            load_indices.iter().map(|(val, _)| *val).collect();
+        assert_eq!(
+            unique_values.len(),
+            expected_spans.len(),
+            "equivalent numeric subscript literals must retain distinct ValueIds: {load_indices:?}"
+        );
+        for ((index_value, constant_index), (exp_start, exp_end, exp_index)) in
+            load_indices.iter().zip(expected_spans.iter())
+        {
+            assert_eq!(constant_index, exp_index);
+            let mapping = &proc.source_mappings[proc.values[index_value.index()].source.index()];
+            assert_eq!(mapping.kind, SourceMappingKind::Exact);
+            let span = mapping.locator.anchor().span();
+            assert_eq!(
+                (span.start_byte() as usize, span.end_byte() as usize),
+                (*exp_start, *exp_end),
+                "subscript literal must retain its exact source span"
+            );
+        }
     }
 }

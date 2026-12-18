@@ -1215,6 +1215,12 @@ impl<P: RootProvider> AsDynRootProvider for P {
 }
 
 pub trait RootProvider: AsDynRootProvider {
+    /// Stable authority for this provider, if its inputs are attested.
+    /// Called for every root at lookup and retention; must not record reads, gaps, or perform I/O.
+    fn provider_authority(&self) -> Option<[u8; 32]> {
+        None
+    }
+
     /// Certifies an external Go type leaf of a compared signature against the
     /// selected owner this provider's current close attempt recorded.
     fn certify_external_owner(
@@ -1460,6 +1466,7 @@ pub enum BatchOutcome {
 struct Task<'a> {
     root: ReferenceKey,
     memo_key: Option<RootMemoKey>,
+    memo_key_attempted: bool,
     memo_prefix_ready: bool,
     frame: Option<DemandFactEvaluationTask<'a>>,
     answer: Option<FactResolutionAnswer>,
@@ -2003,8 +2010,11 @@ impl<'a> Scheduler<'a> {
         &mut self,
         operation: &mut Resources<'_, 'a>,
         root_task_count: usize,
+        provider: Option<&dyn RootProvider>,
     ) -> StoreResult<()> {
-        self.retain_completed_roots(operation);
+        if let Some(provider) = provider {
+            self.retain_completed_roots(operation, provider);
+        }
         let completions = self.tasks[..root_task_count]
             .iter()
             .enumerate()
@@ -2144,6 +2154,7 @@ impl<'a> Scheduler<'a> {
         self.tasks.push(Task {
             root,
             memo_key: None,
+            memo_key_attempted: false,
             memo_prefix_ready: false,
             frame: Some(DemandFactEvaluationTask::new(state)),
             answer: None,
@@ -2335,13 +2346,16 @@ impl<'a> Scheduler<'a> {
         DemandForwardReadiness::Ready
     }
 
-    fn retain_completed_roots(&self, operation: &Resources<'_, '_>) {
+    fn retain_completed_roots(&self, operation: &Resources<'_, '_>, provider: &dyn RootProvider) {
+        if operation.session.completed_root_retention_blocked() {
+            return;
+        }
         if let Some((memo, _, _)) = operation.completed_roots {
             for task in &self.tasks {
                 if let (Some(key), Some(answer)) = (&task.memo_key, &task.answer)
                     && task.memo_prefix_ready
                 {
-                    memo.retain(key, answer, operation.session);
+                    memo.retain(key, answer, operation.session, provider);
                 }
             }
         }
@@ -3441,7 +3455,7 @@ fn resolve_admitted_batch<'a>(
         |scheduler| scheduler.completed_prefix >= root_task_count,
     )? {
         SchedulerOutcome::Ready(mut scheduler) => {
-            scheduler.retain_completed_roots(operation);
+            scheduler.retain_completed_roots(operation, provider.as_dyn_root_provider());
             Ok(BatchOutcome::Ready(scheduler.take_root_resolutions(
                 &root_tasks,
                 root_task_count,
@@ -3449,7 +3463,11 @@ fn resolve_admitted_batch<'a>(
             )))
         }
         SchedulerOutcome::Incomplete(mut scheduler, mut outcome) => {
-            scheduler.finish_incomplete_roots(operation, root_task_count)?;
+            scheduler.finish_incomplete_roots(
+                operation,
+                root_task_count,
+                Some(provider.as_dyn_root_provider()),
+            )?;
             if operation.session.cancellation.is_cancelled()
                 || operation.session.resolution_stopped()
             {
@@ -4229,10 +4247,23 @@ fn poll_round<'a>(
                 .evaluation
                 .as_ref()
                 .expect("task is between polls");
-            if task.memo_key.is_none() {
+            if !task.memo_key_attempted && evaluation.root_seed.is_some() {
+                task.memo_key_attempted = true;
                 task.memo_key = evaluation.root_seed.as_ref().and_then(|seed| {
-                    RootMemoKey::new(operation.session, task.root, seed, access, context)
+                    RootMemoKey::new(
+                        operation.session,
+                        task.root,
+                        seed,
+                        access,
+                        context,
+                        provider.as_dyn_root_provider(),
+                    )
                 });
+                if task.memo_key.as_ref().is_some_and(|key| {
+                    !key.matches_authority(operation.session, provider.as_dyn_root_provider())
+                }) {
+                    task.memo_key = None;
+                }
                 task.memo_key
                     .as_ref()
                     .and_then(|key| memo.lookup(key, operation.session))
@@ -4705,6 +4736,7 @@ fn poll_round<'a>(
                 }
             }
             DemandFactEvaluationPoll::AwaitingLanguageCallContext(reference, site) => {
+                operation.session.block_completed_root_retention();
                 let Some(source) = operation.session.typed_source.selected_type_heads() else {
                     return Ok(RoundOutcome::Cancelled);
                 };
@@ -5290,7 +5322,7 @@ fn select_with_frame<'source>(
                 .take()
                 .expect("requested selection is ready");
             let completion = selection.completion.clone();
-            scheduler.retain_completed_roots(resources);
+            scheduler.retain_completed_roots(resources, provider.as_dyn_root_provider());
             Ok((Some(selection), completion, None))
         }
         SchedulerOutcome::Incomplete(_, outcome) | SchedulerOutcome::Terminal(outcome) => {
@@ -5883,7 +5915,7 @@ fn finish_prepared_relation<'source>(
         scheduler.relations[relation].closed
     })? {
         SchedulerOutcome::Ready(scheduler) => {
-            scheduler.retain_completed_roots(resources);
+            scheduler.retain_completed_roots(resources, provider.as_dyn_root_provider());
             Ok(EndpointPreparation::Ready(
                 scheduler.relations[relation]
                     .completion
@@ -6466,7 +6498,8 @@ mod tests {
         resolution_session: Option<&ResolutionSession>,
         run: impl FnOnce(&mut Resources<'_, '_>),
     ) {
-        let source = PreloadedFactResolutionService::from_lowered_fragments([], []);
+        let mut source = PreloadedFactResolutionService::from_lowered_fragments([], []);
+        source.typed_authority = Some([0x51; 32]);
         with_source_resources(&source, resolution_session, run);
     }
 
@@ -6650,7 +6683,9 @@ mod tests {
             ));
             scheduler.relations[id].waits_on.push(id);
             scheduler.runnable.clear();
-            scheduler.finish_incomplete_roots(resources, 1).unwrap();
+            scheduler
+                .finish_incomplete_roots(resources, 1, None)
+                .unwrap();
             assert!(
                 scheduler.tasks[task]
                     .answer
@@ -7515,6 +7550,7 @@ mod tests {
                     &seed,
                     7,
                     [0x42; 32],
+                    &super::super::completed_roots::TestProvider,
                 )
                 .unwrap()
             });
@@ -7540,7 +7576,12 @@ mod tests {
                     Vec::new(),
                     answer.binding().completion().clone(),
                 );
-                memo.retain(key, &answer, resources.session);
+                memo.retain(
+                    key,
+                    &answer,
+                    resources.session,
+                    &super::super::completed_roots::TestProvider,
+                );
             }
             for (key, gap) in keys.iter().zip(gaps) {
                 let warm = memo.lookup(key, resources.session).unwrap();
@@ -7567,6 +7608,7 @@ mod tests {
                     &seed,
                     access,
                     context,
+                    &super::super::completed_roots::TestProvider,
                 )
                 .unwrap();
                 assert!(memo.lookup(&key, resources.session).is_none());
@@ -7593,9 +7635,15 @@ mod tests {
                 &seed,
                 9,
                 [0x42; 32],
+                &super::super::completed_roots::TestProvider,
             )
             .unwrap();
-            memo.retain(&nested_stop_key, &answer, resources.session);
+            memo.retain(
+                &nested_stop_key,
+                &answer,
+                resources.session,
+                &super::super::completed_roots::TestProvider,
+            );
             assert!(memo.lookup(&nested_stop_key, resources.session).is_none());
         });
     }
@@ -7630,6 +7678,7 @@ mod tests {
                     &seed,
                     7,
                     [0x42; 32],
+                    &super::super::completed_roots::TestProvider,
                 )
                 .unwrap()
             };
@@ -7648,7 +7697,12 @@ mod tests {
                 ResolutionCompletion::Complete,
                 resources.session.cancellation,
             );
-            memo.retain(&before, &answer, resources.session);
+            memo.retain(
+                &before,
+                &answer,
+                resources.session,
+                &super::super::completed_roots::TestProvider,
+            );
             let warm = memo
                 .lookup(&after, resources.session)
                 .expect("the answer stored under the earlier allowance is found");
@@ -7673,7 +7727,12 @@ mod tests {
                 .into_boxed_slice(),
             }));
             let other = SelectedDemandState::default();
-            other.retain(&before, &stopped, resources.session);
+            other.retain(
+                &before,
+                &stopped,
+                resources.session,
+                &super::super::completed_roots::TestProvider,
+            );
             assert!(other.lookup(&before, resources.session).is_none());
         });
     }

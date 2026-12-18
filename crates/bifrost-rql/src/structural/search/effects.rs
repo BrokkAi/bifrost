@@ -3676,6 +3676,7 @@ pub(super) fn call_effect_expansions(
     }) {
         return Vec::new();
     }
+    let diagnostics_start = diagnostics.len();
     let DispatchedArms {
         status,
         arms,
@@ -3715,6 +3716,32 @@ pub(super) fn call_effect_expansions(
             .collect::<BTreeMap<_, _>>(),
     );
     record_coverage(cache, diagnostics, &outcome.file, report.coverage);
+    if coverage_gap_code(report.coverage).is_some()
+        && !operational_call_site_recorded(
+            &diagnostics[diagnostics_start..],
+            &outcome.file,
+            outcome.range,
+        )
+    {
+        let rendered = render::render_source_range(
+            analyzer,
+            &outcome.file,
+            &outcome.range,
+            &mut cache.diagnostic_sources,
+        );
+        let location = brokk_bifrost_rql_api::structural::results::gap_site_location(
+            None,
+            &rendered,
+            outcome.range.start_byte,
+            outcome.range.end_byte,
+        );
+        record_call_coverage_site(
+            &rel_path_string(&outcome.file),
+            location,
+            report.coverage,
+            report.reason(),
+        );
+    }
     (0..report.rows.len())
         .map(|index| {
             pipeline_expansion(PipelineValue::CallEffect(Box::new(CallEffectValue {
@@ -15106,6 +15133,125 @@ fn record_coverage(
     }
 }
 
+fn coverage_gap_code(coverage: EffectCoverage) -> Option<CodeQueryDiagnosticCode> {
+    match coverage {
+        EffectCoverage::Exhaustive => None,
+        EffectCoverage::Truncated => Some(CodeQueryDiagnosticCode::EffectBudgetExhausted),
+        EffectCoverage::Open | EffectCoverage::Unsupported => {
+            Some(CodeQueryDiagnosticCode::EffectDerivationIncomplete)
+        }
+    }
+}
+
+fn operational_call_site_recorded(
+    diagnostics: &[CodeQueryDiagnostic],
+    file: &ProjectFile,
+    range: Range,
+) -> bool {
+    let path = rel_path_string(file);
+    diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == CodeQueryDiagnosticCode::EffectDerivationIncomplete
+            && diagnostic.incompleteness != Incompleteness::Content
+            && diagnostic.source.as_ref().is_some_and(|source| {
+                source.path == path
+                    && source.start_byte == range.start_byte
+                    && source.end_byte == range.end_byte
+            })
+    })
+}
+
+fn record_call_coverage_site(
+    path: &str,
+    location: Option<GapSiteLocation>,
+    coverage: EffectCoverage,
+    reason: Option<EffectReason>,
+) {
+    let Some(code) = coverage_gap_code(coverage) else {
+        return;
+    };
+    let message = match reason {
+        Some(reason) => format!("call effect coverage is {coverage:?} ({reason:?})"),
+        None => format!("call effect coverage is {coverage:?}"),
+    };
+    let site = WorkspaceRelativePath::new(path)
+        .ok()
+        .and_then(|path| GapSite::site(path, location, &message));
+    GapCapture::record_gap_site(code, site);
+}
+
+fn record_procedure_coverage_site(
+    path: &str,
+    location: Option<GapSiteLocation>,
+    callable: &str,
+    coverage: EffectCoverage,
+    reason: Option<EffectReason>,
+) {
+    let Some(code) = coverage_gap_code(coverage) else {
+        return;
+    };
+    let message = format!("{callable}: execution coverage={coverage:?}, reason={reason:?}");
+    let site = WorkspaceRelativePath::new(path)
+        .ok()
+        .and_then(|path| GapSite::site(path, location, &message));
+    GapCapture::record_gap_site(code, site);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_root_coverage_diagnostic(
+    analyzer: &dyn IAnalyzer,
+    sources: &mut PipelineRenderCache,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    file: &ProjectFile,
+    range: Range,
+    callable: &str,
+    coverage: EffectCoverage,
+    reason: Option<EffectReason>,
+    incompleteness: Incompleteness,
+) -> bool {
+    let diagnostic = CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
+        has_non_utf8_refusal: false,
+        refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
+        call_relation_facts: None,
+        uses_omissions: Vec::new(),
+        incompleteness,
+        source: Some(CodeQuerySourceSpan {
+            path: rel_path_string(file),
+            range: render::render_source_range(analyzer, file, &range, sources),
+            start_byte: range.start_byte,
+            end_byte: range.end_byte,
+        }),
+        related: Vec::new(),
+        code: coverage_gap_code(coverage).expect("root diagnostic requires incomplete coverage"),
+        impact: CodeQueryDiagnosticImpact::Incomplete,
+        branch: Vec::new(),
+        language: crate::analyzer::common::language_for_file(file).config_label(),
+        message: brokk_bifrost_core::bounded_prose!(
+            "{callable}: execution coverage={coverage:?}, reason={reason:?}"
+        ),
+        exhausted_roots: Vec::new(),
+        withheld_rows_path: None,
+        step_index: None,
+        step_op: None,
+        no_rows_reason: None,
+        cause_codes: Vec::new(),
+    };
+    if incompleteness == Incompleteness::Content {
+        let capture = GapCapture::enter(true);
+        diagnostics.push(CodeQueryDiagnostic::new(diagnostic));
+        drop(capture);
+        false
+    } else {
+        diagnostics.push(CodeQueryDiagnostic::new_with_gap_callable(
+            diagnostic,
+            Some(callable.to_owned()),
+        ));
+        true
+    }
+}
+
 /// Report one open callee at its own source, independently of the requesting root.
 /// Exact repeats are deduplicated by policy diagnostic normalization.
 fn record_open_callee(
@@ -15707,6 +15853,35 @@ fn procedure_effect_expansions_for_root(
         || declaration_identity(&declaration.unit),
         SemanticProcedureValue::wire_id,
     );
+    let (range, site_id) = root_procedure.map_or_else(
+        || (declaration.range, declaration.site_id()),
+        |procedure| {
+            let span = procedure.byte_span();
+            let public_range = procedure.public().range;
+            let range = Range {
+                start_byte: span.start,
+                end_byte: span.end,
+                start_line: public_range.start_line,
+                end_line: public_range.end_line,
+            };
+            let site_id = declaration
+                .unit
+                .declaration_site_id(range.start_byte, range.end_byte)
+                .to_string();
+            (range, site_id)
+        },
+    );
+    let callable_name = root_procedure.map_or_else(
+        || declaration.unit.fq_name(),
+        |procedure| {
+            format!(
+                "{} ({})",
+                declaration.unit.fq_name(),
+                procedure.public().procedure_kind
+            )
+        },
+    );
+    let mut recorded_display_site = false;
     let report = match cache.reports.read(&memo_attribution(analyzer), |reports| {
         reports.get(&identity).cloned()
     }) {
@@ -15715,7 +15890,7 @@ fn procedure_effect_expansions_for_root(
             report
         }
         None if compose::admitted(declaration) => {
-            let report = compose::report(
+            let (report, recorded) = compose::report(
                 semantic,
                 cache,
                 budget,
@@ -15726,7 +15901,9 @@ fn procedure_effect_expansions_for_root(
                 declaration,
                 root_procedure,
                 &identity,
+                range,
             );
+            recorded_display_site = recorded;
             cache
                 .reports
                 .read_mut(&memo_attribution(analyzer), |reports| {
@@ -15823,24 +16000,24 @@ fn procedure_effect_expansions_for_root(
         declaration.unit.source(),
         report.coverage,
     );
-    let (range, site_id) = root_procedure.map_or_else(
-        || (declaration.range, declaration.site_id()),
-        |procedure| {
-            let span = procedure.byte_span();
-            let public_range = procedure.public().range;
-            let range = Range {
-                start_byte: span.start,
-                end_byte: span.end,
-                start_line: public_range.start_line,
-                end_line: public_range.end_line,
-            };
-            let site_id = declaration
-                .unit
-                .declaration_site_id(range.start_byte, range.end_byte)
-                .to_string();
-            (range, site_id)
-        },
-    );
+    if !recorded_display_site && report.coverage != EffectCoverage::Exhaustive {
+        let file = declaration.unit.source();
+        let rendered =
+            render::render_source_range(analyzer, file, &range, &mut cache.diagnostic_sources);
+        let location = brokk_bifrost_rql_api::structural::results::gap_site_location(
+            Some(callable_name.clone()),
+            &rendered,
+            range.start_byte,
+            range.end_byte,
+        );
+        record_procedure_coverage_site(
+            &rel_path_string(file),
+            location,
+            &callable_name,
+            report.coverage,
+            report.reason,
+        );
+    }
     let subject = ProcedureEffectSubject {
         declaration: declaration.clone(),
         range,
@@ -17556,6 +17733,378 @@ mod modeled_call_target_window_tests {
                 vec!["bifrost.network_io"]
             ),
             other => panic!("an unmaterialized external target keeps its summary: {other:?}"),
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#22096: open call-effects expose the actual call site")]
+    fn open_call_effect_expansion_records_location() {
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("main.py", "import missing\ndef run():\n    missing.foo()\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let query =
+            CodeQuery::from_sexp("(call-effects (call-shape (call :callee \"foo\")))").unwrap();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+        let result = super::super::execute_code_query_detailed_eager_index_workspace(
+            &workspace,
+            &flow,
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+        );
+        assert!(
+            !result.result.results.is_empty(),
+            "{}",
+            result.result.render_text()
+        );
+        let (sites, _) = result.gap_sites.select(32);
+        assert!(sites.iter().any(|item| matches!(&item.site, GapSite::Site { file, location: Some(location), cause } if file.as_str() == "main.py" && location.start_line == Some(3) && cause.contains("call effect coverage"))), "{sites:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22096: mixed and cancelled call-effect expansions retain one located gap"
+    )]
+    fn mixed_and_cancelled_call_effect_expansions() {
+        use crate::analyzer::semantic::CandidateCoverage;
+        use crate::analyzer::semantic::ExecutionTiming;
+        use crate::analyzer::usages::effects::{EffectCertainty, EffectTiming};
+        use crate::structural::search::dispatch::{
+            DispatchArm, DispatchSiteAnswer, DispatchStatus,
+        };
+        let project = InlineTestProject::with_language(Language::Go)
+            .file(
+                "main.go",
+                "package main\nfunc target() {}\nfunc f() { target() }\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let file = project.file("main.go");
+        let shape = test_result_contract_shape(&workspace, &file, "target");
+        let range = shape.report.outcome.range;
+        let unit = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.identifier() == "target")
+            .unwrap();
+        let key = modeled_procedure_key_for_unit(analyzer, &unit).unwrap();
+        let make_arm = |id: &str, target: Option<CodeUnit>| DispatchArm {
+            call_context: 0,
+            target_kind: None,
+            target_procedure: None,
+            target_locator: None,
+            boundary: None,
+            execution_timing: ExecutionTiming::SameInvocation,
+            target_id: id.into(),
+            target_path: "main.go".into(),
+            target_unit: target,
+            external_callee_identity: None,
+            exact_external_target: None,
+            unmaterialized_target: None,
+            proof: DispatchProof::Proven,
+            override_demoted: false,
+            static_member: false,
+            completeness: DispatchCompleteness::Complete,
+            boundary_kind: None,
+            boundary_reason: None,
+        };
+        for cancelled in [false, true] {
+            let capture = GapCapture::enter(true);
+            let mut cache = EffectTraversalCache::default();
+            let attribution = memo_attribution(analyzer);
+            let cause = if cancelled {
+                Incompleteness::Operational(DerivationExecutionCause::Cancelled)
+            } else {
+                Incompleteness::Content
+            };
+            let mut answer = DispatchSiteAnswer::interrupted(
+                if cancelled {
+                    DispatchStatus::Cancelled
+                } else {
+                    DispatchStatus::Resolved
+                },
+                None,
+                None,
+            );
+            if !cancelled {
+                answer.coverage = CandidateCoverage::Exhaustive;
+                answer.arms = vec![
+                    make_arm("modeled", Some(unit.clone())),
+                    make_arm("missing", None),
+                ];
+                cache.answers.read_mut(&attribution, |answers| {
+                    answers.insert(
+                        key.clone(),
+                        ModelAnswer::Modeled {
+                            complete: false,
+                            callback_not_followed: false,
+                            unknown_execution: false,
+                            normal_continuation_absent: false,
+                            covers_overrides: false,
+                            effects: vec![BoundDeclaredEffect {
+                                effect_id: "test.effect".into(),
+                                timing: EffectTiming::Immediate,
+                                execution_timing: ExecutionTiming::SameInvocation,
+                                certainty: EffectCertainty::Definite,
+                                pack_id: "test".into(),
+                                model_id: "test".into(),
+                                summary_id: "test".into(),
+                            }],
+                            result_contracts: vec![],
+                            normal_return_refinements: vec![],
+                            conditional_result_refinements: vec![],
+                            conditional_indirect_writes: vec![],
+                            preconditions: None,
+                        },
+                    );
+                });
+            }
+            cache.dispatch_answers.read_mut(&attribution, |answers| {
+                answers.insert((file.clone(), range), (Arc::new(answer), cause));
+            });
+            let mut semantic =
+                SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+            let mut diagnostics = Vec::new();
+            let rows = call_effect_expansions(
+                analyzer,
+                &mut semantic,
+                &mut cache,
+                &mut diagnostics,
+                &shape,
+            );
+            assert!(!rows.is_empty());
+            let PipelineValue::CallEffect(value) = &rows[0].value else {
+                panic!("expected call effect")
+            };
+            if cancelled {
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|diagnostic| diagnostic.incompleteness == cause)
+                );
+            } else {
+                assert_eq!(value.report.reason(), Some(EffectReason::CalleeUnmodeled));
+                assert!(
+                    value
+                        .report
+                        .rows
+                        .iter()
+                        .any(|row| row.effect_id.as_deref() == Some("test.effect"))
+                );
+            }
+            let sites = capture.gap_sites();
+            let (items, omitted) = sites.select(32);
+            assert_eq!(omitted, 0);
+            assert_eq!(sites.total_observations(), 1, "{items:?}");
+            assert!(
+                matches!(&items[0].site, GapSite::Site { file, location: Some(location), .. } if file.as_str() == "main.go" && location.start_line == Some(3))
+            );
+            assert_eq!(
+                sites.group_observations(&CodeQueryDiagnosticCode::EffectBudgetExhausted),
+                0
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22096: call coverage locations preserve proof and operational stops"
+    )]
+    fn call_effect_coverage_site_is_display_only() {
+        let project = InlineTestProject::with_language(Language::Go)
+            .file("main.go", "package main\nfunc main() { missing() }\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let file = project.file("main.go");
+        let range = Range {
+            start_byte: 27,
+            end_byte: 36,
+            start_line: 1,
+            end_line: 1,
+        };
+        let mut sources = PipelineRenderCache::default();
+        let rendered = render::render_source_range(analyzer, &file, &range, &mut sources);
+        let location = brokk_bifrost_rql_api::structural::results::gap_site_location(
+            None,
+            &rendered,
+            range.start_byte,
+            range.end_byte,
+        );
+        for (coverage, reason) in [
+            (EffectCoverage::Open, Some(EffectReason::CalleeUnmodeled)),
+            (EffectCoverage::Open, Some(EffectReason::DispatchUnresolved)),
+            (
+                EffectCoverage::Unsupported,
+                Some(EffectReason::DispatchUnsupported),
+            ),
+            (
+                EffectCoverage::Truncated,
+                Some(EffectReason::DispatchTruncated),
+            ),
+            (EffectCoverage::Exhaustive, None),
+        ] {
+            let capture = GapCapture::enter(true);
+            let evidence = format!("{:?}", capture.evidence());
+            let owners = capture.identical_body_owner_reuse();
+            record_call_coverage_site(&rel_path_string(&file), location.clone(), coverage, reason);
+            let sites = capture.gap_sites();
+            assert_eq!(
+                sites.total_observations(),
+                u64::from(coverage != EffectCoverage::Exhaustive)
+            );
+            if let Some(code) = coverage_gap_code(coverage) {
+                let (items, omitted) = sites.select(10);
+                assert_eq!(omitted, 0);
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].group, code);
+                assert!(
+                    matches!(&items[0].site, GapSite::Site { file, location: Some(location), .. } if file.as_str() == "main.go" && location.start_line == Some(2) && location.end_line == Some(2))
+                );
+            }
+            assert_eq!(format!("{:?}", capture.evidence()), evidence);
+            assert_eq!(capture.identical_body_owner_reuse(), owners);
+        }
+        let capture = GapCapture::enter(true);
+        let mut diagnostics = Vec::new();
+        let _ = record_open_callee(
+            analyzer,
+            &mut sources,
+            &mut diagnostics,
+            &file,
+            Some(range),
+            brokk_bifrost_core::bounded_output::BoundedProse::fixed("dispatch cancelled"),
+            Incompleteness::Operational(DerivationExecutionCause::Cancelled),
+        );
+        assert!(operational_call_site_recorded(&diagnostics, &file, range));
+        assert_eq!(
+            diagnostics[0].incompleteness,
+            Incompleteness::Operational(DerivationExecutionCause::Cancelled)
+        );
+        assert_eq!(capture.gap_sites().total_observations(), 1);
+        assert_eq!(
+            capture
+                .gap_sites()
+                .group_observations(&CodeQueryDiagnosticCode::EffectBudgetExhausted),
+            0
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22051: effect display sites must not alter proof or owner evidence"
+    )]
+    fn procedure_effect_display_does_not_change_proof_on_operational_stop() {
+        for coverage in [
+            EffectCoverage::Open,
+            EffectCoverage::Unsupported,
+            EffectCoverage::Truncated,
+        ] {
+            let capture = GapCapture::enter(true);
+            let evidence = format!("{:?}", capture.evidence());
+            let owners = capture.identical_body_owner_reuse();
+            let receipt = GapCapture::current(&CodeQueryCompletion::Complete, false, &[]);
+            let location = GapSiteLocation::new(Some("p.f".into()), Some((4, 6)));
+            for count in 1..=2 {
+                record_procedure_coverage_site(
+                    "f.go",
+                    location.clone(),
+                    "p.f",
+                    coverage,
+                    Some(EffectReason::DispatchInterrupted),
+                );
+                assert_eq!(capture.gap_sites().total_observations(), count);
+                let sites = capture.gap_sites();
+                let code = coverage_gap_code(coverage).unwrap();
+                let other = if coverage == EffectCoverage::Truncated {
+                    CodeQueryDiagnosticCode::EffectDerivationIncomplete
+                } else {
+                    CodeQueryDiagnosticCode::EffectBudgetExhausted
+                };
+                assert_eq!(sites.group_observations(&code), count);
+                assert_eq!(sites.group_observations(&other), 0);
+            }
+            assert_eq!(format!("{:?}", capture.evidence()), evidence);
+            assert_eq!(capture.identical_body_owner_reuse(), owners);
+            assert_eq!(
+                GapCapture::current(&CodeQueryCompletion::Complete, false, &[]),
+                receipt
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22051: operational root coverage emits one located site per expansion matching cache hit"
+    )]
+    fn operational_root_coverage_site_matches_cache_hit() {
+        let project = InlineTestProject::with_language(Language::Go)
+            .file("main.go", "package main\nfunc main() {}\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let file = project.file("main.go");
+        let range = Range {
+            start_byte: 13,
+            end_byte: 27,
+            start_line: 1,
+            end_line: 1,
+        };
+        for (coverage, cause) in [
+            (EffectCoverage::Truncated, DerivationExecutionCause::Budget),
+            (EffectCoverage::Open, DerivationExecutionCause::Cancelled),
+        ] {
+            let capture = GapCapture::enter(true);
+            let mut sources = PipelineRenderCache::default();
+            let mut diagnostics = Vec::new();
+            let reason = Some(EffectReason::DispatchInterrupted);
+            assert!(record_root_coverage_diagnostic(
+                analyzer,
+                &mut sources,
+                &mut diagnostics,
+                &file,
+                range,
+                "p.main",
+                coverage,
+                reason,
+                Incompleteness::Operational(cause)
+            ));
+            let code = coverage_gap_code(coverage).unwrap();
+            let other = if coverage == EffectCoverage::Truncated {
+                CodeQueryDiagnosticCode::EffectDerivationIncomplete
+            } else {
+                CodeQueryDiagnosticCode::EffectBudgetExhausted
+            };
+            let sites = capture.gap_sites();
+            assert_eq!(sites.group_observations(&code), 1);
+            assert_eq!(sites.group_observations(&other), 0);
+            let (items, omitted) = sites.select(10);
+            assert_eq!(omitted, 0);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].occurrences, 1);
+            assert!(
+                matches!(&items[0].site, GapSite::Site { location: Some(location), .. } if location.callable.as_deref() == Some("p.main"))
+            );
+            let rendered = render::render_source_range(analyzer, &file, &range, &mut sources);
+            let location = brokk_bifrost_rql_api::structural::results::gap_site_location(
+                Some("p.main".into()),
+                &rendered,
+                range.start_byte,
+                range.end_byte,
+            );
+            record_procedure_coverage_site(
+                &rel_path_string(&file),
+                location,
+                "p.main",
+                coverage,
+                reason,
+            );
+            let (items, omitted) = capture.gap_sites().select(10);
+            assert_eq!(omitted, 0);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].occurrences, 2);
         }
     }
 

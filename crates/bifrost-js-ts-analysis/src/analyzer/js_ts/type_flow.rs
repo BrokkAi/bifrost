@@ -655,13 +655,7 @@ fn constructor_is_inside_with(constructor: Node<'_>) -> bool {
 fn contains_direct_eval(prepared: &PreparedSyntaxTree) -> bool {
     let mut stack = vec![prepared.tree().root_node()];
     while let Some(node) = stack.pop() {
-        if node.kind() == "call_expression"
-            && node
-                .child_by_field_name("function")
-                .is_some_and(|function| {
-                    function.kind() == "identifier" && slice(function, prepared.source()) == "eval"
-                })
-        {
+        if brokk_bifrost_js_ts::ts_owners::ts_call_may_be_direct_eval(node, prepared.source()) {
             return true;
         }
         push_named_children_reversed(node, &mut stack);

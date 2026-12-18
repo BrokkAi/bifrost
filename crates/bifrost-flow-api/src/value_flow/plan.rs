@@ -633,6 +633,34 @@ impl<'a> SummaryCallBinding<'a> {
         self.receiver_adjustment
     }
 
+    pub fn is_possible_runtime_target(self) -> bool {
+        self.shape.authority
+            == crate::dataflow::reusable_summary::ExternalSummaryShapeAuthority::PossibleRuntimeTarget
+    }
+
+    /// A possible target cannot establish a proven summary transfer.
+    pub fn transfer_is_proven(self, proven: bool) -> bool {
+        proven && !self.is_possible_runtime_target()
+    }
+
+    /// A possible implementation cannot establish a label-removing effect.
+    pub fn admits_taint_effect(
+        self,
+        effect: &crate::dataflow::reusable_summary::SummaryEffect,
+    ) -> bool {
+        use crate::dataflow::reusable_summary::SummaryEffectKey;
+        match effect.key() {
+            SummaryEffectKey::Sanitize { .. } => !self.is_possible_runtime_target(),
+            SummaryEffectKey::Allocation { .. }
+            | SummaryEffectKey::Call { .. }
+            | SummaryEffectKey::Escape { .. }
+            | SummaryEffectKey::UnknownCall { .. }
+            | SummaryEffectKey::UnknownCallBoundary { .. }
+            | SummaryEffectKey::AmbiguousCall { .. }
+            | SummaryEffectKey::Concurrency(_) => true,
+        }
+    }
+
     /// The call actual that binds `formal`, or `None` when no actual does.
     pub fn parameter_actual(self, call: &CallSiteHandle, formal: u32) -> Option<SummaryCallActual> {
         if self.shape.receiver_binds_first_formal && formal == 0 {
@@ -644,6 +672,21 @@ impl<'a> SummaryCallBinding<'a> {
             })
         {
             return None;
+        }
+        if self.is_possible_runtime_target() {
+            let row = call.procedure().semantics().call_site(call.id())?;
+            for position in 0..=formal as usize {
+                let index = call.target_argument_index(self.has_receiver, position)?;
+                let argument = row.arguments.get(index)?;
+                if argument.keyword.is_some()
+                    || argument.expansion
+                        != brokk_bifrost_analysis::analyzer::semantic::CallArgumentExpansion::Direct(
+                            brokk_bifrost_analysis::analyzer::semantic::ArgumentDomain::Positional,
+                        )
+                {
+                    return None;
+                }
+            }
         }
         actual_argument_index_for_formal(formal, self.shape.actual_to_formal)
             .and_then(|actual| call.target_argument_index(self.has_receiver, actual))

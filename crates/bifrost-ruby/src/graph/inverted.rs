@@ -15,7 +15,8 @@ use crate::graph::extractor::{
     ruby_type_owner,
 };
 use crate::graph::resolver::{
-    ReceiverMode, ReceiverType, RubySemanticIndex, resolve_constant_reference,
+    ReceiverMode, ReceiverType, RubyConstantOutcome, RubySemanticIndex, SharedConstantsIndex,
+    resolve_constant_reference,
 };
 use crate::graph::scope::{RubyScopeStack, ruby_type_body_declaration};
 use crate::graph::syntax::{
@@ -49,10 +50,12 @@ pub fn scan_file<A: MemoAttribution>(
     file: &ProjectFile,
     input: &FileEdgeScanInput<'_>,
     visible_files: HashSet<ProjectFile>,
+    constants_by_identifier: &SharedConstantsIndex,
 ) -> PerFileEdges {
     let semantic = RubySemanticIndex::build_for_lookup(graph, ruby);
     let mut scan = RubyEdgeScan {
         semantic: &semantic,
+        constants_by_identifier,
         support,
         file,
         visible_files,
@@ -69,6 +72,7 @@ pub fn scan_file<A: MemoAttribution>(
 
 struct RubyEdgeScan<'a, A: MemoAttribution> {
     semantic: &'a RubySemanticIndex<'a, A>,
+    constants_by_identifier: &'a SharedConstantsIndex,
     support: &'a dyn BoundedDefinitionLookup,
     file: &'a ProjectFile,
     visible_files: HashSet<ProjectFile>,
@@ -113,6 +117,12 @@ impl RubyEdgeEvidence<'_> {
         );
     }
 
+    fn record_unproven_callee(&mut self, callee: String, node: Node<'_>) {
+        let range = ruby_semantic_identifier_range(node, self.source);
+        self.edges
+            .record_unproven(self.input, callee, range.start_byte, range.end_byte);
+    }
+
     fn record_unproven_dispatch(&mut self, node: Node<'_>) {
         let range = ruby_semantic_identifier_range(node, self.source);
         for callee in self.input.inbound_callees() {
@@ -129,6 +139,16 @@ impl RubyEdgeEvidence<'_> {
         let range = ruby_semantic_identifier_range(node, self.source);
         self.edges
             .record_unproven_name(self.input, name, range.start_byte, range.end_byte);
+        // `new` runs `initialize`, so a call that may be any `new` may also
+        // be an `initialize` call (#22088).
+        if name == "new" {
+            self.edges.record_unproven_name(
+                self.input,
+                "initialize",
+                range.start_byte,
+                range.end_byte,
+            );
+        }
     }
 }
 
@@ -194,18 +214,43 @@ impl<A: MemoAttribution> RubyEdgeWalkState<'_, '_, A> {
     }
 
     fn record_constant_reference(&mut self, node: Node<'_>) {
-        let Some(reference) = resolve_constant_reference(
+        match resolve_constant_reference(
             self.scan.semantic,
             self.scan.file,
             &self.scan.visible_files,
             self.scope.lexical(),
             node,
             self.scan.evidence.source,
-        ) else {
-            return;
-        };
-        if reference.unit.is_class() || reference.unit.is_module() {
-            self.scan.evidence.record(reference.unit.fq_name(), node);
+        ) {
+            RubyConstantOutcome::Resolved(reference) => {
+                if reference.unit.is_class() || reference.unit.is_module() {
+                    self.scan.evidence.record(reference.unit.fq_name(), node);
+                }
+            }
+            // The load closure did not reach the declaration (#22088): each
+            // candidate is inconclusive, not unreferenced.
+            RubyConstantOutcome::MayDenote { terminal, .. } => {
+                // A reopened class, or a class beside a field of its name, is
+                // one callee.
+                let index = self
+                    .scan
+                    .constants_by_identifier
+                    .get(|| self.scan.semantic.constants_by_identifier());
+                let mut callees = HashSet::default();
+                for unit in index
+                    .get(&terminal)
+                    .into_iter()
+                    .flatten()
+                    .filter(|unit| unit.is_class() || unit.is_module())
+                {
+                    if callees.insert(unit.fq_name()) {
+                        self.scan
+                            .evidence
+                            .record_unproven_callee(unit.fq_name(), node);
+                    }
+                }
+            }
+            RubyConstantOutcome::NoMatch => {}
         }
     }
 

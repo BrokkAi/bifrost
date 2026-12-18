@@ -904,6 +904,7 @@ fn failed_package_class_build_is_not_published_to_a_later_request() {
     assert!(
         analyzer
             .persisted_top_level_classes_in_package("")
+            .0
             .is_empty()
     );
     assert!(

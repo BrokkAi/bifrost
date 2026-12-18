@@ -143,6 +143,45 @@ pub struct JvmSelectionAuthority {
     pub digests: brokk_bifrost_core::content_digest::ContentDigestCache,
 }
 
+impl JvmSelectionAuthority {
+    /// The authority of one analyzer over `project`. Every JVM analyzer builds
+    /// it here, and again whenever it takes another project (a clone), so the
+    /// project stamping the selection answers is the one analyzer's own.
+    pub fn new(
+        config: brokk_bifrost_core::analyzer::config::JvmAnalyzerConfig,
+        project: Arc<dyn Project>,
+        store: &Arc<AnalyzerStore>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            project,
+            digests: store.content_digests(),
+            verifications: store.toolchain_verifications(),
+        })
+    }
+
+    /// The request row reader source of the analyzer that owns this authority.
+    ///
+    /// The reader's project is the authority's own: `JvmCatalogReaderHandle::guard`
+    /// compares the reader's project stamp with the stamp of the selection
+    /// answers, and only this authority stamps them. An analyzer's inner
+    /// project can be replaced in place when a view pins source bytes (#22074),
+    /// so it must never supply the reader's project.
+    pub fn request_row_reader_source(
+        self: &Arc<Self>,
+        catalog: &PinnedCatalogSource,
+        store: &Arc<AnalyzerStore>,
+    ) -> Arc<dyn RequestRowReaderSource> {
+        Arc::new(JvmRequestRowReaderSource {
+            questions_digest: Default::default(),
+            authority: Arc::clone(self) as Arc<dyn ExternalSelectionAuthority>,
+            project: Arc::clone(&self.project),
+            catalog: catalog.clone(),
+            store: Arc::clone(store),
+        })
+    }
+}
+
 impl ExternalSelectionAuthority for JvmSelectionAuthority {
     fn jvm_dependency_artifacts_empty(
         &self,

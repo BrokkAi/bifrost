@@ -709,6 +709,12 @@ impl<'a, K: NodeKey> FileEdgeScanInput<'a, K> {
             })
     }
 
+    /// Whether the callee domain is open (a rooted scan): the catalog is empty,
+    /// so a name-only site cannot be matched here and is recorded as pending.
+    pub fn callee_domain_is_open(&self) -> bool {
+        self.callees.is_none()
+    }
+
     /// Borrow the requested callee catalog only for a reverse (inbound) scan.
     /// Computed member names may remain candidates for these explicit targets;
     /// graph scans must not nominate their entire node catalog for an open name.
@@ -746,6 +752,16 @@ impl<'a, K: NodeKey> FileEdgeScanInput<'a, K> {
         K: Clone,
     {
         self.enclosing(start, end).cloned()
+    }
+
+    /// Whether an unproven site at `[start, end)` must not be recorded against
+    /// `callee`: the site is inside `callee` itself (a recursive call) or inside
+    /// one of its definitions in this file. The one rule of the closed recorder
+    /// and of the `own` set a deferred site carries.
+    fn excludes_unproven_target(&self, callee: &K, start: usize, end: usize) -> bool {
+        self.enclosing(start, end)
+            .is_some_and(|caller| caller == callee)
+            || self.overlaps_definition(callee, start, end)
     }
 
     fn overlaps_definition(&self, callee: &K, start: usize, end: usize) -> bool {
@@ -806,6 +822,39 @@ pub fn terminal_index<'a, K: NodeKey>(
     index
 }
 
+/// A name-only site recorded under an open callee domain, where the scan has
+/// no catalog to say whether `normalized` names a workspace declaration.
+///
+/// The site becomes an unproven row exactly when a catalog holding every
+/// workspace graph declaration would have produced one: some declaration of `kind`
+/// whose normalized terminal is `normalized`, other than the ones in `own`
+/// (the enclosing caller and the declarations whose own definition the site
+/// overlaps, which `record_unproven_target` skips through the same
+/// [`FileEdgeScanInput::excludes_unproven_target`]). When `arity_filter` is
+/// present, at least one non-own catalog key must also pass that filter.
+#[derive(Clone, Debug)]
+pub struct PendingNameSite<K> {
+    pub kind: CodeUnitType,
+    pub normalized: String,
+    pub caller: Option<K>,
+    /// Keys of same-named declarations that must not count as a match here.
+    pub own: Vec<K>,
+    pub range: Range,
+    /// Source spelling, which the row reports.
+    pub name: String,
+    pub enclosing: Option<CodeUnit>,
+    /// Deferred call-site arity evidence, if the scan needs a per-key filter.
+    pub arity_filter: Option<PendingArityFilter>,
+}
+
+/// Evidence needed to evaluate a deferred minimum-arity call filter.
+#[derive(Clone, Debug)]
+pub struct PendingArityFilter {
+    pub file: ProjectFile,
+    pub call_start: usize,
+    pub minimum_arguments: usize,
+}
+
 /// Display and enclosing declaration for one unresolved source range.
 pub struct UnprovenSiteEvidence {
     pub name: String,
@@ -833,6 +882,12 @@ pub struct PerFileEdges<K = String> {
     pub unproven_inbound: BTreeMap<K, HashSet<usize>>,
     /// `(optional enclosing caller, terminal name) -> unresolved structured ranges`.
     pub unproven_sites: BTreeMap<(Option<K>, String), BTreeMap<Range, UnprovenSiteEvidence>>,
+    /// Name-only sites of an open callee domain; see [`PendingNameSite`].
+    pub pending_name_sites: Vec<PendingNameSite<K>>,
+    /// This file's definition keys by `(kind, normalized terminal)`, built on
+    /// the first pending site of a kind so each site only checks same-named keys.
+    #[doc(hidden)]
+    pub same_name_definitions: HashMap<CodeUnitType, HashMap<String, Vec<K>>>,
     pub unresolved_relative_imports: HashSet<RelativeImportGap>,
 }
 
@@ -844,6 +899,8 @@ impl<K: Ord> Default for PerFileEdges<K> {
             callsites: BTreeMap::new(),
             unproven_inbound: BTreeMap::new(),
             unproven_sites: BTreeMap::new(),
+            pending_name_sites: Vec::new(),
+            same_name_definitions: HashMap::default(),
             unresolved_relative_imports: HashSet::default(),
         }
     }
@@ -985,6 +1042,10 @@ impl<K: NodeKey> PerFileEdges<K> {
         start: usize,
         end: usize,
     ) {
+        if input.callee_domain_is_open() {
+            self.record_pending_name_site(input, name, kind, start, end);
+            return;
+        }
         let normalized = input.knowledge.normalize_terminal_name(name, kind);
         let Some(candidates) = input
             .nodes_by_terminal
@@ -998,16 +1059,98 @@ impl<K: NodeKey> PerFileEdges<K> {
         }
     }
 
+    /// Defer a name-only site to the resolver that owns the workspace
+    /// declarations; see [`PendingNameSite`]. Returns the recorded site, or
+    /// `None` when its caller is outside the scan's frontier.
+    fn record_pending_name_site(
+        &mut self,
+        input: &FileEdgeScanInput<'_, K>,
+        name: &str,
+        kind: CodeUnitType,
+        start: usize,
+        end: usize,
+    ) -> Option<&mut PendingNameSite<K>> {
+        let entry = input.enclosing_entry(start, end);
+        if entry.is_some_and(|(_, _, caller)| !input.is_caller(caller)) {
+            return None;
+        }
+        let normalized = input
+            .knowledge
+            .normalize_terminal_name(name, kind)
+            .into_owned();
+        let same_name_definitions = self.same_name_definitions.entry(kind).or_insert_with(|| {
+            let mut index: HashMap<String, Vec<K>> = HashMap::default();
+            for key in input.declarations.definitions.keys() {
+                index
+                    .entry(
+                        input
+                            .knowledge
+                            .normalize_terminal_name(key.terminal(input.language), kind)
+                            .into_owned(),
+                    )
+                    .or_default()
+                    .push(key.clone());
+            }
+            index
+        });
+        // The same-named definitions the closed recorder would skip for this
+        // site, plus the enclosing caller when it is not a definition key.
+        let mut own: Vec<K> = Vec::new();
+        for key in same_name_definitions
+            .get(&normalized)
+            .into_iter()
+            .flatten()
+            .chain(entry.map(|(_, _, caller)| caller).filter(|caller| {
+                input
+                    .knowledge
+                    .normalize_terminal_name(caller.terminal(input.language), kind)
+                    == normalized.as_str()
+            }))
+        {
+            if input.excludes_unproven_target(key, start, end) && !own.contains(key) {
+                own.push(key.clone());
+            }
+        }
+        self.pending_name_sites.push(PendingNameSite {
+            kind,
+            normalized,
+            caller: entry.map(|(_, _, caller)| caller.clone()),
+            own,
+            range: Range {
+                start_byte: start,
+                end_byte: end,
+                start_line: find_line_index_for_offset(input.line_starts, start) + 1,
+                end_line: find_line_index_for_offset(input.line_starts, end) + 1,
+            },
+            name: name.to_owned(),
+            enclosing: entry
+                .and_then(|entry| input.declarations.enclosing_units.get(entry))
+                .cloned(),
+            arity_filter: None,
+        });
+        self.pending_name_sites.last_mut()
+    }
+
     /// Record matching terminal candidates accepted by the caller.
+    ///
+    /// `keep` filters closed-domain candidates; open domains defer the
+    /// evidence for evaluation by the owning language pass.
     pub fn record_unproven_name_filtered(
         &mut self,
         input: &FileEdgeScanInput<'_, K>,
         name: &str,
         start: usize,
         end: usize,
+        filter: PendingArityFilter,
         mut keep: impl FnMut(&K) -> bool,
     ) {
         let kind = CodeUnitType::Function;
+        if input.callee_domain_is_open() {
+            if let Some(site) = self.record_pending_name_site(input, name, kind, start, end) {
+                site.arity_filter = Some(filter);
+            }
+            return;
+        }
         let normalized = input.knowledge.normalize_terminal_name(name, kind);
         let Some(candidates) = input
             .nodes_by_terminal
@@ -1083,13 +1226,7 @@ impl<K: NodeKey> PerFileEdges<K> {
         if !input.accepts_callee(&callee) {
             return;
         }
-        if input
-            .enclosing(start, end)
-            .is_some_and(|caller| caller == &callee)
-        {
-            return;
-        }
-        if input.overlaps_definition(&callee, start, end) {
+        if input.excludes_unproven_target(&callee, start, end) {
             return;
         }
         self.record_unproven_site(input, name, kind, start, end);

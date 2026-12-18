@@ -6359,11 +6359,29 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         },
                     )?;
                 }
+                if cpp_declarator_contains_kind(declarator, "reference_declarator")
+                    && !initializer.is_some_and(cpp_initializer_is_prvalue)
+                {
+                    self.add_gap(
+                        builder,
+                        terminal,
+                        SemanticGapSubject::Value(target),
+                        SemanticCapability::Assignments,
+                        SemanticGapKind::Unsupported,
+                        "a reference declaration aliases its referent: writes through either name are not represented",
+                    )?;
+                }
                 continue;
             }
             if let Some(kind) = cpp_local_allocation_kind(declaration, declarator) {
-                self.session
-                    .add_allocation(builder, terminal, target, kind)?;
+                let (source, evidence) = builder.value_provenance(target);
+                self.session.add_allocation_at_mapping(
+                    builder,
+                    terminal,
+                    target,
+                    kind,
+                    PointMetadata { source, evidence },
+                )?;
             }
             if let Some(initializer) = initializer {
                 let transfer = if let Some(transfer) =
@@ -10117,6 +10135,49 @@ pub(crate) fn cpp_declarator_contains_kind(mut node: Node<'_>, expected: &str) -
     }
 }
 
+/// Whether a reference initializer is syntax that can never denote an
+/// existing object, so the reference binds a fresh temporary that no other
+/// name reaches and the value snapshot of the initializer is exact.
+///
+/// This is deliberately the only exemption from the reference gap. Every
+/// other shape can name existing storage, or can do so once overloads and
+/// conversions are resolved: an identifier, a field, an element, a
+/// dereference, a conditional, a cast, a call, and an operator expression
+/// (an overloaded operator may return a reference). The adapter resolves no
+/// overloads and no user-defined conversions, and a reference's declared type
+/// does not prove its initializer is that object (a conversion function can
+/// return a different one), so no exemption depends on a type or on overload
+/// resolution. A parenthesis, brace, or argument list around the initializer
+/// is looked through; an empty one value-initializes a temporary.
+fn cpp_initializer_is_prvalue(initializer: Node<'_>) -> bool {
+    let mut shape = initializer;
+    while matches!(
+        shape.kind(),
+        "parenthesized_expression" | "initializer_list" | "argument_list"
+    ) {
+        match named_children(shape).as_slice() {
+            [] => return true,
+            [only] => shape = *only,
+            _ => return false,
+        }
+    }
+    matches!(
+        shape.kind(),
+        "number_literal"
+            | "char_literal"
+            | "string_literal"
+            | "raw_string_literal"
+            | "concatenated_string"
+            | "true"
+            | "false"
+            | "nullptr"
+            | "sizeof_expression"
+            | "alignof_expression"
+            | "lambda_expression"
+            | "new_expression"
+    )
+}
+
 fn cpp_declarator_preserves_identity(mut node: Node<'_>) -> bool {
     loop {
         if matches!(node.kind(), "pointer_declarator" | "reference_declarator") {
@@ -11475,6 +11536,95 @@ mod tests {
             .flat_map(|point| point.events.iter())
             .map(|event| &event.effect)
             .collect()
+    }
+
+    #[test]
+    #[hardwon(
+        "#22007: two by-value declarators in one declaration shared one allocation identity and failed the taint run"
+    )]
+    fn declarator_allocations_have_distinct_sources_and_matching_events() {
+        for (source, extension, expected) in [
+            (
+                r#"struct Box { int v; Box(int); }; int source();
+void f() { Box a = source(), b = 1; Box c, d; Box e, *p; for (Box x, y; ; ) break; int arr[2] = {source()}, brr[2] = {1}; { Box a, b; } }"#,
+                "cpp",
+                vec!["a", "b", "c", "d", "e", "x", "y", "arr", "brr", "a", "b"],
+            ),
+            (
+                "int source(); void f() { int a[2] = {source()}, b[2] = {1}; }",
+                "c",
+                vec!["a", "b"],
+            ),
+        ] {
+            let SemanticOutcome::Complete { value, .. } =
+                fixture_outcome_with_extension(source, extension, |_| {})
+            else {
+                panic!("fixture lowering must complete");
+            };
+            let procedure = value
+                .iter()
+                .find(|parts| {
+                    parts
+                        .locator
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|segment| segment.name())
+                        == Some("f")
+                })
+                .unwrap();
+            if extension == "cpp" {
+                for name in ["a", "b"] {
+                    let allocation = procedure
+                        .allocations
+                        .iter()
+                        .find(|allocation| {
+                            let span = procedure.source_mappings[allocation.source.index()]
+                                .locator
+                                .anchor()
+                                .span();
+                            &source[span.start_byte() as usize..span.end_byte() as usize] == name
+                        })
+                        .unwrap();
+                    assert!(procedure.gaps.iter().any(|gap| gap.capability == SemanticCapability::Assignments && gap.kind == SemanticGapKind::Unsupported && matches!(gap.subject, SemanticGapSubject::Value(id) if id == allocation.result)), "missing conversion gap for {name}: {:?}", procedure.gaps);
+                }
+            }
+            assert_eq!(
+                procedure.allocations.len(),
+                expected.len(),
+                "{:?}",
+                procedure.allocations
+            );
+            let mut anchors = Vec::new();
+            for allocation in &procedure.allocations {
+                let locator = &procedure.source_mappings[allocation.source.index()].locator;
+                let span = locator.anchor().span();
+                let name = &source[span.start_byte() as usize..span.end_byte() as usize];
+                anchors.push((span.start_byte(), name.to_owned()));
+                assert_eq!(
+                    allocation.kind,
+                    if matches!(name, "arr" | "brr") || extension == "c" {
+                        AllocationKind::Array
+                    } else {
+                        AllocationKind::Object
+                    }
+                );
+                let point = &procedure.points[allocation.point.index()];
+                let events: Vec<_> = point.events.iter().filter(|event| matches!(event.effect, SemanticEffect::Allocation { allocation: id } if id == allocation.id)).collect();
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].source, allocation.source);
+                assert_eq!(events[0].evidence, allocation.evidence);
+            }
+            anchors.sort();
+            assert_eq!(
+                anchors
+                    .iter()
+                    .map(|(_, name)| name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(anchors.windows(2).all(|pair| pair[0].0 != pair[1].0));
+        }
     }
 
     #[test]

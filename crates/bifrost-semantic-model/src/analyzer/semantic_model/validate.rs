@@ -5929,6 +5929,15 @@ impl Validator {
                         "partition names an absent input parameter",
                     );
                 }
+                TransferPartitionSource::InputParameter { ordinal }
+                    if Self::target_ordinal_is_variadic_rest(&summary.target, *ordinal) =>
+                {
+                    self.error(
+                        "summary.unsupported_variadic_tail_reference",
+                        format!("{partition_path}.source"),
+                        "semantic claims cannot yet reference a variadic tail formal",
+                    );
+                }
                 TransferPartitionSource::InputCapture { symbol }
                     if !locations
                         .get(symbol.as_str())
@@ -6084,6 +6093,17 @@ impl Validator {
         self.summary_transfer_input(path, input, target);
     }
 
+    fn target_ordinal_is_variadic_rest(target: &AuthoredProcedureTarget, ordinal: u32) -> bool {
+        if !target.formals.is_empty() {
+            target
+                .formals
+                .get(ordinal as usize)
+                .is_some_and(|formal| formal.variadic_kind.is_some())
+        } else {
+            target.variadic && target.parameter_count.checked_sub(1) == Some(ordinal)
+        }
+    }
+
     fn summary_transfer_input(
         &mut self,
         path: &str,
@@ -6113,7 +6133,7 @@ impl Validator {
                 );
             }
             AuthoredSummaryInput::Parameter { ordinal, .. }
-                if target.variadic && target.parameter_count.checked_sub(1) == Some(*ordinal) =>
+                if Self::target_ordinal_is_variadic_rest(target, *ordinal) =>
             {
                 self.error(
                     "summary.unsupported_variadic_tail_reference",
@@ -7519,7 +7539,7 @@ impl Validator {
                     target.parameter_count
                 ),
             );
-        } else if target.variadic && target.parameter_count.checked_sub(1) == Some(ordinal) {
+        } else if Self::target_ordinal_is_variadic_rest(target, ordinal) {
             self.error(
                 "summary.unsupported_variadic_tail_reference",
                 path,
@@ -7784,8 +7804,7 @@ impl Validator {
                             ordinal, target.parameter_count
                         ),
                     );
-                } else if target.variadic && target.parameter_count.checked_sub(1) == Some(ordinal)
-                {
+                } else if Self::target_ordinal_is_variadic_rest(target, ordinal) {
                     self.error(
                         "summary.unsupported_variadic_tail_reference",
                         format!("{refinement_path}.{field}"),
@@ -10994,6 +11013,197 @@ mod native_deferred_bridge_tests {
                 }),
                 "{name} binders must fail closed; diagnostics={diagnostics:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod rest_formal_regression_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+    use serde_json::{Value, json};
+
+    fn pack() -> Value {
+        json!({
+            "schema_version": 52,
+            "pack_id": "test.rest-formals",
+            "version": "1.0.0",
+            "producer": {"name": "test", "version": "1.0.0"},
+            "language": "python",
+            "ecosystem": "python",
+            "compatibility": {"toolchains": []},
+            "provenance": {"source": "test-only"},
+            "license": "MIT",
+            "completeness": "complete",
+            "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [{"id": "summaries", "activation": [{"targets": [], "configurations": []}],
+                "payload": {"kind": "procedure_summaries", "summaries": []}}]
+        })
+    }
+
+    fn errors(value: Value) -> Vec<Diagnostic> {
+        let pack: AuthoredSemanticModelPack = serde_json::from_value(value).unwrap();
+        validate_pack_locally(
+            &pack,
+            ValidationLimits {
+                max_shards: 100,
+                max_records_per_shard: 1000,
+                max_records_per_pack: 1000,
+                max_text_bytes: 100_000,
+                max_depth: 128,
+            },
+        )
+    }
+
+    fn print_target() -> Value {
+        json!({"path":"builtins.pyi","symbol":"builtins.print(*objects, sep, end, file, flush)","has_receiver":false,"parameter_count":5,"variadic":true,"formals":[
+            {"name":"objects","optional":true,"passing_mode":"positional_only","variadic_kind":"positional"},
+            {"name":"sep","optional":true,"passing_mode":"named_only"},
+            {"name":"end","optional":true,"passing_mode":"named_only"},
+            {"name":"file","optional":true,"passing_mode":"named_only"},
+            {"name":"flush","optional":true,"passing_mode":"named_only"}
+        ]})
+    }
+
+    fn print_summary() -> Value {
+        json!({"id":"summary.test.print", "target":print_target(), "completeness":"complete", "transfers":[], "effects":[]})
+    }
+
+    fn claim(target: Value, field: &str, ordinal: u32, class: bool) -> Vec<Diagnostic> {
+        let mut value = pack();
+        value["shards"][0]["payload"]["summaries"]
+            .as_array_mut()
+            .unwrap()
+            .push(print_summary());
+        let summary = &mut value["shards"][0]["payload"]["summaries"][0];
+        summary["target"] = target;
+        let parameter = json!({"kind":"parameter", "ordinal":ordinal});
+        match field {
+            "effect" => {
+                summary["effects"] =
+                    json!([{"kind":"escape", "event":"test.escape", "input":parameter}])
+            }
+            "transfer" => {
+                summary["transfers"] = json!([{"input":parameter,"exit_kind":"normal","output":{"kind":"normal_return"}}])
+            }
+            "projection" => {
+                summary["transfers"] = json!([{"input":{"kind":"parameter", "ordinal":ordinal, "path":[{"tuple":0}]}, "exit_kind":"normal", "output":{"kind":"normal_return"}}])
+            }
+            "concurrency" => {
+                summary["concurrency_effects"] = json!([{"kind":"task_spawn","callable":parameter}])
+            }
+            "partition" => {
+                summary["normal_result_count"] = json!(1);
+                summary["transfer_partitions"] = json!([{"source":{"kind":"input_parameter", "ordinal":ordinal},"normal_result":0,"status":"complete"}]);
+            }
+            "refinement" => {
+                summary["normal_return_refinements"] =
+                    json!([{"parameter_ordinal":ordinal,"predicate":"non_null"}])
+            }
+            "type" => {
+                summary["normal_return_type_refinements"] = if class {
+                    json!([{"parameter_ordinal":0,"class_parameter_ordinal":ordinal}])
+                } else {
+                    json!([{"parameter_ordinal":ordinal,"class_parameter_ordinal":if ordinal == 1 { 2 } else { 1 }}])
+                }
+            }
+            _ => unreachable!(),
+        }
+        errors(value)
+    }
+
+    #[test]
+    #[hardwon(
+        "#22119: structured non-final and keyword rest formals must not carry parameter claims"
+    )]
+    fn rest_formal_claims_follow_structured_formals() {
+        let print = print_target();
+        let logging = json!({"path":"logging.pyi","symbol":"logging.info", "has_receiver":false,"parameter_count":3,"variadic":true,"formals":[{"name":"msg"},{"name":"args","passing_mode":"positional_only","variadic_kind":"positional"},{"name":"kwargs","passing_mode":"named_only","variadic_kind":"keyword"}]});
+        let legacy = json!({"path":"legacy.pyi","symbol":"legacy", "has_receiver":false,"parameter_count":3,"variadic":true});
+        for field in [
+            "effect",
+            "transfer",
+            "projection",
+            "concurrency",
+            "partition",
+            "refinement",
+            "type",
+        ] {
+            for (target, ordinal) in [(&print, 0), (&logging, 1), (&logging, 2), (&legacy, 2)] {
+                let diagnostics = claim(target.clone(), field, ordinal, false);
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|d| d.code == "summary.unsupported_variadic_tail_reference"),
+                    "{field} {ordinal}: {diagnostics:?}"
+                );
+            }
+            for (target, ordinal) in [
+                (&print, 1),
+                (&print, 2),
+                (&print, 3),
+                (&print, 4),
+                (&legacy, 0),
+            ] {
+                let diagnostics = claim(target.clone(), field, ordinal, false);
+                assert!(diagnostics.is_empty(), "{field} {ordinal}: {diagnostics:?}");
+            }
+        }
+        for field in [
+            "effect",
+            "transfer",
+            "projection",
+            "concurrency",
+            "partition",
+            "refinement",
+        ] {
+            let diagnostics = claim(logging.clone(), field, 0, false);
+            assert!(diagnostics.is_empty(), "{field}: {diagnostics:?}");
+        }
+        let class = claim(logging.clone(), "type", 2, true);
+        assert!(
+            class
+                .iter()
+                .any(|d| d.code == "summary.unsupported_variadic_tail_reference")
+        );
+        let out = claim(print, "effect", 8, false);
+        assert!(out.iter().any(|d| d.code == "summary.invalid_ordinal"));
+        assert!(
+            !out.iter()
+                .any(|d| d.code == "summary.unsupported_variadic_tail_reference")
+        );
+    }
+    #[test]
+    #[hardwon("#22119: decoding shards must reject claims on non-final rest formals")]
+    fn decode_shard_refuses_nonfinal_rest_claim() {
+        use crate::analyzer::semantic_model::artifact::{self, ArtifactError, DecodeLimits};
+        use crate::analyzer::semantic_model::compiler::{
+            CompilerOptions, CompressionPolicy, compile_pack,
+        };
+        let mut value = pack();
+        let mut summary = print_summary();
+        summary["effects"] = json!([{"kind":"escape","event":"test.escape","input":{"kind":"parameter","ordinal":4}}]);
+        value["shards"][0]["payload"]["summaries"] = json!([summary]);
+        let authored: AuthoredSemanticModelPack = serde_json::from_value(value).unwrap();
+        let options = CompilerOptions {
+            compression: CompressionPolicy::AlwaysRaw,
+            ..CompilerOptions::default()
+        };
+        let compiled = compile_pack(&authored, &options).unwrap();
+        let mut descriptor = compiled.shards[0].descriptor.clone();
+        let raw = String::from_utf8(compiled.shards[0].bytes.clone()).unwrap();
+        assert_eq!(raw.matches("\"ordinal\":4").count(), 1);
+        let bytes = raw.replace("\"ordinal\":4", "\"ordinal\":0").into_bytes();
+        descriptor.stored_sha256 = artifact::content_digest(&bytes);
+        descriptor.content_sha256 = descriptor.stored_sha256.clone();
+        match artifact::decode_shard(&descriptor, &bytes, &DecodeLimits::default()) {
+            Err(ArtifactError::SemanticValidation(diagnostics)) => assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.code == "summary.unsupported_variadic_tail_reference"),
+                "{diagnostics:?}"
+            ),
+            other => panic!("expected semantic validation failure: {other:?}"),
         }
     }
 }

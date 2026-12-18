@@ -1027,6 +1027,49 @@ mod jvm_model_services_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21342: equivalent profiled selected readers must share typed authority"
+    )]
+    fn completed_root_selected_typed_authority_is_shared() {
+        use crate::analyzer::resolution::SelectedTypedFactSource;
+        let (store, workspace, snapshots) = crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture_in_language(
+            AnalyzerStore::open_ephemeral().unwrap(), Language::Go,
+        );
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
+        let cancellation = CancellationToken::new();
+        let languages = [
+            crate::analyzer::store::resolution_selection::SelectedResolutionLanguage::new(
+                "go",
+                Language::Go,
+            ),
+        ];
+        let outcome = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                ),
+                &cancellation,
+            )
+            .unwrap();
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = outcome else {
+            panic!("Go selected operation unavailable: {outcome:?}");
+        };
+        let first = operation.ready.typed_source();
+        let second = operation.ready.typed_source();
+        let first_profiled = SeamProfiled::observing(&first);
+        let second_profiled = SeamProfiled::observing(&second);
+        let expected = first_profiled
+            .typed_selection_authority()
+            .expect("selected source is attested");
+        assert_eq!(second_profiled.typed_selection_authority(), Some(expected));
+    }
+
+    #[test]
     fn go_selected_operation_without_analyzer_skips_jvm_publication_clock_and_gating() {
         let (store, workspace, snapshots) =
             crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture_in_language(

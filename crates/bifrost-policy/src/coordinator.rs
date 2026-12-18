@@ -79,7 +79,10 @@ use brokk_bifrost_rql_api::structural::{
     CodeQueryDiagnostic, CodeQueryExecutionLimits, DiagnosticLanguageFamily,
 };
 
-use super::budget::{PolicyBatchBudgetReplayCaps, PolicySourceCensus, effective_grant};
+use super::budget::{
+    PolicyBatchBudgetReplayCaps, PolicySourceCensus, PolicySourceVolume, effective_grant,
+    policy_grant,
+};
 
 use super::baseline::{
     DEFAULT_POLICY_BASELINE_PATH, PolicyBaselineDocument, PolicyBaselineEntryReview,
@@ -1092,6 +1095,7 @@ fn deadline_before_evaluation_outcome(
         effective_grant,
         census,
         policy_deadlines_ms: options.policy_deadlines().as_map().clone(),
+        policy_pipeline_rows: BTreeMap::new(),
         batch_remaining_ms: Some(0),
         batch_refusals: super::budget::PolicyBatchBudgetRefusals::deadline_exceeded(),
     });
@@ -1385,7 +1389,7 @@ fn evaluate_policy_inputs_with_analyzer_and_suppression_preflight_impl(
 fn analyzed_source_volume(
     workspace: &WorkspaceAnalyzer,
     cancellation: Option<&CancellationToken>,
-) -> Result<Option<(u64, usize)>, PolicyCoordinatorError> {
+) -> Result<Option<PolicySourceVolume>, PolicyCoordinatorError> {
     let analyzer = workspace.analyzer();
     let project = analyzer.project();
     let tree_backed = project.host_external_context().is_some();
@@ -1408,7 +1412,7 @@ fn analyzed_source_volume(
     if is_stopped()? {
         return Ok(None);
     }
-    let mut bytes = 0_u64;
+    let mut volume = PolicySourceVolume::empty();
     for file in &files {
         if is_stopped()? {
             return Ok(None);
@@ -1424,12 +1428,15 @@ fn analyzed_source_volume(
                 .map(|metadata| metadata.len())
                 .unwrap_or(0)
         };
-        bytes = bytes.saturating_add(file_bytes);
+        volume.add_file(
+            brokk_bifrost_analysis::analyzer::languages::analyzed_file_language(file),
+            file_bytes,
+        );
     }
     if is_stopped()? {
         return Ok(None);
     }
-    Ok(Some((bytes, files.len())))
+    Ok(Some(volume))
 }
 
 fn committed_source_coverage(
@@ -1457,11 +1464,11 @@ fn committed_source_coverage(
 
 /// Certify the volume of the indexed snapshot from its repository's blob headers.
 /// No disk source or metadata participates, and only the scalar totals survive.
-fn certified_source_census(
+fn certified_source_volume(
     workspace: &WorkspaceAnalyzer,
     revision: &RevisionSubtree,
     cancellation: Option<&CancellationToken>,
-) -> Option<PolicySourceCensus> {
+) -> Option<PolicySourceVolume> {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return None;
     }
@@ -1470,7 +1477,7 @@ fn certified_source_census(
     // The nested scope preserves the caller's context and cancellation.
     let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
     let files = workspace.analyzer().analyzed_files();
-    let mut bytes = 0_u64;
+    let mut volume = PolicySourceVolume::empty();
     for file in &files {
         // The census is a linear pass over the indexed workspace. Keep it
         // responsive to the operation that requested the evaluation, even
@@ -1479,15 +1486,17 @@ fn certified_source_census(
             return None;
         }
         let oid = workspace.analyzer().indexed_blob_oid(file)?;
-        bytes = bytes.checked_add(revision.blob_size(oid)? as u64)?;
+        let bytes = revision.blob_size(oid)? as u64;
+        volume.census.bytes.checked_add(bytes)?;
+        volume.add_file(
+            brokk_bifrost_analysis::analyzer::languages::analyzed_file_language(file),
+            bytes,
+        );
     }
     if !scope.captured_read_incompleteness().is_empty() {
         return None;
     }
-    Some(PolicySourceCensus {
-        bytes,
-        files: files.len(),
-    })
+    Some(volume)
 }
 
 fn replay_evidence(
@@ -1639,16 +1648,21 @@ pub(crate) fn activate_owned_policy_workspace(
 }
 
 /// Scale one policy's host budget to the analyzer snapshot it will scan.
+/// With `policy`, its row lanes follow only that policy's languages, as in a
+/// batch run (#16267).
 pub(crate) fn policy_budget_for_workspace(
     budget: PolicyBudget,
     workspace: Option<&WorkspaceAnalyzer>,
+    policy: Option<&LoadedPolicy>,
 ) -> PolicyBudget {
-    match workspace {
-        Some(workspace) => match analyzed_source_volume(workspace, None) {
-            Ok(Some((bytes, files))) => budget.scaled_for_workspace(bytes, files),
-            Ok(None) | Err(_) => budget,
-        },
-        None => budget,
+    let Some(Ok(Some(volume))) = workspace.map(|workspace| analyzed_source_volume(workspace, None))
+    else {
+        return budget;
+    };
+    let scaled = budget.scaled_for_workspace(volume.census.bytes, volume.census.files);
+    match policy {
+        Some(policy) => policy_grant(scaled, budget, Some(&volume), policy),
+        None => scaled,
     }
 }
 
@@ -1668,7 +1682,7 @@ pub(crate) fn policy_budget_for_workspace(
 /// call this, never from the query document, which must not be able to raise
 /// its own limits.
 pub fn workspace_scaled_query_limits(workspace: &WorkspaceAnalyzer) -> CodeQueryExecutionLimits {
-    policy_budget_for_workspace(PolicyBudget::default(), Some(workspace)).query_limits()
+    policy_budget_for_workspace(PolicyBudget::default(), Some(workspace), None).query_limits()
 }
 
 /// Freeze the exact semantic-model publication produced by activation.
@@ -3497,7 +3511,7 @@ enum PolicyWorkspaceSource<'a> {
     /// from the committed tree.
     Revision {
         workspace: &'a WorkspaceAnalyzer,
-        census: Option<PolicySourceCensus>,
+        census: Option<PolicySourceVolume>,
         project: Arc<dyn Project>,
         /// Every explicitly selected head source is proved absent at this revision.
         proven_empty_selection: bool,
@@ -7360,24 +7374,25 @@ fn evaluate_prepared_policy_inputs(
     let certified_census = {
         let _scope = brokk_bifrost_analysis::profiling::scope("policy.preparation.source_census");
         workspace.and_then(|workspace| match &workspace_source {
-            PolicyWorkspaceSource::Revision { census, .. } => *census,
+            PolicyWorkspaceSource::Revision { census, .. } => census.clone(),
             _ => resolve_revision_subtree(root, "HEAD")
                 .ok()
-                .and_then(|revision| certified_source_census(workspace, &revision, cancellation)),
+                .and_then(|revision| certified_source_volume(workspace, &revision, cancellation)),
         })
     };
-    let census = match certified_census {
-        Some(census) => Some(census),
+    let source_volume = match certified_census.clone() {
+        Some(volume) => Some(volume),
         None => match workspace {
             Some(workspace) => {
                 let _scope =
                     brokk_bifrost_analysis::profiling::scope("policy.preparation.source_volume");
                 analyzed_source_volume(workspace, cancellation)?
-                    .map(|(bytes, files)| PolicySourceCensus { bytes, files })
             }
             None => None,
         },
     };
+    let certified_census = certified_census.map(|volume| volume.census);
+    let census = source_volume.as_ref().map(|volume| volume.census);
     let batch_budget = census.map_or(caller_batch_budget, |census| {
         effective_grant(caller_batch_budget, census)
     });
@@ -7400,16 +7415,48 @@ fn evaluate_prepared_policy_inputs(
     };
     let replay_evidence =
         certified_census.map(|census| replay_evidence(batch_budget, registry_limits, census));
+    let per_policy_budget = *batch_budget.per_policy();
+    // Each policy's row lanes follow only the languages it can match
+    // (#16267); every other lane stays the batch's.
+    let narrowed_policy_budgets = registry
+        .policies()
+        .filter_map(|policy| {
+            let budget = policy_grant(
+                per_policy_budget,
+                *caller_batch_budget.per_policy(),
+                source_volume.as_ref(),
+                policy,
+            );
+            let narrowed = budget.query_limits().max_pipeline_rows
+                != per_policy_budget.query_limits().max_pipeline_rows
+                || budget.max_selector_results() != per_policy_budget.max_selector_results();
+            narrowed.then(|| (policy.definition().metadata.id.clone(), budget))
+        })
+        .collect::<HashMap<PolicyId, PolicyBudget>>();
+    let policy_budget = |policy: &LoadedPolicy| {
+        narrowed_policy_budgets
+            .get(&policy.definition().metadata.id)
+            .copied()
+            .unwrap_or(per_policy_budget)
+    };
     let budget_telemetry = super::budget::PolicyBudgetTelemetry {
         effective_grant: batch_budget.replay_caps(registry_limits),
         census,
         policy_deadlines_ms: options.policy_deadlines().as_map().clone(),
+        policy_pipeline_rows: narrowed_policy_budgets
+            .iter()
+            .map(|(id, budget)| {
+                (
+                    id.as_str().to_owned(),
+                    budget.query_limits().max_pipeline_rows as u64,
+                )
+            })
+            .collect(),
         batch_remaining_ms: cancellation
             .and_then(CancellationToken::remaining_time)
             .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
         batch_refusals: Default::default(),
     };
-    let per_policy_budget = *batch_budget.per_policy();
     let activation_config_for_report = match workspace_activation.as_ref() {
         Some(_) => packs_config.as_ref(),
         None => host_activation.and_then(|context| context.config),
@@ -8375,6 +8422,7 @@ fn evaluate_prepared_policy_inputs(
                     })
                 }),
             &per_policy_budget,
+            &policy_budget,
             anchor_hosts.clone(),
         )
     });
@@ -8478,7 +8526,7 @@ fn evaluate_prepared_policy_inputs(
                     &scoped_files,
                     resident_selection.as_ref(),
                     &workspace_files,
-                    per_policy_budget,
+                    policy_budget(policy),
                     request_memory_budget.clone(),
                     options,
                     workspace_source_evidence_sufficient,
@@ -8545,7 +8593,7 @@ fn evaluate_prepared_policy_inputs(
                             &scoped_files,
                             resident_selection.as_ref(),
                             &workspace_files,
-                            per_policy_budget,
+                            policy_budget(policy),
                             request_memory_budget.clone(),
                             options,
                             workspace_source_evidence_sufficient,
@@ -10592,7 +10640,7 @@ fn evaluate_policy_diff_baseline(
                 .ok()
                 .and_then(|revision| {
                     committed_source_coverage(base.workspace(), &revision)?;
-                    certified_source_census(base.workspace(), &revision, cancellation)
+                    certified_source_volume(base.workspace(), &revision, cancellation)
                 })
         })
         .flatten();
@@ -10658,7 +10706,7 @@ fn evaluate_policy_diff_baseline(
             registry_limits,
             PolicyWorkspaceSource::Revision {
                 workspace: base.workspace(),
-                census,
+                census: census.clone(),
                 project: export.project(),
                 proven_empty_selection,
             },
@@ -11216,6 +11264,12 @@ fn note_publication_refusal(
             ReuseVerdict::ExecutionDependent(ExecutionCause::RequestPinned) => {
                 brokk_bifrost_core::profile_count!(
                     "policy_evaluation.admit_refused.execution_dependent_request_pinned",
+                    1
+                )
+            }
+            ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused) => {
+                brokk_bifrost_core::profile_count!(
+                    "policy_evaluation.admit_refused.execution_dependent_reuse_refused",
                     1
                 )
             }
@@ -15473,7 +15527,9 @@ mod tests {
                 Some(&replay_evidence(
                     PolicyBatchBudget::default(),
                     PolicyRegistryLimits::default(),
-                    certified_source_census(&workspace, &subtree, None).unwrap(),
+                    certified_source_volume(&workspace, &subtree, None)
+                        .unwrap()
+                        .census,
                 )),
                 ReuseVerdict::Content,
                 None,
@@ -15551,7 +15607,9 @@ mod tests {
                     Some(&replay_evidence(
                         PolicyBatchBudget::default(),
                         PolicyRegistryLimits::default(),
-                        certified_source_census(&workspace, &subtree, None).unwrap()
+                        certified_source_volume(&workspace, &subtree, None)
+                            .unwrap()
+                            .census
                     )),
                     ReuseVerdict::Content,
                     None,
@@ -20048,7 +20106,9 @@ pub fn run() {
         let policies = registry.policies().collect::<Vec<_>>();
         let first = &policies[..1];
         let revision = resolve_revision_subtree(root.path(), "HEAD").unwrap();
-        let census = certified_source_census(&workspace, &revision, None).unwrap();
+        let census = certified_source_volume(&workspace, &revision, None)
+            .unwrap()
+            .census;
         assert_eq!(census.bytes, source.len() as u64);
         assert_eq!(census.files, 1);
         let changed = ChangedFacts::between(&workspace, &workspace);
@@ -20519,7 +20579,7 @@ pub fn run() {
         );
         fs::write(root.path().join("app.ts"), &head_source).unwrap();
         assert_eq!(
-            certified_source_census(&workspace, &revision, None),
+            certified_source_volume(&workspace, &revision, None).map(|volume| volume.census),
             Some(census),
             "census follows indexed bytes even when live metadata changes"
         );
@@ -20638,7 +20698,9 @@ pub fn run() {
         )
         .unwrap();
         let mixed_revision = resolve_revision_subtree(root.path(), "HEAD").unwrap();
-        let full_census = certified_source_census(&mixed, &mixed_revision, None).unwrap();
+        let full_census = certified_source_volume(&mixed, &mixed_revision, None)
+            .unwrap()
+            .census;
         assert_eq!(full_census.files, 2);
         let mixed_store = mixed.store().unwrap();
         let generation =
@@ -20667,7 +20729,8 @@ pub fn run() {
             let enclosing = AnalyzerQueryScope::with_cancellation(mixed.analyzer(), &cancellation);
             let capture = AnalyzerQueryScope::capturing_read_incompleteness(mixed.analyzer());
             assert!(mixed.analyzer().active_query_cancellation().is_some());
-            let failed = certified_source_census(&mixed, &mixed_revision, None);
+            let failed =
+                certified_source_volume(&mixed, &mixed_revision, None).map(|volume| volume.census);
             let partial_files = mixed.analyzer().analyzed_files();
             assert_eq!(partial_files.len(), 1, "{partial_files:?}");
             assert_eq!(partial_files[0].language(), Language::Python);
@@ -20708,7 +20771,7 @@ pub fn run() {
                 );
             });
         assert_eq!(
-            certified_source_census(&mixed, &mixed_revision, None),
+            certified_source_volume(&mixed, &mixed_revision, None).map(|volume| volume.census),
             Some(full_census)
         );
         let recovered = evaluate(&paths[..1], batch(5), registry_limits);
@@ -20848,8 +20911,9 @@ pub fn run() {
     fn certified_source_census_ignores_undecided_csharp_branch() {
         let (root, workspace) = undecided_csharp_census_fixture();
         let revision = resolve_revision_subtree(root.path(), "HEAD").unwrap();
-        let census = certified_source_census(&workspace, &revision, None)
-            .expect("a rust and csharp workspace with an undecided #if certifies its census");
+        let census = certified_source_volume(&workspace, &revision, None)
+            .expect("a rust and csharp workspace with an undecided #if certifies its census")
+            .census;
         assert_eq!(census.files, 2, "{census:?}");
         assert_eq!(
             census.bytes,
@@ -20885,10 +20949,87 @@ pub fn run() {
             .sum::<u64>();
 
         assert_eq!(
-            analyzed_source_volume(&workspace, None).unwrap(),
-            Some((bytes, files.len()))
+            analyzed_source_volume(&workspace, None)
+                .unwrap()
+                .map(|volume| volume.census),
+            Some(PolicySourceCensus {
+                bytes,
+                files: files.len()
+            })
         );
         drop(root);
+    }
+
+    /// A single-language rule's row lane follows its own language's bytes,
+    /// not every analyzed source (#16267): Rust bytes raise the batch grant
+    /// and an unscoped rule's lane, but leave a JavaScript rule's at its floor.
+    #[test]
+    #[hardwon(
+        "#16267: Rust bytes in a change raised a JavaScript rule's row budget about 15 times"
+    )]
+    fn policy_row_lane_follows_its_own_languages() {
+        const JS_POLICY: &str = r#"(policy :schema-version 1 :id "test.js-rows" :name "JS rows"
+  :message "m" :severity warning
+  :analysis (analysis :type assertion
+    (bind :name checks :query (rql (language javascript (call :callee (name "check")))))
+    (bind :name uses :query (rql (language javascript (call :callee (name "use")))))
+    (join :left checks :right uses :on ((kind kind)))
+    (group :name by-use :by (uses.id) (aggregate :name n :op count))
+    (assert :group by-use :value n :cardinality (exactly 0))))"#;
+        const OPEN_POLICY: &str = r#"(policy :schema-version 1 :id "test.open-rows" :name "Open rows"
+  :message "m" :severity warning
+  :analysis (analysis :type match :query (rql (call :callee (name "use")))))"#;
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("app.js"),
+            "check();
+use();
+",
+        )
+        .unwrap();
+        // Comments keep the Rust bytes cheap to analyze while still counting
+        // toward the census.
+        let rust = format!(
+            "/*\n{}*/\npub fn use_it() {{}}\n",
+            "comment line that only adds source bytes\n".repeat(5_000)
+        );
+        for module in ["a", "b"] {
+            fs::write(root.path().join(format!("{module}.rs")), &rust).unwrap();
+        }
+        write_policy(root.path(), "policies/js.rqlp", JS_POLICY);
+        write_policy(root.path(), "policies/open.rqlp", OPEN_POLICY);
+        let outcome = evaluate_policy_files_with_limits(
+            root.path(),
+            &[
+                PathBuf::from("policies/js.rqlp"),
+                PathBuf::from("policies/open.rqlp"),
+            ],
+            &PolicyEvaluationOptions::new(PolicyEvaluationDate::from_ymd(2026, 12, 17).unwrap()),
+            PolicyBatchBudget::default(),
+            PolicyRegistryLimits::default(),
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .expect("the policies evaluate");
+        let budget = outcome
+            .report()
+            .evaluation()
+            .budget()
+            .expect("a workspace run records its budget");
+        let census = budget.census.expect("the workspace has a census");
+        assert!(census.bytes > 2 * rust.len() as u64, "{census:?}");
+        let floor = PolicyBudget::default().query_limits().max_pipeline_rows as u64;
+        let batch_rows = budget.effective_grant["query.max_pipeline_rows"];
+        assert!(batch_rows > floor, "{budget:#?}");
+        // Only the JavaScript rule is narrowed; the unscoped rule keeps the
+        // batch lane and is omitted.
+        assert_eq!(
+            budget.policy_pipeline_rows,
+            BTreeMap::from([("test.js-rows".to_owned(), floor)]),
+            "{budget:#?}"
+        );
+        for run in outcome.report().runs() {
+            assert!(run.completion().is_exhaustive(), "{run:#?}");
+        }
     }
 
     #[test]
@@ -20909,8 +21050,13 @@ pub fn run() {
             WorkspaceAnalyzer::build_persisted(project, AnalyzerConfig::default()).unwrap();
 
         assert_eq!(
-            analyzed_source_volume(&workspace, None).unwrap(),
-            Some((source.len() as u64, 1))
+            analyzed_source_volume(&workspace, None)
+                .unwrap()
+                .map(|volume| volume.census),
+            Some(PolicySourceCensus {
+                bytes: source.len() as u64,
+                files: 1
+            })
         );
     }
 
@@ -20941,7 +21087,7 @@ pub fn run() {
         drop(scope);
         let revision = resolve_revision_subtree(root.path(), "HEAD").unwrap();
         assert!(
-            certified_source_census(&workspace, &revision, None).is_none(),
+            certified_source_volume(&workspace, &revision, None).is_none(),
             "an unaccounted C# inventory cannot certify a census"
         );
     }
@@ -24159,3 +24305,31 @@ mod selected_activation_tests;
 
 #[cfg(test)]
 mod unit_reuse_harness;
+
+#[cfg(test)]
+mod reuse_refused_publication_regression {
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#21978: a ReuseRefused batch verdict panicked the publication diagnostic")]
+    fn reuse_refused_publication_diagnostic_does_not_panic() {
+        use brokk_bifrost_analysis::analyzer::reuse_verdict::{
+            ExecutionCause, ReuseVerdict, SelectionEvidence,
+        };
+        use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
+        let evaluation = std::sync::Arc::new(EvaluationExecution::default());
+        let _guard = evaluation.install();
+        let ledger = brokk_bifrost_analysis::analyzer::ReadLedger::new();
+        ledger.mark_refused_dependences(1);
+        assert_eq!(
+            evaluation.verdict(),
+            ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused)
+        );
+        super::note_publication_refusal(
+            "regression",
+            evaluation.verdict(),
+            SelectionEvidence::Complete,
+            None,
+        );
+    }
+}

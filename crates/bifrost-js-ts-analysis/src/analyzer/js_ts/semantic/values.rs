@@ -1664,9 +1664,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         self.expression_value(builder, node, kind)
     }
 
-    /// Reuse one procedure-local value for each structurally constant decimal
-    /// array index. Dynamic, string, and noncanonical numeric expressions
-    /// intentionally retain their own values, so their access paths remain
+    /// Give each structurally constant numeric array index its own
+    /// source-mapped unsigned integer value so distinct occurrences remain
+    /// individually selectable while sharing canonical heap identity via
+    /// `constant_index`. Dynamic, string, and noncanonical numeric expressions
+    /// retain their ordinary expression values so their access paths stay
     /// incomplete.
     pub(in crate::analyzer::js_ts::semantic) fn index_value(
         &mut self,
@@ -1676,13 +1678,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let Some(index) = constant_array_index(self.prepared.source(), node) else {
             return self.node_value(builder, node);
         };
-        if let Some(value) = self.constant_index_values.get(&index) {
-            self.expression_values.insert(node.id(), *value);
-            return Ok(*value);
-        }
-        let value = self.expression_value(builder, node, SemanticValueKind::Constant)?;
-        self.constant_index_values.insert(index, value);
-        Ok(value)
+        self.expression_value(
+            builder,
+            node,
+            SemanticValueKind::UnsignedInteger(u128::from(index)),
+        )
     }
 
     pub(in crate::analyzer::js_ts::semantic) fn is_module_const_read(
@@ -2478,17 +2478,17 @@ pub(in crate::analyzer::js_ts::semantic) fn stable_member_key(
 }
 
 /// The only array index syntax this lowering can prove to be a stable
-/// property identity: a leaf decimal, nonnegative integer token. Parsing the
-/// leaf directly also normalizes equivalent spellings such as `0` and `00`.
+/// property identity: a leaf ECMAScript integer index token decoded by
+/// [`brokk_bifrost_js_ts::syntax::static_runtime_index`]. Legacy octal
+/// spellings with nonzero digits (such as `010`) and values outside the
+/// ECMAScript array-index range fail closed as `None`, while unambiguous
+/// spellings such as `0`, `00`, `1`, `0o10`, and `0x10` normalize to their
+/// exact ECMAScript index.
 pub(in crate::analyzer::js_ts::semantic) fn constant_array_index(
     source: &str,
     node: Node<'_>,
 ) -> Option<u64> {
-    (node.kind() == "number" && node.named_child_count() == 0)
-        .then(|| node_text(source, node))
-        .flatten()?
-        .parse::<u64>()
-        .ok()
+    brokk_bifrost_js_ts::syntax::static_runtime_index(node, source).map(u64::from)
 }
 
 fn array_subscript_base_use(node: Node<'_>) -> Option<Node<'_>> {

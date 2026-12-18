@@ -124,6 +124,7 @@ impl UnshadowedScope {
     /// Static fields are not part of this check: it guards type-name lookups,
     /// and a field never shadows a type name. A name that is an expression
     /// qualifier is decided as a variable before the ladder runs.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn check(
         java: &JavaAnalyzer,
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
@@ -132,6 +133,7 @@ impl UnshadowedScope {
         file: &ProjectFile,
         site: &UseSite<'_>,
         simple_name: &str,
+        type_names: &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
     ) -> Option<Self> {
         ScopeCheck {
             java,
@@ -141,6 +143,7 @@ impl UnshadowedScope {
             file,
             site,
             simple_name,
+            type_names,
         }
         .holds()
         .then(|| Self {
@@ -169,6 +172,7 @@ impl UnshadowedScope {
 ///
 /// The caller must have read the same-package and single-type tiers of the
 /// type ladder as unbound; this function covers the rest.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn names_only_through_implicit_java_lang(
     java: &JavaAnalyzer,
     packs: crate::analyzer::jvm::external::ConsumedJvmModels,
@@ -177,6 +181,7 @@ pub(crate) fn names_only_through_implicit_java_lang(
     file: &ProjectFile,
     site: &UseSite<'_>,
     simple_name: &str,
+    type_names: &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
 ) -> bool {
     ScopeCheck {
         java,
@@ -186,6 +191,7 @@ pub(crate) fn names_only_through_implicit_java_lang(
         file,
         site,
         simple_name,
+        type_names,
     }
     .implicit_java_lang_only()
 }
@@ -198,6 +204,7 @@ struct ScopeCheck<'a, 'q> {
     file: &'a ProjectFile,
     site: &'a UseSite<'q>,
     simple_name: &'a str,
+    type_names: &'a crate::analyzer::jvm::peer_types::JavaTypeNameLog,
 }
 
 /// One type reached while walking the supertype closure.
@@ -354,6 +361,7 @@ impl ScopeCheck<'_, '_> {
                 name,
                 self.selected_jdk_identity,
                 None,
+                self.type_names,
             )
             .ok()??
         {
@@ -375,6 +383,7 @@ impl ScopeCheck<'_, '_> {
             self.site,
             self.simple_name,
             worklist,
+            self.type_names,
         )
     }
 }
@@ -402,6 +411,7 @@ fn source_supertype(
 
 // The conservative scope proof uses a ready surface. Keep its traversal
 // separate from visibility-aware positive member resolution.
+#[allow(clippy::too_many_arguments)]
 fn read_member_type_closure(
     java: &JavaAnalyzer,
     packs: crate::analyzer::jvm::external::ConsumedJvmModels,
@@ -410,6 +420,7 @@ fn read_member_type_closure(
     site: &UseSite<'_>,
     simple_name: &str,
     mut worklist: Vec<ClosureMember>,
+    type_names: &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
 ) -> ClosureReading {
     let mut visited = brokk_bifrost_core::hash::HashSet::<String>::default();
     while let Some(member) = worklist.pop() {
@@ -438,6 +449,11 @@ fn read_member_type_closure(
                     return ClosureReading::Declares;
                 }
                 for raw in JavaSource::raw_supertypes_of(java, &unit) {
+                    if let Some(name) = JavaTypeName::from_normalized_spelling(&raw) {
+                        type_names.record(unit.source(), &name, false, || {
+                            java.inner.import_info_of(site.token, unit.source())
+                        });
+                    }
                     let supertype = source_supertype(java, site.token, &unit, &raw)
                         .map(ClosureMember::Workspace)
                         .or_else(|| {
@@ -449,6 +465,7 @@ fn read_member_type_closure(
                                 file: unit.source(),
                                 site,
                                 simple_name,
+                                type_names,
                             }
                             .supertype_member(
                                 unit.source(),
@@ -540,6 +557,7 @@ pub(crate) fn resolve_java_direct_external_supertypes(
     selected_jdk_identity: Option<&SelectedJdkIdentity>,
     unit: &CodeUnit,
     implicit_supertype: Option<&str>,
+    type_names: &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
 ) -> Result<DirectExternalSupertypes, ()> {
     if unit.source().language() != Language::Java {
         return Ok(DirectExternalSupertypes::default());
@@ -567,6 +585,7 @@ pub(crate) fn resolve_java_direct_external_supertypes(
                 &type_name,
                 selected_jdk_identity,
                 None,
+                type_names,
             )
             .map_err(|_| ())?
         {
@@ -653,6 +672,7 @@ pub(crate) struct JavaAnalyzerMemberTypeEnv<'a, 'q, 'x> {
     pub(crate) selected_jdk_identity: Option<&'a SelectedJdkIdentity>,
     pub(crate) external: &'a LazyExternal<'x>,
     pub(crate) site: Option<(&'a ProjectFile, &'a UseSite<'q>)>,
+    pub(crate) type_names: &'a crate::analyzer::jvm::peer_types::JavaTypeNameLog,
 }
 
 impl WorkspaceMemberTypeEnv for JavaAnalyzerMemberTypeEnv<'_, '_, '_> {
@@ -669,6 +689,8 @@ impl WorkspaceMemberTypeEnv for JavaAnalyzerMemberTypeEnv<'_, '_, '_> {
     }
 
     fn raw_supertypes_of(&self, unit: &CodeUnit) -> Vec<String> {
+        self.type_names
+            .record_supertypes(self.java, self.token, unit);
         let mut raw = JavaSource::raw_supertypes_of(self.java, unit);
         // Reaching this hook means the contextual resolver has passed the
         // header, type-parameter and own-member tiers. Reading this enclosing
@@ -726,6 +748,8 @@ impl WorkspaceMemberTypeEnv for JavaAnalyzerMemberTypeEnv<'_, '_, '_> {
     }
 
     fn direct_hierarchy_ancestors(&self, unit: &CodeUnit) -> Result<Vec<CodeUnit>, ()> {
+        self.type_names
+            .record_supertypes(self.java, self.token, unit);
         let ancestors = if unit.source().language() == Language::Java {
             self.java.legacy_direct_ancestors(unit)
         } else {
@@ -738,6 +762,8 @@ impl WorkspaceMemberTypeEnv for JavaAnalyzerMemberTypeEnv<'_, '_, '_> {
     }
 
     fn direct_external_supertypes(&self, unit: &CodeUnit) -> Result<DirectExternalSupertypes, ()> {
+        self.type_names
+            .record_supertypes(self.java, self.token, unit);
         resolve_java_direct_external_supertypes(
             self.java,
             self.token,
@@ -749,6 +775,7 @@ impl WorkspaceMemberTypeEnv for JavaAnalyzerMemberTypeEnv<'_, '_, '_> {
                 unit,
                 self.site.map(|(file, site)| (file, site.node)),
             ),
+            self.type_names,
         )
     }
 
@@ -2149,6 +2176,7 @@ fn scan_contextual_java_type<E: WorkspaceMemberTypeEnv>(
 /// `site` bind to `simple_name`. An unreadable or ambiguous supertype hierarchy
 /// stops as `Incomplete`; a supertype nothing resolves, when nothing visible
 /// binds the name, is `OpenSupertype`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn enclosing_member_type(
     java: &JavaAnalyzer,
     packs: crate::analyzer::jvm::external::ConsumedJvmModels,
@@ -2157,6 +2185,7 @@ pub(crate) fn enclosing_member_type(
     file: &ProjectFile,
     site: &UseSite<'_>,
     simple_name: &str,
+    type_names: &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
 ) -> EnclosingMemberType {
     let env = JavaAnalyzerMemberTypeEnv {
         java,
@@ -2165,6 +2194,7 @@ pub(crate) fn enclosing_member_type(
         selected_jdk_identity,
         external,
         site: Some((file, site)),
+        type_names,
     };
     match resolve_contextual_java_type(
         &env,
@@ -2442,6 +2472,7 @@ mod tests {
                 selected_jdk_identity: None,
                 external: &external,
                 site: None,
+                type_names: &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
             },
             strip_visibility_fqn: "p.Base.Files",
         };

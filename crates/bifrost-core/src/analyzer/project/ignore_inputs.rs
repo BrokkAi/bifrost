@@ -1396,6 +1396,72 @@ pub(crate) fn supports_matching(root: &Path) -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static UNREADABLE_DIR_WARNINGS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn positive_git_version(
+    cache: &std::sync::atomic::AtomicBool,
+    probe: impl FnOnce() -> Option<String>,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    if cache.load(Ordering::Relaxed) {
+        return true;
+    }
+    let supported = probe().is_some_and(|version| {
+        let mut parts = version
+            .trim()
+            .strip_prefix("git version ")
+            .unwrap_or("")
+            .split('.');
+        let major = parts.next().and_then(|s| s.parse::<u32>().ok());
+        let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
+        major.zip(minor).is_some_and(|v| v >= (2, 17))
+    });
+    if supported {
+        cache.store(true, Ordering::Relaxed);
+    }
+    supported
+}
+
+pub(crate) fn supports_unreadable_dir_warnings(root: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(value) = UNREADABLE_DIR_WARNINGS_OVERRIDE.with(std::cell::Cell::get) {
+        return value;
+    }
+    static SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    positive_git_version(&SUPPORTED, || {
+        let output = git(root, &["--version"]).ok()?;
+        (output.status.success() && output.stderr.is_empty())
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    })
+}
+
+#[cfg(test)]
+mod unreadable_git_version_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    #[hardwon("#21264: Git version cache retries failed and unsupported probes")]
+    fn git_version_cache_only_retains_positive_probes() {
+        let cache = AtomicBool::new(false);
+        assert!(!positive_git_version(&cache, || None));
+        assert!(!positive_git_version(&cache, || Some("malformed".into())));
+        assert!(!positive_git_version(&cache, || Some(
+            "git version 2.16.9".into()
+        )));
+        assert!(positive_git_version(&cache, || Some(
+            "git version 2.17.0".into()
+        )));
+        assert!(positive_git_version(&cache, || panic!(
+            "positive result was not cached"
+        )));
+    }
+}
+
 fn home() -> io::Result<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))

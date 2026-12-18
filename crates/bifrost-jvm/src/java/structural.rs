@@ -507,7 +507,7 @@ const JAVA_BINDER_HEADS: &[&str] = &[
 /// classified: an occurrence is a token, so the chain contributes its segments
 /// (`PathSegment`) and its tail (the role the whole chain plays in context),
 /// never a third row spanning both.
-fn java_occurrence_role(node: Node<'_>) -> Option<OccurrenceRole> {
+pub fn java_occurrence_role(node: Node<'_>) -> Option<OccurrenceRole> {
     if !matches!(
         node.kind(),
         "identifier" | "type_identifier" | "underscore_pattern"

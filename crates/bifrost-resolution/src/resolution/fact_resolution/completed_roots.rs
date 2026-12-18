@@ -3,6 +3,30 @@
 use super::*;
 use std::sync::Mutex;
 
+#[cfg(test)]
+pub(super) struct TestProvider;
+#[cfg(test)]
+impl DemandRootProvider for TestProvider {
+    fn provider_authority(&self) -> Option<[u8; 32]> {
+        Some([0x31; 32])
+    }
+    fn discover(
+        &mut self,
+        _: &DemandRelationKey,
+        _: &mut dyn crate::resolution::DemandFactReads,
+    ) -> StoreResult<DemandRootDiscovery> {
+        unimplemented!()
+    }
+    fn close(
+        &mut self,
+        _: &DemandRelationKey,
+        _: &[(DemandReferenceKey, &FactResolutionAnswer)],
+        _: &mut dyn crate::resolution::DemandFactReads,
+    ) -> StoreResult<super::demand_scheduler::RootClosure> {
+        unimplemented!()
+    }
+}
+
 #[derive(Debug, Default)]
 #[doc(hidden)]
 pub struct SelectedDemandState {
@@ -32,6 +56,11 @@ impl SelectedDemandState {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct RootMemoKey {
     declaration_access: u64,
+    typed_authority: [u8; 32],
+    finalizer_authority: [u8; 32],
+    provider_authority: [u8; 32],
+    query_result_slot: Option<(SemanticId, SemanticId)>,
+    query_value_root: Option<SemanticId>,
     // None is distinct from any installed source identity.
     access_policy: Option<SemanticId>,
     context: [u8; 32],
@@ -55,10 +84,19 @@ impl RootMemoKey {
         seed: &ReferenceSeed,
         declaration_access: u64,
         context: [u8; 32],
+        provider: &dyn DemandRootProvider,
     ) -> Option<Self> {
+        if session.selected_receiver_slot_override.is_some() {
+            return None;
+        }
         let authority = session.lexical_source.selection_authority()?;
         Some(Self {
             declaration_access,
+            typed_authority: session.typed_source.typed_selection_authority()?,
+            finalizer_authority: session.lexical_answer_finalizer.finalizer_authority()?,
+            provider_authority: provider.provider_authority()?,
+            query_result_slot: session.query_result_slot,
+            query_value_root: session.query_value_root,
             access_policy: session
                 .declaration_access_source
                 .map(|source| source.identity()),
@@ -75,11 +113,22 @@ impl RootMemoKey {
         })
     }
 
-    fn matches_authority(&self, session: &FactReadSession<'_>) -> bool {
-        self.access_policy
-            == session
-                .declaration_access_source
-                .map(|source| source.identity())
+    pub(super) fn matches_authority(
+        &self,
+        session: &FactReadSession<'_>,
+        provider: &dyn DemandRootProvider,
+    ) -> bool {
+        session.selected_receiver_slot_override.is_none()
+            && session.query_result_slot == self.query_result_slot
+            && session.query_value_root == self.query_value_root
+            && session.typed_source.typed_selection_authority() == Some(self.typed_authority)
+            && session.lexical_answer_finalizer.finalizer_authority()
+                == Some(self.finalizer_authority)
+            && provider.provider_authority() == Some(self.provider_authority)
+            && self.access_policy
+                == session
+                    .declaration_access_source
+                    .map(|source| source.identity())
             && session
                 .lexical_source
                 .selection_authority()
@@ -202,12 +251,14 @@ impl SelectedDemandState {
         key: &RootMemoKey,
         answer: &FactResolutionAnswer,
         session: &FactReadSession<'_>,
+        provider: &dyn DemandRootProvider,
     ) {
         // Only an exhausted scheduler publishes. Stage mutations during the
         // solve invalidate the entry's original authority, including macros.
-        if session.cancellation.is_cancelled()
+        if session.completed_root_retention_blocked()
+            || session.cancellation.is_cancelled()
             || session.resolution_stopped()
-            || !key.matches_authority(session)
+            || !key.matches_authority(session, provider)
         {
             return;
         }
@@ -470,7 +521,8 @@ mod tests {
                 panic!("key construction must not read the policy")
             }
         }
-        let source = PreloadedFactResolutionService::from_lowered_fragments([], []);
+        let mut source = PreloadedFactResolutionService::from_lowered_fragments([], []);
+        source.typed_authority = Some([0x51; 32]);
         let mut observed = ObservedBatchSource::new(&source);
         observed.selection_authority = Some(PRELOADED_FIXTURE_AUTHORITY);
         let cancellation = CancellationToken::new();
@@ -501,11 +553,17 @@ mod tests {
             &seed,
             0,
             [3; 32],
+            &TestProvider,
         )
         .unwrap();
         let memo = SelectedDemandState::default();
         let answer = empty_fact_resolution_answer(ResolutionCompletion::Complete, &cancellation);
-        memo.retain(&allowed_key, &answer, &session);
+        session.block_completed_root_retention();
+        memo.retain(&allowed_key, &answer, &session, &TestProvider);
+        assert!(memo.lookup(&allowed_key, &session).is_none());
+        session = FactReadSession::from_split_sources(&observed, &source, &cancellation);
+        session.declaration_access_source = Some(&allowed);
+        memo.retain(&allowed_key, &answer, &session, &TestProvider);
         assert!(memo.lookup(&allowed_key, &session).is_some());
         session.declaration_access_source = Some(&denied);
         let denied_key = RootMemoKey::new(
@@ -514,6 +572,7 @@ mod tests {
             &seed,
             0,
             [3; 32],
+            &TestProvider,
         )
         .unwrap();
         assert_ne!(allowed_key, denied_key);
@@ -525,6 +584,7 @@ mod tests {
             &seed,
             0,
             [3; 32],
+            &TestProvider,
         )
         .unwrap();
         assert_ne!(no_source_key, allowed_key);
@@ -533,8 +593,181 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21342: root inputs and changing providers must not reuse a cached answer"
+    )]
+    fn completed_root_authority_tracks_query_and_provider_changes() {
+        struct Provider(std::cell::Cell<Option<[u8; 32]>>);
+        impl DemandRootProvider for Provider {
+            fn provider_authority(&self) -> Option<[u8; 32]> {
+                self.0.get()
+            }
+            fn discover(
+                &mut self,
+                _: &DemandRelationKey,
+                _: &mut dyn crate::resolution::DemandFactReads,
+            ) -> StoreResult<DemandRootDiscovery> {
+                unimplemented!()
+            }
+            fn close(
+                &mut self,
+                _: &DemandRelationKey,
+                _: &[(DemandReferenceKey, &FactResolutionAnswer)],
+                _: &mut dyn crate::resolution::DemandFactReads,
+            ) -> StoreResult<super::super::demand_scheduler::RootClosure> {
+                unimplemented!()
+            }
+        }
+        struct Finalizer(std::cell::Cell<Option<[u8; 32]>>);
+        impl LexicalAnswerFinalizer for Finalizer {
+            fn finalizer_authority(&self) -> Option<[u8; 32]> {
+                self.0.get()
+            }
+            fn finalize(
+                &self,
+                _: SemanticId,
+                _: SharedAnswer,
+                _: &CancellationToken,
+            ) -> StoreResult<FinalizedLexicalAnswer> {
+                unimplemented!()
+            }
+        }
+        let mut source = PreloadedFactResolutionService::from_lowered_fragments([], []);
+        source.typed_authority = Some([0x51; 32]);
+        let mut observed = ObservedBatchSource::new(&source);
+        observed.selection_authority = Some(PRELOADED_FIXTURE_AUTHORITY);
+        let cancellation = CancellationToken::new();
+        let reference = SemanticId::for_test(b"authority-root");
+        let slot = SemanticId::for_test(b"authority-slot");
+        let seed = ReferenceSeed::new_with_site_metadata(
+            BindingFragmentId::for_test(b"authority-fragment"),
+            ResolutionQuery::new(reference),
+            BindingNodeId::for_test(b"authority-node"),
+            Some(FactReferenceSiteMetadata::new(
+                ResolutionSiteId::new(0),
+                ResolutionNamespace::Value,
+                ResolutionSiteKind::ValueReference,
+                0,
+                0,
+                true,
+                None,
+                None,
+            )),
+            ResolutionCompletion::Complete,
+        );
+        let provider = Provider(std::cell::Cell::new(Some([1; 32])));
+        let finalizer = Finalizer(std::cell::Cell::new(Some([2; 32])));
+        let mut session = FactReadSession::from_split_sources(&observed, &source, &cancellation);
+        session.lexical_answer_finalizer = &finalizer;
+        let key = RootMemoKey::new(
+            &session,
+            DemandReferenceKey::caller(reference),
+            &seed,
+            0,
+            [3; 32],
+            &provider,
+        )
+        .unwrap();
+        for next in [None, Some([4; 32])] {
+            provider.0.set(next);
+            assert!(!key.matches_authority(&session, &provider));
+            if next.is_none() {
+                assert!(
+                    RootMemoKey::new(
+                        &session,
+                        DemandReferenceKey::caller(reference),
+                        &seed,
+                        0,
+                        [3; 32],
+                        &provider
+                    )
+                    .is_none()
+                );
+            }
+            let memo = SelectedDemandState::default();
+            let answer =
+                empty_fact_resolution_answer(ResolutionCompletion::Complete, &cancellation);
+            memo.retain(&key, &answer, &session, &provider);
+            assert!(
+                memo.completed_answers_empty(),
+                "changed provider must refuse retention"
+            );
+        }
+        provider.0.set(Some([1; 32]));
+        for next in [None, Some([5; 32])] {
+            finalizer.0.set(next);
+            assert!(!key.matches_authority(&session, &provider));
+            if next.is_none() {
+                assert!(
+                    RootMemoKey::new(
+                        &session,
+                        DemandReferenceKey::caller(reference),
+                        &seed,
+                        0,
+                        [3; 32],
+                        &provider
+                    )
+                    .is_none()
+                );
+            }
+        }
+        finalizer.0.set(Some([2; 32]));
+        session.query_result_slot = Some((reference, slot));
+        assert!(!key.matches_authority(&session, &provider));
+        let with_slot = RootMemoKey::new(
+            &session,
+            DemandReferenceKey::caller(reference),
+            &seed,
+            0,
+            [3; 32],
+            &provider,
+        )
+        .unwrap();
+        session.query_result_slot = Some((reference, reference));
+        assert!(!with_slot.matches_authority(&session, &provider));
+        session.query_result_slot = None;
+        session.query_value_root = Some(reference);
+        assert!(!key.matches_authority(&session, &provider));
+        session.query_value_root = None;
+        session.selected_receiver_slot_override = Some(SelectedReceiverSlotOverride {
+            receiver: SelectedSlotEvidence {
+                slot,
+                value: ResolutionSlotValue::runtime(ResolutionTypeRef::new(reference, 0), false),
+                completion: ResolutionCompletion::Complete,
+            },
+            supporting_slots: Box::new([]),
+            language: ReceiverOverrideLanguage::Java(JavaReceiverOverrideSidecar {
+                callee: reference,
+                call: reference,
+                receiver_slot: slot,
+                receiver_gap: reference,
+            }),
+        });
+        assert!(
+            RootMemoKey::new(
+                &session,
+                DemandReferenceKey::caller(reference),
+                &seed,
+                0,
+                [3; 32],
+                &provider
+            )
+            .is_none()
+        );
+        assert!(!key.matches_authority(&session, &provider));
+        let answer = empty_fact_resolution_answer(ResolutionCompletion::Complete, &cancellation);
+        let memo = SelectedDemandState::default();
+        memo.retain(&key, &answer, &session, &provider);
+        assert!(
+            memo.completed_answers_empty(),
+            "changed query inputs must refuse retention"
+        );
+    }
+
+    #[test]
     fn completed_roots_reject_execution_stops_in_nested_completions() {
-        let source = PreloadedFactResolutionService::from_lowered_fragments([], []);
+        let mut source = PreloadedFactResolutionService::from_lowered_fragments([], []);
+        source.typed_authority = Some([0x51; 32]);
         let observed = ObservedBatchSource::new(&source);
         let cancellation = CancellationToken::new();
         let session = FactReadSession::from_split_sources(&observed, &source, &cancellation);
@@ -550,6 +783,11 @@ mod tests {
         let authority = PRELOADED_FIXTURE_AUTHORITY;
         let key = RootMemoKey {
             declaration_access: 0,
+            typed_authority: [0x51; 32],
+            finalizer_authority: *b"bifrost-noop-finalizer-v1.......",
+            provider_authority: [0x31; 32],
+            query_result_slot: None,
+            query_value_root: None,
             access_policy: None,
             context: [0; 32],
             reference: DemandReferenceKey::caller(reference),
@@ -608,7 +846,7 @@ mod tests {
                 5 => answer.application_completion = Some(content_gap.clone()),
                 _ => {}
             }
-            memo.retain(&key, &answer, &session);
+            memo.retain(&key, &answer, &session, &TestProvider);
             let later_session =
                 FactReadSession::from_split_sources(&observed, &source, &cancellation);
             assert_eq!(memo.lookup(&key, &later_session).is_some(), placement >= 4);

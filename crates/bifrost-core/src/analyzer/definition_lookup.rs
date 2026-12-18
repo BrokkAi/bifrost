@@ -572,6 +572,17 @@ pub trait BoundedDefinitionLookup {
         Vec::new()
     }
 
+    /// Language-scoped workspace identifier candidates in one batch.
+    /// Providers without this capability must report unsupported rather than
+    /// certify an empty candidate set.
+    fn identifiers_in_language(
+        &self,
+        _language: Language,
+        _identifiers: &[String],
+    ) -> std::io::Result<Vec<CodeUnit>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
     /// Direct children of `owner_fqn` named `name`, falling back to the
     /// normalized spelling `normalized_owner_fqn` when the exact fq misses.
     ///

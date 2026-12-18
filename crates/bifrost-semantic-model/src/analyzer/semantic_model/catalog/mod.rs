@@ -1623,7 +1623,8 @@ pub const DECODED_MANIFEST_MEMO_BYTES: usize = 32 * 1024 * 1024;
 // 21: allow enclosing binder declarations in another compiled shard.
 // 22: defer cross-type enclosing binder checks until the complete pack.
 // 23: static Java members cannot capture the owner type parameters.
-pub const SHARD_VALIDATION_VERSION: u32 = 23;
+// 24: validate rest-formal claims by formal variadic_kind when formals are declared (#22119).
+pub const SHARD_VALIDATION_VERSION: u32 = 24;
 
 #[doc(hidden)]
 pub fn decode_limits_digest(limits: &DecodeLimits) -> String {

@@ -52,6 +52,7 @@
 
 mod shared;
 
+use brokk_bifrost_analysis::analyzer::usages::inverted_edges::RootedUsageEdges;
 use brokk_bifrost_analysis::analyzer::usages::traits::GraphUsageAnalyzer;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 
@@ -251,7 +252,7 @@ pub(crate) fn build_rooted_kotlin_usage_edges<F>(
     token: QueryToken<'_>,
     callers: &HashSet<String>,
     keep_file: F,
-) -> Option<UsageEdges>
+) -> Option<RootedUsageEdges>
 where
     F: Fn(&ProjectFile) -> bool + Sync,
 {

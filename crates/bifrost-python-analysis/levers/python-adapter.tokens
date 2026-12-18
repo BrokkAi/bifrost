@@ -44,3 +44,5 @@
 21799-python-dict-items-view-slots
 21684-python-alias-binder-panic
 4683-python-local-lambda-creation
+22027-python-fstring-format-spec-operands-2026-12-17
+21743-python-operand-obligation-verifier

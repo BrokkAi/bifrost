@@ -1,4 +1,4 @@
-use crate::declarations::{RubyFieldScope, RubyNamePath, extract_name_path};
+use crate::declarations::{RubyFieldScope, RubyNamePath, extract_name_path, ruby_node_text};
 use crate::graph::RubyGraphSource;
 use crate::graph::syntax::is_declaration_constant;
 use crate::graph_support::RubySource;
@@ -48,6 +48,56 @@ pub struct RubyFieldTarget {
 pub struct RubyConstantReference {
     pub unit: CodeUnit,
     pub is_autoload_symbol: bool,
+}
+
+/// The class, module and constant declarations by identifier. A scan holds one
+/// per scan: the owner may refuse to retain it, and each fetch then rebuilds it
+/// from every Ruby declaration.
+pub type RubyConstantsByIdentifier = Arc<
+    brokk_bifrost_core::retention_budget::Accounted<
+        brokk_bifrost_core::hash::HashMap<String, Vec<CodeUnit>>,
+    >,
+>;
+
+/// Lazily shares one constants index for the duration of a scan.
+///
+/// The index is built outside the lock and published by whichever file gets
+/// there first: the fill may run on the rayon pool, and a worker blocked in
+/// `get_or_init` while that fill waits for it could deadlock.
+#[derive(Default)]
+pub struct SharedConstantsIndex(std::sync::OnceLock<RubyConstantsByIdentifier>);
+
+impl SharedConstantsIndex {
+    pub fn get(
+        &self,
+        build: impl FnOnce() -> RubyConstantsByIdentifier,
+    ) -> &RubyConstantsByIdentifier {
+        if let Some(index) = self.0.get() {
+            return index;
+        }
+        let index = build();
+        self.0.get_or_init(|| index)
+    }
+}
+
+/// What a constant reference node denotes. A file's load closure only bounds
+/// what it provably sees (Ruby constants are process-global), so a reference
+/// the closure does not resolve may still name a workspace constant. Nothing
+/// the reference writes before its terminal name bounds that: a scope can be
+/// an alias, an inherited or included namespace, a multiple assignment or a
+/// `const_set` the declaration index does not see (#22088).
+pub enum RubyConstantOutcome {
+    /// Resolved through the load closure: a proven reference to `unit`.
+    Resolved(RubyConstantReference),
+    /// Unresolved: every workspace class, module and constant named
+    /// `terminal` is a candidate, never an absence. Look them up with
+    /// [`RubySemanticIndex::constants_by_identifier`].
+    MayDenote {
+        terminal: String,
+        is_autoload_symbol: bool,
+    },
+    /// Excluded syntax: not a constant reference.
+    NoMatch,
 }
 
 impl RubyTargetSpec {
@@ -572,6 +622,12 @@ impl<'a, A: MemoAttribution> RubySemanticIndex<'a, A> {
                     || autoload_files.contains(unit.source())
             })
         })
+    }
+
+    /// Class, module and constant declarations by identifier: the candidates
+    /// of a [`RubyConstantOutcome::MayDenote`] are the bucket of its terminal.
+    pub fn constants_by_identifier(&self) -> RubyConstantsByIdentifier {
+        self.ruby.constants_by_identifier()
     }
 
     pub fn target_matches_constant(&self, unit: &CodeUnit) -> bool {
@@ -1188,6 +1244,27 @@ fn constant_lookup_candidates(
     Some(candidates)
 }
 
+/// The terminal name of a constant reference: `Widget` in `Widget`,
+/// `A::B::Widget`, `::Widget` and `self::Widget`.
+fn constant_terminal_name<'s>(node: Node<'_>, source: &'s str) -> Option<&'s str> {
+    let name = if node.kind() == "scope_resolution" {
+        node.child_by_field_name("name")?
+    } else {
+        node
+    };
+    Some(ruby_node_text(name, source).trim())
+}
+
+fn may_denote_terminal(node: Node<'_>, source: &str) -> RubyConstantOutcome {
+    match constant_terminal_name(node, source) {
+        Some(terminal) => RubyConstantOutcome::MayDenote {
+            terminal: terminal.to_owned(),
+            is_autoload_symbol: false,
+        },
+        None => RubyConstantOutcome::NoMatch,
+    }
+}
+
 pub fn resolve_constant_reference<A: MemoAttribution>(
     semantic: &RubySemanticIndex<'_, A>,
     file: &ProjectFile,
@@ -1195,16 +1272,25 @@ pub fn resolve_constant_reference<A: MemoAttribution>(
     lexical_stack: &[String],
     node: Node<'_>,
     source: &str,
-) -> Option<RubyConstantReference> {
+) -> RubyConstantOutcome {
+    use RubyConstantOutcome::{MayDenote, NoMatch, Resolved};
     if is_ruby_autoload_symbol_argument(node, source) {
-        let name = ruby_symbol_name(node, source)?;
-        return Some(RubyConstantReference {
-            unit: semantic.resolve_constant_name(file, visible_files, lexical_stack, &name)?,
-            is_autoload_symbol: true,
-        });
+        let Some(name) = ruby_symbol_name(node, source) else {
+            return NoMatch;
+        };
+        return match semantic.resolve_constant_name(file, visible_files, lexical_stack, &name) {
+            Some(unit) => Resolved(RubyConstantReference {
+                unit,
+                is_autoload_symbol: true,
+            }),
+            None => MayDenote {
+                terminal: name,
+                is_autoload_symbol: true,
+            },
+        };
     }
     if !matches!(node.kind(), "constant" | "scope_resolution") || is_declaration_constant(node) {
-        return None;
+        return NoMatch;
     }
     // The name of `A::B` or `::B` belongs to its parent path, which resolves
     // it in the path's scope. Resolved alone it would bind lexically, so
@@ -1214,7 +1300,7 @@ pub fn resolve_constant_reference<A: MemoAttribution>(
             parent.kind() == "scope_resolution" && parent.child_by_field_name("name") == Some(node)
         })
     {
-        return None;
+        return NoMatch;
     }
     let mut current = node;
     let mut superclass_of = None;
@@ -1229,10 +1315,13 @@ pub fn resolve_constant_reference<A: MemoAttribution>(
         current = parent;
     }
     let Some(class) = superclass_of else {
-        return Some(RubyConstantReference {
-            unit: semantic.resolve_constant(file, visible_files, lexical_stack, node, source)?,
-            is_autoload_symbol: false,
-        });
+        return match semantic.resolve_constant(file, visible_files, lexical_stack, node, source) {
+            Some(unit) => Resolved(RubyConstantReference {
+                unit,
+                is_autoload_symbol: false,
+            }),
+            None => may_denote_terminal(node, source),
+        };
     };
     // Both graph walks visit the superclass before entering the class and
     // again during ordinary descent. The superclass belongs to the outer cref.
@@ -1241,23 +1330,30 @@ pub fn resolve_constant_reference<A: MemoAttribution>(
     } else {
         lexical_stack
     };
-    let name = extract_name_path(class.child_by_field_name("name")?, source);
+    let Some(class_name) = class.child_by_field_name("name") else {
+        return NoMatch;
+    };
+    let name = extract_name_path(class_name, source);
     let mut class_segments = match lexical_stack.last() {
         Some(scope) if !name.absolute => vec![scope.clone()],
         _ => Vec::new(),
     };
     class_segments.extend(name.segments);
-    Some(RubyConstantReference {
-        unit: semantic.resolve_superclass_constant(
-            file,
-            visible_files,
-            lexical_stack,
-            node,
-            source,
-            &class_segments.join("$"),
-        )?,
-        is_autoload_symbol: false,
-    })
+    let class_fq_name = class_segments.join("$");
+    match semantic.resolve_superclass_constant(
+        file,
+        visible_files,
+        lexical_stack,
+        node,
+        source,
+        &class_fq_name,
+    ) {
+        Some(unit) => Resolved(RubyConstantReference {
+            unit,
+            is_autoload_symbol: false,
+        }),
+        None => may_denote_terminal(node, source),
+    }
 }
 
 #[cfg(test)]
@@ -1863,15 +1959,14 @@ mod tests {
                                 vec!["Outer".into()],
                                 vec!["Outer".into(), "Outer$Child".into()],
                             ] {
-                                assert_eq!(
+                                let RubyConstantOutcome::Resolved(reference) =
                                     resolve_constant_reference(
-                                        semantic, &file, &visible, &lexical, constant, source
+                                        semantic, &file, &visible, &lexical, constant, source,
                                     )
-                                    .unwrap()
-                                    .unit
-                                    .fq_name(),
-                                    "Outer$Base"
-                                );
+                                else {
+                                    panic!("superclass constant must resolve");
+                                };
+                                assert_eq!(reference.unit.fq_name(), "Outer$Base");
                             }
                         }
                     });

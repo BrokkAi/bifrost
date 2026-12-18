@@ -694,17 +694,51 @@ struct BinderProbe<'a> {
     language: Language,
 }
 impl BinderProbe<'_> {
-    fn blocking_file(&self, file: &ProjectFile) -> Option<ProjectFile> {
+    fn lookup_path(
+        &self,
+        file: &ProjectFile,
+        admitted: bool,
+        origin: crate::tsconfig::ModulePathOrigin,
+    ) -> (
+        brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+        bool,
+    ) {
+        use brokk_bifrost_core::analyzer::project_reads::{
+            admitted_workspace_path_kind, without_project_reads,
+        };
+        if origin == crate::tsconfig::ModulePathOrigin::Listing
+            && let Some(crate::tsconfig::JsTsModulePathLookup::Kind(kind)) = self
+                .aliases
+                .and_then(|aliases| aliases.module_path_kind(file.rel_path()))
+        {
+            return (kind, true);
+        }
+        let kind = if admitted {
+            admitted_workspace_path_kind(self.project, file.rel_path())
+        } else {
+            without_project_reads(|| self.project.lookup_literal(file.rel_path()).1)
+        };
+        (kind, false)
+    }
+
+    fn blocking_file(
+        &self,
+        file: &ProjectFile,
+        origin: crate::tsconfig::ModulePathOrigin,
+    ) -> Option<ProjectFile> {
         use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
-        for parent in file.rel_path().ancestors().skip(1) {
-            if parent.as_os_str().is_empty() {
-                break;
-            }
-            let kind = self.project.lookup_literal(parent).1;
+        let ancestors: Vec<_> = file
+            .rel_path()
+            .ancestors()
+            .skip(1)
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .collect();
+        for parent in ancestors.into_iter().rev() {
+            let parent = ProjectFile::new(file.root(), parent);
+            let (kind, from_folded) = self.lookup_path(&parent, false, origin);
             match kind {
                 WorkspacePathKind::File => {
-                    let parent = ProjectFile::new(file.root(), parent);
-                    if let Some(aliases) = self.aliases {
+                    if let Some(aliases) = self.aliases.filter(|_| !from_folded) {
                         aliases.record_exact_module_path_kind(self.language, parent.clone(), kind);
                     }
                     return Some(parent);
@@ -718,21 +752,24 @@ impl BinderProbe<'_> {
         None
     }
 
-    fn exact_target(&self, root: &Path, base: &Path) -> Result<Option<ProjectFile>, ()> {
+    fn exact_target(
+        &self,
+        root: &Path,
+        base: &Path,
+        origin: crate::tsconfig::ModulePathOrigin,
+    ) -> Result<Option<ProjectFile>, ()> {
         let Some(path) =
             brokk_bifrost_core::path_utils::normalize_relative_path_from(Path::new(""), base)
         else {
             return Ok(None);
         };
         let file = ProjectFile::new(root, path);
-        use brokk_bifrost_core::analyzer::project_reads::{
-            WorkspacePathKind, admitted_workspace_path_kind,
-        };
-        let kind = admitted_workspace_path_kind(self.project, file.rel_path());
-        if kind == WorkspacePathKind::Refused && self.blocking_file(&file).is_some() {
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        let (kind, from_folded) = self.lookup_path(&file, true, origin);
+        if kind == WorkspacePathKind::Refused && self.blocking_file(&file, origin).is_some() {
             return Ok(None);
         }
-        if let Some(aliases) = self.aliases {
+        if let Some(aliases) = self.aliases.filter(|_| !from_folded) {
             aliases.record_exact_module_path_kind(self.language, file.clone(), kind);
         }
         match kind {
@@ -763,12 +800,10 @@ fn probe_base_candidates(
     base: &Path,
     pass: ProbePass,
     exact_map: bool,
-    failed: &mut Vec<(
-        ProjectFile,
-        brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
-    )>,
+    origin: crate::tsconfig::ModulePathOrigin,
+    failed: &mut Vec<FailedModuleProbe>,
 ) -> Result<Option<ProjectFile>, ()> {
-    use brokk_bifrost_core::analyzer::project_reads::{WorkspacePathKind, without_project_reads};
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
     let root = probe.project.root();
     let language = probe.language;
     let aliases = probe.aliases;
@@ -792,15 +827,15 @@ fn probe_base_candidates(
                     Some(value) => value,
                     None => {
                         let base_file = ProjectFile::new(root, base);
-                        let observed = without_project_reads(|| {
-                            probe.project.lookup_literal(base_file.rel_path()).1
-                        });
-                        let kind = if observed == WorkspacePathKind::Directory {
+                        let (observed, from_folded) = probe.lookup_path(&base_file, false, origin);
+                        let kind = if from_folded || observed == WorkspacePathKind::Directory {
                             observed
                         } else {
-                            brokk_bifrost_core::analyzer::project_reads::admitted_workspace_path_kind(probe.project, base_file.rel_path())
+                            probe.lookup_path(&base_file, true, origin).0
                         };
-                        if let Some(aliases) = aliases {
+                        let blocked = kind == WorkspacePathKind::Refused
+                            && probe.blocking_file(&base_file, origin).is_some();
+                        if let Some(aliases) = aliases.filter(|_| !from_folded && !blocked) {
                             aliases.record_module_path_observation(
                                 language,
                                 base_file.clone(),
@@ -808,11 +843,12 @@ fn probe_base_candidates(
                             );
                         }
                         if kind == WorkspacePathKind::Absent {
-                            failed.push((base_file, kind));
+                            failed.push((base_file, kind, from_folded));
                         }
                         let value = match kind {
                             WorkspacePathKind::Directory => true,
                             WorkspacePathKind::File | WorkspacePathKind::Absent => false,
+                            WorkspacePathKind::Refused if blocked => false,
                             _ => return Err(()),
                         };
                         base_is_directory = Some(value);
@@ -824,16 +860,18 @@ fn probe_base_candidates(
                 }
             }
             let file = ProjectFile::new(root, candidate);
-            let kind = without_project_reads(|| probe.project.lookup_literal(file.rel_path()).1);
-            if let Some(aliases) = aliases {
+            let (kind, from_folded) = probe.lookup_path(&file, false, origin);
+            let blocked =
+                kind == WorkspacePathKind::Refused && probe.blocking_file(&file, origin).is_some();
+            if let Some(aliases) = aliases.filter(|_| !from_folded && !blocked) {
                 aliases.record_module_path_observation(language, file.clone(), kind);
             }
             match kind {
                 WorkspacePathKind::File => return Ok(Some(file)),
                 WorkspacePathKind::Absent | WorkspacePathKind::Directory => {
-                    failed.push((file, kind))
+                    failed.push((file, kind, from_folded))
                 }
-                _ if kind == WorkspacePathKind::Refused && probe.blocking_file(&file).is_some() => {
+                _ if blocked => {
                     continue;
                 }
                 _ => return Err(()),
@@ -847,17 +885,18 @@ fn earlier_package_target(
     probe: &BinderProbe<'_>,
     specifier: &str,
     bases: &[PathBuf],
-    kinds: &[crate::workspace_packages::PackageTargetKind],
+    metadata: (
+        &[crate::workspace_packages::PackageTargetKind],
+        &[crate::tsconfig::ModulePathOrigin],
+    ),
     current: usize,
     pass: ProbePass,
-    failed: &mut Vec<(
-        ProjectFile,
-        brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
-    )>,
+    failed: &mut Vec<FailedModuleProbe>,
 ) -> Result<Option<ProjectFile>, ()> {
     let Some(aliases) = probe.aliases else {
         return Ok(None);
     };
+    let (kinds, origins) = metadata;
     let root = probe.project.root();
     let root_package = !specifier.starts_with('#')
         && npm_package_of_module_specifier(specifier)
@@ -869,13 +908,15 @@ fn earlier_package_target(
         if aliases.workspace_package_is_earlier_fallback(specifier, earlier, &bases[current]) {
             let exact =
                 kinds.get(index) == Some(&crate::workspace_packages::PackageTargetKind::ExactMap);
-            if let Some(target) = probe_base_candidates(probe, earlier, pass, exact, failed)? {
+            if let Some(target) =
+                probe_base_candidates(probe, earlier, pass, exact, origins[index], failed)?
+            {
                 return Ok(Some(target));
             }
             let language = ProjectFile::new(root, earlier).language();
             if (pass != ProbePass::Node10Types || language != Language::JavaScript)
                 && (pass != ProbePass::Node10JavaScript || language != Language::TypeScript)
-                && let Some(target) = probe.exact_target(root, earlier)?
+                && let Some(target) = probe.exact_target(root, earlier, origins[index])?
             {
                 return Ok(Some(target));
             }
@@ -1095,12 +1136,23 @@ fn resolve_js_ts_module_specifier_pass(
     let path = Path::new(module_specifier);
     let mut config_unavailable = false;
     let (ordered, package_pairs) = if module_specifier.starts_with('.') {
-        (vec![source_file.parent().join(path)], Vec::new())
+        (
+            vec![(
+                source_file.parent().join(path),
+                crate::tsconfig::ModulePathOrigin::Listing,
+            )],
+            Vec::new(),
+        )
     } else if path.is_absolute() {
         (
             path.strip_prefix(source_file.root())
                 .ok()
-                .map(Path::to_path_buf)
+                .map(|path| {
+                    (
+                        path.to_path_buf(),
+                        crate::tsconfig::ModulePathOrigin::Listing,
+                    )
+                })
                 .into_iter()
                 .collect(),
             Vec::new(),
@@ -1119,13 +1171,21 @@ fn resolve_js_ts_module_specifier_pass(
     let normalize = |base: &PathBuf| {
         brokk_bifrost_core::path_utils::normalize_relative_path_from(Path::new(""), base)
     };
-    let mut bases: Vec<PathBuf> = ordered.iter().filter_map(normalize).collect();
+    let mut bases = Vec::new();
+    let mut origins = Vec::new();
+    for (base, origin) in ordered {
+        if let Some(path) = normalize(&base) {
+            bases.push(path);
+            origins.push(origin);
+        }
+    }
     let ordered_count = bases.len();
     let mut package_kinds = Vec::new();
-    for (base, kind) in package_pairs {
+    for (base, kind, origin) in package_pairs {
         if let Some(path) = normalize(&base) {
             bases.push(path);
             package_kinds.push(kind);
+            origins.push(origin);
         }
     }
     let probe = BinderProbe {
@@ -1142,34 +1202,36 @@ fn resolve_js_ts_module_specifier_pass(
         let exact_map = is_package
             && package_kinds.get(index - ordered_count)
                 == Some(&crate::workspace_packages::PackageTargetKind::ExactMap);
-        let hit = match probe_base_candidates(&probe, base, pass, exact_map, &mut failed) {
-            Ok(hit) => hit,
-            Err(()) => {
-                if is_package
-                    && let Some(target) = earlier_package_target(
-                        &probe,
-                        module_specifier,
-                        &bases[ordered_count..],
-                        &package_kinds,
-                        index - ordered_count,
-                        pass,
-                        &mut failed,
-                    )?
-                {
-                    return Ok(OrderedModuleResolution {
-                        resolution: JsTsModuleResolution::Unanalyzed(UnanalyzedImportTarget {
-                            target,
-                            competing_source: None,
-                            indeterminate_later_probe: true,
-                        }),
-                        failed,
-                        config_unavailable,
-                    });
+        let hit =
+            match probe_base_candidates(&probe, base, pass, exact_map, origins[index], &mut failed)
+            {
+                Ok(hit) => hit,
+                Err(()) => {
+                    if is_package
+                        && let Some(target) = earlier_package_target(
+                            &probe,
+                            module_specifier,
+                            &bases[ordered_count..],
+                            (&package_kinds, &origins[ordered_count..]),
+                            index - ordered_count,
+                            pass,
+                            &mut failed,
+                        )?
+                    {
+                        return Ok(OrderedModuleResolution {
+                            resolution: JsTsModuleResolution::Unanalyzed(UnanalyzedImportTarget {
+                                target,
+                                competing_source: None,
+                                indeterminate_later_probe: true,
+                            }),
+                            failed,
+                            config_unavailable,
+                        });
+                    }
+                    probe.exact_target(source_file.root(), base, origins[index])?;
+                    return Err(());
                 }
-                probe.exact_target(source_file.root(), base)?;
-                return Err(());
-            }
-        };
+            };
         if let Some(file) = hit {
             if is_package && file.language() != language && deferred_foreign.is_some() {
                 continue 'bases;
@@ -1179,7 +1241,7 @@ fn resolve_js_ts_module_specifier_pass(
                     &probe,
                     module_specifier,
                     &bases[ordered_count..],
-                    &package_kinds,
+                    (&package_kinds, &origins[ordered_count..]),
                     index - ordered_count,
                     pass,
                     &mut failed,
@@ -1251,7 +1313,7 @@ fn resolve_js_ts_module_specifier_pass(
         {
             continue;
         }
-        if let Some(file) = probe.exact_target(source_file.root(), base)? {
+        if let Some(file) = probe.exact_target(source_file.root(), base, origins[index])? {
             let is_foreign = file.language() != language
                 && matches!(file.language(), Language::JavaScript | Language::TypeScript);
             if is_package {
@@ -1424,12 +1486,23 @@ pub fn js_ts_module_specifier_candidate_files(
 ) -> Option<Vec<ProjectFile>> {
     let path = Path::new(module_specifier);
     let (ordered, package_pairs) = if module_specifier.starts_with('.') {
-        (vec![source_file.parent().join(path)], Vec::new())
+        (
+            vec![(
+                source_file.parent().join(path),
+                crate::tsconfig::ModulePathOrigin::Listing,
+            )],
+            Vec::new(),
+        )
     } else if path.is_absolute() {
         (
             path.strip_prefix(source_file.root())
                 .ok()
-                .map(Path::to_path_buf)
+                .map(|path| {
+                    (
+                        path.to_path_buf(),
+                        crate::tsconfig::ModulePathOrigin::Listing,
+                    )
+                })
                 .into_iter()
                 .collect(),
             Vec::new(),
@@ -1450,10 +1523,15 @@ pub fn js_ts_module_specifier_candidate_files(
     let normalize = |base: &PathBuf| {
         brokk_bifrost_core::path_utils::normalize_relative_path_from(Path::new(""), base)
     };
-    let mut bases: Vec<PathBuf> = ordered.iter().filter_map(normalize).collect();
+    let mut bases = Vec::new();
+    for (base, _) in ordered {
+        if let Some(path) = normalize(&base) {
+            bases.push(path);
+        }
+    }
     let ordered_count = bases.len();
     let mut package_kinds = Vec::new();
-    for (base, kind) in package_pairs {
+    for (base, kind, _) in package_pairs {
         if let Some(path) = normalize(&base) {
             bases.push(path);
             package_kinds.push(kind);
@@ -1514,7 +1592,14 @@ fn project_ordered_module_resolution(
         aliases.record_indeterminate_module_path();
     }
     if let Some(aliases) = aliases {
-        aliases.record_module_path_observations(language, answer.failed);
+        aliases.record_module_path_observations(
+            language,
+            answer
+                .failed
+                .into_iter()
+                .filter_map(|(file, kind, folded)| (!folded).then_some((file, kind)))
+                .collect(),
+        );
     }
     let files = match answer.resolution {
         JsTsModuleResolution::Resolved(files) => files
@@ -1542,6 +1627,7 @@ fn project_ordered_module_resolution(
 type FailedModuleProbe = (
     ProjectFile,
     brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+    bool,
 );
 
 /// The scheme Node's module resolution puts in front of a builtin module name.
@@ -1879,14 +1965,17 @@ fn collect_candidate_paths(
                 match project.lookup_literal(candidate.rel_path()).1 {
                     WorkspacePathKind::File => out.push(candidate),
                     WorkspacePathKind::Refused
-                        if let Some(parent) = probe.blocking_file(&candidate) =>
+                        if let Some(parent) = probe.blocking_file(
+                            &candidate,
+                            crate::tsconfig::ModulePathOrigin::ConfigLiteral,
+                        ) =>
                     {
-                        failed.push((parent, WorkspacePathKind::File))
+                        failed.push((parent, WorkspacePathKind::File, false))
                     }
                     kind @ (WorkspacePathKind::Indeterminate
                     | WorkspacePathKind::Refused
-                    | WorkspacePathKind::Other) => return Err((candidate, kind)),
-                    kind => failed.push((candidate, kind)),
+                    | WorkspacePathKind::Other) => return Err((candidate, kind, false)),
+                    kind => failed.push((candidate, kind, false)),
                 }
             }
             if !out.is_empty() {
@@ -1993,7 +2082,7 @@ pub fn js_ts_module_specifier_probed_paths(
     answer
         .failed
         .into_iter()
-        .filter_map(|(file, kind)| {
+        .filter_map(|(file, kind, _)| {
             (kind == WorkspacePathKind::Absent && seen.insert(file.clone())).then_some(file)
         })
         .collect()
@@ -2525,6 +2614,15 @@ fn jsts_module_export_candidates(
 
 #[cfg(test)]
 mod tests {
+    use brokk_bifrost_core::path_normalization::NormalizePath;
+    use std::path::PathBuf;
+
+    fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().normalize();
+        (dir, root)
+    }
+
     use super::parse_commonjs_require_import_infos_from_node;
     use brokk_bifrost_test_macros::hardwon;
     use tree_sitter::Parser;
@@ -3222,6 +3320,62 @@ mod tests {
             *project.visited.lock().unwrap(),
             vec![PathBuf::from("first.ts")]
         );
+    }
+
+    #[test]
+    #[hardwon("#21621: a regular-file ancestor must allow a later wildcard target")]
+    fn wildcard_alias_skips_blocking_regular_file() {
+        use crate::tsconfig::AliasResolver;
+        use brokk_bifrost_core::analyzer::{Language, ProjectFile, project::FilesystemProject};
+        use std::sync::Arc;
+        let (_dir, root) = canonical_tempdir();
+        std::fs::create_dir_all(root.join("src/sub")).unwrap();
+        for (path, text) in [
+            ("app.ts", "import '@/x';"),
+            ("blocked", "file"),
+            ("src/x.ts", "export const x=1;"),
+            ("src/sub/y.ts", "export const y=1;"),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"@/*":["blocked/*","src/*"]}}}"#,
+            ),
+        ] {
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        let project = Arc::new(FilesystemProject::new(&root).unwrap());
+        let aliases = AliasResolver::new(project.clone());
+        for (specifier, expected) in [("@/x", "src/x.ts"), ("@/sub/y", "src/sub/y.ts")] {
+            let answer = super::resolve_js_ts_binder_module(
+                project.as_ref(),
+                &ProjectFile::new(&root, "app.ts"),
+                specifier,
+                Language::TypeScript,
+                Some(&aliases),
+            );
+            assert!(
+                matches!(answer, super::JsTsModuleResolution::Resolved(files) if files.contains(&ProjectFile::new(&root, expected))),
+                "{specifier}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let (_external_dir, external) = canonical_tempdir();
+            std::fs::write(external.join("x.ts"), "export const z=1;").unwrap();
+            std::fs::remove_file(root.join("blocked")).unwrap();
+            std::os::unix::fs::symlink(&external, root.join("blocked")).unwrap();
+            let project = Arc::new(FilesystemProject::new(&root).unwrap());
+            let aliases = AliasResolver::new(project.clone());
+            assert_eq!(
+                super::resolve_js_ts_binder_module(
+                    project.as_ref(),
+                    &ProjectFile::new(&root, "app.ts"),
+                    "@/x",
+                    Language::TypeScript,
+                    Some(&aliases)
+                ),
+                super::JsTsModuleResolution::InventoryUnavailable
+            );
+        }
     }
 
     #[test]

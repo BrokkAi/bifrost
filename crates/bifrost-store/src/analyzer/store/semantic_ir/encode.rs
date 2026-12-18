@@ -48,6 +48,7 @@ pub(super) struct EncodedRows {
     payload_bytes: [usize; Table::COUNT],
     /// Sparse certificate rows, present only for certified procedures.
     pub(super) certificates: BTreeMap<u32, Vec<Vec<u32>>>,
+    pub(super) go_builtins: BTreeMap<u32, String>,
     /// Counts of compacted rows, retained for the test census.
     #[cfg(any(test, feature = "test-support"))]
     released_rows: [usize; Table::COUNT],
@@ -59,6 +60,7 @@ impl Default for EncodedRows {
             cells: std::array::from_fn(|_| Vec::new()),
             payload_bytes: [0; Table::COUNT],
             certificates: BTreeMap::new(),
+            go_builtins: BTreeMap::new(),
             #[cfg(any(test, feature = "test-support"))]
             released_rows: [0; Table::COUNT],
         }
@@ -791,6 +793,15 @@ impl<'a> Encoder<'a> {
 
     fn procedure(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
+        if !procedure.go_predeclared_builtin_assumptions.is_empty() {
+            let names = super::builtin_names(&procedure.go_predeclared_builtin_assumptions);
+            match &mut self.rows {
+                RowSink::Rows(rows) | RowSink::Staging { rows, .. } => {
+                    rows.go_builtins.insert(id, names);
+                }
+                RowSink::FlowInputs { digest, .. } => digest.push(names.as_bytes()),
+            }
+        }
         self.next_group = 0;
         let locator = self.locator(&procedure.locator);
         let properties = procedure.properties;

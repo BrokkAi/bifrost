@@ -2768,6 +2768,49 @@ impl<'tree> CleanupBody<'tree> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoalescingNullness {
+    UntypedNullLiteral,
+    TypedKnownNull,
+    KnownNonNull,
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoalescingArm {
+    Identity,
+    UnmodeledValue,
+    UnknownConversion,
+    Abrupt,
+}
+
+struct CSharpCoalescingDecision {
+    result_type: Option<CSharpTypeIdentity>,
+    result_non_null: bool,
+    left: Option<CoalescingArm>,
+    right: Option<CoalescingArm>,
+}
+
+#[derive(Clone, Copy)]
+enum RangeEndpointConversion {
+    InfallibleBuiltin,
+    FallibleBuiltin,
+    UnknownConversion,
+}
+
+fn unwrap_transparent_value(mut node: Node<'_>) -> Node<'_> {
+    while matches!(
+        node.kind(),
+        "parenthesized_expression" | "checked_expression"
+    ) {
+        let Some(inner) = first_runtime_named_child(node) else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
 struct LoweringContext<'tree, 'targets> {
     prepared: &'tree PreparedSyntaxTree,
     specs: &'targets [ProcedureSpec<'tree>],
@@ -2799,8 +2842,8 @@ struct LoweringContext<'tree, 'targets> {
     callable_type_parameters: HashSet<Box<str>>,
     session: ProcedureLoweringSession<'targets>,
     expression_values: HashMap<usize, ValueId>,
-    // Invocation typing depends on local bindings, which are stable after inventory.
-    invocation_types: std::cell::RefCell<HashMap<usize, Option<CSharpTypeIdentity>>>,
+    // Expression typing depends on local bindings, which are stable after inventory.
+    expression_types: std::cell::RefCell<HashMap<usize, (Option<CSharpTypeIdentity>, bool)>>,
     parameters: HashMap<Box<str>, ValueId>,
     captured_bindings: HashMap<Box<str>, (ValueId, MemoryLocationId)>,
     parameter_types: HashMap<Box<str>, Box<str>>,
@@ -2927,7 +2970,7 @@ fn lower_procedure<'tree, 'targets>(
         callable_type_parameters: callable_type_parameter_names(spec.callable, prepared.source()),
         session,
         expression_values: HashMap::default(),
-        invocation_types: std::cell::RefCell::default(),
+        expression_types: std::cell::RefCell::default(),
         parameters: HashMap::default(),
         captured_bindings: HashMap::default(),
         parameter_types: HashMap::default(),
@@ -3572,7 +3615,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // drops the cache. Replacing the map (rather than `clear`, which keeps and
         // rescans the largest capacity) keeps a reset proportional to the entries
         // the next initializer adds.
-        self.invocation_types.take();
+        self.expression_types.take();
         for pending in std::mem::take(&mut self.implicit_locals) {
             let Some(resolved) = self.expression_type_identity(pending.initializer) else {
                 continue;
@@ -3585,7 +3628,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }) {
                 binding.type_identity = spelling;
                 binding.resolved_type = Some(resolved);
-                self.invocation_types.take();
+                self.expression_types.take();
             }
         }
         for pending in std::mem::take(&mut self.implicit_foreach_locals) {
@@ -3600,7 +3643,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }) {
                 binding.type_identity = spelling;
                 binding.resolved_type = Some(resolved);
-                self.invocation_types.take();
+                self.expression_types.take();
             }
         }
     }
@@ -3632,6 +3675,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     /// Follow declared member types from an exact lexical binding. The
     /// explicit stack keeps deeply nested member expressions stack-safe.
     fn expression_type_identity(&self, node: Node<'tree>) -> Option<CSharpTypeIdentity> {
+        self.expression_type_identity_and_non_null(node).0
+    }
+
+    fn expression_type_identity_and_non_null(
+        &self,
+        node: Node<'tree>,
+    ) -> (Option<CSharpTypeIdentity>, bool) {
+        self.try_expression_type_identity_and_non_null(node)
+            .unwrap_or((None, false))
+    }
+
+    fn try_expression_type_identity_and_non_null(
+        &self,
+        node: Node<'tree>,
+    ) -> Option<(Option<CSharpTypeIdentity>, bool)> {
         enum Task<'tree, 'callable> {
             Evaluate(Node<'tree>),
             Member(Node<'tree>),
@@ -3644,7 +3702,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             ),
         }
         let mut tasks = vec![Task::Evaluate(node)];
-        let mut values: Vec<Option<CSharpTypeIdentity>> = Vec::new();
+        let mut values: Vec<(Option<CSharpTypeIdentity>, bool)> = Vec::new();
         while let Some(task) = tasks.pop() {
             match task {
                 Task::Invocation(node, callable, identities) => {
@@ -3652,30 +3710,53 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     let matches = values
                         .drain(start..)
                         .zip(identities)
-                        .all(|(actual, expected)| actual == Some(expected));
+                        .all(|(actual, expected)| actual.0 == Some(expected));
                     let result = if matches { callable.return_type } else { None };
-                    self.invocation_types.borrow_mut().insert(node.id(), result);
-                    values.push(result);
+                    self.expression_types
+                        .borrow_mut()
+                        .insert(node.id(), (result, false));
+                    values.push((result, false));
                 }
                 Task::Member(name) => {
-                    let owner = values.pop().expect("member operand was evaluated");
-                    values.push(owner.and_then(|owner| {
-                        let name = nonempty_node_text(self.prepared.source(), name)?;
-                        self.type_index.member(owner, name)?.type_identity
-                    }));
+                    let owner = values.pop().expect("member operand was evaluated").0;
+                    values.push((
+                        owner.and_then(|owner| {
+                            let name = nonempty_node_text(self.prepared.source(), name)?;
+                            self.type_index.member(owner, name)?.type_identity
+                        }),
+                        false,
+                    ));
                 }
                 Task::ArrayElement => {
-                    let array = values.pop().expect("array operand was evaluated");
-                    values.push(match array {
-                        Some(CSharpTypeIdentity::Array { element, rank: 1 }) => {
-                            Some(self.type_index.array_elements.borrow().keys[element])
-                        }
-                        _ => None,
-                    });
+                    let array = values.pop().expect("array operand was evaluated").0;
+                    values.push((
+                        match array {
+                            Some(CSharpTypeIdentity::Array { element, rank: 1 }) => {
+                                Some(self.type_index.array_elements.borrow().keys[element])
+                            }
+                            _ => None,
+                        },
+                        false,
+                    ));
                 }
                 Task::Binary(binary) => {
                     let right = values.pop().expect("right operand was evaluated");
                     let left = values.pop().expect("left operand was evaluated");
+                    if binary_operator(binary) == Some("??") {
+                        let decision = self.coalescing_decision(
+                            binary.child_by_field_name("left")?,
+                            binary.child_by_field_name("right")?,
+                            left,
+                            right,
+                        );
+                        let result = (decision.result_type, decision.result_non_null);
+                        self.expression_types
+                            .borrow_mut()
+                            .insert(binary.id(), result);
+                        values.push(result);
+                        continue;
+                    }
+                    let (left, right) = (left.0, right.0);
                     let identity = (|| {
                         let operator = binary.child_by_field_name("operator")?.kind();
                         // Comparison and conditional logical operators return bool,
@@ -3707,7 +3788,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         let result = binary_numeric_type(operator, left, right)?;
                         Some(CSharpTypeIdentity::Predefined(result))
                     })();
-                    values.push(identity);
+                    self.expression_types
+                        .borrow_mut()
+                        .insert(binary.id(), (identity, false));
+                    values.push((identity, false));
                 }
                 Task::Evaluate(current) => match current.kind() {
                     "parenthesized_expression" | "checked_expression" => {
@@ -3726,7 +3810,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         tasks.push(Task::Evaluate(current.child_by_field_name("expression")?));
                     }
                     "invocation_expression" => {
-                        let cached = self.invocation_types.borrow().get(&current.id()).copied();
+                        let cached = self.expression_types.borrow().get(&current.id()).copied();
                         if let Some(result) = cached {
                             values.push(result);
                         } else if let Some((callable, arguments)) = self.static_call_shape(current)
@@ -3738,16 +3822,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                                 tasks.push(Task::Evaluate(argument));
                             }
                         } else {
-                            self.invocation_types
+                            self.expression_types
                                 .borrow_mut()
-                                .insert(current.id(), None);
-                            values.push(None);
+                                .insert(current.id(), (None, false));
+                            values.push((None, false));
                         }
                     }
                     "binary_expression" => {
-                        tasks.push(Task::Binary(current));
-                        tasks.push(Task::Evaluate(current.child_by_field_name("right")?));
-                        tasks.push(Task::Evaluate(current.child_by_field_name("left")?));
+                        let cached = self.expression_types.borrow().get(&current.id()).copied();
+                        if let Some(result) = cached {
+                            values.push(result);
+                        } else {
+                            tasks.push(Task::Binary(current));
+                            tasks.push(Task::Evaluate(current.child_by_field_name("right")?));
+                            tasks.push(Task::Evaluate(current.child_by_field_name("left")?));
+                        }
                     }
                     _ => {
                         let identity = (|| match current.kind() {
@@ -3796,12 +3885,161 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                                 .and_then(|owner| self.type_index.declared_at(owner.start_byte())),
                             _ => None,
                         })();
-                        values.push(identity);
+                        values.push((identity, false));
                     }
                 },
             }
         }
-        values.pop().expect("expression was evaluated")
+        Some(values.pop().expect("expression was evaluated"))
+    }
+
+    fn coalescing_nullness(
+        &self,
+        node: Node<'tree>,
+        value: (Option<CSharpTypeIdentity>, bool),
+    ) -> CoalescingNullness {
+        let node = unwrap_transparent_value(node);
+        if node.kind() == "null_literal" {
+            return CoalescingNullness::UntypedNullLiteral;
+        }
+        if node.kind() == "default_expression"
+            && self.default_value_kind(node) == Some(SemanticValueKind::Null)
+        {
+            return CoalescingNullness::TypedKnownNull;
+        }
+        if (is_string_literal_kind(node.kind())
+            && value.0 == Some(CSharpTypeIdentity::Predefined(CSharpPredefinedType::String)))
+            || node.kind() == "array_creation_expression"
+            || (node.kind() == "object_creation_expression"
+                && value.0.is_some_and(CSharpTypeIdentity::is_reference_type))
+            || value.1
+        {
+            return CoalescingNullness::KnownNonNull;
+        }
+        CoalescingNullness::Unknown
+    }
+
+    fn coalescing_decision(
+        &self,
+        left: Node<'tree>,
+        right: Node<'tree>,
+        left_value: (Option<CSharpTypeIdentity>, bool),
+        right_value: (Option<CSharpTypeIdentity>, bool),
+    ) -> CSharpCoalescingDecision {
+        use CoalescingNullness::*;
+        let left_nullness = self.coalescing_nullness(left, left_value);
+        let right_nullness = self.coalescing_nullness(right, right_value);
+        let left_possible = !matches!(left_nullness, UntypedNullLiteral | TypedKnownNull);
+        let right_possible = left_nullness != KnownNonNull;
+        let right_is_throw = unwrap_transparent_value(right).kind() == "throw_expression";
+        let (result_type, left_arm, right_arm) = if right_is_throw {
+            let left_arm = left_possible.then_some(
+                if left_value
+                    .0
+                    .is_some_and(CSharpTypeIdentity::is_reference_type)
+                {
+                    CoalescingArm::Identity
+                } else {
+                    CoalescingArm::UnmodeledValue
+                },
+            );
+            (
+                left_value
+                    .0
+                    .filter(|l| left_possible && l.is_reference_type()),
+                left_arm,
+                right_possible.then_some(CoalescingArm::Abrupt),
+            )
+        } else {
+            match (left_value.0, right_value.0) {
+                (Some(l), Some(r)) if l == r && l.is_reference_type() => (
+                    Some(l),
+                    left_possible.then_some(CoalescingArm::Identity),
+                    right_possible.then_some(CoalescingArm::Identity),
+                ),
+                (_, Some(r)) if left_nullness == UntypedNullLiteral && r.is_reference_type() => (
+                    Some(r),
+                    None,
+                    right_possible.then_some(CoalescingArm::Identity),
+                ),
+                (Some(l), _) if right_nullness == UntypedNullLiteral && l.is_reference_type() => (
+                    Some(l),
+                    left_possible.then_some(CoalescingArm::Identity),
+                    right_possible.then_some(CoalescingArm::Identity),
+                ),
+                _ => (
+                    None,
+                    left_possible.then_some(CoalescingArm::UnknownConversion),
+                    right_possible.then_some(CoalescingArm::UnknownConversion),
+                ),
+            }
+        };
+        let left_non_null = matches!(
+            left_arm,
+            None | Some(CoalescingArm::Identity | CoalescingArm::UnmodeledValue)
+        );
+        let right_non_null = match right_arm {
+            None | Some(CoalescingArm::Abrupt) => true,
+            Some(CoalescingArm::Identity) => right_nullness == KnownNonNull,
+            Some(CoalescingArm::UnmodeledValue | CoalescingArm::UnknownConversion) => false,
+        };
+        CSharpCoalescingDecision {
+            result_type,
+            result_non_null: left_non_null && right_non_null,
+            left: left_arm,
+            right: right_arm,
+        }
+    }
+
+    fn range_endpoint_conversion(&self, node: Node<'tree>) -> RangeEndpointConversion {
+        use CSharpPredefinedType::*;
+        let inner = unwrap_transparent_value(node);
+        if inner.kind() == "prefix_unary_expression"
+            && unary_operator(inner).is_some_and(|op| op.kind() == "^")
+        {
+            return RangeEndpointConversion::InfallibleBuiltin;
+        }
+        let identity = self.expression_type_identity(node);
+        match identity {
+            Some(CSharpTypeIdentity::Predefined(Byte | UShort | Char)) => {
+                RangeEndpointConversion::InfallibleBuiltin
+            }
+            Some(CSharpTypeIdentity::Predefined(Int)) if inner.kind() == "integer_literal" => {
+                RangeEndpointConversion::InfallibleBuiltin
+            }
+            Some(CSharpTypeIdentity::Predefined(SByte | Short | Int))
+                if inner.kind() == "default_expression"
+                    && self.default_value_kind(inner)
+                        == Some(SemanticValueKind::UnsignedInteger(0)) =>
+            {
+                RangeEndpointConversion::InfallibleBuiltin
+            }
+            Some(CSharpTypeIdentity::Predefined(SByte | Short | Int)) => {
+                RangeEndpointConversion::FallibleBuiltin
+            }
+            _ => RangeEndpointConversion::UnknownConversion,
+        }
+    }
+
+    fn add_aggregate_result_gap(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        terminal: ProgramPointId,
+        result: ValueId,
+        next: EdgeTarget,
+    ) -> Result<(), CSharpLoweringError> {
+        self.session.add_gap_with_impacts_and_discharge(
+            builder,
+            terminal,
+            SemanticGapSubject::Value(result),
+            SemanticCapability::Values,
+            SemanticGapImpacts::NONE,
+            SemanticGapKind::Unsupported,
+            SemanticGapDischarge::DataDependency,
+            "C# aggregate construction is not yet modeled",
+        )?;
+        self.session.add_target_edge(builder, terminal, next)?;
+        Ok(())
     }
 
     fn access_member_declaration(
@@ -6300,6 +6538,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 "assignment target accessors and overloaded assignment conversions require type refinement",
             )?;
             self.implicit_abort_route(builder, node, point, scope, stack)?;
+            if node.kind() == "assignment_expression" {
+                self.record_deconstructing_assignment_result_gap(builder, point, node)?;
+            }
             self.session.add_target_edge(builder, point, next)?;
             return self.schedule_expressions(
                 builder,
@@ -6341,7 +6582,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 evaluations.extend(runtime_expression_children(target));
             }
         }
-        evaluations.push(source);
+        evaluations.extend(leaves.iter().map(|&(_, leaf_source)| leaf_source));
         let start = self.session.add_node_point(builder, node, Vec::new())?;
         let mut previous = start;
         let mut prepared_values = HashMap::default();
@@ -6520,6 +6761,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 }
             }
         }
+        if node.kind() == "assignment_expression" {
+            let terminal = self.session.add_node_point(builder, node, Vec::new())?;
+            self.session
+                .add_target_edge(builder, previous, EdgeTarget::normal(terminal))?;
+            self.record_deconstructing_assignment_result_gap(builder, terminal, node)?;
+            previous = terminal;
+        }
         self.session.add_target_edge(builder, previous, next)?;
         self.schedule_expressions(
             builder,
@@ -6529,6 +6777,30 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             scope,
             stack,
         )
+    }
+
+    fn record_deconstructing_assignment_result_gap(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        node: Node<'tree>,
+    ) -> Result<(), CSharpLoweringError> {
+        let result = self.expression_value(
+            builder,
+            node,
+            expression_value_kind(self.prepared.source(), node),
+        )?;
+        self.session.add_gap_with_impacts_and_discharge(
+            builder,
+            point,
+            SemanticGapSubject::Value(result),
+            SemanticCapability::Values,
+            SemanticGapImpacts::NONE,
+            SemanticGapKind::Unsupported,
+            SemanticGapDischarge::DataDependency,
+            "C# deconstructing assignment tuple result is not yet modeled",
+        )?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7937,7 +8209,117 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 });
                 Ok(())
             }
-            "binary_expression" if matches!(binary_operator(node), Some("&&" | "||" | "??")) => {
+            "binary_expression" if binary_operator(node) == Some("??") => {
+                let left = required_field(node, "left")?;
+                let right = required_field(node, "right")?;
+                let decision = self.coalescing_decision(
+                    left,
+                    right,
+                    self.expression_type_identity_and_non_null(left),
+                    self.expression_type_identity_and_non_null(right),
+                );
+                let test = self.session.add_node_point(builder, left, Vec::new())?;
+                let mut branches = Vec::new();
+                if let Some(arm) = decision.left {
+                    let left_terminal = self.session.add_node_point(builder, left, Vec::new())?;
+                    let left_value = self.expression_value(
+                        builder,
+                        left,
+                        expression_value_kind(self.prepared.source(), left),
+                    )?;
+                    self.session.add_target_edge(
+                        builder,
+                        test,
+                        EdgeTarget::conditional_true(left_terminal),
+                    )?;
+                    branches.push((left, left_terminal, left_value, arm));
+                }
+                if let Some(arm) = decision.right {
+                    let right_entry = self.session.add_node_point(builder, right, Vec::new())?;
+                    self.session.add_target_edge(
+                        builder,
+                        test,
+                        EdgeTarget::conditional_false(right_entry),
+                    )?;
+                    if arm == CoalescingArm::Abrupt {
+                        stack.push(Work::Expression {
+                            node: right,
+                            entry: right_entry,
+                            next,
+                            scope,
+                        });
+                    } else {
+                        let right_terminal =
+                            self.session.add_node_point(builder, right, Vec::new())?;
+                        let right_value = self.expression_value(
+                            builder,
+                            right,
+                            expression_value_kind(self.prepared.source(), right),
+                        )?;
+                        branches.push((right, right_terminal, right_value, arm));
+                        stack.push(Work::Expression {
+                            node: right,
+                            entry: right_entry,
+                            next: EdgeTarget::normal(right_terminal),
+                            scope,
+                        });
+                    }
+                }
+                for (branch, terminal, value, arm) in branches {
+                    match arm {
+                        CoalescingArm::Identity => {
+                            self.conditional_branch_result(
+                                builder,
+                                branch,
+                                terminal,
+                                result,
+                                Some(value),
+                                next,
+                                scope,
+                                stack,
+                            )?;
+                        }
+                        CoalescingArm::UnmodeledValue => {
+                            self.session.record_gap(
+                                builder,
+                                terminal,
+                                SemanticGapSubject::Value(result),
+                                SemanticCapability::Values,
+                                SemanticGapKind::Unknown,
+                                "C# null-coalescing operand unwrapping is not yet modeled",
+                            )?;
+                            self.session.add_target_edge(builder, terminal, next)?;
+                        }
+                        CoalescingArm::UnknownConversion => {
+                            self.session.add_gap_with_impacts(
+                                builder,
+                                terminal,
+                                SemanticGapSubject::Point,
+                                SemanticCapability::Calls,
+                                SemanticGapImpacts::single(SemanticGapImpact::HeapRead)
+                                    .with(SemanticGapImpact::HeapWrite)
+                                    .with(SemanticGapImpact::Aliasing),
+                                SemanticGapKind::Unknown,
+                                "C# coalescing conversion may invoke user code",
+                            )?;
+                            self.conditional_branch_result(
+                                builder, branch, terminal, result, None, next, scope, stack,
+                            )?;
+                        }
+                        CoalescingArm::Abrupt => {
+                            unreachable!("abrupt coalescing arms do not enter normal merge")
+                        }
+                    }
+                }
+                stack.push(Work::Expression {
+                    node: left,
+                    entry,
+                    next: EdgeTarget::normal(test),
+                    scope,
+                });
+                Ok(())
+            }
+            "binary_expression" if matches!(binary_operator(node), Some("&&" | "||")) => {
                 let left = required_field(node, "left")?;
                 let right = required_field(node, "right")?;
                 let right_entry = self.session.add_node_point(builder, right, Vec::new())?;
@@ -7952,7 +8334,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         EdgeTarget::conditional_true(right_entry),
                         EdgeTarget::conditional_false(next.point),
                     ),
-                    Some("||" | "??") => (
+                    Some("||") => (
                         EdgeTarget::conditional_true(next.point),
                         EdgeTarget::conditional_false(right_entry),
                     ),
@@ -7969,6 +8351,85 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             "assignment_expression" if is_simple_assignment(node) => {
                 self.assignment_expression(builder, node, entry, next, scope, stack)
+            }
+            "tuple_expression" | "anonymous_object_creation_expression" => {
+                let children = if node.kind() == "tuple_expression" {
+                    csharp_tuple_parts(node)
+                } else {
+                    runtime_expression_children(node)
+                };
+                let terminal = self.session.add_node_point(builder, node, Vec::new())?;
+                self.add_aggregate_result_gap(builder, terminal, result, next)?;
+                self.schedule_expressions(
+                    builder,
+                    entry,
+                    &children,
+                    EdgeTarget::normal(terminal),
+                    scope,
+                    stack,
+                )
+            }
+            "range_expression" => {
+                let children = runtime_expression_children(node);
+                let terminal = self.session.add_node_point(builder, node, Vec::new())?;
+                self.add_aggregate_result_gap(builder, terminal, result, next)?;
+                if children.is_empty() {
+                    return self.session.add_target_edge(
+                        builder,
+                        entry,
+                        EdgeTarget::normal(terminal),
+                    );
+                }
+                let mut current_entry = entry;
+                let mut scheduled = Vec::with_capacity(children.len());
+                for (index, child) in children.iter().copied().enumerate() {
+                    let next_entry = if index + 1 < children.len() {
+                        self.session
+                            .add_node_point(builder, children[index + 1], Vec::new())?
+                    } else {
+                        terminal
+                    };
+                    let conversion = self.range_endpoint_conversion(child);
+                    let destination = match conversion {
+                        RangeEndpointConversion::InfallibleBuiltin => next_entry,
+                        RangeEndpointConversion::FallibleBuiltin
+                        | RangeEndpointConversion::UnknownConversion => {
+                            let convert_point =
+                                self.session.add_node_point(builder, child, Vec::new())?;
+                            if matches!(conversion, RangeEndpointConversion::UnknownConversion) {
+                                self.session.add_gap_with_impacts(
+                                    builder,
+                                    convert_point,
+                                    SemanticGapSubject::Point,
+                                    SemanticCapability::Calls,
+                                    SemanticGapImpacts::single(SemanticGapImpact::HeapRead)
+                                        .with(SemanticGapImpact::HeapWrite)
+                                        .with(SemanticGapImpact::Aliasing),
+                                    SemanticGapKind::Unknown,
+                                    "C# range endpoint conversion may invoke user code",
+                                )?;
+                            }
+                            self.implicit_abort_route(builder, child, convert_point, scope, stack)?;
+                            self.session.add_target_edge(
+                                builder,
+                                convert_point,
+                                EdgeTarget::normal(next_entry),
+                            )?;
+                            convert_point
+                        }
+                    };
+                    scheduled.push(Work::Expression {
+                        node: child,
+                        entry: current_entry,
+                        next: EdgeTarget::normal(destination),
+                        scope,
+                    });
+                    current_entry = next_entry;
+                }
+                for work in scheduled.into_iter().rev() {
+                    stack.push(work);
+                }
+                Ok(())
             }
             "assignment_expression"
                 if node
@@ -8324,13 +8785,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             | "array_creation_expression"
             | "implicit_array_creation_expression"
             | "collection_expression"
-            | "anonymous_object_creation_expression"
             | "initializer_expression"
             | "with_expression"
-            | "range_expression"
             | "stackalloc_expression"
             | "implicit_stackalloc_expression"
-            | "tuple_expression"
             | "argument"
             | "argument_list"
             | "bracketed_argument_list"
@@ -10710,6 +11168,27 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
 }
 
 fn runtime_expression_children(node: Node<'_>) -> Vec<Node<'_>> {
+    if node.kind() == "anonymous_object_creation_expression" {
+        let children = node.children(&mut node.walk()).collect::<Vec<_>>();
+        return children
+            .iter()
+            .enumerate()
+            .filter_map(|(index, child)| {
+                if !child.is_named() || is_comment_kind(child.kind()) {
+                    return None;
+                }
+                let next = children
+                    .iter()
+                    .skip(index + 1)
+                    .find(|n| !is_comment_kind(n.kind()));
+                if child.kind() == "identifier" && next.is_some_and(|n| n.kind() == "=") {
+                    None
+                } else {
+                    Some(*child)
+                }
+            })
+            .collect();
+    }
     let fields: &[&str] = match node.kind() {
         "member_access_expression" => &["expression"],
         "element_access_expression" => &["expression", "subscript"],
@@ -12943,6 +13422,522 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#22026: coalescing and aggregate values were silently omitted")]
+    fn coalescing_transfers_branches_and_aggregate_records_value_gap() {
+        let source = "class C { object F(string a, string b) { var x = new { name = a, b }; var y = (a, b); return a ?? b; } }";
+        let prepared = prepare(source);
+        let mut pending = vec![prepared.tree().root_node()];
+        let mut anonymous = None;
+        while let Some(node) = pending.pop() {
+            if node.kind() == "anonymous_object_creation_expression" {
+                anonymous = Some(node);
+            }
+            pending.extend(named_children(node));
+        }
+        let children = runtime_expression_children(anonymous.unwrap());
+        let text = children
+            .iter()
+            .map(|node| node.utf8_text(source.as_bytes()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(text, ["a", "b"]);
+        let procedures = lower(source);
+        let [procedure] = procedures.as_slice() else {
+            panic!("one procedure")
+        };
+        assert_eq!(
+            procedure
+                .gaps
+                .iter()
+                .filter(|gap| gap.capability == SemanticCapability::Values
+                    && gap.kind == SemanticGapKind::Unsupported
+                    && &*gap.detail == "C# aggregate construction is not yet modeled")
+                .count(),
+            2
+        );
+        let mut targets = std::collections::HashMap::new();
+        for effect in procedure
+            .points
+            .iter()
+            .flat_map(|point| &point.events)
+            .map(|event| &event.effect)
+        {
+            if let SemanticEffect::Assignment { target, .. } = effect {
+                *targets.entry(*target).or_insert(0usize) += 1;
+            }
+        }
+        assert!(
+            targets.values().any(|count| *count >= 2),
+            "the two coalescing branches transfer to the same result"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#22026: dead coalescing arms and unmodeled conversion effects were incorrectly represented"
+    )]
+    fn coalescing_dead_arms_and_conversion_effects() {
+        let source = "class C { string SideEffect() => \"x\"; string F(string b) { var x = \"clean\" ?? SideEffect(); return null ?? b; } }";
+        let procedures = lower(source);
+        let f = procedures
+            .iter()
+            .find(|p| {
+                p.locator
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|s| s.name())
+                    == Some("F")
+            })
+            .unwrap();
+        assert!(
+            f.call_sites.is_empty(),
+            "dead RHS should have no call site: {:?}",
+            f.call_sites
+        );
+        assert!(
+            !f.gaps
+                .iter()
+                .any(|g| (g.detail.contains("coalescing conversion")
+                    || g.detail.contains("conditional-expression result identity"))
+                    && mapping_text(f, source, g.source) == "null"),
+            "dead left arm should publish no conversion gap: {:?}",
+            f.gaps
+        );
+
+        let procedures =
+            lower("class C { object F(A a, B b) { return a ?? b; } } class A {} class B {}");
+        let [f] = procedures.as_slice() else {
+            panic!("one procedure")
+        };
+        let gaps = f
+            .gaps
+            .iter()
+            .filter(|g| g.detail.contains("coalescing conversion"))
+            .collect::<Vec<_>>();
+        assert!(!gaps.is_empty());
+        for gap in gaps {
+            for impact in [
+                SemanticGapImpact::HeapRead,
+                SemanticGapImpact::HeapWrite,
+                SemanticGapImpact::Aliasing,
+            ] {
+                assert!(gap.impacts.contains(impact), "{gap:?}");
+            }
+            assert!(
+                f.control_edges
+                    .iter()
+                    .any(|edge| edge.source_point == gap.point
+                        && edge.kind == ControlEdgeKind::Exceptional),
+                "{gap:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#22026: transparent coalescing operands lost nullness and conversion proofs")]
+    fn coalescing_transparent_nullness_and_nested_chains() {
+        for expression in [
+            "(\"clean\") ?? SideEffect()",
+            "checked(\"clean\") ?? SideEffect()",
+            "(a ?? \"clean\") ?? SideEffect()",
+            "new object() ?? Other()",
+        ] {
+            let source = format!(
+                "class C {{ string SideEffect() => \"x\"; object Other() => new object(); object F(string a) {{ return {expression}; }} }}"
+            );
+            let procedures = lower(&source);
+            let f = procedures
+                .iter()
+                .find(|p| {
+                    p.locator
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|s| s.name())
+                        == Some("F")
+                })
+                .unwrap();
+            assert!(f.call_sites.is_empty(), "{expression}: {:?}", f.call_sites);
+        }
+        for expression in [
+            "(null) ?? b",
+            "default(string) ?? b",
+            "s ?? (null)",
+            "(\"clean\") ?? (null)",
+        ] {
+            let source =
+                format!("class C {{ string F(string s, string b) {{ return {expression}; }} }}");
+            let procedures = lower(&source);
+            let [f] = procedures.as_slice() else {
+                panic!("one procedure")
+            };
+            assert!(
+                !f.gaps
+                    .iter()
+                    .any(|g| g.detail.contains("coalescing conversion")),
+                "{expression}: {:?}",
+                f.gaps
+            );
+        }
+        let unequal =
+            lower("class A {} class B {} class C { object F(B b) { return default(A) ?? b; } }");
+        let f = unequal
+            .iter()
+            .find(|p| {
+                p.locator
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|s| s.name())
+                    == Some("F")
+            })
+            .unwrap();
+        assert!(
+            f.gaps
+                .iter()
+                .any(|g| g.detail.contains("coalescing conversion"))
+        );
+        let unknown = lower(
+            "class A { public static implicit operator string(A a) => \"x\"; } class C { string F(A a) { return (\"clean\") ?? a; } }",
+        );
+        let f = unknown
+            .iter()
+            .find(|p| {
+                p.locator
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|s| s.name())
+                    == Some("F")
+            })
+            .unwrap();
+        let gap = f
+            .gaps
+            .iter()
+            .find(|g| g.detail.contains("coalescing conversion"))
+            .expect("unknown conversion must remain open");
+        assert!(
+            f.control_edges
+                .iter()
+                .any(|e| e.source_point == gap.point && e.kind == ControlEdgeKind::Exceptional)
+        );
+        let inferred = lower(
+            "class C { string F(string b, string c) { var x = (null) ?? b; return x ?? c; } }",
+        );
+        assert!(
+            !inferred
+                .iter()
+                .flat_map(|p| &p.gaps)
+                .any(|g| g.detail.contains("coalescing conversion"))
+        );
+        for chain in [
+            std::iter::repeat_n("a", 64)
+                .collect::<Vec<_>>()
+                .join(" ?? "),
+            (0..63).fold("a".to_string(), |e, _| format!("({e} ?? a)")),
+        ] {
+            let source = format!("class C {{ string F(string a) {{ return {chain}; }} }}");
+            let procedures = lower(&source);
+            assert!(
+                !procedures
+                    .iter()
+                    .flat_map(|p| &p.gaps)
+                    .any(|g| g.detail.contains("coalescing conversion"))
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#22026: coalesce throw arms and unresolved Index range endpoints must stay proof-based"
+    )]
+    fn coalesce_throw_arms_and_unresolved_index_endpoints_stay_proof_based() {
+        for expr in [
+            "s ?? throw new System.Exception()",
+            "\"clean\" ?? throw new System.Exception()",
+            "null ?? throw new System.Exception()",
+        ] {
+            let procedures = lower(&format!(
+                "class C {{ string F(string s) {{ return {expr}; }} }}"
+            ));
+            assert!(
+                !procedures.iter().flat_map(|p| &p.gaps).any(|g| {
+                    g.detail.contains("coalescing conversion")
+                        || g.detail.contains("coalescing operand unwrapping")
+                }),
+                "{expr}: {procedures:#?}"
+            );
+        }
+        // Nullable value types and unresolved types in `x ?? throw ...` do not
+        // run user conversions or synthetic conversion aborts, and must not
+        // alias the unwrapped result directly to `x`.
+        for source in [
+            "struct S { public string Field; } class C { S F(S? s) { return s ?? throw new System.Exception(); } }",
+            "class C { int F(int? n) { return n ?? throw new System.Exception(); } }",
+        ] {
+            let procedures = lower(source);
+            let f = procedures
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("F"))
+                .expect("procedure F");
+            let unwrap_gap = f
+                .gaps
+                .iter()
+                .find(|g| g.detail.contains("coalescing operand unwrapping"))
+                .expect("nullable value coalesce-throw must emit value unwrapping gap");
+            assert_eq!(unwrap_gap.capability, SemanticCapability::Values);
+            assert!(
+                matches!(unwrap_gap.subject, SemanticGapSubject::Value(_)),
+                "{unwrap_gap:?}"
+            );
+            assert!(
+                !f.gaps.iter().any(|g| {
+                    g.subject == SemanticGapSubject::Point
+                        && g.capability == SemanticCapability::Calls
+                }),
+                "nullable value coalesce-throw must not emit synthetic conversion Calls gap: {:?}",
+                f.gaps
+            );
+            assert!(
+                !f.control_edges.iter().any(|e| {
+                    e.source_point == unwrap_gap.point && e.kind == ControlEdgeKind::Exceptional
+                }),
+                "nullable value coalesce-throw must not emit a conversion abort edge at the unwrapping point"
+            );
+        }
+        // Unresolved System.Index and global::System.Index spellings cannot prove
+        // framework identity without binding resolution, so they fail closed.
+        for source in [
+            "namespace N { class C { void F(System.Index a, System.Index b) { _ = a..b; } } }",
+            "class C { void F(System.Index a, System.Index b) { _ = a..b; } }",
+            "class C { void F(global::System.Index a, global::System.Index b) { _ = a..b; } }",
+            "using System = Other; class C { void F(System.Index a) { _ = a..; } }",
+            "struct Index { public static implicit operator System.Index(Index x) => default(System.Index); } class C { void F(Index a) { _ = a..; } }",
+        ] {
+            let procedures = lower(source);
+            assert!(
+                procedures.iter().any(|f| f.gaps.iter().any(|g| g
+                    .detail
+                    .contains("range endpoint conversion")
+                    && f.control_edges.iter().any(
+                        |e| e.source_point == g.point && e.kind == ControlEdgeKind::Exceptional
+                    ))),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#22026: infallible range endpoints entered a false catch")]
+    fn range_endpoint_literal_and_default_conversions_are_infallible() {
+        for expression in ["(0x1)..(0b10)", "default(int)..2"] {
+            let source = format!("class C {{ void F() {{ _ = {expression}; }} }}");
+            let procedures = lower(&source);
+            let [f] = procedures.as_slice() else {
+                panic!("one procedure")
+            };
+            assert!(
+                !f.gaps
+                    .iter()
+                    .any(|g| g.detail.contains("range endpoint conversion")),
+                "{expression}: {:?}",
+                f.gaps
+            );
+            assert!(
+                !f.control_edges
+                    .iter()
+                    .any(|e| e.kind == ControlEdgeKind::Exceptional),
+                "{expression}: {:?}",
+                f.control_edges
+            );
+        }
+        let from_end = lower("class C { void F() { _ = 1..^1; } }");
+        assert!(
+            !from_end
+                .iter()
+                .flat_map(|p| &p.gaps)
+                .any(|g| g.detail.contains("range endpoint conversion"))
+        );
+        for expression in ["(-1)..2", "x..y"] {
+            let source = format!("class C {{ void F(int x, int y) {{ _ = {expression}; }} }}");
+            let procedures = lower(&source);
+            let [f] = procedures.as_slice() else {
+                panic!("one procedure")
+            };
+            assert!(
+                f.control_edges
+                    .iter()
+                    .any(|e| e.kind == ControlEdgeKind::Exceptional),
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#22026: aggregate field reads must depend on the incompletely modeled aggregate")]
+    fn aggregate_projection_reads_the_gapped_value() {
+        for expression in ["new { name = a }.name", "(a, b).Item1"] {
+            let source =
+                format!("class C {{ object F(string a, string b) {{ return {expression}; }} }}");
+            let procedures = lower(&source);
+            let [f] = procedures.as_slice() else {
+                panic!("one procedure")
+            };
+            let gap = f
+                .gaps
+                .iter()
+                .find(|g| &*g.detail == "C# aggregate construction is not yet modeled")
+                .expect("aggregate gap");
+            let SemanticGapSubject::Value(aggregate) = gap.subject else {
+                panic!("value gap")
+            };
+            assert!(f.points.iter().flat_map(|p| &p.events).any(|event| match event.effect {
+                SemanticEffect::MemoryLoad { location, .. } => matches!(f.memory_locations[location.index()].kind, MemoryLocationKind::Field { base, .. } if base == aggregate),
+                _ => false,
+            }), "{expression}: aggregate {aggregate:?}, locations {:?}", f.memory_locations);
+        }
+    }
+
+    #[test]
+    #[hardwon("#22026: right-associative coalescing chains must cache operand type identity")]
+    fn coalescing_chain_reuses_cached_binary_types() {
+        let chain = std::iter::repeat_n("a", 64)
+            .collect::<Vec<_>>()
+            .join(" ?? ");
+        let source = format!("class C {{ string F(string a) {{ return {chain}; }} }}");
+        let procedures = lower(&source);
+        let [f] = procedures.as_slice() else {
+            panic!("one procedure")
+        };
+        assert!(
+            !f.gaps
+                .iter()
+                .any(|gap| gap.detail.contains("coalescing conversion")),
+            "proven string coalescing chain must stay complete: {:?}",
+            f.gaps
+        );
+        let assignments = f
+            .points
+            .iter()
+            .flat_map(|point| &point.events)
+            .filter(|event| matches!(event.effect, SemanticEffect::Assignment { .. }))
+            .count();
+        assert_eq!(assignments, 63 * 2);
+
+        let inferred = lower(
+            "class C { string F(string a, string b, string c) { var x = a ?? b; return x ?? c; } }",
+        );
+        let [inferred_f] = inferred.as_slice() else {
+            panic!("one procedure")
+        };
+        assert!(
+            !inferred_f
+                .gaps
+                .iter()
+                .any(|gap| gap.detail.contains("coalescing conversion")),
+            "implicit var resolution must invalidate stale cached types: {:?}",
+            inferred_f.gaps
+        );
+    }
+
+    #[test]
+    #[hardwon("#22026: range endpoint conversions can mutate heap and throw before later operands")]
+    fn range_endpoint_conversion_records_effects_and_abort_in_order() {
+        let source = r#"class E {
+            public static implicit operator System.Index(E e) => new System.Index(0);
+        }
+        class C {
+            static int Side() => 1;
+            void User(E a) {
+                try { _ = a..Side(); } catch { }
+            }
+            void Builtin(int x, byte y) {
+                _ = x..y;
+            }
+            void All() {
+                _ = ..;
+            }
+        }"#;
+        let procedures = lower(source);
+        let find_proc = |name: &str| {
+            procedures
+                .iter()
+                .find(|p| {
+                    p.locator
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|s| s.name())
+                        == Some(name)
+                })
+                .unwrap_or_else(|| panic!("missing procedure {name}"))
+        };
+
+        let user = find_proc("User");
+        let conv_gap = user
+            .gaps
+            .iter()
+            .find(|gap| gap.detail.contains("range endpoint conversion"))
+            .expect("user-typed endpoint must emit conversion Calls gap");
+        assert_eq!(conv_gap.capability, SemanticCapability::Calls);
+        for impact in [
+            SemanticGapImpact::HeapRead,
+            SemanticGapImpact::HeapWrite,
+            SemanticGapImpact::Aliasing,
+        ] {
+            assert!(conv_gap.impacts.contains(impact), "{conv_gap:?}");
+        }
+        assert!(
+            user.control_edges.iter().any(|edge| {
+                edge.source_point == conv_gap.point && edge.kind == ControlEdgeKind::Exceptional
+            }),
+            "user-typed range endpoint conversion must have an exceptional edge"
+        );
+        assert!(
+            user.control_edges.iter().any(|edge| {
+                edge.source_point == conv_gap.point
+                    && edge.kind == ControlEdgeKind::Normal
+                    && mapping_text(user, source, user.points[edge.target_point.index()].source)
+                        == "Side()"
+            }),
+            "first endpoint conversion point must feed normal continuation to second endpoint Side()"
+        );
+
+        let builtin = find_proc("Builtin");
+        assert!(
+            !builtin
+                .gaps
+                .iter()
+                .any(|gap| gap.detail.contains("range endpoint conversion")),
+            "built-in integral endpoints must not emit user conversion gaps: {:?}",
+            builtin.gaps
+        );
+        assert!(
+            builtin
+                .control_edges
+                .iter()
+                .any(|edge| edge.kind == ControlEdgeKind::Exceptional),
+            "signed int endpoint must retain negative-index exceptional edge"
+        );
+
+        let all = find_proc("All");
+        assert!(
+            !all.gaps
+                .iter()
+                .any(|gap| gap.detail.contains("range endpoint conversion")),
+            "Range.All must not emit endpoint conversion gaps: {:?}",
+            all.gaps
+        );
+        assert!(
+            !all.control_edges
+                .iter()
+                .any(|edge| edge.kind == ControlEdgeKind::Exceptional),
+            "Range.All must not emit endpoint exceptional edges: {:?}",
+            all.control_edges
+        );
+    }
+
+    #[test]
     #[hardwon("#4271: decrementing counted loops prove the first body entry")]
     fn decrementing_counted_for_proves_first_iteration() {
         let source = "class Fixture { static void Run() { for (int i = 1; i > 0; i--) { } } }";
@@ -13564,6 +14559,125 @@ mod tests {
                 procedure.strict_temporary_census()
             );
         }
+    }
+    #[test]
+    #[hardwon(
+        "#22167: C# consumed deconstructing assignment omitted result value and DataDependency Values gap"
+    )]
+    fn deconstructing_assignment_result_gap_has_expression_span() {
+        for (expression, unsupported) in [("(a, b) = (x, y)", false), ("(a, b) = pair", true)] {
+            let source = format!(
+                "class C {{ void F(string a, string b, string x, string y, (string, string) pair) {{ var r = {expression}; }} }}"
+            );
+            let procedures = lower(&source);
+            let [procedure] = procedures.as_slice() else {
+                panic!("one procedure");
+            };
+            let gaps: Vec<_> = procedure
+                .gaps
+                .iter()
+                .filter(|gap| {
+                    &*gap.detail == "C# deconstructing assignment tuple result is not yet modeled"
+                })
+                .collect();
+            let [gap] = gaps.as_slice() else {
+                panic!("one result gap: {:?}", procedure.gaps);
+            };
+            let SemanticGapSubject::Value(result) = gap.subject else {
+                panic!("value subject: {gap:?}");
+            };
+            assert_eq!(gap.capability, SemanticCapability::Values);
+            assert_eq!(gap.kind, SemanticGapKind::Unsupported);
+            assert_eq!(gap.discharge, SemanticGapDischarge::DataDependency);
+            assert_eq!(mapping_text(procedure, &source, gap.source), expression);
+            assert_eq!(
+                mapping_text(procedure, &source, procedure.values[result.index()].source),
+                expression
+            );
+            if unsupported {
+                assert!(procedure.gaps.iter().any(
+                    |g| g.point == gap.point && g.capability == SemanticCapability::Assignments
+                ));
+                assert!(
+                    procedure
+                        .gaps
+                        .iter()
+                        .any(|g| g.point == gap.point && g.capability == SemanticCapability::Calls)
+                );
+            }
+            assert!(
+                procedure.strict_temporary_census().is_empty(),
+                "{:?}",
+                procedure.strict_temporary_census()
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#22167: C# consumed deconstructing assignment omitted result value and DataDependency Values gap"
+    )]
+    fn deconstructing_assignment_expression_grammar_shapes() {
+        let source = "class C { void F(string a, string b, string x, string y) { var result = ((a, b) = (x, y)); (var c, string d) = (x, y); var (e, f) = (x, y); } }";
+        let prepared = prepare(source);
+        let root = prepared.tree().root_node();
+        assert!(!root.has_error(), "{}", root.to_sexp());
+        let mut pending = vec![root];
+        let mut lefts = Vec::new();
+        let mut tuple_patterns = 0;
+        while let Some(node) = pending.pop() {
+            if node.kind() == "assignment_expression" {
+                lefts.push(required_field(node, "left").unwrap().kind());
+            }
+            if node.kind() == "tuple_pattern" {
+                tuple_patterns += 1;
+            }
+            pending.extend(named_children(node));
+        }
+        assert_eq!(lefts, ["tuple_expression", "tuple_expression"]);
+        assert!(tuple_patterns > 0);
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_c_sharp::LANGUAGE.into())
+            .unwrap();
+        let invalid = parser
+            .parse(
+                "class C { void F(string x, string y) { Observe(var (a, b) = (x, y)); } }",
+                None,
+            )
+            .unwrap();
+        assert!(
+            invalid.root_node().has_error(),
+            "{}",
+            invalid.root_node().to_sexp()
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#22167: C# consumed deconstructing assignment omitted result value and DataDependency Values gap"
+    )]
+    fn deconstructing_declaration_does_not_create_result_gap() {
+        let procedures = lower("class C { void F(string x, string y) { var (a, b) = (x, y); } }");
+        let [procedure] = procedures.as_slice() else {
+            panic!("one procedure");
+        };
+        assert!(
+            procedure
+                .points
+                .iter()
+                .flat_map(|point| &point.events)
+                .any(|event| matches!(event.effect, SemanticEffect::Assignment { .. }))
+        );
+        assert!(
+            !procedure.gaps.iter().any(|gap| &*gap.detail
+                == "C# deconstructing assignment tuple result is not yet modeled")
+        );
+        assert!(
+            procedure.strict_temporary_census().is_empty(),
+            "{:?}",
+            procedure.strict_temporary_census()
+        );
     }
 }
 

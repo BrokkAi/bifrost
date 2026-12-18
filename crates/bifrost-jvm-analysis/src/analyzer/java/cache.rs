@@ -72,6 +72,11 @@ pub(crate) struct JavaMemoCaches {
         ProjectFile,
         HashSet<ProjectFile>,
     >,
+    pub(crate) extra_referencing_files:
+        brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+            ProjectFile,
+            HashSet<ProjectFile>,
+        >,
     pub(crate) direct_ancestors: crate::analyzer::jvm::hierarchy::AncestorMemo,
     /// Byte-bounded outcomes and read receipts, separated by test-filter
     /// variant (#1748). Cold builds do not wait behind another query's deadline.
@@ -138,6 +143,14 @@ impl JavaMemoCaches {
                     budget,
                     "java-referencing-files",
                     budget_bytes / 8,
+                    crate::analyzer::jvm::hierarchy::retained_referencing_file_bytes,
+                    crate::analyzer::jvm::hierarchy::retained_referencing_file_set_bytes,
+                ),
+            extra_referencing_files:
+                brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                    budget,
+                    "java-extra-referencing-files",
+                    budget_bytes / 16,
                     crate::analyzer::jvm::hierarchy::retained_referencing_file_bytes,
                     crate::analyzer::jvm::hierarchy::retained_referencing_file_set_bytes,
                 ),

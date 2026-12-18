@@ -55,7 +55,7 @@ use brokk_bifrost_js_ts::syntax::{
     is_js_ts_binding_name_kind, pattern_binder_identifiers, static_member_receiver,
     ts_type_wrapper_operand, write_target_binder_identifiers,
 };
-use brokk_bifrost_js_ts::ts_owners::ts_unwrap_expression;
+use brokk_bifrost_js_ts::ts_owners::{ts_call_may_be_direct_eval, ts_unwrap_expression};
 
 /// The javascript adapter lever (#11570): `levers/javascript-adapter.tokens`. Add a line there
 /// when a change alters the semantics this lowerer publishes for unchanged
@@ -520,7 +520,6 @@ struct LoweringContext<'tree, 'targets> {
     structural_node_index: Option<&'targets StructuralNodeIndex>,
     session: ProcedureLoweringSession<'targets>,
     expression_values: HashMap<usize, ValueId>,
-    constant_index_values: HashMap<u64, ValueId>,
     parameters: HashMap<Box<str>, ValueId>,
     formal_patterns: HashMap<usize, (Node<'tree>, Option<ValueId>)>,
     formal_binders: HashSet<ValueId>,

@@ -1130,11 +1130,13 @@ pub(in crate::analyzer::js_ts) fn has_optional_chain_token(node: Node<'_>) -> bo
 /// Follow the continuous chain spine; parentheses end the chain.
 pub(in crate::analyzer::js_ts) fn optional_chain_step(node: Node<'_>) -> Option<Node<'_>> {
     match node.kind() {
-        "call_expression" | "instantiation_expression" => node.child_by_field_name("function"),
+        "call_expression" => node.child_by_field_name("function"),
         "member_expression" | "subscript_expression" => node.child_by_field_name("object"),
-        "non_null_expression" | "as_expression" | "satisfies_expression" | "type_assertion" => {
-            ts_type_wrapper_operand(node)
-        }
+        "instantiation_expression"
+        | "non_null_expression"
+        | "as_expression"
+        | "satisfies_expression"
+        | "type_assertion" => ts_type_wrapper_operand(node),
         _ => None,
     }
 }

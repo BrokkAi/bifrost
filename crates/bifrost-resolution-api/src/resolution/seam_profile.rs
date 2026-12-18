@@ -2062,6 +2062,9 @@ impl<T: ?Sized> SelectedTypedFactSource for SeamProfiled<'_, T>
 where
     T: SelectedTypedFactSource,
 {
+    fn typed_selection_authority(&self) -> Option<[u8; 32]> {
+        self.inner.typed_selection_authority()
+    }
     fn binary_operation_type_provider(
         &self,
     ) -> Option<&dyn crate::resolution::selected_type_reads::BinaryOperationTypeProvider> {
@@ -3559,7 +3562,7 @@ mod tests {
         // classification are all counted.
         // #16663 replaces the generated-items capability with the generated-item
         // scope rule and its discharge read.
-        assert_eq!(typed.len(), 136, "SelectedTypedFactSource: {typed:?}");
+        assert_eq!(typed.len(), 137, "SelectedTypedFactSource: {typed:?}");
 
         let forwarded = SeamMethod::ALL
             .iter()
@@ -3579,7 +3582,8 @@ mod tests {
             .filter(|(name, _)| {
                 !matches!(
                     *name,
-                    "selected_universe_entry"
+                    "typed_selection_authority"
+                        | "selected_universe_entry"
                         | "go_import_publication"
                         | "intrinsic_member_inventory"
                         | "admitted_owner_language"

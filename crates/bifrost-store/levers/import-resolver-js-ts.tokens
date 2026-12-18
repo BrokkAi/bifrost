@@ -2,3 +2,6 @@
 20012-import-source-gaps
 20012-js-ts-module-resolution-modes
 21941-unresolved-external-extends-import-routing
+21621-jsts-folded-module-path-authority
+22125-jsts-resolution-inputs-blocker-and-hosted-fold
+22124-pr2-jsts-covered-prefix-guard

@@ -8,14 +8,33 @@ use brokk_bifrost_core::analyzer::tree_walk::children_by_field_name;
 use brokk_bifrost_semantic::analyzer::semantic::inventory::{
     ProcedureInventoryBuilder, ProcedureInventoryOutcome,
 };
+use brokk_bifrost_semantic::analyzer::semantic::operand_obligations::{
+    OperandObligationAccount, OperandOwner, OperandSlot, RequiredAbort,
+};
+
+#[derive(Clone, Copy)]
+enum LexicalInputFlow {
+    Flow(ValueId, ValueFlowKind),
+    MutableCapture,
+    UnsupportedCapture,
+    None,
+}
+
+#[cfg(test)]
+thread_local! {
+    static OPERAND_OBLIGATION_TEST_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static OPERAND_OBLIGATION_BYPASS_CONVERSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OPERAND_OBLIGATION_DROP_IDENTIFIER_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 use brokk_bifrost_semantic::analyzer::semantic::lowering::DecompositionExpansion;
 use brokk_bifrost_semantic::analyzer::semantic::lowering::{
     AwaitScaffold, CallSiteScaffold, ProcedureLoweringStart,
 };
 use brokk_bifrost_semantic::analyzer::semantic::lowering::{
     CleanupRoutePlanner, CleanupSpecialization, ControlTarget, PointMetadata,
-    ProcedureLoweringError, ProcedureLoweringSession, drive_procedure_work, formal_multiplicity,
-    lower_procedure_batch_classified, missing_field, node_text, nonempty_node_text, source_anchor,
+    ProcedureLoweringError, ProcedureLoweringSession, drive_procedure_work, finish_procedure_with,
+    formal_multiplicity, lower_procedure_batch_classified, missing_field, node_text,
+    nonempty_node_text, source_anchor,
 };
 
 use brokk_bifrost_semantic::analyzer::semantic::lowering::DecompositionStep;
@@ -2249,6 +2268,7 @@ struct LoweringContext<'tree, 'targets> {
     prepared: &'tree PreparedSyntaxTree,
     callable: Node<'tree>,
     session: ProcedureLoweringSession<'targets>,
+    operand_obligations: OperandObligationAccount,
     expression_values: HashMap<usize, ValueId>,
     constant_local_syntax: OnceCell<PythonConstantLocalSyntax>,
     constant_source_encoding_safe: OnceCell<bool>,
@@ -2483,6 +2503,7 @@ fn lower_procedure<'tree, 'targets>(
     let private_prefix = (probe.as_ref() != "__probe")
         .then(|| Box::<str>::from(probe.strip_suffix("probe").unwrap()));
     let mut context = LoweringContext {
+        operand_obligations: OperandObligationAccount::default(),
         prepared,
         callable: spec.callable,
         session,
@@ -2756,32 +2777,31 @@ fn lower_procedure<'tree, 'targets>(
         "body_end",
         builder.prospective_work().nested_entries,
     );
-    let reachable = builder
-        .seal_unreachable_regions(entry, normal_exit, exceptional_exit, cancellation)
-        .map_err(|_| ProcedureLoweringError::Cancelled(Box::new(builder.prospective_work())))?;
-    if let Some(fallthrough) = fallthrough_return
-        && reachable[fallthrough.index()]
-    {
-        context.publish_none_return(&mut builder, fallthrough)?;
-    }
-    builder.set_census_sealed_reachability(reachable);
-    let work_before_freeze = builder.prospective_work();
-    let (parts, work) = builder
-        .finish_with_work(cancellation)
-        .map_err(|error| match error {
-            brokk_bifrost_semantic::analyzer::semantic::cfg::FinishError::Cancelled => {
-                ProcedureLoweringError::Cancelled(Box::new(work_before_freeze))
+    let (parts, work) = finish_procedure_with(
+        builder,
+        entry,
+        normal_exit,
+        exceptional_exit,
+        cancellation,
+        |builder, reachable| {
+            if let Some(fallthrough) = fallthrough_return
+                && reachable[fallthrough.index()]
+            {
+                context.publish_none_return(builder, fallthrough)?;
             }
-            brokk_bifrost_semantic::analyzer::semantic::cfg::FinishError::ExceededBudget(error) => {
-                ProcedureLoweringError::Budget(error, Box::new(work_before_freeze))
+            #[cfg(test)]
+            if OPERAND_OBLIGATION_TEST_FAULT.with(|fault| fault.get() & 1 != 0) {
+                return Ok(());
             }
-            brokk_bifrost_semantic::analyzer::semantic::cfg::FinishError::Memory(error) => {
-                ProcedureLoweringError::Memory(error, Box::new(work_before_freeze))
-            }
-            brokk_bifrost_semantic::analyzer::semantic::cfg::FinishError::IndexOverflow(kind) => {
-                ProcedureLoweringError::IndexOverflow(kind)
-            }
-        })?;
+            context.operand_obligations.reconcile(
+                builder,
+                &mut context.session,
+                reachable,
+                |id| context.expression_values.get(&id).copied(),
+            )?;
+            Ok(())
+        },
+    )?;
     report_python_procedure_work(file, spec, "finish", work.nested_entries);
     Ok((parts, work))
 }
@@ -5908,29 +5928,154 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         )
     }
 
-    fn emit_lexical_input_flow(
+    #[allow(clippy::too_many_arguments)]
+    fn enroll_string_obligations(
+        &mut self,
+        builder: &ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+        terminal: ProgramPointId,
+        result: ValueId,
+        next: ProgramPointId,
+        concat_eligible: bool,
+        conversion: Option<ProgramPointId>,
+        raw_requires_conversion: bool,
+    ) -> Result<(), PythonLoweringError> {
+        self.operand_obligations.begin_owner(
+            builder,
+            OperandOwner {
+                owner_entry: entry,
+                consumer_point: terminal,
+                expected_result: Some(result),
+                continuation: Some(next),
+                segments: [None, None],
+                required_aborts: [None, None],
+                missing_abort: (conversion.is_none() && raw_requires_conversion).then_some(entry),
+                binding_update: None,
+            },
+        )?;
+        if node.kind() == "string" || node.kind() == "concatenated_string" {
+            for child in brokk_bifrost_core::analyzer::tree_walk::named_children_iter(node) {
+                if self.session.cancellation().is_cancelled() {
+                    return Err(PythonLoweringError::Cancelled(Box::default()));
+                }
+                if (node.kind() == "string" && child.kind() == "interpolation")
+                    || (concat_eligible && child.kind() == "string")
+                {
+                    self.operand_obligations.push_slot(
+                        builder,
+                        OperandSlot {
+                            node_id: child.id(),
+                            derives_result: true,
+                            requires_lexical_classification: false,
+                        },
+                    )?;
+                }
+            }
+        } else {
+            let mut cursor = node.walk();
+            for child in node.children_by_field_name("expression", &mut cursor) {
+                if self.session.cancellation().is_cancelled() {
+                    return Err(PythonLoweringError::Cancelled(Box::default()));
+                }
+                self.operand_obligations.push_slot(
+                    builder,
+                    OperandSlot {
+                        node_id: child.id(),
+                        derives_result: true,
+                        requires_lexical_classification: child.kind() == "identifier",
+                    },
+                )?;
+            }
+        }
+        if let Some(conversion) = conversion {
+            self.operand_obligations.end_segment(entry, conversion);
+        }
+        for spec in brokk_bifrost_core::analyzer::tree_walk::named_children_iter(node) {
+            if self.session.cancellation().is_cancelled() {
+                return Err(PythonLoweringError::Cancelled(Box::default()));
+            }
+            if spec.kind() == "format_specifier" {
+                for child in brokk_bifrost_core::analyzer::tree_walk::named_children_iter(spec) {
+                    if self.session.cancellation().is_cancelled() {
+                        return Err(PythonLoweringError::Cancelled(Box::default()));
+                    }
+                    if child.kind() == "format_expression" {
+                        self.operand_obligations.push_slot(
+                            builder,
+                            OperandSlot {
+                                node_id: child.id(),
+                                derives_result: true,
+                                requires_lexical_classification: false,
+                            },
+                        )?;
+                    }
+                }
+            }
+        }
+        self.operand_obligations
+            .end_segment(conversion.unwrap_or(entry), terminal);
+        if let Some(point) = conversion {
+            self.operand_obligations.push_required_abort(RequiredAbort {
+                point,
+                require_unproven: true,
+            });
+        }
+        if matches!(node.kind(), "interpolation" | "format_expression") {
+            self.operand_obligations.push_required_abort(RequiredAbort {
+                point: terminal,
+                require_unproven: false,
+            });
+        }
+        Ok(())
+    }
+
+    fn classify_lexical_input_flow(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        target: ValueId,
+    ) -> Result<LexicalInputFlow, PythonLoweringError> {
+        let name = self.procedure_node_name(node);
+        let name = name.as_ref();
+        let Some((source, kind)) = self.scoped_binding_value(builder, node, name)? else {
+            return Ok(
+                if self.redirected_names.contains(name) && self.private_slot_name(name) {
+                    LexicalInputFlow::UnsupportedCapture
+                } else {
+                    LexicalInputFlow::None
+                },
+            );
+        };
+        Ok(
+            if self.mutable_captures.contains(name) && self.binding_value(name) == Some(source) {
+                LexicalInputFlow::MutableCapture
+            } else if source != target {
+                LexicalInputFlow::Flow(source, kind)
+            } else {
+                LexicalInputFlow::None
+            },
+        )
+    }
+
+    fn apply_lexical_input_flow(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
         node: Node<'tree>,
         point: ProgramPointId,
         target: ValueId,
+        classification: LexicalInputFlow,
     ) -> Result<(), PythonLoweringError> {
-        let name = self.procedure_node_name(node);
-        let name = name.as_ref();
-        let Some((source, kind)) = self.scoped_binding_value(builder, node, name)? else {
-            if self.redirected_names.contains(name) && self.private_slot_name(name) {
-                self.session.record_gap(
-                    builder,
-                    point,
-                    SemanticGapSubject::Value(target),
-                    SemanticCapability::Captures,
-                    SemanticGapKind::Unsupported,
-                    "lexical captures by nested Python callables are not yet modeled",
-                )?;
-            }
-            return Ok(());
-        };
-        if self.mutable_captures.contains(name) && self.binding_value(name) == Some(source) {
+        if matches!(classification, LexicalInputFlow::UnsupportedCapture) {
+            self.session.record_gap(
+                builder,
+                point,
+                SemanticGapSubject::Value(target),
+                SemanticCapability::Captures,
+                SemanticGapKind::Unsupported,
+                "lexical captures by nested Python callables are not yet modeled",
+            )?;
+        } else if matches!(classification, LexicalInputFlow::MutableCapture) {
             let unknown =
                 self.unknown_target_value(builder, node, "python.unknown_capture_write")?;
             self.append_effect(
@@ -5949,9 +6094,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 SemanticGapKind::Unknown,
                 "a nested nonlocal declaration can rebind this captured value",
             )?;
-            return Ok(());
-        }
-        if source != target {
+        } else if let LexicalInputFlow::Flow(source, kind) = classification {
             self.append_effect(
                 builder,
                 point,
@@ -5989,7 +6132,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 entry,
                 next,
                 scope,
-            } => self.expression(builder, node, entry, next, scope, stack),
+            } => {
+                self.operand_obligations.observe_expression_work(
+                    builder,
+                    node.id(),
+                    entry,
+                    next.point,
+                )?;
+                self.expression(builder, node, entry, next, scope, stack)
+            }
             Work::Condition {
                 node,
                 entry,
@@ -7108,8 +7259,59 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
         if node.kind() == "identifier" {
             let variable = self.module_variable_location(builder, entry, node)?;
-            if variable.is_none() {
-                self.emit_lexical_input_flow(builder, node, entry, result)?;
+            let classification = if variable.is_none() {
+                Some(self.classify_lexical_input_flow(builder, node, result)?)
+            } else {
+                None
+            };
+            let expected_binding = match classification {
+                Some(LexicalInputFlow::Flow(
+                    source,
+                    ValueFlowKind::Local | ValueFlowKind::Parameter | ValueFlowKind::Receiver,
+                )) => Some(source),
+                _ => None,
+            };
+            self.operand_obligations.observe_lexical_classification(
+                builder,
+                node.id(),
+                entry,
+                expected_binding,
+            )?;
+            if let Some(classification) = classification {
+                #[cfg(test)]
+                let emit = !OPERAND_OBLIGATION_TEST_FAULT.with(|fault| fault.get() & 4 != 0);
+                #[cfg(not(test))]
+                let emit = true;
+                if emit {
+                    self.apply_lexical_input_flow(builder, node, entry, result, classification)?;
+                }
+                #[cfg(test)]
+                if OPERAND_OBLIGATION_BYPASS_CONVERSION.with(|flag| flag.get())
+                    && node_text(self.prepared.source(), node) == Some("t")
+                    && let Some(parent) = node
+                        .parent()
+                        .filter(|parent| parent.kind() == "interpolation")
+                {
+                    use brokk_bifrost_semantic::analyzer::semantic::binding_initialization::BindingInitializationIr;
+                    let target =
+                        self.expression_value(builder, parent, self.expression_value_kind(parent))?;
+                    let terminal = builder.binding_initialization_ir(entry, &[], &[]).point_events()
+                        .find_map(|(point, events)| events.iter().any(|event| matches!(event.effect,
+                            SemanticEffect::ValueFlow { kind: ValueFlowKind::LanguageDefined, target: value, .. } if value == target)).then_some(point))
+                        .expect("interpolation consumer exists");
+                    self.session
+                        .add_target_edge(builder, entry, EdgeTarget::normal(terminal))?;
+                    return Ok(());
+                }
+                #[cfg(test)]
+                if OPERAND_OBLIGATION_DROP_IDENTIFIER_NEXT.with(|fault| fault.get())
+                    && matches!(node_text(self.prepared.source(), node), Some("t" | "a"))
+                    && node
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == "interpolation")
+                {
+                    return Ok(());
+                }
             }
             let location = match variable {
                 Some(location) => Some(location),
@@ -7547,27 +7749,97 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 )
             }
             "interpolation" | "format_expression" | "concatenated_string" | "string" => {
+                let is_interpolation = matches!(node.kind(), "interpolation" | "format_expression");
+                let mut concat_eligible = false;
+                if node.kind() == "concatenated_string" {
+                    for child in brokk_bifrost_core::analyzer::tree_walk::named_children_iter(node)
+                    {
+                        if self.session.cancellation().is_cancelled() {
+                            return Err(PythonLoweringError::Cancelled(Box::default()));
+                        }
+                        if child.kind() == "string" {
+                            for part in
+                                brokk_bifrost_core::analyzer::tree_walk::named_children_iter(child)
+                            {
+                                if self.session.cancellation().is_cancelled() {
+                                    return Err(PythonLoweringError::Cancelled(Box::default()));
+                                }
+                                concat_eligible |= part.kind() == "interpolation";
+                            }
+                        }
+                    }
+                }
+                let mut raw_format_present = false;
+                for spec in brokk_bifrost_core::analyzer::tree_walk::named_children_iter(node) {
+                    if self.session.cancellation().is_cancelled() {
+                        return Err(PythonLoweringError::Cancelled(Box::default()));
+                    }
+                    if spec.kind() == "format_specifier" {
+                        for part in
+                            brokk_bifrost_core::analyzer::tree_walk::named_children_iter(spec)
+                        {
+                            if self.session.cancellation().is_cancelled() {
+                                return Err(PythonLoweringError::Cancelled(Box::default()));
+                            }
+                            raw_format_present |= part.kind() == "format_expression";
+                        }
+                    }
+                }
+                let mut has_expression = false;
+                if node.kind() == "string" {
+                    for child in brokk_bifrost_core::analyzer::tree_walk::named_children_iter(node)
+                    {
+                        if self.session.cancellation().is_cancelled() {
+                            return Err(PythonLoweringError::Cancelled(Box::default()));
+                        }
+                        has_expression |= child.kind() == "interpolation";
+                    }
+                }
+                let enrolled = is_interpolation || concat_eligible || has_expression;
+                let raw_requires_conversion =
+                    node.child_by_field_name("type_conversion").is_some() && raw_format_present;
+                let format_expressions =
+                    if matches!(node.kind(), "interpolation" | "format_expression") {
+                        interpolation_format_expressions(node)
+                    } else {
+                        Vec::new()
+                    };
+                #[cfg(test)]
+                let format_expressions =
+                    if OPERAND_OBLIGATION_TEST_FAULT.with(|fault| fault.get() & 16 != 0) {
+                        Vec::new()
+                    } else {
+                        format_expressions
+                    };
+                let conversion = node
+                    .child_by_field_name("type_conversion")
+                    .filter(|_| !format_expressions.is_empty());
+                let terminal = self.session.add_node_point(builder, node, Vec::new())?;
                 if may_invoke_user_code(node) {
                     self.session.record_gap(
                         builder,
-                        entry,
+                        if conversion.is_some() { terminal } else { entry },
                         SemanticGapSubject::Point,
                         SemanticCapability::Calls,
                         SemanticGapKind::Unknown,
                         "operator, conversion, formatting, or unpacking calls require type refinement",
                     )?;
                 }
-                // A formatted string derives its value from every interpolated
-                // expression, an interpolation from the expression it renders,
-                // and a concatenated string from every literal part. The
-                // rendering itself (__format__, conversion, the format spec)
-                // stays unrefined behind the gap above, but the operands flow
-                // into the result the way they do for `a + b`.
+                // A formatted string depends on its expression and each format
+                // operand. Formatting and conversion calls remain unrefined.
                 let children = runtime_expression_children(node);
-                let terminal = self.session.add_node_point(builder, node, Vec::new())?;
-                // The abort leaves the point that performs the conversion, so
-                // the operands this node formats are already evaluated on the
-                // abort path.
+                #[cfg(test)]
+                let children = children
+                    .into_iter()
+                    .filter(|child| {
+                        !OPERAND_OBLIGATION_TEST_FAULT.with(|fault| {
+                            fault.get() & 2 != 0
+                                && node.kind() == "string"
+                                && child.kind() == "interpolation"
+                                || fault.get() & 16 != 0 && child.kind() == "format_expression"
+                        })
+                    })
+                    .collect::<Vec<_>>();
                 if operation_can_throw_implicitly(node) {
                     self.implicit_abort_route(builder, node, terminal, scope, stack)?;
                 }
@@ -7577,17 +7849,117 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         self.expression_value(builder, *child, self.expression_value_kind(*child))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+                #[cfg(test)]
+                let operands = if node.kind() == "interpolation"
+                    && OPERAND_OBLIGATION_TEST_FAULT.with(|fault| fault.get() & 8 != 0)
+                {
+                    Vec::new()
+                } else {
+                    operands
+                };
                 self.session
                     .append_language_defined_value_flows(builder, terminal, operands, result)?;
-                self.session.add_target_edge(builder, terminal, next)?;
-                self.schedule_expressions(
-                    builder,
-                    entry,
-                    &children,
-                    EdgeTarget::normal(terminal),
-                    scope,
-                    stack,
-                )
+                #[cfg(test)]
+                let disconnect = OPERAND_OBLIGATION_TEST_FAULT.with(|fault| fault.get() & 128 != 0)
+                    && node.kind() == "interpolation";
+                #[cfg(not(test))]
+                let disconnect = false;
+                if !disconnect {
+                    self.session.add_target_edge(builder, terminal, next)?;
+                }
+                if let Some(conversion) = conversion {
+                    // CPython 3.13+ executes explicit conversion (!r/!s/!a)
+                    // before nested format-specifier operands, while CPython
+                    // 3.12 and earlier evaluate the format specifier first.
+                    // Without a tracked target Python version, keep the early
+                    // conversion abort as an unproven candidate edge and keep
+                    // the terminal post-spec formatting abort proven.
+                    let conversion_point =
+                        self.session
+                            .add_node_point(builder, conversion, Vec::new())?;
+                    if enrolled {
+                        self.enroll_string_obligations(
+                            builder,
+                            node,
+                            entry,
+                            terminal,
+                            result,
+                            next.point,
+                            concat_eligible,
+                            Some(conversion_point),
+                            raw_requires_conversion,
+                        )?;
+                    }
+                    self.session.record_gap(
+                        builder,
+                        conversion_point,
+                        SemanticGapSubject::Point,
+                        SemanticCapability::Calls,
+                        SemanticGapKind::Unknown,
+                        "explicit formatting conversion may invoke user code",
+                    )?;
+                    #[cfg(test)]
+                    let abort_fault =
+                        OPERAND_OBLIGATION_TEST_FAULT.with(|fault| fault.get() & (32 | 64));
+                    #[cfg(not(test))]
+                    let abort_fault = 0;
+                    if abort_fault == 64 {
+                        self.implicit_abort_route(
+                            builder,
+                            conversion,
+                            conversion_point,
+                            scope,
+                            stack,
+                        )?;
+                    } else if abort_fault == 0 {
+                        self.unproven_implicit_abort_route(
+                        builder,
+                        conversion,
+                        conversion_point,
+                        scope,
+                        "f-string conversion runs before format-specifier operands on Python 3.13+ and after them on Python 3.12 and earlier",
+                        stack,
+                    )?;
+                    }
+                    self.schedule_expressions(
+                        builder,
+                        conversion_point,
+                        &format_expressions,
+                        EdgeTarget::normal(terminal),
+                        scope,
+                        stack,
+                    )?;
+                    self.schedule_expressions(
+                        builder,
+                        entry,
+                        &children_by_field_name(node, "expression"),
+                        EdgeTarget::normal(conversion_point),
+                        scope,
+                        stack,
+                    )
+                } else {
+                    if enrolled {
+                        self.enroll_string_obligations(
+                            builder,
+                            node,
+                            entry,
+                            terminal,
+                            result,
+                            next.point,
+                            concat_eligible,
+                            None,
+                            raw_requires_conversion,
+                        )?;
+                    }
+                    self.schedule_expressions(
+                        builder,
+                        entry,
+                        &children,
+                        EdgeTarget::normal(terminal),
+                        scope,
+                        stack,
+                    )
+                }
             }
             "pair"
             | "slice"
@@ -11747,6 +12119,50 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         self.route_implicit_abort(builder, node, operation, &route, stack)
     }
 
+    fn unproven_implicit_abort_route(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        operation: ProgramPointId,
+        scope: ScopeFrameId,
+        reason: &str,
+        stack: &mut Vec<Work<'tree>>,
+    ) -> Result<(), PythonLoweringError> {
+        let Some(route) = builder
+            .resolve_completion(scope, &CompletionRequest::new(CompletionKind::Throw, None))?
+        else {
+            return Err(PythonLoweringError::Invalid(
+                "implicit abort has no matching structured continuation".into(),
+            ));
+        };
+        let binder = self
+            .catch_binders
+            .get(&route.destination().target())
+            .copied();
+        let abort = self.session.add_node_point(builder, node, Vec::new())?;
+        if let Some(binder) = binder {
+            let thrown = self.value(builder, abort, SemanticValueKind::Exception)?;
+            self.append_effect(
+                builder,
+                abort,
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::Local,
+                    source: thrown,
+                    target: binder,
+                },
+            )?;
+        }
+        self.session.add_unproven_target_edge(
+            builder,
+            operation,
+            abort,
+            ControlEdgeKind::Exceptional,
+            SemanticCapability::ExceptionalControlFlow,
+            reason,
+        )?;
+        self.route(builder, abort, &route, stack)
+    }
+
     fn unbound_local_abort_route(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -12952,6 +13368,15 @@ fn is_structural_constant_index(source: &str, node: Node<'_>) -> Option<u64> {
         .and_then(|text| text.parse::<u64>().ok())
 }
 
+fn interpolation_format_expressions(node: Node<'_>) -> Vec<Node<'_>> {
+    named_children(node)
+        .into_iter()
+        .filter(|child| child.kind() == "format_specifier")
+        .flat_map(named_children)
+        .filter(|child| child.kind() == "format_expression")
+        .collect()
+}
+
 fn runtime_expression_children(node: Node<'_>) -> Vec<Node<'_>> {
     match node.kind() {
         "attribute" => return children_by_field_name(node, "object"),
@@ -13000,7 +13425,9 @@ fn runtime_expression_children(node: Node<'_>) -> Vec<Node<'_>> {
             return result;
         }
         "interpolation" | "format_expression" => {
-            return children_by_field_name(node, "expression");
+            let mut result = children_by_field_name(node, "expression");
+            result.extend(interpolation_format_expressions(node));
+            return result;
         }
         "string" => {
             return named_children(node)
@@ -14326,6 +14753,392 @@ mod tests {
                 value.len()
             )
         })
+    }
+
+    #[test]
+    #[hardwon(
+        "#21743: an entered final operand without a normal continuation escaped verification"
+    )]
+    fn operand_obligation_identifier_missing_continuation() {
+        for enabled in [false, true] {
+            OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(u8::from(!enabled)));
+            OPERAND_OBLIGATION_DROP_IDENTIFIER_NEXT.with(|f| f.set(true));
+            let parts =
+                lower_fixture_named("def run(t):\n    x = f\"{t}\"\n    return x\n", Some("run"));
+            let gaps = parts
+                .gaps
+                .iter()
+                .filter(|g| {
+                    g.detail.contains("source operand obligation")
+                        && g.subject == SemanticGapSubject::Point
+                        && g.capability == SemanticCapability::NormalControlFlow
+                        && g.kind == SemanticGapKind::Unknown
+                })
+                .count();
+            assert_eq!(gaps > 0, enabled, "{:#?}", parts.gaps);
+        }
+        OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(0));
+        OPERAND_OBLIGATION_DROP_IDENTIFIER_NEXT.with(|f| f.set(false));
+    }
+
+    #[test]
+    fn operand_obligation_unmutated_fstrings_have_no_verifier_gaps() {
+        for expression in [
+            "f\"{t}\"",
+            "f\"{t}\" 'suffix'",
+            "f\"{1:{t}}\"",
+            "f\"{1:{2:{t}}}\"",
+            "f\"{t!r:{t}}\"",
+            "f\"{raise_fn()}\"",
+            "f\"{global_name}\"",
+            "'plain'",
+        ] {
+            let source = format!("def run(t):\n    return {expression}\n");
+            let parts = lower_fixture_named(&source, Some("run"));
+            let gaps = parts
+                .gaps
+                .iter()
+                .filter(|g| g.detail.contains("source operand obligation"))
+                .collect::<Vec<_>>();
+            assert!(gaps.is_empty(), "{expression}: {gaps:#?}");
+            OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(1));
+            let without_verifier = lower_fixture_named(&source, Some("run"));
+            OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(0));
+            assert_eq!(
+                format!("{parts:#?}"),
+                format!("{without_verifier:#?}"),
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#21737+#22027: formatted operands and conversions silently lost semantic flow")]
+    fn operand_obligation_python_reverse_mutants() {
+        for (expression, mutant) in [
+            ("f\"{t}\"", 2),
+            ("f\"{t}\"", 4),
+            ("f\"{t}\"", 8),
+            ("f\"{1:{t}}\"", 16),
+            ("f\"{1:{2:{t}}}\"", 16),
+            ("f\"{t!r:{t}}\"", 16),
+            ("f\"{t!r:{t}}\"", 32),
+            ("f\"{t!r:{t}}\"", 64),
+            ("f\"{t!r:{t}}\"", 128),
+        ] {
+            for enabled in [false, true] {
+                OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(mutant | u8::from(!enabled)));
+                let source = format!("def run(t):\n    return {expression}\n");
+                let parts = lower_fixture_named(&source, Some("run"));
+                let detected = parts
+                    .gaps
+                    .iter()
+                    .any(|g| g.detail.contains("source operand obligation"));
+                assert_eq!(
+                    detected, enabled,
+                    "{expression}, mutant={mutant}, enabled={enabled}: {:#?}",
+                    parts.gaps
+                );
+            }
+        }
+        for enabled in [false, true] {
+            OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(4 | u8::from(!enabled)));
+            let parts =
+                lower_fixture_named("t = 1\ndef run(t):\n    return f\"{t}\"\n", Some("run"));
+            let detected = parts
+                .gaps
+                .iter()
+                .any(|g| g.detail.contains("source operand obligation"));
+            assert_eq!(
+                detected, enabled,
+                "a local parameter shadows a module variable: {:#?}",
+                parts.gaps
+            );
+        }
+        OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(0));
+    }
+
+    #[test]
+    fn operand_obligation_adapter_identity_moves() {
+        let prior = brokk_bifrost_core::lever_tokens::lever_label_before_last_token(
+            "python-value-semantics",
+            brokk_bifrost_core::lever_file!("python-adapter.tokens"),
+        );
+        assert_ne!(adapter_version(), prior.as_bytes());
+    }
+
+    #[test]
+    #[hardwon(
+        "#21743: comprehension-local identifiers must not be mistaken for module or mutable capture bindings"
+    )]
+    fn operand_obligation_comprehension_shadowing_lexical_reads() {
+        for (source, expected) in [
+            ("t = 0\nvalues = [f\"{t}\" for t in items]\n", true),
+            ("t = 0\nx = f\"{t}\"\n", false),
+            (
+                "def run(items):\n    t = 0\n    def inner():\n        nonlocal t\n        t = 1\n    return [f\"{t}\" for t in items]\n",
+                true,
+            ),
+            (
+                "def run():\n    t = 0\n    def inner():\n        nonlocal t\n        t = 1\n    return f\"{t}\"\n",
+                false,
+            ),
+        ] {
+            OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(4));
+            let all = lower_fixture_all(source);
+            OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(0));
+            let found = all.iter().flat_map(|parts| &parts.gaps).any(|gap| {
+                gap.detail.contains("source operand obligation")
+                    && gap.capability == SemanticCapability::Values
+            });
+            assert_eq!(found, expected, "{source}: {all:#?}");
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#21743: a sibling branch masked a missing completion edge inside an enrolled string"
+    )]
+    fn operand_obligation_branch_with_nested_string_missing_edge() {
+        let source = "def run(a, b, cond):\n    return f\"{f'{a}' if cond else b}\"\n";
+        for enabled in [false, true] {
+            OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(u8::from(!enabled)));
+            OPERAND_OBLIGATION_DROP_IDENTIFIER_NEXT.with(|f| f.set(true));
+            let parts = lower_fixture_named(source, Some("run"));
+            let found = parts.gaps.iter().any(|gap| {
+                gap.detail.contains("source operand obligation")
+                    && gap.capability == SemanticCapability::NormalControlFlow
+            });
+            assert_eq!(found, enabled, "{:#?}", parts.gaps);
+        }
+        OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(0));
+        OPERAND_OBLIGATION_DROP_IDENTIFIER_NEXT.with(|f| f.set(false));
+    }
+
+    #[test]
+    fn operand_obligation_wide_strings_respect_construction_budget() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        for expression in [
+            format!("f\"{}\"", "{t}".repeat(128)),
+            vec!["f\"{t}\""; 128].join(" "),
+        ] {
+            let source = format!("def run(t):\n    return {expression}\n");
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter_python::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(&source, None).unwrap();
+            let prepared = PreparedSyntaxTree::new(
+                PreparedSyntaxSource::Exact(Arc::<str>::from(source.as_str())),
+                tree,
+                compute_line_starts(&source),
+                LanguageDialect::Standard(Language::Python),
+                PreparedSourceOrigin::Disk,
+            );
+            let file = ProjectFile::new(std::env::temp_dir(), "fixture.py");
+            let cancel = CancellationToken::default();
+            let retention =
+                brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
+            let memory = ExecutionMemoryBudget::unlimited();
+            let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+            let result = fixture_lowerer()
+                .lower(&file, &prepared, &budget, &cancel, &retention)
+                .unwrap();
+            assert!(matches!(result, SemanticOutcome::Complete { .. }));
+            drop(result);
+            let peak = memory.local_peak_bytes();
+            assert!(peak > 0);
+            let limited_memory = ExecutionMemoryBudget::new(peak - 1, None);
+            let limited = SemanticBudget::producer().with_execution_memory(limited_memory.clone());
+            let result = fixture_lowerer().lower(&file, &prepared, &limited, &cancel, &retention);
+            assert!(
+                matches!(result, Err(SemanticProviderError::Memory(_))),
+                "{result:?}"
+            );
+            drop(result);
+            assert_eq!(limited_memory.local_live_bytes(), 0);
+        }
+    }
+
+    #[test]
+    #[hardwon("#21743: an interpolation operand bypassed the conversion point")]
+    fn operand_obligation_conversion_bypass_is_reported() {
+        for enabled in [false, true] {
+            OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(u8::from(!enabled)));
+            OPERAND_OBLIGATION_BYPASS_CONVERSION.with(|f| f.set(true));
+            let parts =
+                lower_fixture_named("def run(t):\n    return f\"{t!r:{1}}\"\n", Some("run"));
+            let found = parts.gaps.iter().any(|gap| {
+                gap.detail.contains("source operand obligation")
+                    && gap.capability == SemanticCapability::NormalControlFlow
+            });
+            assert_eq!(found, enabled, "{:#?}", parts.gaps);
+        }
+        OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(0));
+        OPERAND_OBLIGATION_BYPASS_CONVERSION.with(|f| f.set(false));
+    }
+
+    #[test]
+    fn operand_obligation_yield_and_await_controls() {
+        for source in [
+            "def run(t):\n    return f\"{(yield t)}\"\n",
+            "async def run(t):\n    return f\"{await t}\"\n",
+        ] {
+            let parts = lower_fixture_named(source, Some("run"));
+            assert!(
+                !parts
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.detail.contains("source operand obligation")),
+                "{source}: {:#?}",
+                parts.gaps
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#22027: explicit f-string conversion can abort before a format-spec walrus")]
+    fn interpolation_conversion_abort_precedes_format_operand_write() {
+        for conversion in [true, false] {
+            let mark = if conversion { "!r" } else { "" };
+            let source = format!(
+                "def run(obj, clean):\n    x = 1\n    try:\n        f\"{{obj{mark}:{{(x := clean)}}}}\"\n    except Exception:\n        pass\n"
+            );
+            let parts = lower_fixture_named(&source, Some("run"));
+            let tree = parse(&source);
+            let named = first_node_of_kind(&tree, "named_expression");
+            let result = value_for_node(&parts, named, SemanticValueKind::Temporary);
+            let write = parts.points.iter().find(|point| point.events.iter().any(|event| {
+                matches!(event.effect, SemanticEffect::Assignment { target, .. } if target == result)
+            })).expect("walrus write").id;
+            let kind = if conversion {
+                "type_conversion"
+            } else {
+                "format_expression"
+            };
+            let operation = first_node_of_kind(&tree, kind);
+            let operation_span =
+                brokk_bifrost_semantic::analyzer::semantic::type_flow::source_span_for_node(
+                    operation,
+                );
+            let handler = first_node_of_kind(&tree, "pass_statement");
+            let handler_span =
+                brokk_bifrost_semantic::analyzer::semantic::type_flow::source_span_for_node(
+                    handler,
+                );
+            let point_span = |point: ProgramPointId| {
+                brokk_bifrost_analysis::analyzer::test_support::source_mapping_span(
+                    &parts.source_mappings[parts.points[point.index()].source.index()],
+                )
+            };
+            let exceptional = parts
+                .control_edges
+                .iter()
+                .find(|edge| {
+                    edge.kind == ControlEdgeKind::Exceptional
+                        && point_span(edge.source_point) == operation_span
+                })
+                .expect("format operation has exceptional edge");
+            let handler_point = parts
+                .points
+                .iter()
+                .find(|point| point_span(point.id) == handler_span)
+                .expect("handler point")
+                .id;
+            let reaches = |from, to| {
+                brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                    from,
+                    to,
+                    |point, pending| {
+                        pending.extend(
+                            parts
+                                .control_edges
+                                .iter()
+                                .filter(|edge| edge.source_point == point)
+                                .map(|edge| edge.target_point),
+                        );
+                    },
+                )
+            };
+            assert!(
+                reaches(exceptional.target_point, handler_point),
+                "abort reaches handler"
+            );
+            let evidence = &parts.evidence_rows[exceptional.evidence.index()];
+            if conversion {
+                let ProofStatus::Unproven(reason) = &evidence.proof else {
+                    panic!(
+                        "pre-spec conversion abort must be unproven across Python 3.12 vs 3.13+: {evidence:#?}"
+                    );
+                };
+                assert!(
+                    matches!(
+                        &evidence.completeness,
+                        EvidenceCompleteness::Partial(partial) if partial == reason
+                    ),
+                    "unproven conversion abort must carry matching partial evidence: {evidence:#?}"
+                );
+                assert!(
+                    parts.gaps.iter().any(|gap| {
+                        gap.point == exceptional.target_point
+                            && gap.subject == SemanticGapSubject::Point
+                            && gap.capability == SemanticCapability::ExceptionalControlFlow
+                            && gap.kind == SemanticGapKind::Unproven
+                            && gap.evidence == exceptional.evidence
+                    }),
+                    "unproven conversion abort must attach a matching ExceptionalControlFlow gap"
+                );
+                assert!(
+                    reaches(exceptional.source_point, write),
+                    "normal conversion reaches write"
+                );
+                assert!(
+                    !reaches(exceptional.target_point, write),
+                    "conversion abort bypasses write"
+                );
+                let interpolation = first_node_of_kind(&tree, "interpolation");
+                let interpolation_span =
+                    brokk_bifrost_semantic::analyzer::semantic::type_flow::source_span_for_node(
+                        interpolation,
+                    );
+                let terminal_exceptional = parts
+                    .control_edges
+                    .iter()
+                    .find(|edge| {
+                        edge.kind == ControlEdgeKind::Exceptional
+                            && point_span(edge.source_point) == interpolation_span
+                    })
+                    .expect("interpolation terminal has proven post-spec exceptional edge");
+                assert!(
+                    matches!(
+                        parts.evidence_rows[terminal_exceptional.evidence.index()].proof,
+                        ProofStatus::Proven
+                    ),
+                    "post-spec terminal abort remains proven"
+                );
+                assert!(
+                    reaches(write, terminal_exceptional.source_point),
+                    "post-spec terminal abort follows write"
+                );
+                assert!(
+                    reaches(terminal_exceptional.target_point, handler_point),
+                    "post-spec terminal abort reaches handler"
+                );
+            } else {
+                assert!(
+                    matches!(evidence.proof, ProofStatus::Proven),
+                    "no-conversion format abort remains proven: {evidence:#?}"
+                );
+                assert!(
+                    reaches(write, exceptional.source_point),
+                    "format abort follows write"
+                );
+                assert!(
+                    !reaches(exceptional.source_point, write),
+                    "format operation cannot precede write"
+                );
+            }
+        }
     }
 
     #[test]

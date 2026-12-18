@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::dataflow::SemanticInputStatus;
-use crate::taint::compose::bound_return_member_matches;
 use crate::taint::compose::{
     BlockedGap, BudgetLane, CallHandoffBinding, CallHandoffExit, CallModel, CallObjectContinuity,
     Callers, Completeness, Dispatch, DispatchCandidate as ComposeCandidate,
@@ -20,6 +19,7 @@ use crate::taint::compose::{
     InteriorFlows, InteriorObservation, InteriorSeed, InteriorTarget, InteriorWitnessStep,
     ModelTransfer, Openness, OperationalCause, ProcedureEndpoints, WritebackBinding,
 };
+use crate::taint::compose::{bound_return_member_matches, is_returned_member};
 use crate::value_flow::{
     BindingCoverage, CallSiteCoverage, DurableCallSiteKey, DurableProcedureKey, ValueFlowCarrier,
     ValueFlowObservationPhase, ValueFlowPlan, ValueFlowPlanLimits, ValueFlowProvider,
@@ -2566,6 +2566,42 @@ fn implicit_read_seed_carriers(
     seed_carriers
 }
 
+/// #12777: the whole call-result seeds that do not expand onto `read`. When
+/// a member seed carries `read` itself, as `Heap{CallResult, path}`,
+/// expanding the whole result it is rooted at onto it as well would report
+/// the read as a suffix-free whole use, which opens every returned member.
+/// A whole use that copies the value still reaches through its relations,
+/// and a policy source on the same value still expands.
+fn withheld_whole_result_seeds(
+    seeds: &[InteriorSeed],
+    extra_seeds: &[ExtraSeed],
+    request_of_extra: &[usize],
+    read: &brokk_bifrost_analysis::analyzer::semantic::AbstractLocation,
+) -> Vec<usize> {
+    let AccessPathRoot::Value(root) = read.path().root() else {
+        return Vec::new();
+    };
+    if !extra_seeds.iter().any(|seed| {
+        matches!(&seed.carrier, ValueFlowEndpoint::Location(seeded) if seeded.as_ref() == read)
+    }) {
+        return Vec::new();
+    }
+    let whole = ValueFlowEndpoint::for_value(root.clone());
+    extra_seeds
+        .iter()
+        .zip(request_of_extra)
+        .enumerate()
+        .filter(|(_, (seed, request))| {
+            seed.carrier == whole
+                && matches!(
+                    seeds[**request],
+                    InteriorSeed::Port(PartialFlowPort::CallResult { .. })
+                )
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// Project a local interior run, retaining all carrier and path uncertainty.
 #[allow(clippy::too_many_arguments)]
 pub fn interior_from_snapshot<C: InteriorProjectionClient>(
@@ -2799,9 +2835,16 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
                         bound_by_implicit_read = !seed_carriers.is_empty()
                             || extra_seeds.iter().any(|seed| matches!(&seed.carrier,
                                 ValueFlowEndpoint::Location(location) if exact_location_covers_read(location, &read)));
+                        let withheld_seeds = withheld_whole_result_seeds(
+                            seeds,
+                            &extra_seeds,
+                            &request_of_extra,
+                            &read,
+                        );
                         implicit_reads.push(ImplicitHeapRead {
                             location: read,
                             seed_carriers,
+                            withheld_seeds,
                         });
                     }
                     let mut carriers = caller_location_carriers(
@@ -2902,6 +2945,12 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
                 implicit_reads.push(ImplicitHeapRead {
                     location: location.as_ref().clone(),
                     seed_carriers,
+                    withheld_seeds: withheld_whole_result_seeds(
+                        seeds,
+                        &extra_seeds,
+                        &request_of_extra,
+                        location,
+                    ),
                 });
             }
         }
@@ -4189,31 +4238,6 @@ where
     })
 }
 
-/// A whole-value boundary relation consumes every returned member. This includes
-/// returns, arguments, heap stores and captures; unfamiliar destinations also
-/// demand all members. Member-only reads are checked separately below.
-/// Local aliases need no raw snapshot walk: an alias can affect the answer
-/// through a retained boundary relation, or through an explicit member read
-/// checked below. A local alias with neither use is not a demand. Unproven
-/// caller relations cannot exclude whole uses and therefore demand all members.
-fn caller_whole_value_demands(caller: &ProcedurePartialFlows) -> HashSet<&PartialFlowPort> {
-    caller
-        .flows
-        .iter()
-        .filter_map(|flow| {
-            let source = caller
-                .ports
-                .get(flow.from.index())
-                .expect("a relation source belongs to its port table");
-            let target = caller
-                .ports
-                .get(flow.to.index())
-                .expect("a relation target belongs to its port table");
-            (source != target).then_some(source)
-        })
-        .collect()
-}
-
 fn partial_flow_outcome_completeness(
     outcome: PartialFlowOutcome,
     role: &str,
@@ -4277,6 +4301,13 @@ fn apply_boundary_member_completeness(
     completeness
 }
 
+/// Every member a callee publishes on a return must be reachable from each
+/// caller use of the call result. Composition's whole-result crossing opens
+/// every returned member (`returned_member_callee_ports`, #12777), so a whole
+/// use of the result, through any boundary relation, reads them. Member-only
+/// reads are matched path by path. Unproven caller relations may hide member
+/// reads, so they need a matching caller member port; a caller member port
+/// must match a member the callee publishes.
 fn returned_members_bound(
     callee_ports: &[PartialFlowPort],
     caller: &ProcedurePartialFlows,
@@ -4288,20 +4319,16 @@ fn returned_members_bound(
     >,
 ) -> bool {
     let caller_ports = &caller.ports;
-    let whole_demands = caller_whole_value_demands(caller);
     let callee_covered = callee_ports.iter().all(|port| {
         let PartialFlowPort::Heap { root, .. } = port else {
             return true;
         };
-        if !matches!(
-            root.as_ref(),
-            PartialFlowPort::NormalReturn | PartialFlowPort::IndexedNormalReturn { .. }
-        ) {
+        if !is_returned_member(port, root) {
             return true;
         }
         returns.iter().any(|(returned, result)| {
             returned == root.as_ref()
-                && ((caller.relations_proven() && !whole_demands.contains(result))
+                && (caller.relations_proven()
                     || caller_ports.iter().any(|caller| {
                         bound_return_member_matches(
                             caller,
@@ -8596,8 +8623,11 @@ mod return_demand_tests {
         };
         let mut caller = make_rows(vec![result.clone(), member(result.clone(), "a")], vec![]);
         assert!(returned_members_bound(&callee, &caller, &returns, |_| None));
-        // Each boundary use of the whole value demands both members. Unknown
-        // destinations obey the same rule, without a destination allowlist.
+        // #12777: a whole use of the result reaches every returned member,
+        // because composition's whole-result crossing opens them all. A proven
+        // caller is therefore covered whatever boundary consumes the whole
+        // value, without a matching member port and without a destination
+        // allowlist.
         for destination in [
             PartialFlowPort::CallArgument {
                 call: CallSiteId::new(1),
@@ -8616,14 +8646,34 @@ mod return_demand_tests {
                 uncertain: false,
                 crossed: vec![Box::default()].into_boxed_slice(),
             });
-            assert!(!returned_members_bound(&callee, &caller, &returns, |_| {
-                None
-            }));
-            caller.ports.push(member(result.clone(), "b"));
             assert!(returned_members_bound(&callee, &caller, &returns, |_| None));
             caller.ports.truncate(2);
             caller.flows.clear();
         }
+        // Unproven caller relations may hide member reads: every returned
+        // member then needs a matching caller member port.
+        let unproven = |ports| {
+            ProcedurePartialFlows::new(
+                PartialFlowOutcome::Complete,
+                None,
+                ports,
+                Vec::new(),
+                false,
+                false,
+                Vec::new(),
+            )
+        };
+        let only_a = unproven(vec![result.clone(), member(result.clone(), "a")]);
+        assert!(!only_a.relations_proven());
+        assert!(!returned_members_bound(&callee, &only_a, &returns, |_| {
+            None
+        }));
+        let both = unproven(vec![
+            result.clone(),
+            member(result.clone(), "a"),
+            member(result.clone(), "b"),
+        ]);
+        assert!(returned_members_bound(&callee, &both, &returns, |_| None));
         caller.ports.push(member(result, "unmatched"));
         assert!(!returned_members_bound(&callee, &caller, &returns, |_| {
             None

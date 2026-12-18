@@ -31,6 +31,7 @@ pub(crate) fn resolve_java_type_bounded(
     tree: Option<&Tree>,
     site: &ResolvedReferenceSite,
 ) -> BoundedResolution<TypeLookupOutcome> {
+    session.type_names.activate(analyzer);
     let Some(tree) = tree else {
         return session.finish(no_type(
             "java_parse_failed",
@@ -45,17 +46,27 @@ pub(crate) fn resolve_java_type_bounded(
         tree.root_node(),
         site,
     ) else {
-        return session.finish(no_type(
+        let mut outcome = no_type(
             "no_explicit_type",
             format!(
                 "`{}` does not have a supported explicit Java type",
                 site.text
             ),
-        ));
+        );
+        if let Some(peers) = session.peer_downgrade(analyzer) {
+            outcome.status = TypeLookupStatus::Incomplete;
+            outcome.diagnostics.push(TypeLookupDiagnostic {
+                kind: "open_jvm_peer_type".into(),
+                message: format!("peer JVM types may affect this lookup: {peers:?}"),
+            });
+            return session.finish_reported(outcome);
+        }
+        return session.finish(outcome);
     };
     let outcome = match resolution {
         JavaTypeLookupResolution::Type { fqn, target_kind } => {
-            let candidates = session.fqn(&fqn);
+            let mut candidates = session.fqn(&fqn);
+            candidates.retain(|candidate| candidate.is_class());
             if candidates.is_empty() {
                 no_type(
                     "no_indexed_type_definition",
@@ -74,6 +85,13 @@ pub(crate) fn resolve_java_type_bounded(
         ),
     };
     let mut outcome = outcome;
+    if let Some(peers) = session.peer_downgrade(analyzer) {
+        outcome.status = TypeLookupStatus::Incomplete;
+        outcome.diagnostics.push(TypeLookupDiagnostic {
+            kind: "open_jvm_peer_type".into(),
+            message: format!("peer JVM types may affect this lookup: {peers:?}"),
+        });
+    }
     // A type bound past a supertype nothing resolves may be shadowed by a
     // member type that supertype declares (#14293).
     if let Some(gap) = session.open_supertype_gap()

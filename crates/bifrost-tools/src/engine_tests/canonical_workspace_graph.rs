@@ -151,6 +151,8 @@ mod tests {
     ) -> CanonicalWorkspaceUsageCatalog {
         CanonicalWorkspaceUsageCatalog::from_declarations_with_all_ranges(
             declarations.into_iter().collect(),
+            brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(
+            ),
             CANONICAL_GENERATION,
             &CancellationToken::default(),
         )
@@ -320,6 +322,8 @@ mod tests {
         node_indices_by_file.insert(call_target.clone(), vec![1]);
         node_indices_by_file.insert(member_target.clone(), vec![2]);
         let graph = WorkspaceUsageRankingGraph {
+            completion: None,
+            completeness: brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
             nodes: vec![
                 WorkspaceUsageRankingNode {
                     primary_file: seed.clone(),
@@ -418,6 +422,7 @@ mod tests {
         let mut raw_proven_inbound = vec![0; catalog.catalog.nodes.len()];
         raw_proven_inbound[to] = 1;
         SelectedWorkspaceUsageGraphProjection {
+            completeness: brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
             relative_import_routes: Vec::new(),
             scope_obligations: Vec::new(),
             nodes: catalog.catalog.nodes,
@@ -488,6 +493,7 @@ mod tests {
             &cancellation,
         ));
         SelectedWorkspaceUsageGraphProjection {
+            completeness: brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
             relative_import_routes: Vec::new(),
             scope_obligations: Vec::new(),
             nodes: projection.nodes,
@@ -1201,6 +1207,7 @@ mod tests {
             .proven_non_graph_inbound_by_file
             .insert(caller.source().clone(), 3);
         let graph = WorkspaceUsageGraph {
+            completeness: brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
             nodes: initial,
             edges: Vec::new(),
             resolved_ecosystems: Vec::new(),

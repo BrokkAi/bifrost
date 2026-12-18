@@ -2291,6 +2291,7 @@ mod closed_call_selected_model_tests {
                 content: origin.content().digest(),
                 contract_version: 1,
                 covers_overrides: true,
+                possible_runtime_target: false,
             };
             let compatibility = ExternalSummaryCompatibilityKey::new(
                 schema,

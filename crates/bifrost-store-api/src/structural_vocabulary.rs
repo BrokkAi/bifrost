@@ -1,5 +1,7 @@
+use brokk_bifrost_core::analyzer::structural::code::VocabularyCode;
 use brokk_bifrost_core::analyzer::structural::facts::AssignmentShape;
 use brokk_bifrost_core::analyzer::structural::facts::IntegerLiteralValue;
+use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
 use brokk_bifrost_core::gitblob::BlobKey;
 use brokk_bifrost_core::hash::HashSet;
 
@@ -37,6 +39,17 @@ pub struct PersistedStructuralNode {
     pub extra_names: Vec<PersistedSpan>,
     pub subtree_end: u32,
     pub call_site: Option<PersistedCallSite>,
+}
+
+impl PersistedStructuralNode {
+    pub fn decoded_kinds(&self) -> Option<(NormalizedKind, Option<NormalizedKind>)> {
+        let primary = NormalizedKind::from_code(self.kind)?;
+        let secondary = match self.secondary_kind {
+            Some(code) => Some(NormalizedKind::from_code(code)?),
+            None => None,
+        };
+        Some((primary, secondary))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

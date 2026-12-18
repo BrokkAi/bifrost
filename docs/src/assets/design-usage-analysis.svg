@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900" viewBox="0 0 1200 900" role="img" aria-labelledby="title desc">
   <title id="title">Bifrost usage analysis architecture</title>
-  <desc id="desc">Two current pipelines share language-specific structured resolution. A target-directed query discovers candidate files and returns evidence-bearing usage hits. A workspace build reads persisted declarations, scans files once, and returns an exact caller-to-callee graph used for ranking. Only complete graphs enter a content-keyed cache. A dashed orange box marks immutable file-local usage facts and pure workspace composition as a future direction, not a shipped component.</desc>
+  <desc id="desc">Two current pipelines share language-specific structured resolution. A target-directed query discovers candidate files and returns evidence-bearing usage hits. A workspace build reads persisted declarations, scans files once, and returns an exact caller-to-callee graph used for ranking. Reusable graphs enter a content-keyed cache with their declaration-inventory completeness evidence. A dashed orange box marks immutable file-local usage facts and pure workspace composition as a future direction, not a shipped component.</desc>
   <defs>
     <linearGradient id="usage-bg" x1="0" x2="1" y1="0" y2="1">
       <stop stop-color="#081521"/>

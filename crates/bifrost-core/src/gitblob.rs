@@ -2565,7 +2565,9 @@ pub fn working_tree_identity_for_capture(repo: &Repository) -> Result<WorkingTre
     if entries.iter().any(|entry| entry.mode == 0o160000) {
         return working_tree_identity(repo);
     }
-    let (mut dirty, non_utf8_dirty) = capture_dirty_paths(repo)?;
+    let Some((mut dirty, non_utf8_dirty)) = capture_dirty_paths(repo)? else {
+        return working_tree_identity(repo);
+    };
     let workdir = workdir(repo)?;
     // The capture listing has no worktree diff. Keep tracked paths whose
     // filesystem entry disappeared or became a directory out of the snapshot;
@@ -3334,6 +3336,12 @@ pub fn working_tree_paths_with_non_utf8(
 ) -> Result<(HashSet<String>, Vec<std::path::PathBuf>)> {
     let listing =
         working_tree_listing_with_demand(repo, subtree, None, None, WitnessDemand::Discard)?;
+    if listing.status_unverified {
+        return Err(format!(
+            "git status coverage unverified: {}",
+            String::from_utf8_lossy(&listing.status_diagnostic)
+        ));
+    }
     if !listing.unresolved_skip_worktree.is_empty() {
         return Err(format!(
             "unresolved skip-worktree paths: {:?}",
@@ -3358,6 +3366,12 @@ pub fn working_tree_paths_for_capture(
 ) -> Result<WorkingTreeCaptureListing> {
     let listing =
         working_tree_listing_with_demand(repo, subtree, owned, None, WitnessDemand::Discard)?;
+    if listing.status_unverified {
+        return Err(format!(
+            "git status coverage unverified: {}",
+            String::from_utf8_lossy(&listing.status_diagnostic)
+        ));
+    }
     if !listing.unresolved_skip_worktree.is_empty() {
         return Err(format!(
             "unresolved skip-worktree paths: {:?}",
@@ -3373,6 +3387,8 @@ pub fn working_tree_paths_for_capture(
 }
 
 pub(crate) struct WorkingTreeListing {
+    pub(crate) status_unverified: bool,
+    status_diagnostic: Vec<u8>,
     pub paths: HashSet<String>,
     pub non_utf8: Vec<PathBuf>,
     pub directories: Result<std::collections::BTreeSet<PathBuf>>,
@@ -3393,6 +3409,8 @@ impl WorkingTreeListing {
         non_utf8: impl IntoIterator<Item = PathBuf>,
     ) -> Self {
         Self {
+            status_unverified: false,
+            status_diagnostic: Vec::new(),
             paths: paths.into_iter().collect(),
             non_utf8: non_utf8.into_iter().collect(),
             directories: Ok(Default::default()),
@@ -3437,6 +3455,8 @@ fn working_tree_listing_with_demand(
     let mut census_failure = None;
     let mut paths = HashSet::new();
     let mut non_utf8 = Vec::new();
+    let mut status_unverified = false;
+    let mut status_diagnostic = Vec::new();
     let mut uninitialized_gitlinks = Vec::new();
     let mut skip_worktree = HashSet::new();
     let mut unresolved_skip_worktree = std::collections::BTreeSet::new();
@@ -3463,12 +3483,14 @@ fn working_tree_listing_with_demand(
         // configuration. A materialized submodule has its own configuration,
         // so it keeps the computing path.
         let current_pre_inputs = if prefix.is_empty() { pre_inputs } else { None };
-        let (dirty, invalid, ignored) = dirty_worktree_paths_and_ignored(
+        let (dirty, invalid, ignored, unverified, diagnostic) = dirty_worktree_paths_and_ignored(
             &current,
             scope.as_deref(),
             current_pre_inputs,
             || false,
         )?;
+        status_unverified |= unverified;
+        status_diagnostic.extend_from_slice(&diagnostic);
         if !crate::analyzer::project::ignore_inputs::supports_matching(&workdir) {
             census_failure = Some("Git older than 2.16 or version unavailable".to_owned());
         }
@@ -3610,6 +3632,8 @@ fn working_tree_listing_with_demand(
         }
     }
     Ok(WorkingTreeListing {
+        status_unverified,
+        status_diagnostic,
         paths,
         non_utf8,
         directories: census_failure.map_or(Ok(directories), Err),
@@ -4573,7 +4597,7 @@ pub fn observe_checkout(
         .head()
         .and_then(|head| head.peel_to_commit())
         .map_err(|error| CheckoutRefusal::GitError(format!("HEAD: {error}")))?;
-    let (dirty, non_utf8, _ignored) = dirty_worktree_paths_and_ignored(
+    let (dirty, non_utf8, _ignored, unverified, diagnostic) = dirty_worktree_paths_and_ignored(
         repo,
         (!scope.is_empty()).then_some(scope.as_str()),
         None,
@@ -4586,6 +4610,12 @@ pub fn observe_checkout(
             CheckoutRefusal::StatusUnknown(format!("git status: {error}"))
         }
     })?;
+    if unverified {
+        return Err(CheckoutRefusal::StatusUnknown(format!(
+            "git status coverage unverified: {}",
+            String::from_utf8_lossy(&diagnostic)
+        )));
+    }
     if !non_utf8.is_empty() {
         return Err(CheckoutRefusal::StatusUnknown(format!(
             "non-UTF-8 dirty paths: {non_utf8:?}"
@@ -5260,11 +5290,37 @@ pub fn index_path_to_string(entry: &IndexEntry) -> Result<String> {
     String::from_utf8(entry.path.clone()).map_err(|err| format!("non-UTF-8 git index path: {err}"))
 }
 
-fn capture_dirty_paths(repo: &Repository) -> Result<(HashSet<String>, Vec<PathBuf>)> {
+#[cfg(test)]
+thread_local! {
+    static GIT_ENUMERATION_OUTPUT: std::cell::RefCell<Option<(Vec<u8>, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn override_enumeration_output(
+    mut output: crate::process::BoundedProcessOutput,
+) -> crate::process::BoundedProcessOutput {
+    GIT_ENUMERATION_OUTPUT.with(|replacement| {
+        if let Some((stdout, stderr)) = replacement.borrow_mut().take() {
+            output.stdout = stdout;
+            output.stderr = stderr;
+        }
+    });
+    output
+}
+
+fn capture_dirty_paths(repo: &Repository) -> Result<Option<(HashSet<String>, Vec<PathBuf>)>> {
     let workdir = workdir(repo)?;
+    // --deduplicate is a no-op with --others and proves Git >= 2.31 in this
+    // listing process; older Git falls back to status when it rejects the flag.
     let filter_drivers = git_filter_drivers(workdir)?;
     let commands: [&[&str]; 2] = [
-        &["ls-files", "--others", "--exclude-standard", "-z"],
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--deduplicate",
+            "-z",
+        ],
         &[
             "diff",
             "--cached",
@@ -5283,12 +5339,24 @@ fn capture_dirty_paths(repo: &Repository) -> Result<(HashSet<String>, Vec<PathBu
         let request =
             hardened_git_request_with_filters(workdir, args, None, description, &filter_drivers)?;
         let output = crate::process::run_bounded_process(&request, || false)?;
+        if args[0] == "ls-files" && output.status.code() == Some(129) {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        let output = override_enumeration_output(output);
         if !output.status.success() {
             return Err(format!(
                 "git {} failed: {}",
                 args[0],
                 String::from_utf8_lossy(&output.stderr)
             ));
+        }
+        if !output.stderr.is_empty()
+            || (!output.stdout.is_empty() && output.stdout.last() != Some(&0))
+            || output.stdout.windows(2).any(|window| window == [0, 0])
+            || output.stdout.first() == Some(&0)
+        {
+            return Err(format!("git {} output coverage unverified", args[0]));
         }
         for path in output
             .stdout
@@ -5301,14 +5369,21 @@ fn capture_dirty_paths(repo: &Repository) -> Result<(HashSet<String>, Vec<PathBu
             dirty.insert(String::from_utf8_lossy(path).into_owned());
         }
     }
-    Ok((dirty, non_utf8))
+    Ok(Some((dirty, non_utf8)))
 }
 
 fn dirty_worktree_paths_with_non_utf8(
     repo: &Repository,
     subtree: Option<&str>,
 ) -> Result<(HashSet<String>, Vec<std::path::PathBuf>)> {
-    let (dirty, invalid, _) = dirty_worktree_paths_and_ignored(repo, subtree, None, || false)?;
+    let (dirty, invalid, _, unverified, diagnostic) =
+        dirty_worktree_paths_and_ignored(repo, subtree, None, || false)?;
+    if unverified {
+        return Err(format!(
+            "git status coverage unverified: {}",
+            String::from_utf8_lossy(&diagnostic)
+        ));
+    }
     Ok((dirty, invalid))
 }
 
@@ -5331,16 +5406,20 @@ pub fn current_status_scan_count() -> usize {
     STATUS_SCAN_COUNT.with(std::cell::Cell::get)
 }
 
+type GitStatusPaths = (HashSet<String>, Vec<PathBuf>, Vec<PathBuf>, bool, Vec<u8>);
+
 fn dirty_worktree_paths_and_ignored(
     repo: &Repository,
     subtree: Option<&str>,
     pre_inputs: Option<&crate::analyzer::project::ignore_inputs::GitPreInputs>,
     is_cancelled: impl Fn() -> bool,
-) -> Result<(HashSet<String>, Vec<PathBuf>, Vec<PathBuf>)> {
+) -> Result<GitStatusPaths> {
     #[cfg(any(test, feature = "test-support"))]
     STATUS_SCAN_COUNT.with(|count| count.set(count.get() + 1));
     let _scope = crate::profiling::scope("gitblob::dirty_worktree_paths");
     let workdir = workdir(repo)?;
+    let warnings_supported =
+        crate::analyzer::project::ignore_inputs::supports_unreadable_dir_warnings(workdir);
     // libgit2's recursive index-to-worktree diff can rescan very large trees
     // one entry at a time. Native Git uses its optimized index and filesystem
     // checks for the same dirty overlay. This matters for repositories such as
@@ -5352,6 +5431,9 @@ fn dirty_worktree_paths_and_ignored(
         "--untracked-files=all",
         "--ignore-submodules=all",
     ];
+    if warnings_supported {
+        args.push("--no-ahead-behind");
+    }
     if crate::analyzer::project::ignore_inputs::supports_matching(workdir) {
         args.push("--ignored=matching");
     }
@@ -5359,7 +5441,13 @@ fn dirty_worktree_paths_and_ignored(
     // pathspec changes only which part of the tree Git walks. `:(literal)`
     // keeps a directory name containing `*`, `?`, `[`, or a leading `:`
     // from being read as pathspec magic.
-    let literal_subtree = subtree.map(|subtree| format!(":(literal){subtree}"));
+    // A trailing slash makes Git warn for an absent scoped directory. Query
+    // the same component without it and retain the original prefix when
+    // selecting paths, so a missing scope remains an exact empty listing.
+    let literal_subtree = subtree.map(|subtree| {
+        let path = subtree.trim_end_matches('/');
+        format!(":(literal){}", if path.is_empty() { subtree } else { path })
+    });
     if let Some(subtree) = literal_subtree.as_deref() {
         args.push("--");
         args.push(subtree);
@@ -5389,6 +5477,8 @@ fn dirty_worktree_paths_and_ignored(
         None => hardened_git_request(workdir, &args, None, description)?,
     };
     let output = crate::process::run_bounded_process(&request, is_cancelled)?;
+    #[cfg(test)]
+    let output = override_enumeration_output(output);
     if !output.status.success() {
         return Err(format!(
             "git status failed: {}",
@@ -5396,23 +5486,39 @@ fn dirty_worktree_paths_and_ignored(
         ));
     }
 
+    let (dirty, non_utf8, ignored, malformed) = parse_status_records(&output.stdout);
+    let unverified = malformed || !output.stderr.is_empty() || !warnings_supported;
+    Ok((dirty, non_utf8, ignored, unverified, output.stderr))
+}
+
+fn parse_status_records(stdout: &[u8]) -> (HashSet<String>, Vec<PathBuf>, Vec<PathBuf>, bool) {
     let mut ignored = Vec::new();
     let mut dirty = HashSet::new();
     let mut non_utf8 = Vec::new();
-    let mut fields = output.stdout.split(|byte| *byte == 0);
+    let mut malformed = !stdout.is_empty() && stdout.last() != Some(&0);
+    let mut fields = stdout.split(|byte| *byte == 0).peekable();
     while let Some(field) = fields.next() {
         if field.is_empty() {
+            if fields.peek().is_some() {
+                malformed = true;
+            }
             continue;
         }
-        // Porcelain v1 records two status bytes, one space, then the path.
-        // With -z, rename and copy records contain the second path as the next
-        // NUL-delimited field. Keep both paths so deletions and additions are
-        // removed or overlaid correctly by callers.
-        if field.len() < 4 {
+        if field.len() < 4 || field[2] != b' ' {
+            malformed = true;
             continue;
         }
         let status = &field[..2];
         let path = &field[3..];
+        if status == b"  "
+            || !status.iter().all(|byte| b" MADRCUT?!".contains(byte))
+            || ((status.contains(&b'?') || status.contains(&b'!'))
+                && status != b"??"
+                && status != b"!!")
+        {
+            malformed = true;
+            continue;
+        }
         if status == b"!!" {
             ignored.push(bytes_to_path(path));
         }
@@ -5421,17 +5527,20 @@ fn dirty_worktree_paths_and_ignored(
                 non_utf8.push(bytes_to_path(path));
             }
             dirty.insert(String::from_utf8_lossy(path).into_owned());
-            if (status.contains(&b'R') || status.contains(&b'C'))
-                && let Some(previous) = fields.next().filter(|previous| !previous.is_empty())
-            {
-                if std::str::from_utf8(previous).is_err() {
-                    non_utf8.push(bytes_to_path(previous));
+            if status.contains(&b'R') || status.contains(&b'C') {
+                match fields.next().filter(|previous| !previous.is_empty()) {
+                    Some(previous) => {
+                        if std::str::from_utf8(previous).is_err() {
+                            non_utf8.push(bytes_to_path(previous));
+                        }
+                        dirty.insert(String::from_utf8_lossy(previous).into_owned());
+                    }
+                    None => malformed = true,
                 }
-                dirty.insert(String::from_utf8_lossy(previous).into_owned());
             }
         }
     }
-    Ok((dirty, non_utf8, ignored))
+    (dirty, non_utf8, ignored, malformed)
 }
 
 pub(crate) fn bytes_to_path(bytes: &[u8]) -> std::path::PathBuf {
@@ -5914,6 +6023,268 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
+    #[hardwon(
+        "#21264: successful Git commands with warnings or malformed records cannot certify coverage"
+    )]
+    fn git_enumeration_refuses_unverified_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = init_repo(temp.path());
+        std::fs::write(temp.path().join("Main.java"), "class Main {}\n").unwrap();
+        commit_all(&repo, "initial");
+        let inject = |stdout: &[u8], stderr: &[u8]| {
+            GIT_ENUMERATION_OUTPUT.with(|output| {
+                *output.borrow_mut() = Some((stdout.to_vec(), stderr.to_vec()));
+            });
+        };
+        for (stdout, stderr) in [
+            (&b""[..], &b"\xffwarning"[..]),
+            (&b"?? truncated"[..], &b""[..]),
+        ] {
+            inject(stdout, stderr);
+            assert!(matches!(
+                observe_checkout(&repo, Path::new(""), || false),
+                Err(CheckoutRefusal::StatusUnknown(_))
+            ));
+            inject(stdout, stderr);
+            assert!(working_tree_identity(&repo).is_err());
+            inject(stdout, stderr);
+            assert!(working_tree_paths_with_non_utf8(&repo, None).is_err());
+        }
+        inject(b"", b"\xffwarning");
+        assert!(working_tree_identity_for_capture(&repo).is_err());
+        inject(b"unterminated", b"");
+        assert!(working_tree_identity_for_capture(&repo).is_err());
+        assert!(parse_status_records(b"R  new\0").3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#21264: status rejects a Git executable without the required compatibility flag")]
+    fn status_compatibility_flag_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "BIFROST_21264_STATUS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let temp = tempfile::tempdir().unwrap();
+            let repo = init_repo(temp.path());
+            crate::analyzer::project::ignore_inputs::UNREADABLE_DIR_WARNINGS_OVERRIDE
+                .with(|v| v.set(Some(true)));
+            let error = dirty_worktree_paths_and_ignored(&repo, None, None, || false).unwrap_err();
+            assert!(error.contains("git status failed"), "{error}");
+            return;
+        }
+        let git = Path::new("/usr/bin/git");
+        if !git.is_file() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let repo = init_repo(temp.path());
+        let real = std::process::Command::new(git)
+            .current_dir(temp.path())
+            .args(["status", "--no-ahead-behind", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(real.status.success(), "{real:?}");
+        drop(repo);
+        let shim = temp.path().join("git");
+        std::fs::write(&shim, "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = --no-ahead-behind ]; then exit 129; fi; done\nexec /usr/bin/git \"$@\"\n").unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path =
+            std::env::join_paths([temp.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("gitblob::tests::status_compatibility_flag_fails_closed")
+            .env(CHILD, "1")
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#22084: capture proves Git version via --deduplicate and falls back to status on older Git"
+    )]
+    fn capture_compatibility_flag_proves_version_and_falls_back() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "BIFROST_22084_COMPAT_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let new = init_repo(&root.join("repo_new"));
+            let mid = init_repo(&root.join("repo_mid"));
+            let old = init_repo(&root.join("repo_old"));
+            for name in ["repo_new", "repo_mid", "repo_old"] {
+                std::fs::write(root.join(name).join("sentinel.txt"), "sentinel").unwrap();
+            }
+            struct ResetWarnings;
+            impl Drop for ResetWarnings {
+                fn drop(&mut self) {
+                    crate::analyzer::project::ignore_inputs::UNREADABLE_DIR_WARNINGS_OVERRIDE
+                        .with(|v| v.set(None));
+                }
+            }
+            let _reset = ResetWarnings;
+            let (modern, new_scans) =
+                measure_status_scans(|| working_tree_identity_for_capture(&new));
+            let modern = modern.unwrap();
+            assert!(
+                modern
+                    .working_tree_paths(None, None)
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .contains("sentinel.txt")
+            );
+            assert!(!root.join("versions").exists());
+            assert_eq!(new_scans, 0);
+            working_tree_identity(&new).unwrap();
+            assert!(working_tree_identity_for_capture(&old).is_err());
+            let (capture, scans) = measure_status_scans(|| working_tree_identity_for_capture(&mid));
+            assert_eq!(scans, 1);
+            let captured = capture
+                .unwrap()
+                .working_tree_paths(None, None)
+                .unwrap()
+                .unwrap();
+            let direct = working_tree_identity(&mid)
+                .unwrap()
+                .working_tree_paths(None, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(captured, direct);
+            assert!(captured.0.contains("sentinel.txt"));
+            crate::analyzer::project::ignore_inputs::UNREADABLE_DIR_WARNINGS_OVERRIDE
+                .with(|v| v.set(Some(false)));
+            assert!(working_tree_identity_for_capture(&mid).is_err());
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for dir in ["repo_new", "repo_mid", "repo_old", "bin"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        let path_env = std::env::var_os("PATH").expect("PATH must locate Git");
+        let real = std::env::split_paths(&path_env)
+            .map(|dir| dir.join("git"))
+            .find(|path| {
+                std::fs::metadata(path)
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+            .expect("Git executable must exist on PATH");
+        let quote = |path: &Path| path.to_string_lossy().replace('\'', "'\\''");
+        let script = format!(
+            r##"#!/bin/sh
+if [ "$1" = --version ]; then printf 'v\n' >> '{}'; fi
+for arg in "$@"; do
+  shift
+  case "$PWD:$arg" in
+    */repo_mid:--deduplicate|*/repo_old:--deduplicate|*/repo_old:--no-ahead-behind) exit 129;;
+    */repo_new:--deduplicate) continue;;
+  esac
+  set -- "$@" "$arg"
+done
+exec '{}' "$@"
+"##,
+            quote(&root.join("versions")),
+            quote(&real)
+        );
+        let shim = root.join("bin/git");
+        std::fs::write(&shim, script).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(root.join("bin")).chain(std::env::split_paths(&path_env)),
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gitblob::tests::capture_compatibility_flag_proves_version_and_falls_back",
+            ])
+            .env(CHILD, &root)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#21264: older Git cannot certify unreadable directory coverage")]
+    fn old_git_cannot_certify_directory_coverage() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = init_repo(temp.path());
+        std::fs::write(temp.path().join("Main.java"), "class Main {}\n").unwrap();
+        commit_all(&repo, "initial");
+        use crate::analyzer::project::ignore_inputs::UNREADABLE_DIR_WARNINGS_OVERRIDE;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                UNREADABLE_DIR_WARNINGS_OVERRIDE.with(|v| v.set(None));
+            }
+        }
+        let _reset = Reset;
+        UNREADABLE_DIR_WARNINGS_OVERRIDE.with(|v| v.set(Some(false)));
+        assert!(
+            working_tree_listing_with_inputs(&repo, None, None, None)
+                .unwrap()
+                .status_unverified
+        );
+        assert!(working_tree_paths_with_non_utf8(&repo, None).is_err());
+        assert!(working_tree_paths_for_capture(&repo, None, None).is_err());
+        assert!(working_tree_identity(&repo).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#21264: real Git warnings open unreadable directory coverage")]
+    fn real_git_unreadable_directory_is_unverified() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let repo = init_repo(temp.path());
+        std::fs::write(temp.path().join("Main.java"), "class Main {}\n").unwrap();
+        commit_all(&repo, "initial");
+        let directory = temp.path().join("unreadable");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("inside.json"), "{}").unwrap();
+        let _restore = Restore(directory.clone());
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(std::fs::read_dir(&directory).is_err());
+        assert!(
+            working_tree_listing_with_inputs(&repo, None, None, None)
+                .unwrap()
+                .status_unverified
+        );
+        assert!(working_tree_paths_with_non_utf8(&repo, None).is_err());
+        assert!(working_tree_identity(&repo).is_err());
+        assert!(working_tree_identity_for_capture(&repo).is_err());
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            !working_tree_listing_with_inputs(&repo, None, None, None)
+                .unwrap()
+                .status_unverified
+        );
+        assert!(working_tree_paths_with_non_utf8(&repo, None).is_ok());
+        assert!(working_tree_identity(&repo).is_ok());
+        assert!(working_tree_identity_for_capture(&repo).is_ok());
+    }
+
+    #[test]
     #[hardwon("#13089: one-shot sibling probes must not reuse a replaced parent")]
     fn one_shot_skip_probe_reopens_replaced_parent() {
         let temp = tempfile::tempdir().unwrap();
@@ -6179,11 +6550,23 @@ mod tests {
         // SAFETY: child holds this open descriptor throughout the call.
         let flags = unsafe { libc::fcntl(child.raw_fd_for_test(), libc::F_GETFL) };
         assert!(flags >= 0 && flags & libc::O_PATH != 0);
-        assert!(
-            all_working_tree_paths(&repo)
-                .unwrap()
-                .contains("dir/file.rs")
-        );
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            assert!(
+                all_working_tree_paths(&repo)
+                    .unwrap()
+                    .contains("dir/file.rs")
+            );
+        } else {
+            // Git cannot list a search-only directory, so its untracked files
+            // are unverified and the checked listing fails closed. The listing
+            // still names the skipped file, proving the O_PATH traversal.
+            assert!(all_working_tree_paths(&repo).is_err());
+            let listing = working_tree_listing_with_inputs(&repo, None, None, None).unwrap();
+            assert!(listing.status_unverified);
+            assert!(listing.paths.contains("dir/file.rs"));
+            assert!(listing.unresolved_skip_worktree.is_empty());
+        }
         let mut prober = SkipWorktreeProber::new(root, true).unwrap();
         assert!(matches!(
             prober.probe_path(Path::new("dir/file.rs")),
@@ -6510,10 +6893,29 @@ mod tests {
             if unsafe { libc::geteuid() } != 0 {
                 let dir = root.join(".bifrost/cache");
                 let _restore = Restore(dir.clone(), std::fs::metadata(&dir).unwrap().permissions());
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o0)).unwrap();
-                let capture = working_tree_paths_for_capture(&repo, None, Some(&owned)).unwrap();
-                assert!(capture.skip_worktree.is_empty());
-                assert!(!capture.paths.contains(".bifrost/cache/owned.rs"));
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+                // Git warns on the unreadable directory even with the owned
+                // path excluded, so the checked capture fails closed.
+                assert!(working_tree_paths_for_capture(&repo, None, Some(&owned)).is_err());
+                let listing =
+                    working_tree_listing_with_inputs(&repo, None, Some(&owned), None).unwrap();
+                assert!(listing.status_unverified);
+                assert!(listing.skip_worktree.is_empty());
+                assert!(listing.unresolved_skip_worktree.is_empty());
+                assert!(matches!(
+                    listing.skip_worktree_witness,
+                    SkipWorktreeWitnessCapture::None
+                ));
+                assert!(!listing.paths.contains(".bifrost/cache/owned.rs"));
+                // The walk fallback treats the analyzer-owned directory as
+                // owned, not as a walk error.
+                let walked =
+                    crate::analyzer::project::collect_workspace_files_with_omissions(root).unwrap();
+                assert!(!walked.omissions.iter().any(|omission| {
+                    omission.path.starts_with(".bifrost/cache")
+                        && omission.reason
+                            == crate::analyzer::project::WorkspaceFileOmissionReason::WalkError
+                }));
             }
         }
     }

@@ -32,6 +32,7 @@ pub struct PythonSummaryProfile {
 pub struct PythonEnvironmentSnapshotInputs {
     pub files: HashSet<PathBuf>,
     pub configuration: HashMap<PathBuf, String>,
+    pub unavailable_configuration: HashSet<PathBuf>,
 }
 impl PythonEnvironmentSnapshotInputs {
     pub fn contains(&self, relative_path: &Path) -> bool {

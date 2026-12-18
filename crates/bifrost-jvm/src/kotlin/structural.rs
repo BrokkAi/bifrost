@@ -260,7 +260,7 @@ fn is_numeric_literal_node(node: Node<'_>) -> bool {
 /// same positional helpers as definition navigation and the graph resolver.
 /// Qualified import and type paths classify each segment exactly once; member
 /// and receiver positions are derived from the navigation expression shape.
-fn kotlin_occurrence_role(node: Node<'_>) -> Option<OccurrenceRole> {
+pub fn kotlin_occurrence_role(node: Node<'_>) -> Option<OccurrenceRole> {
     if !matches!(node.kind(), "simple_identifier" | "type_identifier") {
         return None;
     }

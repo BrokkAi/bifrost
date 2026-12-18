@@ -244,6 +244,8 @@ pub enum FlowStateIncompleteReason {
     ModeledControlProjectionIncomplete { detail: String },
     /// A Go panic terminator depends on an unproven package-scope builtin.
     GoPanicTerminatorUnproven,
+    /// A Go predeclared identifier may denote a package declaration.
+    GoPredeclaredBuiltinUnproven,
     /// The language has no structural facts arena, so no event can carry an
     /// `ast_id` join.
     NoStructuralFacts,
@@ -335,6 +337,7 @@ impl std::fmt::Debug for FlowStateIncompleteReason {
                 .field("detail", detail)
                 .finish(),
             Self::GoPanicTerminatorUnproven => f.write_str("GoPanicTerminatorUnproven"),
+            Self::GoPredeclaredBuiltinUnproven => f.write_str("GoPredeclaredBuiltinUnproven"),
             Self::NoStructuralFacts => f.write_str("NoStructuralFacts"),
             Self::LoweringGap {
                 capability,
@@ -444,7 +447,8 @@ impl FlowStateIncompleteReason {
                         | FlowStateAxis::PropertyDominanceRelation
                 )
             }
-            NoSemanticProvider
+            GoPredeclaredBuiltinUnproven
+            | NoSemanticProvider
             | SemanticProviderFailed { .. }
             | SemanticAnalysisPartial { .. }
             | Cancelled
@@ -539,52 +543,67 @@ impl FlowStateAxisSet {
         self.0 & (1 << (axis as u8)) != 0
     }
 
+    /// Component axes required to publish a complete row of this family.
+    /// Property bases come from bindings; property dominance also forwards
+    /// property reaching origins.
+    pub const fn requirements_for_row(axis: FlowStateAxis) -> Self {
+        use FlowStateAxis::*;
+        match axis {
+            BindingEvents => Self::of(&[BindingEvents]),
+            ReachingRelation => Self::of(&[BindingEvents, ReachingRelation]),
+            DominanceRelation => Self::of(&[BindingEvents, DominanceRelation]),
+            PropertyEvents => Self::of(&[BindingEvents, PropertyEvents]),
+            PropertyReachingRelation => {
+                Self::of(&[BindingEvents, PropertyEvents, PropertyReachingRelation])
+            }
+            PropertyDominanceRelation => Self::of(&[
+                BindingEvents,
+                PropertyEvents,
+                PropertyReachingRelation,
+                PropertyDominanceRelation,
+            ]),
+            SameEvaluationRelation => {
+                Self::of(&[BindingEvents, PropertyEvents, SameEvaluationRelation])
+            }
+        }
+    }
+
     /// The axes selected by a flow-state row producer. `None` selects events;
     /// an empty subject or relation list means all values in that selector.
     pub fn for_selectors(subjects: &[FlowSubjectKind], relations: Option<&[FlowRelation]>) -> Self {
         let binding = subjects.is_empty() || subjects.contains(&FlowSubjectKind::Binding);
         let property = subjects.is_empty() || subjects.contains(&FlowSubjectKind::Property);
-        let mut axes = Vec::new();
+        let mut bits = 0;
+        let mut add = |axis| bits |= Self::requirements_for_row(axis).0;
         if binding {
-            axes.push(FlowStateAxis::BindingEvents);
+            add(FlowStateAxis::BindingEvents);
         }
         if property {
-            // Property subjects present as the bindings they are read from
-            // (flow-lib `BindingBases::build`), so a binding-side gap can
-            // change property events. Keep BindingEvents until that
-            // independence is proven.
-            axes.push(FlowStateAxis::BindingEvents);
-            axes.push(FlowStateAxis::PropertyEvents);
+            add(FlowStateAxis::PropertyEvents);
         }
         if let Some(relations) = relations {
             let has = |relation| relations.is_empty() || relations.contains(&relation);
             if has(FlowRelation::Reaching) {
                 if binding {
-                    axes.push(FlowStateAxis::ReachingRelation);
+                    add(FlowStateAxis::ReachingRelation);
                 }
                 if property {
-                    axes.push(FlowStateAxis::PropertyReachingRelation);
+                    add(FlowStateAxis::PropertyReachingRelation);
                 }
             }
             if has(FlowRelation::Dominates) {
                 if binding {
-                    axes.push(FlowStateAxis::DominanceRelation);
+                    add(FlowStateAxis::DominanceRelation);
                 }
                 if property {
-                    // ForwardedReaching::origins uses property reaching pairs to construct dominance rows.
-                    axes.push(FlowStateAxis::PropertyReachingRelation);
-                    axes.push(FlowStateAxis::PropertyDominanceRelation);
+                    add(FlowStateAxis::PropertyDominanceRelation);
                 }
             }
             if has(FlowRelation::SameEvaluation) {
-                axes.extend([
-                    FlowStateAxis::BindingEvents,
-                    FlowStateAxis::PropertyEvents,
-                    FlowStateAxis::SameEvaluationRelation,
-                ]);
+                add(FlowStateAxis::SameEvaluationRelation);
             }
         }
-        Self::of(&axes)
+        Self(bits)
     }
 
     /// Enumerate selected axes for coverage reporting.
@@ -659,9 +678,9 @@ pub fn capability_axes_blocked_by(capability: SemanticCapability) -> &'static [F
         | ConcurrentSpawn
         | ResourceManagement => CONTROL,
         Assignments | Values | LocalFlow | ParameterFlow | ReceiverFlow | ReturnFlow
-        | Allocations => BINDINGS,
+        | Allocations | Captures => BINDINGS,
         FieldMemory | StaticMemory | IndexMemory => PROPERTIES,
-        Calls | DynamicDispatch | CallableReferences | Captures | Synchronization => EVALUATION,
+        Calls | DynamicDispatch | CallableReferences | Synchronization => EVALUATION,
     }
 }
 
@@ -705,9 +724,16 @@ impl FlowStateCompleteness {
         }
     }
 
-    /// Whether rows for `axis` can be trusted to be the complete set.
+    /// Whether this component axis is directly covered, independent of row prerequisites.
     pub fn covers(&self, axis: FlowStateAxis) -> bool {
         !self.reasons().iter().any(|reason| reason.blocks(axis))
+    }
+
+    /// Whether all component axes required by a published row family are covered.
+    pub fn covers_row(&self, axis: FlowStateAxis) -> bool {
+        FlowStateAxisSet::requirements_for_row(axis)
+            .iter()
+            .all(|required| self.covers(required))
     }
 
     pub fn from_reasons(reasons: Vec<FlowStateIncompleteReason>) -> Self {
@@ -831,6 +857,76 @@ pub enum LoopRepeatAnswer {
 #[cfg(test)]
 mod selector_axes_21567_tests {
     use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+    #[test]
+    #[hardwon("#21571: capture gaps must cover row prerequisites without inventing control gaps")]
+    fn capture_components_and_row_prerequisites() {
+        use FlowStateAxis::*;
+        assert_eq!(
+            capability_axes_blocked_by(SemanticCapability::Captures),
+            &[BindingEvents, SameEvaluationRelation]
+        );
+        assert_eq!(
+            capability_axes_blocked_by(SemanticCapability::Calls),
+            &[SameEvaluationRelation]
+        );
+        let completeness =
+            FlowStateCompleteness::from_reasons(vec![FlowStateIncompleteReason::LoweringGap {
+                gaps: vec![],
+                capability: SemanticCapability::Captures,
+                kind: SemanticGapKind::Unknown,
+                detail: String::new(),
+            }]);
+        assert!(!completeness.covers(BindingEvents));
+        assert!(completeness.covers(ReachingRelation));
+        for axis in [
+            BindingEvents,
+            ReachingRelation,
+            DominanceRelation,
+            PropertyEvents,
+        ] {
+            assert!(!completeness.covers_row(axis));
+        }
+        for (subject, relation, axis) in [
+            (FlowSubjectKind::Binding, None, BindingEvents),
+            (FlowSubjectKind::Property, None, PropertyEvents),
+            (
+                FlowSubjectKind::Binding,
+                Some(FlowRelation::Reaching),
+                ReachingRelation,
+            ),
+            (
+                FlowSubjectKind::Binding,
+                Some(FlowRelation::Dominates),
+                DominanceRelation,
+            ),
+            (
+                FlowSubjectKind::Property,
+                Some(FlowRelation::Reaching),
+                PropertyReachingRelation,
+            ),
+            (
+                FlowSubjectKind::Property,
+                Some(FlowRelation::Dominates),
+                PropertyDominanceRelation,
+            ),
+            (
+                FlowSubjectKind::Binding,
+                Some(FlowRelation::SameEvaluation),
+                SameEvaluationRelation,
+            ),
+        ] {
+            let relations = relation.map(|r| [r]);
+            assert_eq!(
+                FlowStateAxisSet::for_selectors(
+                    &[subject],
+                    relations.as_ref().map(|r| r.as_slice())
+                ),
+                FlowStateAxisSet::requirements_for_row(axis)
+            );
+        }
+    }
+
     #[test]
     fn selectors_publish_required_axis_unions() {
         use FlowRelation::{Dominates, Reaching, SameEvaluation};

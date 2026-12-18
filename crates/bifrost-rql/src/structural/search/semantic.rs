@@ -47,8 +47,8 @@ use crate::analyzer::semantic::{
     ValueFlowRelationKind, ValueHandle, ValueId, WorkspaceMountId,
 };
 use crate::analyzer::semantic_model::{
-    CompiledConcurrencyEffect, CompiledSummaryInput, Completeness, ProcedureSummaryMemberKey,
-    SemanticModelMatchDisposition, SemanticModelOverlay,
+    CompiledConcurrencyEffect, Completeness, ProcedureSummaryApplicability,
+    ProcedureSummaryMemberKey, SemanticModelMatchDisposition, SemanticModelOverlay,
 };
 use crate::analyzer::store::cache_budget::RetainedHeap;
 use crate::analyzer::{ProjectFile, WorkspaceAnalyzer};
@@ -5145,28 +5145,26 @@ impl<'a> SemanticQueryContext<'a> {
             ) {
                 (true, true, [arm]) if arm.proof == DispatchProof::Proven => {
                     arm.external_callee_identity.as_ref().and_then(|identity| {
-                        let call_shape = arm
-                            .exact_external_target
-                            .as_ref()
-                            .map(|target| (target.has_receiver(), target.parameter_count()))
+                        let target = arm.unmaterialized_target.as_ref().filter(|target| {
+                            target.has_resolver_owned_call_shape()
+                                && target.owner_fqn() == identity.owner_fqn()
+                                && target.member() == identity.member()
+                        });
+                        let call_shape = target
+                            .map(|target| (target.has_receiver(), target.arity()))
                             .or_else(|| {
-                                arm.unmaterialized_target
+                                arm.exact_external_target
                                     .as_ref()
-                                    .filter(|target| {
-                                        target.has_resolver_owned_call_shape()
-                                            && target.owner_fqn() == identity.owner_fqn()
-                                            && target.member() == identity.member()
-                                    })
-                                    .map(|target| (target.has_receiver(), target.arity()))
+                                    .map(|target| (target.has_receiver(), target.parameter_count()))
                             });
                         call_shape.map(|(has_receiver, parameter_count)| {
-                            (identity.clone(), has_receiver, parameter_count)
+                            (identity.clone(), has_receiver, parameter_count, target)
                         })
                     })
                 }
                 _ => None,
             };
-            let Some((identity, has_receiver, parameter_count)) = exact_target else {
+            let Some((identity, has_receiver, parameter_count, target)) = exact_target else {
                 pending_diagnostics.push((
                     (
                         CodeQueryDiagnosticCode::SemanticAnalysisPartial,
@@ -5200,7 +5198,9 @@ impl<'a> SemanticQueryContext<'a> {
                 ));
                 continue;
             };
-            let matched =
+            let matched = if let Some(target) = target {
+                active_models.procedure_summaries_for_external_target(target)
+            } else {
                 crate::analyzer::semantic_model::procedure_summaries_with_workspace_domain(
                     self.analyzer(),
                     active_models,
@@ -5213,7 +5213,8 @@ impl<'a> SemanticQueryContext<'a> {
                         parameter_count,
                     )
                     .with_ruby_member_domain(identity.ruby_is_static()),
-                );
+                )
+            };
             if let SemanticModelMatchDisposition::Open(open) = matched.disposition {
                 let incompleteness = crate::analyzer::semantic_model::SemanticModelOverlay::open_read_incompleteness(open)
                     .execution_cause()
@@ -5248,6 +5249,20 @@ impl<'a> SemanticQueryContext<'a> {
                 ));
                 continue;
             }
+            if matched.applicability != ProcedureSummaryApplicability::Complete {
+                pending_diagnostics.push((
+                    (
+                        CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                        Incompleteness::Content,
+                    ),
+                    brokk_bifrost_core::bounded_prose!(
+                        "task spawn model applicability is incomplete for {}.{}",
+                        identity.owner_fqn(),
+                        identity.member()
+                    ),
+                ));
+                continue;
+            }
             let Some(selected) = matched.records.first() else {
                 pending_diagnostics.push((
                     (CodeQueryDiagnosticCode::SemanticAnalysisPartial, Incompleteness::Content),
@@ -5259,6 +5274,22 @@ impl<'a> SemanticQueryContext<'a> {
                 ));
                 continue;
             };
+            if selected.actual_to_formal.is_none()
+                && (!selected.record.target.formals.is_empty() || selected.record.target.variadic)
+            {
+                pending_diagnostics.push((
+                    (
+                        CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                        Incompleteness::Content,
+                    ),
+                    brokk_bifrost_core::bounded_prose!(
+                        "task spawn structured formals have no call mapping for {}.{}",
+                        identity.owner_fqn(),
+                        identity.member()
+                    ),
+                ));
+                continue;
+            }
             if selected.record.completeness != Completeness::Complete {
                 pending_diagnostics.push((
                     (
@@ -5284,14 +5315,14 @@ impl<'a> SemanticQueryContext<'a> {
                     callable.path().is_none(),
                     "validated task-spawn endpoints cannot contain transfer projections"
                 );
-                let callable = match callable {
-                    CompiledSummaryInput::Receiver { .. } => site.receiver,
-                    CompiledSummaryInput::Parameter { ordinal, .. } => {
-                        let index = usize::try_from(*ordinal)
-                            .expect("u32 call parameter ordinal fits usize");
-                        site.arguments.get(index).map(|argument| argument.value)
-                    }
-                };
+                let callable = super::locks::resolve_modeled_summary_input(
+                    &procedure.handle,
+                    site,
+                    selected.record.target.has_receiver,
+                    callable,
+                    selected.actual_to_formal.as_deref(),
+                )
+                .map(|(value, _)| value);
                 let Some(callable) = callable else {
                     pending_diagnostics.push((
                         (CodeQueryDiagnosticCode::SemanticAnalysisPartial, Incompleteness::Content),

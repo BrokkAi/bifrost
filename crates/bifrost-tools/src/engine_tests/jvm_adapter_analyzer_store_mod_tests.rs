@@ -1616,8 +1616,10 @@ mod jvm_extraction_tests {
                 .expect("uncancelled mounted inventory")
         };
 
-        let old_rows = read(old_snapshot);
-        let new_rows = read(new_snapshot);
+        let (old_rows, old_partial) = read(old_snapshot);
+        let (new_rows, new_partial) = read(new_snapshot);
+        assert!(old_partial.is_empty());
+        assert!(new_partial.is_empty());
         let names = |rows: &[HydratedMountedCandidatePrimaryRangeRow]| {
             rows.iter()
                 .map(|row| row.candidate.short_name.clone())

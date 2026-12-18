@@ -1282,6 +1282,11 @@ pub(super) fn classify_reason(
             "an applicable modeled control projection could not be proved exactly",
             None,
         ),
+        GoPredeclaredBuiltinUnproven => (
+            CodeQueryDiagnosticCode::FlowStateDerivationIncomplete,
+            "a Go predeclared builtin assumption is not proven to refer to the predeclared identifier",
+            None,
+        ),
         GoPanicTerminatorUnproven => (
             CodeQueryDiagnosticCode::FlowStateDerivationIncomplete,
             "the Go panic terminator is not proven to refer to the predeclared builtin",
@@ -1646,7 +1651,7 @@ fn state_event_projection(
 #[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
 pub(super) use brokk_bifrost_rql_api::structural::labels::FLOW_STATE_COMPLETENESS_LABELS;
 
-/// `complete` exactly when the derivation answers *this row's own axis*;
+/// `complete` exactly when the derivation covers this row family's prerequisites;
 /// otherwise `partial`. A row whose family was fully enumerated is not made
 /// partial by a hole in an unrelated axis, and `uncovered_axes` still names
 /// every hole the derivation left.
@@ -1654,7 +1659,7 @@ fn axis_completeness_label(
     completeness: &FlowStateCompleteness,
     axis: FlowStateAxis,
 ) -> &'static str {
-    super::completeness_label_for_coverage(completeness.covers(axis))
+    super::completeness_label_for_coverage(completeness.covers_row(axis))
 }
 
 fn uncovered_axes(completeness: &FlowStateCompleteness) -> Vec<&'static str> {
@@ -1670,6 +1675,48 @@ fn uncovered_axes(completeness: &FlowStateCompleteness) -> Vec<&'static str> {
 mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#21571: published relation rows depend on binding coverage")]
+    fn capture_prerequisites_and_unrelated_holes_are_scoped() {
+        let gap = |capability| {
+            FlowStateCompleteness::from_reasons(vec![FlowStateIncompleteReason::LoweringGap {
+                gaps: vec![],
+                capability,
+                kind: SemanticGapKind::Unknown,
+                detail: String::new(),
+            }])
+        };
+        let captures = gap(SemanticCapability::Captures);
+        assert_eq!(
+            axis_completeness_label(&captures, FlowStateAxis::ReachingRelation),
+            "partial"
+        );
+        assert_eq!(
+            uncovered_axes(&captures),
+            vec!["binding_events", "same_evaluation_relation"]
+        );
+        let calls = gap(SemanticCapability::Calls);
+        assert_eq!(
+            axis_completeness_label(&calls, FlowStateAxis::BindingEvents),
+            "complete"
+        );
+        assert_eq!(
+            axis_completeness_label(&calls, FlowStateAxis::ReachingRelation),
+            "complete"
+        );
+        let property_hole = FlowStateCompleteness::from_reasons(vec![
+            FlowStateIncompleteReason::PropertyProviderUnavailable,
+        ]);
+        assert_eq!(
+            axis_completeness_label(&property_hole, FlowStateAxis::BindingEvents),
+            "complete"
+        );
+        assert_eq!(
+            axis_completeness_label(&property_hole, FlowStateAxis::PropertyEvents),
+            "partial"
+        );
+    }
 
     fn reaching_only_relation_budget_reports_operational(language: Language) {
         use brokk_bifrost_flow_lib::flow_state::{FlowRelation, FlowSubjectKind};
@@ -3066,5 +3113,47 @@ func second(input int) int {
         assert_selected_work_eq(&separate, &base);
         assert_eq!(separate.census, base.census);
         assert_eq!(separate.whole_file_procedures, base.whole_file_procedures);
+    }
+    #[test]
+    #[hardwon("#21607: RQL flow rows must report shadowed Go builtin assumptions")]
+    fn go_predeclared_shadow_rql_flow_queries() {
+        use crate::structural::search::{
+            CodeQuery, CodeQueryExecutionLimits, execute_code_query_detailed_eager_index_workspace,
+        };
+        let main = "package main\ntype item struct { field int }\nfunc target(s []int) int { x := item{}; n := len(s); x.field = n; copy(s, s); return x.field }\n";
+        for shadow in [false, true] {
+            let sibling = if shadow {
+                "package main\nfunc len(s []int) int { return 1 }\nvar copy = func(dst, src []int) int { return 0 }\n"
+            } else {
+                "package main\n"
+            };
+            let project = InlineTestProject::with_language(Language::Go)
+                .file("main.go", main)
+                .file("shadow.go", sibling)
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            super::super::tests::ensure_test_semantic_ir(&workspace);
+            for expression in [
+                "(state-events-of :subject [binding] (procedure-of (function :name \"target\")))",
+                "(state-events-of :subject [property] (procedure-of (function :name \"target\")))",
+                "(flow-relations-of :relation [same-evaluation] (procedure-of (function :name \"target\")))",
+            ] {
+                let query = CodeQuery::from_source(expression).expect("query");
+                let result = execute_code_query_detailed_eager_index_workspace(
+                    &workspace,
+                    &brokk_bifrost_flow::FlowWorkspaceState::default(),
+                    &query,
+                    CodeQueryExecutionLimits::default(),
+                    None,
+                );
+                let text = format!("{:?}", result.result.diagnostics);
+                let unproven = text.contains("a Go predeclared builtin assumption is not proven");
+                assert_eq!(unproven, shadow, "{expression}: {result:?}");
+                assert!(
+                    !result.result.results.is_empty(),
+                    "{expression}: {result:?}"
+                );
+            }
+        }
     }
 }

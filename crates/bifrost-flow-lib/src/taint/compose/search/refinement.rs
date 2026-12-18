@@ -1012,9 +1012,20 @@ where
                         });
                     }
                 }
+                // A carried member hop (#12777) has no row of its own: it is
+                // answered by the whole-return row it was carried from.
+                let carried = carried_return_member(to, &partial.ports);
                 let flow = partial.flows.iter().find(|flow| {
-                    &partial.ports[flow.from.index()] == from
-                        && &partial.ports[flow.to.index()] == to
+                    let source = &partial.ports[flow.from.index()];
+                    let target = &partial.ports[flow.to.index()];
+                    match &carried {
+                        None => source == from && target == to,
+                        Some((root, selectors, tail)) => {
+                            target == root
+                                && carry_return_suffix(source, &flow.crossed, selectors, *tail)
+                                    .is_some_and(|carried| &carried == from)
+                        }
+                    }
                 });
                 match flow {
                     None if partial.outcome != PartialFlowOutcome::Complete || member_open => {
@@ -1107,9 +1118,18 @@ where
                     }
                     _ => unreachable!("an interior seed is a source or input port"),
                 };
+                // A carried member target (#12777) is no projected port: it is
+                // observed at the whole-return port it was carried from.
+                let carried_to = match to {
+                    Endpoint::Port(port) => self.procedure(procedure, request)?.and_then(|data| {
+                        carried_return_member(port, &data.flows.ports)
+                            .map(|(root, _, _)| Endpoint::Port(root))
+                    }),
+                    _ => None,
+                };
                 let (observations, target) = super::super::report::interior_endpoint_observation(
                     self.value_flow,
-                    to,
+                    carried_to.as_ref().unwrap_or(to),
                     |write| self.inputs.store_writes[write].clone(),
                 )
                 .expect("an interior output is not a source or execution");

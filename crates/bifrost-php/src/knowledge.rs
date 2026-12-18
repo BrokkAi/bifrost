@@ -30,14 +30,21 @@ impl LanguageKnowledge for PhpKnowledge {
         name: &'a str,
         kind: CodeUnitType,
     ) -> std::borrow::Cow<'a, str> {
-        if kind == CodeUnitType::Function
-            && declaration_name_folds_ascii_case("php", DeclarationNameKind::Function)
-            && name.bytes().any(|byte| byte.is_ascii_uppercase())
-        {
+        if self.folds_terminal_case(kind) && name.bytes().any(|byte| byte.is_ascii_uppercase()) {
             std::borrow::Cow::Owned(name.to_ascii_lowercase())
         } else {
             std::borrow::Cow::Borrowed(name)
         }
+    }
+
+    fn folds_terminal_case(&self, kind: CodeUnitType) -> bool {
+        kind == CodeUnitType::Function
+            && declaration_name_folds_ascii_case("php", DeclarationNameKind::Function)
+    }
+
+    /// PHP keeps functions, types and fields in separate namespaces.
+    fn terminal_catalog_kinds(&self, declared: &[CodeUnitType]) -> Vec<CodeUnitType> {
+        declared.to_vec()
     }
 
     fn language(&self) -> Language {

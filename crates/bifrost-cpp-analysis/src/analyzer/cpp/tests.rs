@@ -972,11 +972,11 @@ fn workspace_usage_inventory_does_not_build_filtered_macro_field_overlays() {
         .expect("uncancelled declaration inventory");
 
     assert!(
-        declarations.iter().any(|(unit, _)| unit.is_class()),
+        declarations.rows.iter().any(|(unit, _)| unit.is_class()),
         "the persisted C++ declaration inventory must remain available"
     );
     assert!(
-        declarations.iter().all(|(unit, _)| !unit.is_field()),
+        declarations.rows.iter().all(|(unit, _)| !unit.is_field()),
         "macro-composed fields are not usage-graph declarations"
     );
     assert_eq!(

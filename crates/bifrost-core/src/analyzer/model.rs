@@ -4589,6 +4589,8 @@ pub struct Range {
 /// rendering and omits unrelated imports, types, graph edges, and diagnostics.
 #[derive(Debug, Clone, Default)]
 pub struct SummaryFileProjection {
+    /// Completeness of this file's published declaration inventory.
+    pub parse_completeness: ParseCompleteness,
     /// The roots of the rendering hierarchy. A wrapper analyzer may prune
     /// synthetic entries from this list and from `children`, so neither is a
     /// declaration inventory.

@@ -14,3 +14,5 @@
 17042-go-historical-subset-nearer-gomod
 19356-synthetic-testmain-classification
 20912-go-omission-inputs
+22094-go-vendor-missing-package-receipt
+22094-go-execution-boundary-stderr-cgo

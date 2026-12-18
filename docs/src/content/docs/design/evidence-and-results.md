@@ -423,9 +423,11 @@ independently of transport timing and queue metadata.
 
 ## Cache consequence
 
-Only complete, current artifacts are eligible for complete-value caches.
-Cancelled, stale, budget-exhausted, store-failed, or semantically partial work
-remains scoped to the request that produced it.
+Complete, current artifacts are eligible for complete-value caches. A finished
+workspace ranking graph may also retain a deterministic partial declaration
+inventory together with its replayable witness. Cancelled, stale,
+budget-exhausted, store-failed, or other semantically partial work remains
+scoped to the request that produced it.
 
 The storage chapter specifies the corresponding
 [complete-value cache mechanics](../storage-and-cache/#complete-bounded-derived-values).

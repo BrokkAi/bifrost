@@ -84,14 +84,7 @@ fn related_files_by_selected_usage(
         &CancellationToken,
     ) -> Result<SelectedWorkspaceUsageRankingBuildOutcome, String>,
 ) -> Result<Cancellable<Vec<FileRelevance>>, String> {
-    let selected_ecosystems: BTreeSet<_> = seed_weights
-        .keys()
-        .map(|file| {
-            UsageEcosystem::of(brokk_bifrost_core::analyzer::common::language_for_file(
-                file,
-            ))
-        })
-        .collect();
+    let selected_ecosystems = super::selected_usage_ecosystems(analyzer, seed_weights.keys());
     let supported = selected_ecosystems == BTreeSet::from([UsageEcosystem::Jvm]);
     #[cfg(test)]
     let supported = supported || selected_ecosystems == BTreeSet::from([UsageEcosystem::Rust]);
@@ -157,9 +150,14 @@ fn related_files_by_selected_usage(
                 Some(WorkspaceUsageGraphCacheLifecycle::UncachedOverBudget) => {
                     SelectedExactUsageGraphLifecycle::UncachedOverBudget
                 }
+                Some(WorkspaceUsageGraphCacheLifecycle::Uncached) => {
+                    SelectedExactUsageGraphLifecycle::Uncached
+                }
                 None => SelectedExactUsageGraphLifecycle::Uncached,
             };
-            (graph, false)
+            let incomplete = !graph.completeness.partial_files.is_empty();
+            telemetry.graph_complete = Some(!incomplete);
+            (graph, incomplete)
         }
         UsageGraphAcquisition::Incomplete(graph) => {
             telemetry.graph_complete = Some(false);

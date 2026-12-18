@@ -315,7 +315,7 @@ macro_rules! roles {
             $($variant,)+
         }
 
-        const PERSISTED_ROLES: &[Role] = &[
+        pub(super) const PERSISTED_ROLES: &[Role] = &[
             $(Role::$variant,)+
         ];
 
@@ -373,6 +373,31 @@ macro_rules! roles {
             }
         }
     };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KindRoleSupport {
+    /// Every form records the role or provably lacks it, so absence is certified.
+    /// Only roles without coverage qualify; no per-fact coverage row is synthesized.
+    Total,
+    /// Every fact supplies a coverage row; valid only for roles with coverage.
+    /// Failed ordered lists and upper count bounds require a complete row.
+    CheckedPerFact,
+    /// Positive edges are emitted without coverage rows; absence and count upper
+    /// bounds remain incomplete. Only Element qualifies.
+    EmittedWithoutCoverage,
+}
+
+impl KindRoleSupport {
+    pub const fn valid_for_role(self, role: Role) -> bool {
+        match self {
+            Self::Total => !role.has_coverage(),
+            Self::CheckedPerFact => role.has_coverage(),
+            Self::EmittedWithoutCoverage => {
+                role.has_coverage() && !role.support_requires_certified_kinds()
+            }
+        }
+    }
 }
 
 /// The public query vocabulary. `PERSISTED_ROLES` also carries internal role
@@ -590,12 +615,12 @@ impl Role {
         LIST_TARGET_ROLES
     }
 
-    pub fn has_coverage(self) -> bool {
-        COVERAGE_ROLES.contains(&self)
+    pub const fn has_coverage(self) -> bool {
+        matches!(self, Role::Parameters | Role::Members | Role::Element)
     }
 
     /// A language with no certified kinds for this role cannot answer it at all.
-    pub fn support_requires_certified_kinds(self) -> bool {
+    pub const fn support_requires_certified_kinds(self) -> bool {
         matches!(self, Role::Parameters | Role::Members)
     }
 
@@ -611,6 +636,10 @@ impl Role {
 
     pub fn map_target_roles() -> &'static [Role] {
         MAP_TARGET_ROLES
+    }
+
+    pub fn is_public(self) -> bool {
+        !matches!(self, Role::LoopPerIteration | Role::LoopOncePerEntry)
     }
 
     /// Combinations whose absence needs an explicit adapter capability.
@@ -644,19 +673,25 @@ impl Role {
         !self.needs_kind_capability(kind) || supported.contains(&(kind, self))
     }
 
+    /// Whether either kind of a fact can constrain this role.
+    pub fn valid_for_fact_kinds(
+        self,
+        primary: NormalizedKind,
+        secondary: Option<NormalizedKind>,
+    ) -> bool {
+        self.valid_for(primary) || secondary.is_some_and(|kind| self.valid_for(kind))
+    }
+
     /// Whether a query kind may constrain this role. Broad kinds accept the
     /// union of their subtypes' roles.
     pub fn valid_for(self, kind: NormalizedKind) -> bool {
         use NormalizedKind::*;
-        if self.needs_kind_capability(kind) {
-            return true;
-        }
         match self {
             Role::Callee | Role::Receiver => {
                 matches!(kind, Call | ConcurrentSpawn)
             }
             Role::Block => kind == Call,
-            Role::Arg => matches!(kind, Call | ConcurrentSpawn | Decorator),
+            Role::Arg => matches!(kind, Call | ConcurrentSpawn | Decorator | Output),
             Role::Kwarg => matches!(kind, Call | ConcurrentSpawn | Decorator),
             Role::Left | Role::Right => matches!(
                 kind,
@@ -664,7 +699,13 @@ impl Role {
             ),
             Role::Operator => matches!(
                 kind,
-                Assignment | BinaryExpression | Comparison | ComparisonChain | UnaryExpression
+                Assignment
+                    | BinaryExpression
+                    | Comparison
+                    | ComparisonChain
+                    | UnaryExpression
+                    | Include
+                    | Output
             ),
             Role::Module => matches!(kind, Import | Declaration),
             Role::Decorator => matches!(
@@ -678,6 +719,7 @@ impl Role {
                     | Class
                     | Parameter
                     | Declaration
+                    | Import
             ),
             Role::Object => matches!(kind, FieldAccess | Subscript),
             Role::Field => kind == FieldAccess,
@@ -686,8 +728,11 @@ impl Role {
             // constraining it on `loop`/`while_loop` would silently narrow a
             // query to for-loops while reading as if it covered every loop.
             Role::Iterable => kind == ForLoop,
-            Role::Element => matches!(kind, CollectionLiteral | TupleLiteral | ListLiteral),
-            Role::Part => kind == StringLiteral,
+            Role::Element => matches!(
+                kind,
+                CollectionLiteral | TupleLiteral | ListLiteral | MatchArm
+            ),
+            Role::Part => matches!(kind, StringLiteral | ShellCommand),
             Role::Tag | Role::Attributes | Role::Children => kind == JsxElement,
             // Type arguments are written on a call callee, including a
             // turbofish on a scoped type path.
@@ -704,15 +749,21 @@ impl Role {
                     | Cast
                     | ArrayCreation
                     | Lock
+                    | MatchArm
+                    | CollectionEntry
+                    | Exit
             ),
-            Role::Key => kind == ObjectProperty,
-            Role::Test => matches!(kind, Assertion | If | Switch | Case),
+            Role::Key => matches!(kind, ObjectProperty | CollectionEntry),
+            Role::Test => matches!(
+                kind,
+                Assertion | If | Switch | Case | Match | Loop | WhileLoop | ForLoop
+            ),
             Role::Type => matches!(kind, Cast | InstanceOf | ArrayCreation | TypeLiteral),
-            Role::Operand => matches!(kind, InstanceOf | UnaryExpression),
+            Role::Operand => matches!(kind, InstanceOf | UnaryExpression | Include),
             Role::Consequence | Role::Alternative => kind == If,
-            Role::Body => matches!(kind, Lock | Switch | Case | Label),
+            Role::Body => matches!(kind, Lock | Switch | Case | Label | Match | If),
             Role::Label => matches!(kind, Label | Break | Continue),
-            Role::Binding => kind == InstanceOf,
+            Role::Binding => matches!(kind, InstanceOf | ForLoop),
             Role::InitializerOf => kind == Assignment,
             Role::Indices => kind == Subscript,
             Role::Dimensions => kind == ArrayCreation,
@@ -729,6 +780,16 @@ impl Role {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gated_roles_are_valid_and_public_roles_match_the_vocabulary() {
+        for &role in PERSISTED_ROLES {
+            assert_eq!(role.is_public(), ALL_ROLES.contains(&role));
+            for &kind in ALL_KINDS {
+                assert!(!role.needs_kind_capability(kind) || role.valid_for(kind));
+            }
+        }
+    }
 
     #[test]
     fn serde_labels_round_trip_and_match_label() {
@@ -863,5 +924,17 @@ mod tests {
             .copied()
             .collect::<HashSet<_>>();
         assert_eq!(advertised, public, "every public role must be queryable");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn coverage_role_table_agrees_with_predicate() {
+    for &role in PERSISTED_ROLES {
+        assert_eq!(
+            role.has_coverage(),
+            COVERAGE_ROLES.contains(&role),
+            "{role:?}"
+        );
     }
 }

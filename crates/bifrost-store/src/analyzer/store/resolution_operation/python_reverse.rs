@@ -12,6 +12,7 @@ use super::reverse_nomination::{
     ReverseNominationHooks, ReverseSourceLookup, nominate_reverse_target,
 };
 use super::*;
+use crate::analyzer::resolution::QueryObligations;
 use brokk_bifrost_core::analyzer::usages::scan_scope::UsageScanScope;
 use rusqlite::{OptionalExtension, params};
 use std::cell::Cell;
@@ -132,6 +133,9 @@ struct PythonReverseView {
     obligations: Vec<PythonReverseObligation>,
     query_obligations: Vec<String>,
     unplaced: Vec<String>,
+    gaps: std::rc::Rc<super::python_demand::SelectedPythonGaps>,
+    manifest_unknown_importers: Vec<String>,
+    admitted_spellings: std::cell::RefCell<HashMap<String, Vec<String>>>,
     mutation_guard: super::python_members::operations::PythonMutationReadGuard,
 }
 impl PythonReverseView {
@@ -171,11 +175,15 @@ impl PythonReverseView {
         // profile has the same default Python unit key and container paths.
         unit.extend_from_slice(&summary.to_le_bytes());
         unit.extend_from_slice(&operation.ready.inventory.fingerprint());
-        let profile = conn
+        let Some(profile) = conn
             .prepare_cached(
                 "SELECT observation FROM python_unit_summary_roots WHERE summary_id=?1 LIMIT 1",
             )?
-            .query_row([summary], |row| row.get::<_, String>(0))?;
+            .query_row([summary], |row| row.get::<_, String>(0))
+            .optional()?
+        else {
+            return Ok(None);
+        };
         let raw_unit = conn
             .prepare_cached("SELECT unit_key FROM resolution_unit_summaries WHERE summary_id=?1")?
             .query_row([summary], |row| row.get::<_, Vec<u8>>(0))?;
@@ -183,6 +191,7 @@ impl PythonReverseView {
             .query_map([summary], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut obligations = Vec::new();
         let mut unplaced = Vec::new();
+        let mut manifest_unknown_importers = Vec::new();
         let mutation_profile = match profile.as_str() {
             "runtime" => super::python_lexical::PythonBindingProfile::Runtime,
             "typing" => super::python_lexical::PythonBindingProfile::Typing,
@@ -197,8 +206,15 @@ impl PythonReverseView {
             cancellation,
         )?;
         let mutation_guard = mutations.derived_read_guard()?;
-        let mut query_obligations =
-            super::python_demand::selected_environment_obligations(&operation.ready, summary)?;
+        let gaps_partition = super::python_demand::cached_selected_gaps(&operation.ready, summary)?;
+        let mut query_obligations = QueryObligations::empty();
+        for gap in gaps_partition
+            .environment
+            .iter()
+            .chain(gaps_partition.unplaced.values())
+        {
+            query_obligations.insert(gap.clone());
+        }
         if let Some(obligation) = mutations.dynamic_receiver_obligation()? {
             query_obligations.insert(obligation);
         }
@@ -220,6 +236,20 @@ impl PythonReverseView {
             // The selected environment is the certainty boundary. Runtime path
             // mutation and unacquired external providers are query obligations,
             // not missing proof for each selected-environment binding.
+            if kind == "python_manifest_unknown" {
+                let has_imports = serde_json::from_str::<serde_json::Value>(&detail)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("has_imports")
+                            .and_then(serde_json::Value::as_bool)
+                    })
+                    .unwrap_or(true);
+                if has_imports {
+                    manifest_unknown_importers.push(subject);
+                }
+                continue;
+            }
             if kind == "python_unknown_placement" {
                 // Importability describes the selected environment, not a
                 // missing reference. The file's own source references still
@@ -369,6 +399,9 @@ impl PythonReverseView {
             obligations,
             query_obligations,
             unplaced,
+            gaps: gaps_partition,
+            manifest_unknown_importers,
+            admitted_spellings: std::cell::RefCell::new(HashMap::default()),
             mutation_guard,
         };
         view.validate_current_use(operation, cancellation)?;
@@ -593,13 +626,23 @@ impl PythonReverseHooks<'_, '_, '_> {
             self.operation.ready.project.root(),
             mount.persisted_relative_path(),
         );
-        let prefix = self
+        let Some(prefix) = self
             .operation
             .ready
             .definition_module_anchor(mount.ordinal(), &file)?
-            .ok_or_else(|| {
-                StoreError::corrupt("selected Python file lacks its published module anchor")
-            })?;
+        else {
+            if self
+                .view
+                .gaps
+                .manifest_unknown
+                .contains_path(&selected_path_key(file.rel_path()))
+            {
+                return Ok(Vec::new());
+            }
+            return Err(StoreError::corrupt(
+                "selected Python file lacks its published module anchor",
+            ));
+        };
         let found = match match_selected_definitions(&mount, target, &rows, cancellation, |row| {
             let (fq, count) = super::super::hydrate_unit_fq_with_anchor(
                 row.fq.as_ref(),
@@ -1749,6 +1792,67 @@ impl SelectedResolutionOperation<'_, '_> {
             answer
                 .obligations
                 .extend(constructions.obligations.iter().cloned());
+            let target_module = if target.is_module() {
+                target.fq_name_str().to_owned()
+            } else {
+                target.package_name().to_owned()
+            };
+            let target_path = selected_path_key(target.source().rel_path());
+            let mut triggered = std::collections::BTreeSet::new();
+            if view.gaps.manifest_unknown.contains_path(&target_path) {
+                triggered.insert(target_path.as_str());
+            }
+            triggered.extend(view.gaps.manifest_unknown.matching_paths(&target_module));
+            if !view.gaps.manifest_unknown.is_empty() {
+                let cached = view.admitted_spellings.borrow().get(&target_path).cloned();
+                let spellings = if let Some(cached) = cached {
+                    cached
+                } else {
+                    use crate::analyzer::store::selected_read::{
+                        SelectedRead,
+                        queries::python::{PythonAdmittedSpellings, PythonAdmittedSpellingsKey},
+                    };
+                    let unit: [u8; 32] = view
+                        .context
+                        .unit
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| StoreError::corrupt("invalid Python unit key"))?;
+                    let read = SelectedRead::with_inventory(
+                        &self.ready.inventory,
+                        self.ready.analyzer,
+                        self.ready.read_reuse,
+                        self.ready.selected_read_cache.clone(),
+                    );
+                    let value =
+                        read.selection::<PythonAdmittedSpellings>(&PythonAdmittedSpellingsKey {
+                            summary: view.summary,
+                            path: target_path.clone(),
+                            unit,
+                        })?;
+                    view.admitted_spellings
+                        .borrow_mut()
+                        .insert(target_path.clone(), value.clone());
+                    value
+                };
+                for spelling in &spellings {
+                    triggered.extend(view.gaps.manifest_unknown.matching_paths(spelling));
+                }
+            }
+
+            // Do not scope-filter unplaced importers: an in-scope caller may
+            // reach this target through an out-of-scope unplaced bridge that
+            // reverse lookup does not nominate (r6_two_hop_scope_probe).
+            // Filtering would claim false completeness; see #22180.
+            triggered.extend(view.manifest_unknown_importers.iter().map(String::as_str));
+            if !triggered.is_empty() {
+                answer.complete = false;
+                answer.obligations.extend(
+                    triggered
+                        .into_iter()
+                        .map(|path| format!("python_manifest_unknown:{path}")),
+                );
+            }
             // Required contexts are selected before checking surviving hits,
             // including admitted callers with no ordinary references.
             // The selected mount inventory owns membership, so this enumeration and

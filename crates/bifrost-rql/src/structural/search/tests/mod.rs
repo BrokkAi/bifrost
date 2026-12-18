@@ -104,6 +104,7 @@ mod execution_contracts;
 mod index_access;
 mod join;
 mod js_rule_coverage;
+mod kind_role_capabilities;
 mod materialization_coordinates;
 mod provenance_identity;
 mod public_response;

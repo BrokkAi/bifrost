@@ -18,11 +18,11 @@ default = []
 test-support = []
 
 [dependencies]
-brokk-bifrost-flow-api = { path = "../bifrost-flow-api", version = "=0.17.2" }
-brokk-bifrost-flow-lib = { path = "../bifrost-flow-lib", version = "=0.17.2" }
-brokk-bifrost-rql-api = { path = "../bifrost-rql-api", version = "=0.17.2" }
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.17.2" }
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.17.2" }
+brokk-bifrost-flow-api = { path = "../bifrost-flow-api", version = "=0.17.3" }
+brokk-bifrost-flow-lib = { path = "../bifrost-flow-lib", version = "=0.17.3" }
+brokk-bifrost-rql-api = { path = "../bifrost-rql-api", version = "=0.17.3" }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.17.3" }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.17.3" }
 chrono = { version = "0.4.44", default-features = false, features = ["clock", "std"] }
 cvss = { version = "2.2.0", default-features = false, features = ["std", "v3", "v4"] }
 schemars = "1.2.1"
@@ -34,9 +34,9 @@ serde = { version = "1.0.228", features = ["derive"] }
 workspace-hack.workspace = true
 
 [dev-dependencies]
-brokk-bifrost-language-registry = { path = "../bifrost-language-registry", version = "=0.17.2" }
+brokk-bifrost-language-registry = { path = "../bifrost-language-registry", version = "=0.17.3" }
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.17.2", features = ["test-support"] }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.17.3", features = ["test-support"] }
 
 [lints]
 workspace = true

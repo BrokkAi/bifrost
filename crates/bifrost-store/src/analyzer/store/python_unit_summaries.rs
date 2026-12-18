@@ -2,7 +2,9 @@
 //! inputs in SQL and persists outputs without retaining a workspace index.
 // Python-only summaries use the empty parse variant.
 
-pub use brokk_bifrost_store_api::python_unit_summaries::PythonWorkspaceRoot;
+pub use brokk_bifrost_store_api::python_unit_summaries::{
+    PythonWorkspaceRoot, PythonWorkspaceRootUnknownCause,
+};
 
 fn python_unit_summary_derivation_identity() -> [u8; 32] {
     static IDENTITY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
@@ -336,12 +338,24 @@ impl PythonEnvironmentSnapshotInputsStoreExt for PythonEnvironmentSnapshotInputs
                         "python_retained_configuration_unavailable: path={path:?} oid={oid:?}"
                     ))
                 })?;
-                let source = brokk_bifrost_core::analyzer::project::decode_source_bytes(bytes).map_err(|error| {
-                    StoreError::missing_required_source_facts(format!(
-                        "python_retained_configuration_invalid: path={path:?} oid={oid:?}: {error}"
-                    ))
-                })?;
-                result.configuration.insert(PathBuf::from(&path), source);
+                let decoded = if Path::new(&path)
+                    .file_name()
+                    .is_some_and(|name| name == "pyproject.toml")
+                {
+                    std::str::from_utf8(&bytes).ok().map(str::to_owned)
+                } else {
+                    brokk_bifrost_core::analyzer::project::decode_source_bytes(bytes).ok()
+                };
+                match decoded {
+                    Some(source) => {
+                        result.configuration.insert(PathBuf::from(&path), source);
+                    }
+                    None => {
+                        result
+                            .unavailable_configuration
+                            .insert(PathBuf::from(&path));
+                    }
+                }
             }
             result.files.insert(PathBuf::from(path));
         }
@@ -622,6 +636,7 @@ impl AnalyzerStore {
             }
             let mut roots = BTreeSet::new();
             let mut candidates = BTreeMap::new();
+            let mut unknown = Vec::new();
             for path in files.keys() {
                 if cancellation.is_cancelled() {
                     return Ok(None);
@@ -631,13 +646,22 @@ impl AnalyzerStore {
                     if cancellation.is_cancelled() {
                         return Ok(None);
                     }
-                    Some(root)
+                    match root {
+                        PythonWorkspaceRoot::Selected {
+                            canonical,
+                            declared,
+                        } => Some((canonical, declared)),
+                        PythonWorkspaceRoot::Unknown { manifest, cause } => {
+                            unknown.push((path.clone(), manifest, cause));
+                            continue;
+                        }
+                    }
                 } else {
                     None
                 };
                 let selected_roots = selection
                     .as_ref()
-                    .map(|v| vec![v.canonical.clone()])
+                    .map(|v| vec![v.0.clone()])
                     .unwrap_or_else(|| profile.roots.clone());
                 for (ordinal, root) in selected_roots.iter().enumerate() {
                     let (root, root_path, slot) =
@@ -648,11 +672,16 @@ impl AnalyzerStore {
                         continue;
                     };
                     let kind = if is_init { "package" } else { "module" };
-                    candidates.entry(container(slot, file, kind)).or_insert((
-                        path.clone(),
-                        selection.as_ref().and_then(|s| s.declared.clone()),
-                    ));
+                    candidates
+                        .entry(container(slot, file, kind))
+                        .or_insert((path.clone(), selection.as_ref().and_then(|s| s.1.clone())));
                 }
+            }
+            if matches!(profile.authority, PythonSummaryAuthority::Workspace)
+                && !unknown.is_empty()
+                && roots.is_empty()
+            {
+                roots.insert(root_identity(Path::new(""), 0, 1).1);
             }
             let mut spellings = BTreeMap::new();
             if matches!(profile.authority, PythonSummaryAuthority::Workspace) {
@@ -737,7 +766,7 @@ impl AnalyzerStore {
                 (
                     "context_publication",
                     key(b"python-summary-read:v1", &["inventory"]),
-                    hash.finish(),
+                    digest_unknown(hash.finish(), &unknown),
                 ),
             ];
             expected.sort_by_key(|read| read.1);
@@ -785,6 +814,7 @@ impl AnalyzerStore {
             PythonUnitSummaries {
                 profile,
                 staging: Some(PythonEnvironmentStaging {
+                    unknown: std::sync::Mutex::new(Vec::new()),
                     workspace_root: Box::new(workspace_root),
                     cancellation: cancellation.clone(),
                     #[cfg(test)]
@@ -1072,6 +1102,13 @@ type WorkspaceRoot =
     dyn Fn(&Path, &PythonEnvironmentSnapshotInputs) -> Result<PythonWorkspaceRoot> + Send;
 
 struct PythonEnvironmentStaging {
+    unknown: std::sync::Mutex<
+        Vec<(
+            String,
+            PathBuf,
+            brokk_bifrost_store_api::python_unit_summaries::PythonWorkspaceRootUnknownCause,
+        )>,
+    >,
     workspace_root: Box<WorkspaceRoot>,
     cancellation: CancellationToken,
     #[cfg(test)]
@@ -1140,6 +1177,7 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
             .staging
             .as_ref()
             .expect("Python summary staging operation");
+        staging.unknown.lock().expect("python unknown lock").clear();
         let inputs = if matches!(self.profile.authority, PythonSummaryAuthority::Workspace) {
             PythonEnvironmentSnapshotInputs::read(conn, snapshot, &staging.cancellation)?
         } else {
@@ -1152,6 +1190,7 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
             snapshot.revision
         ])?;
         let mut roots_batch = StagingRows::new(stage_roots_prefix(), STAGE_ROOT_ROW);
+        let mut staged_root = false;
         let mut candidates = StagingRows::new(stage_candidates_prefix(), STAGE_CANDIDATE_ROW);
         let mut declared_roots =
             StagingRows::new("INSERT INTO temp.py_env_declared_roots VALUES", "(?,?)");
@@ -1215,18 +1254,33 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
                     )));
                 }
                 let roots = if matches!(self.profile.authority, PythonSummaryAuthority::Workspace) {
-                    let selection = (staging.workspace_root)(Path::new(&path), &inputs)?;
-                    if let Some(root) = selection.declared {
+                    let (canonical, declared) =
+                        match (staging.workspace_root)(Path::new(&path), &inputs)? {
+                            PythonWorkspaceRoot::Selected {
+                                canonical,
+                                declared,
+                            } => (canonical, declared),
+                            PythonWorkspaceRoot::Unknown { manifest, cause } => {
+                                staging.unknown.lock().expect("python unknown lock").push((
+                                    path.clone(),
+                                    manifest,
+                                    cause,
+                                ));
+                                continue;
+                            }
+                        };
+                    if let Some(root) = declared {
                         declared_roots.push(
                             conn,
                             (path.clone(), portable(&root)),
                             &staging.cancellation,
                         )?;
                     }
-                    vec![selection.canonical]
+                    vec![canonical]
                 } else {
                     self.profile.roots.clone()
                 };
+                staged_root |= !roots.is_empty();
                 place_file(
                     &path,
                     blob_id,
@@ -1237,6 +1291,17 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
                     &staging.cancellation,
                 )?;
             }
+        }
+        if matches!(self.profile.authority, PythonSummaryAuthority::Workspace)
+            && !staged_root
+            && !staging
+                .unknown
+                .lock()
+                .expect("python unknown lock")
+                .is_empty()
+        {
+            let (_, root, slot) = root_identity(Path::new(""), 0, 1);
+            roots_batch.push(conn, (slot, root), &staging.cancellation)?;
         }
         check_cancelled(&staging.cancellation)?;
         conn.prepare_cached(STAGE_FILES)?.execute(params![
@@ -1376,7 +1441,16 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
         // Roots are authority inputs too, including negative __init__ observations
         // implied by the complete selected source membership. Read digests include
         // TEMP syntax but never SQLite blob ids or allocation order.
-        let digest = staging_input_digest(conn)?;
+        let digest = digest_unknown(
+            staging_input_digest(conn)?,
+            &self
+                .staging
+                .as_ref()
+                .expect("staging")
+                .unknown
+                .lock()
+                .expect("python unknown lock"),
+        );
         Ok(UnitInputs {
             unit_id,
             unit_key: unit_key(),
@@ -1412,11 +1486,26 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
     ) -> Result<UnitOutputs> {
         let mut gaps = vec![UnitGap { kind:"python_environment_open",subject:"provider/activation/package_path".into(),
             detail:"{\"activation\":\"unproven\",\"package_path\":\"dynamic_uninspected\",\"external_providers\":\"unacquired\"}".into() }];
+        if let Some(staging) = &self.staging {
+            let unknown = staging.unknown.lock().expect("python unknown lock");
+            if !unknown.is_empty() {
+                let mut has_imports = conn.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM temp.py_env_imports WHERE rel_path=?1)",
+                )?;
+                for (path, manifest, cause) in unknown.iter() {
+                    check_cancelled(&staging.cancellation)?;
+                    let has_imports: bool = has_imports.query_row([path], |row| row.get(0))?;
+                    gaps.push(UnitGap { kind: "python_manifest_unknown", subject: path.clone(), detail: serde_json::json!({"manifest": portable(manifest), "cause": format!("{cause:?}"), "has_imports": has_imports}).to_string() });
+                }
+            }
+        }
+
         let mut statement=conn.prepare_cached("SELECT rel_path FROM temp.py_env_files AS files WHERE NOT EXISTS(SELECT 1 FROM temp.py_env_candidates AS provider WHERE provider.blob_id IS NOT NULL AND provider.rel_path=files.rel_path) ORDER BY rel_path")?;
         for row in statement.query_map([], |row| row.get::<_, String>(0))? {
+            let path = row?;
             gaps.push(UnitGap {
                 kind: "python_unknown_placement",
-                subject: row?,
+                subject: path,
                 detail: "{}".into(),
             });
         }
@@ -1430,7 +1519,12 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
                 let mut hash = CanonicalHasher::new(b"python-summary-public:v1");
                 hash.field("profile", &self.profile.digest());
                 hash.field("relations", &public_surface_digest(conn)?);
-                hash.finish()
+                let base = hash.finish();
+                if let Some(staging) = &self.staging {
+                    digest_unknown(base, &staging.unknown.lock().expect("python unknown lock"))
+                } else {
+                    base
+                }
             }),
             derived_rows: None,
         })
@@ -1768,6 +1862,29 @@ fn narrow_workspace_routes(conn: &Connection, cancellation: &CancellationToken) 
     Ok(())
 }
 
+fn digest_unknown(
+    base: [u8; 32],
+    rows: &[(
+        String,
+        PathBuf,
+        brokk_bifrost_store_api::python_unit_summaries::PythonWorkspaceRootUnknownCause,
+    )],
+) -> [u8; 32] {
+    let mut hash = CanonicalHasher::new(b"python-summary-placement-unknown:v1");
+    hash.field("base", &base);
+    let mut ordered: Vec<_> = rows.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| portable(&a.1).cmp(&portable(&b.1)))
+    });
+    for (path, manifest, cause) in ordered {
+        hash.field("path", path.as_bytes());
+        hash.field("manifest", portable(manifest).as_bytes());
+        hash.field("cause", format!("{cause:?}").as_bytes());
+    }
+    hash.finish()
+}
+
 fn staging_input_digest(conn: &Connection) -> Result<[u8; 32]> {
     let current = super::surface_relations::current_surface_sql("sets", "blob");
     let surfaces = format!(
@@ -1977,6 +2094,7 @@ mod surface_admission_tests {
                 python_version: None,
             },
             staging: Some(PythonEnvironmentStaging {
+                unknown: std::sync::Mutex::new(Vec::new()),
                 workspace_root: Box::new(|_, _| {
                     unreachable!("supplied roots do not call the hook")
                 }),

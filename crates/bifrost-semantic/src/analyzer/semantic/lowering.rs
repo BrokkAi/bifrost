@@ -1314,15 +1314,39 @@ pub fn ordered_decomposition_steps<T: Copy, S: Copy, B>(
 /// complete.
 #[doc(hidden)]
 pub fn finish_procedure(
-    mut builder: ProcedureCfgBuilder,
+    builder: ProcedureCfgBuilder,
     entry: ProgramPointId,
     normal_exit: ProgramPointId,
     exceptional_exit: ProgramPointId,
     cancellation: &CancellationToken,
 ) -> Result<(ProcedureSemanticsParts, SemanticWork), ProcedureLoweringError> {
+    finish_procedure_with(
+        builder,
+        entry,
+        normal_exit,
+        exceptional_exit,
+        cancellation,
+        |_, _| Ok(()),
+    )
+}
+
+/// Seal, run adapter post-seal work, and freeze without changing the CFG topology.
+#[doc(hidden)]
+pub fn finish_procedure_with<F>(
+    mut builder: ProcedureCfgBuilder,
+    entry: ProgramPointId,
+    normal_exit: ProgramPointId,
+    exceptional_exit: ProgramPointId,
+    cancellation: &CancellationToken,
+    after_seal: F,
+) -> Result<(ProcedureSemanticsParts, SemanticWork), ProcedureLoweringError>
+where
+    F: FnOnce(&mut ProcedureCfgBuilder, &[bool]) -> Result<(), ProcedureLoweringError>,
+{
     let reachable = builder
         .seal_unreachable_regions(entry, normal_exit, exceptional_exit, cancellation)
         .map_err(|_| ProcedureLoweringError::Cancelled(Box::new(builder.prospective_work())))?;
+    after_seal(&mut builder, &reachable)?;
     builder.set_census_sealed_reachability(reachable);
     let work_before_freeze = builder.prospective_work();
     builder
@@ -3883,6 +3907,18 @@ impl<'a> ProcedureLoweringSession<'a> {
         kind: AllocationKind,
     ) -> Result<AllocationId, ProcedureLoweringError> {
         let metadata = self.metadata(point)?;
+        self.add_allocation_at_mapping(builder, point, result, kind, metadata)
+    }
+
+    #[doc(hidden)]
+    pub fn add_allocation_at_mapping(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        result: ValueId,
+        kind: AllocationKind,
+        metadata: PointMetadata,
+    ) -> Result<AllocationId, ProcedureLoweringError> {
         let id = AllocationId::try_from_index(self.next_allocation)
             .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))?;
         builder.add_allocation(AllocationSite {
@@ -3894,9 +3930,10 @@ impl<'a> ProcedureLoweringSession<'a> {
             evidence: metadata.evidence,
         })?;
         self.next_allocation += 1;
-        self.append_effect(
+        self.append_effect_with_metadata(
             builder,
             point,
+            metadata,
             SemanticEffect::Allocation { allocation: id },
         )?;
         Ok(id)

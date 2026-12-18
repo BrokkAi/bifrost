@@ -356,6 +356,11 @@ pub(super) fn measure_artifact_work(
     work.nested_entries = work
         .nested_entries
         .saturating_add(go_predeclared_builtin_assumptions.len());
+    for procedure in procedures {
+        work.nested_entries = work
+            .nested_entries
+            .saturating_add(procedure.go_predeclared_builtin_assumptions.len());
+    }
 
     let mut guarded = SemanticWork::default();
     for procedure in procedures {

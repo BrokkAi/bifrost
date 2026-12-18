@@ -5652,6 +5652,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
                         | Reason::ControlProjectionRejected { .. }
                         | Reason::ModeledControlProjectionIncomplete { .. }
                         | Reason::GoPanicTerminatorUnproven
+                        | Reason::GoPredeclaredBuiltinUnproven
                         | Reason::LoweringGap { .. }
                         | Reason::PropertyBaseNotCanonical { .. }
                         | Reason::SelectedPropertyEndpointUnavailable { .. }

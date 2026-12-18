@@ -423,11 +423,12 @@ pub fn callee_spine_step(kind: &str) -> Option<CalleeSpineStep> {
         | "type_identifier" => Some(Name),
         "member_expression" | "nested_identifier" => Some(Field("property")),
         "nested_type_identifier" | "qualified_identifier" | "generic_type" => Some(Field("name")),
-        "instantiation_expression" => Some(Field("function")),
         "parenthesized_expression"
         | "as_expression"
         | "satisfies_expression"
-        | "type_assertion" => Some(Operand(spine_wrapper_operand)),
+        | "type_assertion"
+        | "non_null_expression"
+        | "instantiation_expression" => Some(Operand(spine_wrapper_operand)),
         _ => None,
     }
 }

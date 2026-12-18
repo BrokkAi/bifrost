@@ -409,3 +409,203 @@ fn external_provider_open_declares_selection_reason() {
         "{outcome:#?}"
     );
 }
+
+#[test]
+#[hardwon(
+    "#21925: direct deletion opens an initialized Python instance field while value-less writes preserve it"
+)]
+fn direct_del_opens_initialized_instance_field() {
+    for (statement, opened) in [
+        ("pass", false),
+        ("del self.x", true),
+        ("del (self).x", true),
+        ("self.x += 1", false),
+        ("self.x, _ = pair", false),
+        ("for self.x in xs: pass", false),
+        ("with cm as self.x: pass", false),
+    ] {
+        let source = format!(
+            "class Value:\n    pass\nclass Owner:\n    x: Value\n    def __init__(self):\n        self.x = Value()\n    def modify(self, pair, xs, cm):\n        {statement}\n    def read(self):\n        return self.x\n"
+        );
+        let start = source.rfind("self.x").unwrap() + 5;
+        let outcome = resolve(
+            &[("app.py", &source)],
+            "app.py",
+            start,
+            1,
+            INTERACTIVE_TYPE_LOOKUP_BUDGET,
+        );
+        if opened {
+            assert_eq!(
+                outcome.status,
+                TypeLookupStatus::Incomplete,
+                "{statement}: {outcome:#?}"
+            );
+        } else {
+            assert_eq!(
+                outcome.status,
+                TypeLookupStatus::Resolved,
+                "{statement}: {outcome:#?}"
+            );
+            assert!(
+                outcome.types.iter().any(|ty| ty.fqn.ends_with(".Value")),
+                "{statement}: {outcome:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21925: direct deletions nominate their real reference once in reverse navigation")]
+fn direct_delete_unproven_candidates_are_not_duplicated() {
+    use brokk_bifrost_analysis::analyzer::usages::find_usages;
+    let source = "class Owner:\n    x: int = 1\n    def drop(self):\n        del self.x\n        del Owner.x\n";
+    let fixture = AnalyzerFixture::new_for_language(Language::Python, &[("app.py", source)]);
+    crate::prepare_python_workspace_for_test(&fixture.analyzer);
+    let analyzer = fixture.analyzer.analyzer();
+    let declarations = analyzer.get_all_declarations();
+    let target = declarations
+        .iter()
+        .find(|unit| unit.is_field() && unit.short_name().ends_with(".x"))
+        .unwrap_or_else(|| panic!("field declaration: {declarations:?}"))
+        .clone();
+    let result = find_usages(analyzer, &[target]);
+    let hits = match &result {
+        brokk_bifrost_analysis::analyzer::usages::FuzzyResult::Incomplete {
+            unproven_by_overload,
+            ..
+        } => unproven_by_overload
+            .values()
+            .flat_map(|hits| hits.iter())
+            .collect::<Vec<_>>(),
+        _ => panic!("missing usage evidence: {result:?}"),
+    };
+    for needle in ["del self.x", "del Owner.x"] {
+        let start = source.find(needle).unwrap() + needle.len() - 1;
+        assert_eq!(
+            hits.iter().filter(|hit| hit.start_offset == start).count(),
+            1,
+            "{needle}: {result:?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon(
+    "#21925: definition navigation for direct deletes keeps one source-backed candidate while incomplete"
+)]
+fn direct_delete_definition_retains_single_candidate() {
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+        DefinitionLookupRequest, DefinitionLookupStatus, resolve_definition_batch_with_source,
+    };
+    let source = "class Owner:\n    x: int = 1\n    def drop(self):\n        del self.x\n        del Owner.x\n";
+    let fixture = AnalyzerFixture::new_for_language(Language::Python, &[("app.py", source)]);
+    crate::prepare_python_workspace_for_test(&fixture.analyzer);
+    let file = ProjectFile::new(fixture.project_root(), "app.py");
+    let requests = ["del self.x", "del Owner.x"].map(|needle| {
+        let start = source.find(needle).unwrap() + needle.len() - 1;
+        DefinitionLookupRequest {
+            file: file.clone(),
+            line: None,
+            column: None,
+            start_byte: Some(start),
+            end_byte: Some(start + 1),
+        }
+    });
+    let outcomes = resolve_definition_batch_with_source(
+        fixture.analyzer.analyzer(),
+        requests.into_iter().collect(),
+        file,
+        std::sync::Arc::from(source),
+    );
+    assert_eq!(outcomes.len(), 2);
+    for outcome in outcomes {
+        assert_eq!(
+            outcome.status,
+            DefinitionLookupStatus::Incomplete,
+            "{outcome:#?}"
+        );
+        assert_eq!(outcome.definitions.len(), 1, "{outcome:#?}");
+        assert!(
+            outcome.definitions[0].short_name().ends_with(".x"),
+            "{outcome:#?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon(
+    "#21925: persisted and incrementally refreshed deletion facts agree with a fresh workspace"
+)]
+fn direct_delete_persistent_reopen_and_update_agree() {
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
+    use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    let before = "class Value:\n    pass\nclass Owner:\n    x: Value\n    def __init__(self):\n        self.x = Value()\n    def modify(self):\n        pass\n    def read(self):\n        return self.x\n";
+    let after = before.replace(
+        "        pass\n    def read",
+        "        del self.x\n    def read",
+    );
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+        .file("app.py", before)
+        .build();
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("workspace.db");
+    let build = || {
+        let project = fixture.project_dyn();
+        let context = store_context_from_store(
+            project.as_ref(),
+            Arc::new(AnalyzerStore::open_persistent(&database).unwrap()),
+            false,
+        );
+        WorkspaceAnalyzer::build_with_store_context_for_test(project, Default::default(), context)
+            .unwrap()
+    };
+    let query = |workspace: &WorkspaceAnalyzer, source: &str| {
+        crate::prepare_python_workspace_for_test(workspace);
+        let file = ProjectFile::new(fixture.root(), "app.py");
+        let start = source.rfind("self.x").unwrap() + 5;
+        resolve_type_batch_with_budget(
+            workspace.analyzer(),
+            vec![TypeLookupRequest {
+                file,
+                source: None,
+                line: None,
+                column: None,
+                start_byte: Some(start),
+                end_byte: Some(start + 1),
+            }],
+            INTERACTIVE_TYPE_LOOKUP_BUDGET,
+        )
+        .pop()
+        .unwrap()
+        .0
+        .status
+    };
+    let workspace = build();
+    assert_eq!(query(&workspace, before), TypeLookupStatus::Resolved);
+    std::fs::write(fixture.root().join("app.py"), &after).unwrap();
+    let workspace = workspace.update(&BTreeSet::from([ProjectFile::new(
+        fixture.root(),
+        "app.py",
+    )]));
+    let updated = query(&workspace, &after);
+    assert_eq!(updated, TypeLookupStatus::Incomplete);
+    let offset = after.rfind("self.x").unwrap() + 5;
+    assert_eq!(
+        updated,
+        resolve(
+            &[("app.py", &after)],
+            "app.py",
+            offset,
+            1,
+            INTERACTIVE_TYPE_LOOKUP_BUDGET
+        )
+        .status
+    );
+    drop(workspace);
+    let reopened = build();
+    assert_eq!(query(&reopened, &after), updated);
+}

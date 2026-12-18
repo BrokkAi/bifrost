@@ -3,8 +3,56 @@
 use super::*;
 
 #[test]
+fn possible_summary_binding_wins_a_locator_collision() {
+    use brokk_bifrost_analysis::analyzer::semantic::{
+        SemanticLanguage, StableDigest, UnmaterializedExternalTarget,
+    };
+    use brokk_bifrost_analysis::analyzer::semantic_model::UnmaterializedExternalSummaryCallShapeBinding;
+    let target = UnmaterializedExternalTarget::new_modeled(
+        "Foo",
+        "bar",
+        SemanticLanguage::Standard(Language::Ruby),
+        1,
+        true,
+    )
+    .unwrap();
+    let exact = UnmaterializedExternalSummaryCallShapeBinding {
+        actual_locator: target.locator().clone(),
+        formal_locator: target.locator().clone(),
+        actual_to_formal: None,
+        receiver_binds_first_formal: false,
+        model_id: "test#summary".into(),
+        content: StableDigest::from_array([0; 32]),
+        contract_version: 1,
+        covers_overrides: false,
+        possible_runtime_target: false,
+    };
+    for possible_first in [false, true] {
+        let mut possible = exact.clone();
+        possible.possible_runtime_target = true;
+        let mut bindings = if possible_first {
+            vec![("possible", possible), ("exact", exact.clone())]
+        } else {
+            vec![("exact", exact.clone()), ("possible", possible)]
+        };
+        super::super::dedup_unmaterialized_bindings(&mut bindings);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].0, "possible");
+        assert!(bindings[0].1.possible_runtime_target);
+    }
+}
+
+#[test]
 fn selected_library_summary_yields_only_to_resolver_proven_exact_pop() {
     selected_library_summary_cases(&["ordinary", "exact", "exact-tainted", "unknown"]);
+}
+
+#[test]
+#[hardwon(
+    "#22050: (review round 5) a proven authored transfer on a possible target created a proven composition path"
+)]
+fn possible_proven_summary_remains_unproven_in_composition_path() {
+    selected_library_summary_cases(&["possible"]);
 }
 
 #[test]
@@ -37,7 +85,7 @@ fn selected_library_summary_cases(cases: &[&str]) {
         .into_iter()
         .flat_map(|argument| cases.iter().copied().map(move |case| (argument, case)))
     {
-        let exact = case != "ordinary";
+        let exact = !matches!(case, "ordinary" | "possible");
         let source = if case == "exact-tainted" {
             format!(
                 "def observe(value):\n    pass\n\ndef run(param):\n    values = [param, param]\n    result = values.pop({argument})\n    observe(result)\n"
@@ -198,6 +246,7 @@ fn selected_library_summary_cases(cases: &[&str]) {
             content: origin.content().digest(),
             contract_version: 1,
             covers_overrides: true,
+            possible_runtime_target: case == "possible",
         };
         let compatibility = ExternalSummaryCompatibilityKey::new(
             schema,
@@ -215,12 +264,16 @@ fn selected_library_summary_cases(cases: &[&str]) {
         .unwrap();
         assert_eq!(
             models.summary_for_boundary(&kind).unwrap().1.authority,
-            ExternalSummaryShapeAuthority::ResolverValidated
+            if case == "possible" {
+                ExternalSummaryShapeAuthority::PossibleRuntimeTarget
+            } else {
+                ExternalSummaryShapeAuthority::ResolverValidated
+            }
         );
         let expected_summary = models.summary_for_boundary(&kind).unwrap().0.key().clone();
         // Same selected summary in every arm; only dispatch proof/shape changes.
         let mut actual_boundary = boundary;
-        if case == "unproven" {
+        if matches!(case, "unproven" | "possible") {
             actual_boundary.proof = ProofStatus::Unproven("test unresolved target".into());
         }
         if case == "changed-shape" {
@@ -234,7 +287,7 @@ fn selected_library_summary_cases(cases: &[&str]) {
             &call,
             vec![],
             vec![actual_boundary],
-            if matches!(case, "unproven" | "open") {
+            if matches!(case, "unproven" | "open" | "possible") {
                 CandidateCoverage::Open
             } else {
                 CandidateCoverage::Exhaustive
@@ -243,7 +296,7 @@ fn selected_library_summary_cases(cases: &[&str]) {
         )
         .unwrap();
         let dispatch = match case {
-            "unproven" | "open" => SemanticOutcome::Unproven {
+            "unproven" | "open" | "possible" => SemanticOutcome::Unproven {
                 partial: dispatch,
                 work: SemanticWork::default(),
             },
@@ -375,7 +428,7 @@ fn selected_library_summary_cases(cases: &[&str]) {
                 "scalar exact pop must have a real witness through that call without the selected coarse summary: {finding:#?}"
             );
         }
-        if case == "ordinary" {
+        if matches!(case, "ordinary" | "possible") {
             let (_, selected) = provider
                 .dispatch(
                     &call.durable_key(),
@@ -388,6 +441,13 @@ fn selected_library_summary_cases(cases: &[&str]) {
                 matches!(transfer.actual, PartialFlowPort::CallReceiver { .. })
                     && matches!(transfer.output, PartialFlowPort::CallResult { .. })
             }));
+            if case == "possible" {
+                assert!(
+                    selected.transfers.iter().all(|transfer| !transfer.proven),
+                    "possible summary transfer must not prove a hop"
+                );
+                assert!(!outcome.report.findings()[0].is_proven(), "{outcome:#?}");
+            }
         } else {
             let flows = provider
                 .partial_flows(
@@ -805,6 +865,7 @@ fn ordinary_heap_write_case(
         content: origin.content().digest(),
         contract_version: 1,
         covers_overrides: true,
+        possible_runtime_target: false,
     };
     let compatibility = ExternalSummaryCompatibilityKey::new(
         schema,
@@ -1374,4 +1435,170 @@ fn ordinary_heap_write_case(
         }
     }
     positive
+}
+
+#[test]
+#[hardwon("#22050: a possible singleton summary's sanitizer removed a possible flow")]
+fn possible_singleton_summary_keeps_composition_abstention() {
+    use crate::registry::test_registry_for_workspace;
+    use crate::taint_compose_provider::{CompositionMemo, PolicyCompositionProvider};
+    use brokk_bifrost_analysis::analyzer::semantic::SemanticExecutionBudget;
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        SemanticModelActivationControl, SemanticModelControlAction, SemanticModelControlScope,
+        SemanticModelPackSelector, SemanticModelRuntimeOutcome, acquire_active_semantic_models,
+    };
+    use brokk_bifrost_flow::taint::compose::{CompositionBudget, compose_taint_batch};
+
+    let mut source: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../bifrost-analysis/testdata/semantic-model-packs/ruby-member-domains.json"
+    ))
+    .unwrap();
+    source["shards"][0]["payload"]["members"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|m| m["is_static"] == true);
+    let summaries = source["shards"][1]["payload"]["summaries"]
+        .as_array_mut()
+        .unwrap();
+    summaries.retain(|s| s["id"] == "summary.mustache-class-render");
+    summaries[0]["target"]["symbol"] = serde_json::json!("Mustache.render");
+    summaries[0]["target"]["formals"] = serde_json::json!([]);
+    summaries[0]["transfers"] = serde_json::json!([{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"normal_return"}}]);
+    summaries[0]["effects"] = serde_json::json!([{"kind":"sanitize","input":{"kind":"parameter","ordinal":0},"output":{"kind":"normal_return"},"removes":["attacker-controlled"]}]);
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let project = InlineTestProject::with_language(Language::Ruby)
+        .file("app.rb", "def source\n 'x'\nend\ndef sink(x)\nend\ndef run\n sink(Mustache.render(source(), user: {}))\nend\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig {
+        parallelism: Some(1),
+        ..AnalyzerConfig::default()
+    });
+    crate::test_support::ensure_test_semantic_ir(&workspace);
+    let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+    catalog
+        .register_session_pack(
+            &pack,
+            &SessionPackSource {
+                kind: SessionPackSourceKind::Embedded,
+                source_id: "test:22050".into(),
+            },
+        )
+        .unwrap();
+    let cancellation = CancellationToken::default();
+    let SemanticModelRuntimeOutcome::Ready { active, snapshot, .. } = acquire_active_semantic_models(
+        workspace.analyzer(), &catalog, None,
+        &SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+            approximate_standard_libraries: Vec::new(),
+            bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+            evidence: vec![SemanticModelActivationEvidence { authored_block: None, language: "ruby".into(), ecosystem: "rubygems".into(), package: None, module: None, toolchain: None, target: None, configuration: None, production_input_digest: None, verified_raw_artifacts: Vec::new() }],
+            controls: vec![SemanticModelActivationControl { scope: SemanticModelControlScope::Workspace, action: SemanticModelControlAction::Enable, selector: SemanticModelPackSelector { pack_id: "test.ruby.issue-17742".into(), version: None, manifest_digest: None } }],
+            limits: Default::default(),
+        }, &cancellation,
+    ) else { panic!("Ruby model activates") };
+    let mut registry = test_registry_for_workspace(project.root());
+    let policy_text = COMPOSED_POLICY
+        .replace("language rust", "language ruby")
+        .replace("unmodeled optimistic", "unmodeled require-model");
+    let policy = registry
+        .register_policy_bytes(
+            PolicySourceIdentity::new("test:22050.rqlp"),
+            policy_text.as_bytes(),
+        )
+        .unwrap();
+    let spec = policy.resolved_taint().unwrap();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let compilation = super::super::with_composition_taint_engine_for_test(|| {
+        TaintPolicyCompiler::new(
+            &workspace,
+            &flow,
+            Some(active),
+            CodeQueryExecutionLimits::default(),
+            64,
+            &cancellation,
+        )
+        .with_semantic_model_input(SemanticModelInput::Activation(
+            SemanticModelActivationRead::for_test(
+                Some(Arc::clone(&snapshot)),
+                SemanticModelOverlayStatus::Ready,
+            ),
+        ))
+        .compile(policy, spec, None)
+        .unwrap_or_else(|failure| panic!("{:?}", failure.error))
+    });
+    let TaintPolicyCompilation::Plans { roots, .. } = compilation else {
+        panic!("plans")
+    };
+    let [root] = roots.as_slice() else {
+        panic!("expected one root, got {}", roots.len())
+    };
+    assert_eq!(root.engine, TaintEngine::Composition);
+    let plan = root.plan.analysis();
+    let cache = DiscoveryMaterializationCache::default();
+    let memo = CompositionMemo::default();
+    let provider = PolicyCompositionProvider::new(
+        &workspace,
+        SemanticExecutionBudget::new(usize::MAX),
+        &cache,
+        plan,
+        &root.external_models,
+        64,
+        super::super::FrontierEndpointBinder::new(
+            TaintPolicyCompiler::new(
+                &workspace,
+                &flow,
+                None,
+                CodeQueryExecutionLimits::default(),
+                64,
+                &cancellation,
+            )
+            .with_semantic_model_input(SemanticModelInput::Activation(
+                SemanticModelActivationRead::for_test(
+                    Some(Arc::clone(&snapshot)),
+                    SemanticModelOverlayStatus::Ready,
+                ),
+            )),
+            policy,
+            spec,
+            plan.universe().clone(),
+        ),
+        &memo,
+    );
+    let mut budget = SemanticBudget::default();
+    let outcome = compose_taint_batch(
+        plan,
+        &provider,
+        CompositionBudget {
+            max_procedures: 64,
+            max_hops: 4096,
+            max_callers_per_procedure: 64,
+        },
+        &mut SemanticRequest::new(&mut budget, &cancellation),
+    )
+    .unwrap();
+    assert!(provider.failure().is_none(), "{:?}", provider.failure());
+    let findings = outcome.report.findings();
+    assert_eq!(findings.len(), 1, "{outcome:#?}");
+    assert!(
+        !findings[0].is_proven() && !findings[0].is_complete(),
+        "{outcome:#?}"
+    );
+    let procedure = plan.value_flow().root();
+    let render = procedure
+        .semantics()
+        .call_sites()
+        .iter()
+        .find(|site| site.arguments.len() == 2)
+        .expect("the Ruby singleton has two written actual arguments");
+    let render_key = procedure.call_site_handle(render.id).unwrap().durable_key();
+    assert!(
+        outcome.abstained.contains(&render_key),
+        "the possible singleton retains require-model's abstention: {outcome:#?}"
+    );
 }

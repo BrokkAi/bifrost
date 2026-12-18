@@ -261,6 +261,8 @@ fn file_graph(
         }));
     }
     WorkspaceUsageRankingGraph {
+        completeness: crate::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
+        completion: None,
         nodes,
         edges,
         node_indices_by_file,

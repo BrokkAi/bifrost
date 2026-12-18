@@ -6,6 +6,14 @@ use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
 use brokk_bifrost_core::analyzer::tree_walk::children_by_field_name;
 
 use brokk_bifrost_semantic::analyzer::semantic::inventory::*;
+use brokk_bifrost_semantic::analyzer::semantic::operand_obligations::{
+    OperandObligationAccount, OperandOwner, OperandSlot,
+};
+
+#[cfg(test)]
+thread_local! {
+    static OPERAND_OBLIGATION_TEST_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 use brokk_bifrost_semantic::analyzer::semantic::lowering::ConditionTargets;
 use brokk_bifrost_semantic::analyzer::semantic::lowering::*;
 
@@ -750,6 +758,7 @@ struct LoweringContext<'tree, 'targets, 'catalog> {
     prepared: &'tree PreparedSyntaxTree,
     structural_node_index: &'catalog StructuralNodeIndex,
     session: ProcedureLoweringSession<'targets>,
+    operand_obligations: OperandObligationAccount,
     semantic_model_overlay: Option<Arc<SemanticModelOverlay>>,
     adaptations: &'catalog ScalaAdaptationCatalog<'tree>,
     callable: Node<'tree>,
@@ -935,6 +944,8 @@ impl<'tree, 'targets, 'catalog> ProcedureWorkHandler<'tree>
         scope: ScopeFrameId,
         stack: &mut WorkStack<'_, 'tree>,
     ) -> Result<(), ScalaLoweringError> {
+        self.operand_obligations
+            .observe_expression_work(builder, node.id(), entry, next.point)?;
         self.expression(builder, node, entry, next, scope, stack)
     }
 
@@ -1010,6 +1021,7 @@ fn lower_procedure<'tree>(
         function_scope,
     } = ProcedureLoweringSession::start(parts, budget, cancellation)?;
     let mut context = LoweringContext {
+        operand_obligations: OperandObligationAccount::default(),
         prepared,
         structural_node_index,
         session,
@@ -1214,14 +1226,31 @@ fn lower_procedure<'tree>(
         function_scope,
         &mut pending,
     )?;
-    drive_and_finish_procedure(
-        builder,
+    drive_procedure_work(
+        &mut builder,
         pending.drain(..).rev(),
+        cancellation,
+        |builder, work, stack| dispatch_procedure_work(&mut context, builder, work, stack),
+    )?;
+    finish_procedure_with(
+        builder,
         entry,
         normal_exit,
         exceptional_exit,
         cancellation,
-        |builder, work, stack| dispatch_procedure_work(&mut context, builder, work, stack),
+        |builder, reachable| {
+            #[cfg(test)]
+            if OPERAND_OBLIGATION_TEST_FAULT.with(|fault| fault.get() & 1 != 0) {
+                return Ok(());
+            }
+            context.operand_obligations.reconcile(
+                builder,
+                &mut context.session,
+                reachable,
+                |id| context.expression_values.get(&id).copied(),
+            )?;
+            Ok(())
+        },
     )
 }
 
@@ -1750,6 +1779,25 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
     ) -> Result<(), ScalaLoweringError> {
         let value = self.expression_value(builder, node, expression_value_kind(node))?;
         self.emit_lexical_input_flow(builder, node, entry, value)?;
+        #[cfg(test)]
+        if OPERAND_OBLIGATION_TEST_FAULT.with(|fault| fault.get() & 4 != 0)
+            && node_text(self.prepared.source(), node) == Some("t")
+        {
+            use brokk_bifrost_semantic::analyzer::semantic::binding_initialization::BindingInitializationIr;
+            let target = builder
+                .binding_initialization_ir(entry, &[], &[])
+                .point_events()
+                .find_map(|(point, events)| {
+                    events
+                        .iter()
+                        .any(|event| matches!(event.effect, SemanticEffect::ProcedureReturn { .. }))
+                        .then_some(point)
+                })
+                .expect("implicit return point exists");
+            return self
+                .session
+                .add_target_edge(builder, entry, EdgeTarget::normal(target));
+        }
         self.session.add_target_edge(builder, entry, next)
     }
 
@@ -2205,6 +2253,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                     next,
                     scope,
                     "an unmatched partial-function case raises MatchError",
+                    None,
                     stack,
                 )
             }
@@ -2338,7 +2387,31 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 self.assignment_expression(builder, node, entry, next, scope, stack)
             }
             "field_expression" => self.field_expression(builder, node, entry, next, scope, stack),
-            "tuple_expression" | "arguments" | "colon_argument" => {
+            "tuple_expression" => {
+                let terminal = self.session.add_node_point(builder, node, Vec::new())?;
+                let result = self.expression_value(builder, node, expression_value_kind(node))?;
+                self.session.add_gap_with_impacts_and_discharge(
+                    builder,
+                    terminal,
+                    SemanticGapSubject::Value(result),
+                    SemanticCapability::Values,
+                    SemanticGapImpacts::NONE,
+                    SemanticGapKind::Unsupported,
+                    SemanticGapDischarge::DataDependency,
+                    "Scala tuple construction is not yet modeled",
+                )?;
+                self.session.add_target_edge(builder, terminal, next)?;
+                let children = runtime_expression_children(node);
+                self.schedule_expressions(
+                    builder,
+                    entry,
+                    &children,
+                    EdgeTarget::normal(terminal),
+                    scope,
+                    stack,
+                )
+            }
+            "arguments" | "colon_argument" => {
                 let children = runtime_expression_children(node);
                 self.schedule_expressions(builder, entry, &children, next, scope, stack)
             }
@@ -2649,6 +2722,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             next,
             scope,
             "an unmatched Scala match raises MatchError unless refinement proves an irrefutable arm",
+            None,
             stack,
         )?;
         stack.push(Work::Expression {
@@ -2670,6 +2744,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
         next: EdgeTarget,
         scope: ScopeFrameId,
         unmatched_detail: &str,
+        result_target: Option<ValueId>,
         stack: &mut WorkStack<'_, 'tree>,
     ) -> Result<(), ScalaLoweringError> {
         let unmatched = self
@@ -2780,10 +2855,37 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 self.session
                     .add_target_edge(builder, decisions[index], no_match)?;
             }
+            let arm_next = if let Some(target) = result_target {
+                let merge = self.session.add_node_point(builder, arm, Vec::new())?;
+                if let Some(arm_result) = case_body_nodes(arm)
+                    .last()
+                    .copied()
+                    .and_then(implicit_result_node)
+                {
+                    let source = self.expression_value(
+                        builder,
+                        arm_result,
+                        expression_value_kind(arm_result),
+                    )?;
+                    self.append_effect(
+                        builder,
+                        merge,
+                        SemanticEffect::ValueFlow {
+                            kind: ValueFlowKind::Local,
+                            source,
+                            target,
+                        },
+                    )?;
+                }
+                self.session.add_target_edge(builder, merge, next)?;
+                EdgeTarget::normal(merge)
+            } else {
+                next
+            };
             stack.push(Work::Expression {
                 node: arm,
                 entry: body_entries[index],
-                next,
+                next: arm_next,
                 scope,
             });
         }
@@ -2801,6 +2903,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
         stack: &mut WorkStack<'_, 'tree>,
     ) -> Result<(), ScalaLoweringError> {
         let body = required_field(node, "body")?;
+        let result = self.expression_value(builder, node, expression_value_kind(node))?;
         let children = named_children(node);
         let catch_clause = children
             .iter()
@@ -2871,6 +2974,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 EdgeTarget::normal(catch_exit),
                 cleanup_scope,
                 "an unmatched catch pattern rethrows the original exception",
+                Some(result),
                 stack,
             )?;
             builder.push_scope(
@@ -2882,6 +2986,19 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
         };
 
         let body_exit = self.session.add_node_point(builder, body, Vec::new())?;
+        if let Some(body_result) = implicit_result_node(body) {
+            let source =
+                self.expression_value(builder, body_result, expression_value_kind(body_result))?;
+            self.append_effect(
+                builder,
+                body_exit,
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::Local,
+                    source,
+                    target: result,
+                },
+            )?;
+        }
         if let Some(route) = &normal_route {
             self.route(builder, body_exit, route, stack)?;
         } else {
@@ -3083,7 +3200,9 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             return self.session.add_target_edge(builder, entry, next);
         }
         let pattern = node.child_by_field_name("pattern");
-        if pattern.is_some_and(|pattern| pattern.kind() != "identifier") {
+        let discard = pattern.is_some_and(|pattern| pattern.kind() == "wildcard")
+            && node.child_by_field_name("type").is_none();
+        if !discard && pattern.is_some_and(|pattern| pattern.kind() != "identifier") {
             self.session.record_gap(
                 builder,
                 entry,
@@ -4437,6 +4556,27 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                     pending.push(consequence);
                     pending.push(alternative);
                 }
+                "try_expression" => {
+                    let Some(body) = node.child_by_field_name("body") else {
+                        return false;
+                    };
+                    pending.push(body);
+                    if let Some(catch) = named_children(node)
+                        .into_iter()
+                        .find(|child| child.kind() == "catch_clause")
+                    {
+                        let arms = catch_arms(catch);
+                        if arms.is_empty() {
+                            return false;
+                        }
+                        for arm in arms {
+                            match case_body_nodes(arm).last() {
+                                Some(body) => pending.push(*body),
+                                None => return false,
+                            }
+                        }
+                    }
+                }
                 "match_expression" => {
                     let arms = case_arms(node);
                     if arms.is_empty() {
@@ -5627,12 +5767,48 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
     ) -> Result<(), ScalaLoweringError> {
         let terminal = self.session.add_node_point(builder, node, Vec::new())?;
         let result = self.expression_value(builder, node, expression_value_kind(node))?;
+        if node.kind() == "infix_expression" {
+            let left = required_field(node, "left")?;
+            let right = required_field(node, "right")?;
+            self.operand_obligations.begin_owner(
+                builder,
+                OperandOwner {
+                    owner_entry: entry,
+                    consumer_point: terminal,
+                    expected_result: Some(result),
+                    continuation: Some(next.point),
+                    segments: [None, None],
+                    required_aborts: [None, None],
+                    missing_abort: None,
+                    binding_update: None,
+                },
+            )?;
+            for n in [left, right] {
+                self.operand_obligations.push_slot(
+                    builder,
+                    OperandSlot {
+                        node_id: n.id(),
+                        derives_result: true,
+                        requires_lexical_classification: false,
+                    },
+                )?;
+            }
+            self.operand_obligations.end_segment(entry, terminal);
+        }
         let sources = operands
             .iter()
             .map(|operand| {
                 self.expression_value(builder, *operand, expression_value_kind(*operand))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(test)]
+        let sources = if node.kind() == "infix_expression"
+            && OPERAND_OBLIGATION_TEST_FAULT.with(|fault| fault.get() & 2 != 0)
+        {
+            sources.into_iter().take(1).collect::<Vec<_>>()
+        } else {
+            sources
+        };
         self.session
             .append_language_defined_value_flows(builder, terminal, sources, result)?;
         self.session.add_target_edge(builder, terminal, next)?;
@@ -5663,12 +5839,42 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
         let terminal = self.session.add_node_point(builder, node, Vec::new())?;
         let result = self.expression_value(builder, node, expression_value_kind(node))?;
         let source = self.expression_value(builder, right, expression_value_kind(right))?;
-        self.session.append_language_defined_value_flows(
+        let raw_left = required_field(node, "left")?;
+        let raw_right = required_field(node, "right")?;
+        self.operand_obligations.begin_owner(
             builder,
-            terminal,
-            [target, source],
-            result,
+            OperandOwner {
+                owner_entry: entry,
+                consumer_point: terminal,
+                expected_result: Some(result),
+                continuation: Some(next.point),
+                segments: [None, None],
+                required_aborts: [None, None],
+                missing_abort: None,
+                binding_update: Some((target, result)),
+            },
         )?;
+        for (n, derives_result) in [(raw_left, false), (raw_right, true)] {
+            self.operand_obligations.push_slot(
+                builder,
+                OperandSlot {
+                    node_id: n.id(),
+                    derives_result,
+                    requires_lexical_classification: false,
+                },
+            )?;
+        }
+        self.operand_obligations.end_segment(entry, terminal);
+        #[cfg(test)]
+        let sources = if OPERAND_OBLIGATION_TEST_FAULT.with(|fault| fault.get() & 2 != 0) {
+            vec![target]
+        } else {
+            vec![target, source]
+        };
+        #[cfg(not(test))]
+        let sources = [target, source];
+        self.session
+            .append_language_defined_value_flows(builder, terminal, sources, result)?;
         self.append_effect(
             builder,
             terminal,
@@ -7265,6 +7471,543 @@ mod temporary_census_tests {
     use brokk_bifrost_core::analyzer::prepared_syntax::{
         PreparedSourceOrigin, PreparedSyntaxSource,
     };
+
+    #[test]
+    fn operand_obligation_adapter_identity_moves() {
+        let prior = brokk_bifrost_core::lever_tokens::lever_label_before_last_token(
+            "scala-value-semantics",
+            brokk_bifrost_core::lever_file!("scala-adapter.tokens"),
+        );
+        assert_ne!(adapter_version(), prior.as_bytes());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21734: compound update silently dropped a source operand"
+    )]
+    fn operand_obligation_scala_reverse_mutants() {
+        for (body, expects_mutant_gap) in [
+            ("val y: Int = 0; val z = y + t", true),
+            ("var y: Int = 0; y += t", true),
+            ("val z = false && (t > 0)", false),
+            ("val z = throw new Exception()", false),
+        ] {
+            let mut baseline = None;
+            for fault in 0..4 {
+                OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(fault));
+                let source = format!("object Example {{ def run(t: Int): Unit = {{ {body} }} }}");
+                let mut parser = tree_sitter::Parser::new();
+                parser
+                    .set_language(&brokk_bifrost_jvm::scala::language::LANGUAGE.into())
+                    .unwrap();
+                let tree = parser.parse(&source, None).unwrap();
+                assert!(!tree.root_node().has_error());
+                let prepared = PreparedSyntaxTree::new(
+                    PreparedSyntaxSource::Exact(Arc::from(source.as_str())),
+                    tree,
+                    brokk_bifrost_core::text_utils::compute_line_starts(&source),
+                    LanguageDialect::Standard(Language::Scala),
+                    PreparedSourceOrigin::Disk,
+                );
+                let lowerer = ScalaSemanticLowerer {
+                    dependencies: DependencyFingerprint::hash_bytes(b"test"),
+                    semantic_model_overlay: None,
+                };
+                let file = ProjectFile::new(std::env::temp_dir(), "Example.scala");
+                let SemanticOutcome::Complete { value, .. } = lowerer
+                    .lower(
+                        &file,
+                        &prepared,
+                        &SemanticBudget::default(),
+                        &CancellationToken::default(),
+                        &brokk_bifrost_core::retention_budget::RetentionBudget::new(
+                            64 * 1024 * 1024,
+                        ),
+                    )
+                    .unwrap()
+                else {
+                    panic!("fixture must lower")
+                };
+                let run = value
+                    .iter()
+                    .find(|p| p.locator.declaration().last_segment_name() == Some("run"))
+                    .unwrap();
+                if fault == 0 {
+                    baseline = Some(format!("{run:#?}"));
+                } else if fault == 1 {
+                    assert_eq!(
+                        baseline.as_deref(),
+                        Some(format!("{run:#?}").as_str()),
+                        "{body}"
+                    );
+                }
+                let detected = run
+                    .gaps
+                    .iter()
+                    .any(|g| g.detail.contains("source operand obligation"));
+                if body.contains("y += t") && fault == 2 {
+                    let gap = run
+                        .gaps
+                        .iter()
+                        .find(|g| g.detail.contains("source operand obligation"))
+                        .unwrap();
+                    let SemanticGapSubject::Value(result) = gap.subject else {
+                        panic!("result gap")
+                    };
+                    let events = &run.points[gap.point.index()].events;
+                    let gap_position = events.iter().position(|event| matches!(event.effect, SemanticEffect::Gap { gap: id } if id == gap.id)).unwrap();
+                    let update_position = events.iter().position(|event| matches!(event.effect, SemanticEffect::Assignment { value, .. } if value == result)).unwrap();
+                    assert!(
+                        gap_position < update_position,
+                        "the result gap must precede the binding update"
+                    );
+                }
+                assert_eq!(
+                    detected,
+                    fault == 2 && expects_mutant_gap,
+                    "{body}, fault={fault}, gaps={:#?}",
+                    run.gaps
+                );
+            }
+        }
+        OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(0));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21743: Scala leaf bypass reached implicit return before its operand consumer"
+    )]
+    fn operand_obligation_implicit_return_bypass() {
+        let source = "object Example { def run(t: Int): Int = 1 + t }";
+        for enabled in [false, true] {
+            OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(4 | u8::from(!enabled)));
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&brokk_bifrost_jvm::scala::language::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            assert!(!tree.root_node().has_error());
+            let prepared = PreparedSyntaxTree::new(
+                PreparedSyntaxSource::Exact(Arc::from(source)),
+                tree,
+                brokk_bifrost_core::text_utils::compute_line_starts(source),
+                LanguageDialect::Standard(Language::Scala),
+                PreparedSourceOrigin::Disk,
+            );
+            let lowerer = ScalaSemanticLowerer {
+                dependencies: DependencyFingerprint::hash_bytes(b"test"),
+                semantic_model_overlay: None,
+            };
+            let file = ProjectFile::new(std::env::temp_dir(), "Example.scala");
+            let SemanticOutcome::Complete { value, .. } = lowerer
+                .lower(
+                    &file,
+                    &prepared,
+                    &SemanticBudget::default(),
+                    &CancellationToken::default(),
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+                )
+                .unwrap()
+            else {
+                panic!("fixture lower")
+            };
+            let run = value
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("run"))
+                .unwrap();
+            let terminal = run
+                .points
+                .iter()
+                .find(|p| {
+                    p.events.iter().any(|e| {
+                        matches!(
+                            e.effect,
+                            SemanticEffect::ValueFlow {
+                                kind: ValueFlowKind::LanguageDefined,
+                                ..
+                            }
+                        )
+                    })
+                })
+                .expect("enrolled infix terminal")
+                .id;
+            let mut pending = vec![run.points[0].id];
+            let mut visited = std::collections::HashSet::new();
+            while let Some(point) = pending.pop() {
+                if visited.insert(point) {
+                    pending.extend(
+                        run.control_edges
+                            .iter()
+                            .filter(|edge| edge.source_point == point)
+                            .map(|edge| edge.target_point),
+                    );
+                }
+            }
+            assert!(!visited.contains(&terminal), "mutant must bypass terminal");
+            let found = run.gaps.iter().any(|gap| {
+                gap.detail.contains("source operand obligation")
+                    && gap.capability == SemanticCapability::NormalControlFlow
+                    && visited.contains(&gap.point)
+            });
+            assert_eq!(found, enabled, "{:#?}", run.gaps);
+        }
+        OPERAND_OBLIGATION_TEST_FAULT.with(|f| f.set(0));
+    }
+
+    #[test]
+    fn operand_obligation_scala_abrupt_infix_finally_controls() {
+        for (body, expect_enrollment) in [
+            ("1 < (return 0)", true),
+            ("1 < (throw new Exception())", true),
+            ("1 + id(return 0)", true),
+            ("1 + id(throw new Exception())", true),
+            ("try { 1 + id(return 0) } finally { () }", true),
+            ("try { 1 + id(throw new Exception()) } finally { () }", true),
+            ("try { 1 < (return 0) } finally { () }", true),
+            ("try { 1 < (throw new Exception()) } finally { () }", true),
+            ("try { 1 + (return 0) } finally { () }", false),
+            ("try { 1 + (throw new Exception()) } finally { () }", false),
+        ] {
+            let source = format!(
+                "object Example {{ def id(x: Int): Int = x; def run(): Int = {{ val x = {body}; 1 }} }}"
+            );
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&brokk_bifrost_jvm::scala::language::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(&source, None).unwrap();
+            assert!(
+                !tree.root_node().has_error(),
+                "{}",
+                tree.root_node().to_sexp()
+            );
+            let prepared = PreparedSyntaxTree::new(
+                PreparedSyntaxSource::Exact(Arc::from(source.as_str())),
+                tree,
+                brokk_bifrost_core::text_utils::compute_line_starts(&source),
+                LanguageDialect::Standard(Language::Scala),
+                PreparedSourceOrigin::Disk,
+            );
+            let lowerer = ScalaSemanticLowerer {
+                dependencies: DependencyFingerprint::hash_bytes(b"test"),
+                semantic_model_overlay: None,
+            };
+            let file = ProjectFile::new(std::env::temp_dir(), "Example.scala");
+            let SemanticOutcome::Complete { value, .. } = lowerer
+                .lower(
+                    &file,
+                    &prepared,
+                    &SemanticBudget::default(),
+                    &CancellationToken::default(),
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+                )
+                .unwrap()
+            else {
+                panic!("fixture lower")
+            };
+            let run = value
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("run"))
+                .unwrap();
+            let enrolled = run.points.iter().any(|p| {
+                p.events.iter().any(|event| {
+                    matches!(
+                        event.effect,
+                        SemanticEffect::ValueFlow {
+                            kind: ValueFlowKind::LanguageDefined,
+                            ..
+                        }
+                    )
+                })
+            });
+            assert_eq!(enrolled, expect_enrollment, "{body}");
+            assert!(
+                !run.gaps
+                    .iter()
+                    .any(|gap| gap.detail.contains("source operand obligation")),
+                "{body}: {:#?}",
+                run.gaps
+            );
+            assert!(
+                run.points
+                    .iter()
+                    .any(|p| p.events.iter().any(|event| matches!(
+                        event.effect,
+                        SemanticEffect::ProcedureReturn { .. } | SemanticEffect::Throw { .. }
+                    )))
+            );
+        }
+    }
+
+    #[test]
+    fn try_expression_in_function_body_lowers() {
+        for source in [
+            r#"object App { def helperTry(x: String): String = try x finally () }"#,
+            r#"object App { def source(): String = "input"; def run(): Unit = { val v = try "clean" finally { val _ = source() }; () } }"#,
+            r#"object App { def source(): String = "input"; def run(): Unit = { val t = source(); val v = try "clean" catch { case _: Exception => t }; () } }"#,
+        ] {
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&brokk_bifrost_jvm::scala::language::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            assert!(
+                !tree.root_node().has_error(),
+                "{}",
+                tree.root_node().to_sexp()
+            );
+            let prepared = PreparedSyntaxTree::new(
+                PreparedSyntaxSource::Exact(Arc::from(source)),
+                tree,
+                brokk_bifrost_core::text_utils::compute_line_starts(source),
+                LanguageDialect::Standard(Language::Scala),
+                PreparedSourceOrigin::Disk,
+            );
+            let lowerer = ScalaSemanticLowerer {
+                dependencies: DependencyFingerprint::hash_bytes(b"test"),
+                semantic_model_overlay: None,
+            };
+            let file = ProjectFile::new(std::env::temp_dir(), "Example.scala");
+            let outcome = lowerer
+                .lower(
+                    &file,
+                    &prepared,
+                    &SemanticBudget::default(),
+                    &CancellationToken::default(),
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+                )
+                .unwrap();
+            assert!(
+                matches!(outcome, SemanticOutcome::Complete { .. }),
+                "{source}: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn try_and_tuple_control_flow_records_values_and_gaps() {
+        let source = r#"object Example {
+            def cleanup(): Unit = ()
+            def mayThrow(): Unit = ()
+            def observe(x: String): Unit = ()
+            def run(t: String): Any = { val v = try { mayThrow(); t } catch { case _: Exception => t } finally { cleanup() }; (observe(v), 1) }
+        }"#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&brokk_bifrost_jvm::scala::language::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(
+            !tree.root_node().has_error(),
+            "{}",
+            tree.root_node().to_sexp()
+        );
+        let prepared = PreparedSyntaxTree::new(
+            PreparedSyntaxSource::Exact(Arc::from(source)),
+            tree,
+            brokk_bifrost_core::text_utils::compute_line_starts(source),
+            LanguageDialect::Standard(Language::Scala),
+            PreparedSourceOrigin::Disk,
+        );
+        let lowerer = ScalaSemanticLowerer {
+            dependencies: DependencyFingerprint::hash_bytes(b"test"),
+            semantic_model_overlay: None,
+        };
+        let file = ProjectFile::new(std::env::temp_dir(), "Example.scala");
+        let outcome = lowerer
+            .lower(
+                &file,
+                &prepared,
+                &SemanticBudget::default(),
+                &CancellationToken::default(),
+                &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+            )
+            .unwrap();
+        let SemanticOutcome::Complete { value, .. } = outcome else {
+            panic!("lowering did not complete: {outcome:?}")
+        };
+        let procedure = value
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("run"))
+            .unwrap();
+        let tuple_gap = procedure
+            .gaps
+            .iter()
+            .find(|gap| gap.detail.as_ref() == "Scala tuple construction is not yet modeled")
+            .expect("tuple value gap");
+        assert_eq!(tuple_gap.capability, SemanticCapability::Values);
+        assert_eq!(tuple_gap.kind, SemanticGapKind::Unsupported);
+        assert!(matches!(tuple_gap.subject, SemanticGapSubject::Value(_)));
+        assert_eq!(tuple_gap.discharge, SemanticGapDischarge::DataDependency);
+        let text_for = |id| {
+            let mapping = procedure
+                .source_mappings
+                .iter()
+                .find(|mapping| mapping.id == id)
+                .unwrap();
+            let span = mapping.locator.anchor().span();
+            &source[span.start_byte() as usize..span.end_byte() as usize]
+        };
+        let value_text =
+            |id| text_for(procedure.values.iter().find(|v| v.id == id).unwrap().source);
+        let try_flows = procedure
+            .points
+            .iter()
+            .flat_map(|point| {
+                point.events.iter().filter_map(|event| {
+                    if let SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Local,
+                        source,
+                        target,
+                    } = event.effect
+                        && value_text(target).starts_with("try ")
+                        && value_text(source) == "t"
+                    {
+                        Some(point.id)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            try_flows.len(),
+            2,
+            "body and catch each transfer to the try result"
+        );
+        let call_point = |name: &str| {
+            procedure
+                .call_sites
+                .iter()
+                .find(|call| text_for(call.source).starts_with(name))
+                .unwrap()
+                .point
+        };
+        let reachable = |start, end| {
+            let mut pending = vec![start];
+            let mut seen = std::collections::HashSet::new();
+            while let Some(point) = pending.pop() {
+                if point == end {
+                    return true;
+                }
+                if seen.insert(point) {
+                    pending.extend(
+                        procedure
+                            .control_edges
+                            .iter()
+                            .filter(|edge| edge.source_point == point)
+                            .map(|edge| edge.target_point),
+                    );
+                }
+            }
+            false
+        };
+        for point in try_flows {
+            assert!(
+                procedure
+                    .call_sites
+                    .iter()
+                    .filter(|call| text_for(call.source).starts_with("cleanup"))
+                    .any(|call| reachable(point, call.point)),
+                "try flow precedes its finalizer copy"
+            );
+        }
+        assert!(
+            reachable(call_point("observe"), tuple_gap.point),
+            "tuple child executes before the gap"
+        );
+    }
+
+    #[test]
+    fn abrupt_finalizer_does_not_reach_continuation() {
+        for abrupt in [r#"return "clean""#, "throw null"] {
+            let source = format!(
+                r#"object Example {{ def observe(x: String): Unit = (); def run(t: String): String = {{ val v = try t finally {abrupt}; observe(v); "done" }} }}"#
+            );
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&brokk_bifrost_jvm::scala::language::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(&source, None).unwrap();
+            assert!(
+                !tree.root_node().has_error(),
+                "{}",
+                tree.root_node().to_sexp()
+            );
+            let prepared = PreparedSyntaxTree::new(
+                PreparedSyntaxSource::Exact(Arc::from(source.as_str())),
+                tree,
+                brokk_bifrost_core::text_utils::compute_line_starts(&source),
+                LanguageDialect::Standard(Language::Scala),
+                PreparedSourceOrigin::Disk,
+            );
+            let lowerer = ScalaSemanticLowerer {
+                dependencies: DependencyFingerprint::hash_bytes(b"test"),
+                semantic_model_overlay: None,
+            };
+            let file = ProjectFile::new(std::env::temp_dir(), "Example.scala");
+            let SemanticOutcome::Complete { value, .. } = lowerer
+                .lower(
+                    &file,
+                    &prepared,
+                    &SemanticBudget::default(),
+                    &CancellationToken::default(),
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+                )
+                .unwrap()
+            else {
+                panic!("fixture lowering")
+            };
+            let procedure = value
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("run"))
+                .unwrap();
+            let text_for = |id| {
+                let mapping = procedure
+                    .source_mappings
+                    .iter()
+                    .find(|m| m.id == id)
+                    .unwrap();
+                let span = mapping.locator.anchor().span();
+                &source[span.start_byte() as usize..span.end_byte() as usize]
+            };
+            let abrupt_points = procedure
+                .points
+                .iter()
+                .filter(|p| {
+                    p.events.iter().any(|event| match event.effect {
+                        SemanticEffect::ProcedureReturn { .. } => abrupt.starts_with("return"),
+                        SemanticEffect::Throw { .. } => abrupt.starts_with("throw"),
+                        _ => false,
+                    })
+                })
+                .filter(|p| text_for(p.source).contains(abrupt))
+                .map(|p| p.id)
+                .collect::<Vec<_>>();
+            assert!(!abrupt_points.is_empty(), "{abrupt}: no abrupt event");
+            for start in abrupt_points {
+                let mut pending = vec![start];
+                let mut seen = std::collections::HashSet::new();
+                while let Some(point) = pending.pop() {
+                    if !seen.insert(point) {
+                        continue;
+                    }
+                    assert!(
+                        !procedure.call_sites.iter().any(|call| call.point == point
+                            && text_for(call.source).starts_with("observe")),
+                        "{abrupt} reaches the post-try call"
+                    );
+                    pending.extend(
+                        procedure
+                            .control_edges
+                            .iter()
+                            .filter(|edge| edge.source_point == point)
+                            .map(|edge| edge.target_point),
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn contextual_argument_grammar_boundary() {

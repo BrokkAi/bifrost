@@ -523,7 +523,17 @@ fn native_ancestor_unbound_inventory_receipt_matches_unmemoized() {
         capture_query_reads(analyzer, || provider.get_direct_ancestors(&child));
     let _scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
     let memo = kotlin.tree_sitter_analyzer().active_query_request_memo::<crate::analyzer::jvm::native_hierarchy::RequestNativeAncestors>().unwrap();
-    assert_eq!(uncached, provider.get_direct_ancestors(&child));
+    // Concurrent tests may publish unrelated inputs during the build. Such a
+    // build is correctly refused by the epoch fence; retry until one observes
+    // a stable epoch before checking the memo and its invalidation below.
+    for _ in 0..16 {
+        let before = brokk_bifrost_core::analyzer::project::analyzer_input_epoch();
+        assert_eq!(uncached, provider.get_direct_ancestors(&child));
+        let after = brokk_bifrost_core::analyzer::project::analyzer_input_epoch();
+        if before == after {
+            break;
+        }
+    }
     assert_eq!(memo.entries.stats().entries, 1);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         base.store().unwrap().as_ref(),

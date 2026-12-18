@@ -1053,7 +1053,8 @@ pub(super) fn report(
     declaration: &DeclarationValue,
     root_procedure: Option<&SemanticProcedureValue>,
     identity: &str,
-) -> Arc<ProcedureEffectReport> {
+    root_range: Range,
+) -> (Arc<ProcedureEffectReport>, bool) {
     let analyzer = semantic.analyzer();
     // A published snapshot records global Models authority even on a cached
     // negative lookup. With no publication, policy-unit keys carry the existing
@@ -1074,13 +1075,16 @@ pub(super) fn report(
         .map(|procedure| procedure.handle.clone())
         .or_else(|| semantic.unique_procedure_of_declaration(declaration));
     let Some(root) = root else {
-        return Arc::new(project_procedure_effect_report(
-            identity,
-            &name,
-            std::iter::empty(),
-            EffectCoverage::Open,
-            Some(EffectReason::ProcedureUnreadable),
-        ));
+        return (
+            Arc::new(project_procedure_effect_report(
+                identity,
+                &name,
+                std::iter::empty(),
+                EffectCoverage::Open,
+                Some(EffectReason::ProcedureUnreadable),
+            )),
+            false,
+        );
     };
     let root_key = root.durable_key();
     // A public procedure row can name a lambda inside this indexed unit.
@@ -1232,6 +1236,7 @@ pub(super) fn report(
                 );
             }
         }
+        let mut recorded_display_site = false;
         if !inputs.coverage.is_exhaustive() {
             let incompleteness = if inputs.coverage == EffectCoverage::Truncated {
                 Incompleteness::Operational(DerivationExecutionCause::Budget)
@@ -1244,17 +1249,15 @@ pub(super) fn report(
             } else {
                 Incompleteness::Content
             };
-            record_open_callee(
+            recorded_display_site = record_root_coverage_diagnostic(
                 analyzer,
                 &mut inputs.cache.diagnostic_sources,
                 inputs.diagnostics,
                 declaration.unit.source(),
-                Some(declaration.range),
-                brokk_bifrost_core::bounded_prose!(
-                    "{name}: execution coverage={:?}, reason={:?}",
-                    inputs.coverage,
-                    inputs.reason
-                ),
+                root_range,
+                &name,
+                inputs.coverage,
+                inputs.reason,
                 incompleteness,
             );
         }
@@ -1270,7 +1273,7 @@ pub(super) fn report(
             .effect_work
             .projected_rows
             .saturating_add(report.rows.len() as u64);
-        Arc::new(report)
+        (Arc::new(report), recorded_display_site)
     })
 }
 

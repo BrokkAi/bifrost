@@ -851,6 +851,7 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
         );
         self.extend_pending_roles(fact_id, roles)?;
         let kind = self.nodes[fact_id as usize].kind;
+        let secondary_kind = self.nodes[fact_id as usize].secondary_kind;
         let coverage_start = self.coverage.len();
         let coverage_bytes = crate::allocation_size::conservative_heap_bytes(
             coverage.capacity().saturating_mul(std::mem::size_of::<(
@@ -860,8 +861,11 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
             )>()),
         );
         for (role, outcome, container) in coverage {
-            debug_assert!(role.valid_for(kind));
-            debug_assert!(self.spec.certified_role_kinds(role).contains(&kind));
+            debug_assert!(role.valid_for_fact_kinds(kind, secondary_kind));
+            debug_assert!(
+                self.spec
+                    .role_coverage_certified_for_fact(kind, secondary_kind, role)
+            );
             debug_assert!(
                 !self.coverage[coverage_start..]
                     .iter()
@@ -882,7 +886,10 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
                     .iter()
                     .filter(|&&(owner, existing, _, _)| owner == fact_id && existing == role)
                     .count(),
-                usize::from(self.spec.certified_role_kinds(role).contains(&kind)),
+                usize::from(
+                    self.spec
+                        .role_coverage_certified_for_fact(kind, secondary_kind, role)
+                ),
                 "certified {:?} owner {:?} must have exactly one coverage outcome",
                 role,
                 kind
@@ -1222,5 +1229,247 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
             recovered_regions,
         )
         .with_coverage(coverage))
+    }
+}
+
+#[cfg(test)]
+mod kind_role_collector_tests {
+    use super::super::kinds::KindRoleSupport;
+    use super::*;
+    use crate::analyzer::Language;
+
+    struct CapabilitySpec(bool);
+    impl StructuralSpec for CapabilitySpec {
+        fn language(&self) -> Language {
+            Language::Rust
+        }
+        fn kind_table(&self) -> &'static [(&'static str, NormalizedKind)] {
+            &[
+                ("function_item", NormalizedKind::Function),
+                ("array_expression", NormalizedKind::CollectionLiteral),
+            ]
+        }
+        fn kind_role_capabilities(
+            &self,
+        ) -> Option<&'static super::super::spec::KindRoleCapabilityTable> {
+            use super::super::spec::KindRoleCapabilityTable;
+            if self.0 {
+                Some(
+                    const {
+                        &KindRoleCapabilityTable::new(&[(
+                            NormalizedKind::Function,
+                            Role::Parameters,
+                            KindRoleSupport::CheckedPerFact,
+                        )])
+                    },
+                )
+            } else {
+                Some(
+                    const {
+                        &KindRoleCapabilityTable::new(&[(
+                            NormalizedKind::CollectionLiteral,
+                            Role::Element,
+                            KindRoleSupport::EmittedWithoutCoverage,
+                        )])
+                    },
+                )
+            }
+        }
+        fn occurrence_role_support(&self) -> &super::super::occurrences::OccurrenceRoleSupport {
+            unimplemented!()
+        }
+        fn lexical_environment_support(
+            &self,
+        ) -> &super::super::resolution::LexicalEnvironmentSupport {
+            unimplemented!()
+        }
+        fn materialization_support(
+            &self,
+        ) -> &super::super::materialization::DeclarationMaterializationSupport {
+            unimplemented!()
+        }
+        fn reference_edge_support(&self) -> &super::super::edges::ReferenceEdgeSupport {
+            unimplemented!()
+        }
+        fn identity_route_support(&self) -> &super::super::routes::IdentityRouteSupport {
+            unimplemented!()
+        }
+        fn extract(&self, _: Node<'_>, _: NormalizedKind, _: &mut RoleSink<'_>) {}
+    }
+
+    struct SecondarySpec;
+    impl StructuralSpec for SecondarySpec {
+        fn language(&self) -> Language {
+            Language::Rust
+        }
+        fn kind_table(&self) -> &'static [(&'static str, NormalizedKind)] {
+            &[
+                ("assignment_expression", NormalizedKind::Assignment),
+                ("declaration", NormalizedKind::Declaration),
+            ]
+        }
+        fn secondary_kind(&self, _: Node<'_>, _: NormalizedKind) -> Option<NormalizedKind> {
+            Some(NormalizedKind::Declaration)
+        }
+        fn kind_role_capabilities(
+            &self,
+        ) -> Option<&'static super::super::spec::KindRoleCapabilityTable> {
+            Some(
+                const {
+                    &super::super::spec::KindRoleCapabilityTable::new(&[(
+                        NormalizedKind::Declaration,
+                        Role::Members,
+                        KindRoleSupport::CheckedPerFact,
+                    )])
+                },
+            )
+        }
+        fn occurrence_role_support(&self) -> &super::super::occurrences::OccurrenceRoleSupport {
+            unimplemented!()
+        }
+        fn lexical_environment_support(
+            &self,
+        ) -> &super::super::resolution::LexicalEnvironmentSupport {
+            unimplemented!()
+        }
+        fn materialization_support(
+            &self,
+        ) -> &super::super::materialization::DeclarationMaterializationSupport {
+            unimplemented!()
+        }
+        fn reference_edge_support(&self) -> &super::super::edges::ReferenceEdgeSupport {
+            unimplemented!()
+        }
+        fn identity_route_support(&self) -> &super::super::routes::IdentityRouteSupport {
+            unimplemented!()
+        }
+        fn extract(&self, _: Node<'_>, _: NormalizedKind, _: &mut RoleSink<'_>) {}
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21741: secondary-kind coverage must be validated on the complete fact"
+    )]
+    fn checked_secondary_kind_coverage_is_persisted() {
+        let source = "x = 1";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        let mut source_facts = PrimarySourceFactCollector::new(source);
+        let context = CallSiteContext::default();
+        let mut collector = StructuralFactCollector::new(
+            &SecondarySpec,
+            source,
+            &context,
+            ParentIndex::new(root),
+            100,
+            None,
+        );
+        let fact = collector
+            .enter(root, NormalizedKind::Assignment, None, &mut source_facts)
+            .unwrap();
+        collector
+            .accept_roles(
+                fact,
+                (
+                    None,
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![(Role::Members, RoleCoverage::Complete, None)],
+                    None,
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            collector.finish(root).unwrap().coverage(),
+            &[(0, Role::Members, RoleCoverage::Complete)]
+        );
+    }
+
+    fn collect(function: bool, coverage: bool) -> StructuralFactRows {
+        let source = "fn f() {}";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        let spec = CapabilitySpec(function);
+        let context = CallSiteContext::default();
+        let mut source_facts = PrimarySourceFactCollector::new(source);
+        let mut collector = StructuralFactCollector::new(
+            &spec,
+            source,
+            &context,
+            ParentIndex::new(root),
+            100,
+            None,
+        );
+        let kind = if function {
+            NormalizedKind::Function
+        } else {
+            NormalizedKind::CollectionLiteral
+        };
+        let fact = collector
+            .enter(root, kind, None, &mut source_facts)
+            .unwrap();
+        let rows = if coverage {
+            vec![(Role::Parameters, RoleCoverage::Complete, None)]
+        } else {
+            vec![]
+        };
+        collector
+            .accept_roles(fact, (None, vec![], vec![], vec![], rows, None))
+            .unwrap();
+        collector.finish(root).unwrap()
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#21741: coverage requires every applicable fact kind")]
+    fn checked_coverage_requires_all_applicable_kinds() {
+        use super::super::spec::KindRoleCapabilityTable;
+        let table = KindRoleCapabilityTable::new(&[(
+            NormalizedKind::ListLiteral,
+            Role::Element,
+            KindRoleSupport::CheckedPerFact,
+        )]);
+        assert!(table.role_coverage_certified_for_fact(
+            NormalizedKind::ListLiteral,
+            None,
+            Role::Element
+        ));
+        assert!(!table.role_coverage_certified_for_fact(
+            NormalizedKind::ListLiteral,
+            Some(NormalizedKind::CollectionLiteral),
+            Role::Element
+        ));
+        assert!(!table.role_coverage_certified_for_fact(
+            NormalizedKind::Assignment,
+            Some(NormalizedKind::Declaration),
+            Role::Element
+        ));
+        assert!(!table.role_coverage_certified_for_fact(NormalizedKind::Call, None, Role::Arg));
+    }
+
+    #[test]
+    fn checked_coverage_is_persisted() {
+        assert_eq!(
+            collect(true, true).coverage(),
+            &[(0, Role::Parameters, RoleCoverage::Complete)]
+        );
+    }
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "must have exactly one coverage outcome")]
+    fn missing_checked_coverage_panics() {
+        collect(true, false);
+    }
+    #[test]
+    fn emitted_without_coverage_needs_no_row() {
+        assert!(collect(false, false).coverage().is_empty());
     }
 }

@@ -10,7 +10,6 @@ pub use canonical_workspace_graph::{
     build_selected_workspace_usage_ranking_graph,
 };
 
-use super::common::language_for_target;
 use super::inverted_edges::{UsageEdgeWeights, UsageNodeKey, UsageReferenceCounts};
 use crate::analyzer::common::is_java_module_descriptor_file;
 use crate::analyzer::languages::{
@@ -23,6 +22,7 @@ use crate::analyzer::{
 };
 use crate::cancellation::CancellationToken;
 use crate::hash::{HashMap, HashSet};
+use brokk_bifrost_core::analyzer::common::language_for_target;
 use brokk_bifrost_store_api::error::StoreError;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -191,6 +191,7 @@ impl WorkspaceUsageNode {
 pub struct WorkspaceUsageCatalog {
     #[doc(hidden)]
     pub nodes: Vec<WorkspaceUsageNode>,
+    pub completeness: crate::analyzer::i_analyzer::DeclarationInventoryCompleteness,
     indices_by_id: HashMap<DeclarationId, usize>,
 }
 
@@ -216,18 +217,18 @@ impl WorkspaceUsageCatalog {
         analyzer: &dyn IAnalyzer,
         file: &ProjectFile,
         cancellation: &CancellationToken,
-    ) -> Option<Vec<CatalogDeclaration>> {
+    ) -> Option<(Vec<CatalogDeclaration>, bool)> {
         if cancellation.is_cancelled() {
             return None;
         }
         if !graph_file_is_selected(analyzer, file) {
-            return Some(Vec::new());
+            return Some((Vec::new(), false));
         }
         #[cfg(any(test, feature = "test-support"))]
         CATALOG_FILES_ENUMERATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let mut declarations = Vec::new();
-        if let Some(projection) = analyzer.summary_file_projection(file) {
+        let partial = if let Some(projection) = analyzer.summary_file_projection(file) {
             for unit in &projection.declarations {
                 if cancellation.is_cancelled() {
                     return None;
@@ -242,6 +243,7 @@ impl WorkspaceUsageCatalog {
                     ));
                 }
             }
+            projection.parse_completeness == crate::analyzer::ParseCompleteness::Partial
         } else {
             for unit in analyzer.declarations(file) {
                 if cancellation.is_cancelled() {
@@ -252,7 +254,8 @@ impl WorkspaceUsageCatalog {
                     declarations.push((unit, range));
                 }
             }
-        }
+            analyzer.parse_completeness(file) == crate::analyzer::ParseCompleteness::Partial
+        };
 
         // The public declaration inventory intentionally excludes synthetic
         // file scopes. Java module descriptors need one graph caller, however,
@@ -268,7 +271,7 @@ impl WorkspaceUsageCatalog {
                 .min_by_key(range_key);
             declarations.push((file_scope, range));
         }
-        (!cancellation.is_cancelled()).then_some(declarations)
+        (!cancellation.is_cancelled()).then_some((declarations, partial))
     }
 
     #[doc(hidden)]
@@ -276,20 +279,70 @@ impl WorkspaceUsageCatalog {
         analyzer: &dyn IAnalyzer,
         cancellation: &CancellationToken,
     ) -> Option<Self> {
+        Self::build_selected_with_cancellation(analyzer, None, cancellation)
+    }
+
+    #[doc(hidden)]
+    pub fn build_for_ecosystems_with_cancellation(
+        analyzer: &dyn IAnalyzer,
+        ecosystems: &BTreeSet<UsageEcosystem>,
+        cancellation: &CancellationToken,
+    ) -> Option<Self> {
+        Self::build_selected_with_cancellation(analyzer, Some(ecosystems), cancellation)
+    }
+
+    fn build_selected_with_cancellation(
+        analyzer: &dyn IAnalyzer,
+        ecosystems: Option<&BTreeSet<UsageEcosystem>>,
+        cancellation: &CancellationToken,
+    ) -> Option<Self> {
+        let languages: Vec<_> = analyzer
+            .languages()
+            .into_iter()
+            .filter(|language| {
+                ecosystems.is_none_or(|selected| selected.contains(&UsageEcosystem::of(*language)))
+            })
+            .collect();
+        if ecosystems.is_some() && languages.is_empty() {
+            return Self::from_declarations(
+                Vec::new(),
+                crate::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
+                cancellation,
+            );
+        }
+        let mut completeness;
         let declarations = {
             let _scope = crate::profiling::scope("workspace_graph::batched_catalog_enumeration");
             if cancellation.is_cancelled() {
                 return None;
             }
-            let declarations = analyzer.workspace_declarations_with_primary_ranges(cancellation)?;
+            let inventory = if ecosystems.is_some() {
+                analyzer.workspace_declarations_with_primary_ranges_for_languages(
+                    &languages,
+                    cancellation,
+                )?
+            } else {
+                analyzer.workspace_declarations_with_primary_ranges(cancellation)?
+            };
             if cancellation.is_cancelled() {
                 return None;
             }
-            let mut declarations: Vec<CatalogDeclaration> = declarations
+            completeness = inventory.completeness;
+            completeness
+                .partial_files
+                .retain(|file| graph_file_is_selected(analyzer, file));
+            completeness.partial_files.sort_unstable();
+            completeness.partial_files.dedup();
+            let mut declarations: Vec<CatalogDeclaration> = inventory
+                .rows
                 .into_iter()
-                .filter(|(unit, _)| graph_file_is_selected(analyzer, unit.source()))
+                .filter(|(unit, _)| is_selected_graph_declaration(analyzer, unit))
                 .collect();
-            let files = analyzer.analyzed_files();
+            let files = if ecosystems.is_some() {
+                analyzer.analyzed_files_for_languages(&languages)
+            } else {
+                analyzer.analyzed_files()
+            };
             for (index, file) in files.into_iter().enumerate() {
                 if index.is_multiple_of(512) && cancellation.is_cancelled() {
                     return None;
@@ -313,7 +366,7 @@ impl WorkspaceUsageCatalog {
         }
 
         let _scope = crate::profiling::scope("workspace_graph::catalog_grouping");
-        Self::from_declarations(declarations, cancellation)
+        Self::from_declarations(declarations, completeness, cancellation)
     }
 
     /// Build a graph-node catalog from only `files`, using one persisted summary
@@ -334,13 +387,21 @@ impl WorkspaceUsageCatalog {
         cancellation: &CancellationToken,
     ) -> Option<Self> {
         let mut declarations = Vec::new();
+        let mut completeness =
+            crate::analyzer::i_analyzer::DeclarationInventoryCompleteness::default();
         for file in files {
             if cancellation.is_cancelled() {
                 return None;
             }
-            declarations.extend(Self::declarations_for_file(analyzer, file, cancellation)?);
+            let (rows, partial) = Self::declarations_for_file(analyzer, file, cancellation)?;
+            declarations.extend(rows);
+            if partial {
+                completeness.partial_files.push(file.clone());
+            }
         }
-        Self::from_declarations(declarations, cancellation)
+        completeness.partial_files.sort_unstable();
+        completeness.partial_files.dedup();
+        Self::from_declarations(declarations, completeness, cancellation)
     }
 
     /// Group an enumerated declaration inventory into graph nodes.
@@ -370,6 +431,7 @@ impl WorkspaceUsageCatalog {
     #[doc(hidden)]
     pub fn from_declarations(
         declarations: Vec<CatalogDeclaration>,
+        completeness: crate::analyzer::i_analyzer::DeclarationInventoryCompleteness,
         cancellation: &CancellationToken,
     ) -> Option<Self> {
         #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -494,6 +556,7 @@ impl WorkspaceUsageCatalog {
         }
         Some(Self {
             nodes,
+            completeness,
             indices_by_id,
         })
     }
@@ -530,6 +593,7 @@ impl WorkspaceUsageCatalog {
     #[doc(hidden)]
     pub fn from_reduced_nodes(
         nodes: Vec<WorkspaceUsageNode>,
+        completeness: crate::analyzer::i_analyzer::DeclarationInventoryCompleteness,
         cancellation: &CancellationToken,
     ) -> Option<Self> {
         let mut indices_by_id = HashMap::default();
@@ -550,6 +614,7 @@ impl WorkspaceUsageCatalog {
         }
         Some(Self {
             nodes,
+            completeness,
             indices_by_id,
         })
     }
@@ -602,15 +667,12 @@ impl WorkspaceUsageCatalog {
 }
 
 fn graph_file_is_selected(analyzer: &dyn IAnalyzer, file: &ProjectFile) -> bool {
-    language_support_for_hook(
-        crate::analyzer::common::language_for_file(file),
-        "unnamed_module_root_for_file",
-    )
-    .is_none_or(|support| {
-        support
-            .unnamed_module_root_for_file(analyzer, file)
-            .is_none()
-    })
+    language_support_for_hook(file.declaration_language(), "unnamed_module_root_for_file")
+        .is_none_or(|support| {
+            support
+                .unnamed_module_root_for_file(analyzer, file)
+                .is_none()
+        })
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -648,6 +710,15 @@ pub fn is_graph_declaration(unit: &CodeUnit) -> bool {
         && (unit.is_class() || unit.is_callable() || is_java_module_descriptor_scope)
 }
 
+/// The graph inventory's admission rule for one declaration: it is a graph
+/// declaration and its file is selected for the graph. The inventory and the
+/// rooted name-only resolver both admit by this, so a deferred site sees the
+/// declarations a closed catalog would hold.
+#[doc(hidden)]
+pub fn is_selected_graph_declaration(analyzer: &dyn IAnalyzer, unit: &CodeUnit) -> bool {
+    is_graph_declaration(unit) && graph_file_is_selected(analyzer, unit.source())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct WorkspaceUsageEdge {
@@ -665,6 +736,7 @@ pub struct WorkspaceUsageGraph {
     pub nodes: Vec<WorkspaceUsageNode>,
     #[doc(hidden)]
     pub edges: Vec<WorkspaceUsageEdge>,
+    pub completeness: crate::analyzer::i_analyzer::DeclarationInventoryCompleteness,
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub resolved_ecosystems: Vec<UsageEcosystem>,
@@ -691,6 +763,9 @@ pub struct WorkspaceUsageRankingGraph {
     pub nodes: Vec<WorkspaceUsageRankingNode>,
     #[doc(hidden)]
     pub edges: Vec<WorkspaceUsageEdge>,
+    pub completeness: crate::analyzer::i_analyzer::DeclarationInventoryCompleteness,
+    #[doc(hidden)]
+    pub completion: Option<crate::analyzer::common::QueryCacheCompletionReceipt>,
     #[doc(hidden)]
     pub node_indices_by_file: HashMap<ProjectFile, Vec<usize>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -724,6 +799,8 @@ impl WorkspaceUsageRankingGraph {
         Self {
             nodes,
             edges: graph.edges,
+            completeness: graph.completeness,
+            completion: None,
             node_indices_by_file,
             #[cfg(any(test, feature = "test-support"))]
             resolved_ecosystems: graph.resolved_ecosystems,
@@ -738,6 +815,7 @@ impl WorkspaceUsageRankingGraph {
         let WorkspaceUsageGraph {
             nodes: exact_nodes,
             edges,
+            completeness,
             #[cfg(any(test, feature = "test-support"))]
             resolved_ecosystems,
         } = graph;
@@ -769,6 +847,8 @@ impl WorkspaceUsageRankingGraph {
         let graph = Self {
             nodes,
             edges,
+            completeness,
+            completion: None,
             node_indices_by_file,
             #[cfg(any(test, feature = "test-support"))]
             resolved_ecosystems,
@@ -784,6 +864,18 @@ impl WorkspaceUsageRankingGraph {
             .saturating_add(allocated_table_slot_bytes::<(ProjectFile, Vec<usize>)>(
                 self.node_indices_by_file.capacity(),
             ));
+        if let Some(completion) = &self.completion {
+            retained = retained.saturating_add(
+                completion
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of_val(completion)),
+            );
+        }
+        retained =
+            retained.saturating_add(allocated_vec_slot_bytes(&self.completeness.partial_files));
+        for file in &self.completeness.partial_files {
+            retained = retained.saturating_add(project_file_retained_bytes(file));
+        }
         for node in &self.nodes {
             retained = retained
                 .saturating_add(project_file_retained_bytes(&node.primary_file))
@@ -892,10 +984,7 @@ pub fn build_workspace_usage_graph_with_passes(
                     if cancellation.is_cancelled() {
                         return WorkspaceUsageGraphBuildOutcome::Cancelled;
                     }
-                    if entry
-                        .languages
-                        .contains(&super::common::language_for_file(&file))
-                    {
+                    if entry.languages.contains(&file.declaration_language()) {
                         admitted_callers.push(file);
                     }
                 }
@@ -989,6 +1078,7 @@ pub fn build_workspace_usage_graph_with_passes(
     let graph = WorkspaceUsageGraph {
         nodes,
         edges,
+        completeness: catalog.completeness,
         #[cfg(any(test, feature = "test-support"))]
         resolved_ecosystems,
     };

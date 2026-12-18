@@ -350,6 +350,8 @@ pub(crate) struct ProcedureRows<'a> {
     allocations: Rows<'a, AllocationSite>,
     memory_locations: Rows<'a, MemoryLocation>,
     occurrence_metadata: Option<&'a ProcedureOccurrenceMetadata>,
+    occurrence_metadata_header_bytes: u64,
+    sparse_metadata_bytes: u64,
     captures: Rows<'a, CaptureBinding>,
     call_sites: Rows<'a, SemanticCallSite>,
     source_mappings: Rows<'a, SourceMapping>,
@@ -391,6 +393,10 @@ impl<'a> ProcedureRows<'a> {
             allocations: Rows::vec(&parts.allocations),
             memory_locations: Rows::vec(&parts.memory_locations),
             occurrence_metadata: parts.occurrence_metadata(),
+            occurrence_metadata_header_bytes: parts
+                .occurrence_metadata()
+                .map_or(0, |_| heap(size_of::<ProcedureOccurrenceMetadata>())),
+            sparse_metadata_bytes: 0,
             captures: Rows::vec(&parts.captures),
             call_sites: Rows::vec(&parts.call_sites),
             source_mappings: Rows::vec(&parts.source_mappings),
@@ -440,6 +446,8 @@ impl<'a> ProcedureRows<'a> {
             allocations: Rows::exact(body.allocations()),
             memory_locations: Rows::exact(body.memory_locations()),
             occurrence_metadata: body.occurrence_metadata(),
+            occurrence_metadata_header_bytes: 0,
+            sparse_metadata_bytes: body.metadata_retained_bytes(),
             captures: Rows::exact(body.captures()),
             call_sites: Rows::exact(body.call_sites()),
             source_mappings: Rows::exact(body.source_mappings()),
@@ -468,7 +476,7 @@ impl<'a> ProcedureRows<'a> {
                     .iter()
                     .fold(0, |bytes, fact| bytes.saturating_add(array(&fact.cases))),
             ),
-            parts_only_bytes: 0,
+            parts_only_bytes: array(body.go_predeclared_builtin_assumptions()),
         }
     }
 
@@ -495,10 +503,11 @@ impl<'a> ProcedureRows<'a> {
         add(self.memory_locations.bytes());
         if let Some(metadata) = self.occurrence_metadata {
             let (calls, writes) = metadata.allocation_capacities();
-            add(heap(size_of::<ProcedureOccurrenceMetadata>()));
             add(array_with_capacity::<CertifiedCall>(calls));
             add(array_with_capacity::<CertifiedIndexedWrite>(writes));
         }
+        add(self.occurrence_metadata_header_bytes);
+        add(self.sparse_metadata_bytes);
         add(self.captures.bytes());
         add(self.call_sites.bytes());
         add(self.source_mappings.bytes());
@@ -717,10 +726,13 @@ mod tests {
 
     use crate::analyzer::semantic::service::procedure_parts_retained_bytes;
     use crate::analyzer::semantic::{
-        DeclarationLocator, DeclarationSegment, DeclarationSegmentKind, EvidenceId, ProcedureId,
-        ProcedureKind, ProcedureSemanticsParts, SemanticLanguage, SemanticRole, SourceAnchor,
-        SourceMapping, SourceMappingId, SourceMappingKind, SourcePosition, SourceSpan,
-        WorkspaceMountId, WorkspaceRelativePath,
+        ArgumentDomain, CallInvocationMode, CallSiteId, CallableTargetResolution,
+        ClosedCallBuiltin, ClosedCallTransfer, ClosedCallTransferForm, ControlContinuation,
+        DeclarationLocator, DeclarationSegment, DeclarationSegmentKind, EvidenceId,
+        ExecutionTiming, ProcedureId, ProcedureKind, ProcedureSemanticsParts, SemanticCallArgument,
+        SemanticCallSite, SemanticLanguage, SemanticRole, SourceAnchor, SourceMapping,
+        SourceMappingId, SourceMappingKind, SourcePosition, SourceSpan, ValueId, WorkspaceMountId,
+        WorkspaceRelativePath,
     };
 
     fn anchor() -> SourceAnchor {
@@ -797,5 +809,63 @@ mod tests {
             two_independent > one,
             "an independently allocated locator is charged in full"
         );
+    }
+
+    #[test]
+    #[hardwon(
+        "#22105: sparse occurrence metadata kept its box charge after joining the live carrier"
+    )]
+    fn live_invocation_occurrence_only_metadata_retains_its_header_and_rows() {
+        let mut without_occurrence = parts(1, false);
+        let mut with_occurrence = parts(1, false);
+        let call = SemanticCallSite {
+            id: CallSiteId::new(0),
+            point: crate::analyzer::semantic::ProgramPointId::new(0),
+            invocation_mode: CallInvocationMode::Ordinary,
+            execution_timing: ExecutionTiming::SameEvaluation,
+            callee: ValueId::new(0),
+            receiver: Some(ValueId::new(1)),
+            member_selection: None,
+            arguments: Box::new([SemanticCallArgument::direct(
+                ValueId::new(4),
+                ArgumentDomain::Positional,
+            )]),
+            normal_results: Box::new([]),
+            result: Some(ValueId::new(2)),
+            thrown: Some(ValueId::new(3)),
+            declared_targets: CallableTargetResolution::Unknown,
+            target_evidence: EvidenceId::new(0),
+            normal_continuation: ControlContinuation::Target(
+                crate::analyzer::semantic::ProgramPointId::new(1),
+            ),
+            exceptional_continuation: ControlContinuation::Target(
+                crate::analyzer::semantic::ProgramPointId::new(2),
+            ),
+            source: SourceMappingId::new(0),
+            evidence: EvidenceId::new(0),
+        };
+        let certificate = ClosedCallTransfer::try_new(
+            ClosedCallTransferForm::StoreArgument { slot: 0 },
+            crate::analyzer::semantic::AllocationId::new(0),
+            ClosedCallBuiltin::PythonListAppend,
+            &call,
+        )
+        .expect("closed call certificate is structurally valid");
+        without_occurrence.call_sites.push(call.clone());
+        with_occurrence.call_sites.push(call);
+        with_occurrence
+            .insert_certified_call(CallSiteId::new(0), certificate)
+            .expect("call certificate attaches to its row");
+
+        let metadata = with_occurrence
+            .occurrence_metadata()
+            .expect("certificate creates sparse metadata");
+        let (calls, writes) = metadata.allocation_capacities();
+        let expected_delta = heap(size_of::<ProcedureOccurrenceMetadata>())
+            .saturating_add(array_with_capacity::<CertifiedCall>(calls))
+            .saturating_add(array_with_capacity::<CertifiedIndexedWrite>(writes));
+        let baseline = procedure_parts_retained_bytes(&without_occurrence) as u64;
+        let retained = procedure_parts_retained_bytes(&with_occurrence) as u64;
+        assert_eq!(retained.saturating_sub(baseline), expected_delta);
     }
 }

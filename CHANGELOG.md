@@ -7,6 +7,120 @@ projection and its commit history does not contain every source commit.
 
 ## [Unreleased]
 
+## [0.17.3] - 2026-12-18
+
+### Compatibility
+
+- JDK semantic-pack member ids stay the same for unchanged JDK source. A
+  certified Java self-return now hashes by its owner's name, so
+  `:resolves-to member.<sha256>` locators written against packs from earlier
+  producers resolve again. The JVM pack producer version moves to 35, and
+  those members get new ids relative to packs built by 0.17.x (#22041).
+- Java definition and type answers report incomplete when a Scala or Kotlin
+  type matches a name the answer looked up at a file-level tier (single-type
+  import, same package, on-demand import or default package). Names bound by
+  a lexical or member tier stay exact (#22013, #22190).
+- Ambiguous Java type references are reported as unproven usages and unproven
+  bulk edges, not as verified absence or dead code (#22057, #22061). Java dead
+  code no longer reports a candidate used from Kotlin or Scala, or one an
+  ambiguous on-demand import may reach (#22156, #22067).
+- Java and Kotlin usage graphs keep an unresolved written type unknown instead
+  of falling back to the initializer's type (#22153, #22196).
+- Python member and receiver lookups prove binding-preserving decorators:
+  `functools.cached_property`, `classmethod`, `staticmethod`, `property` and
+  its accessors, and modelled binding-preserving decorators. Any other
+  decorator makes the lookup incomplete with `python_receiver_decorator_open`.
+  A `cached_property` ranks below instance fields (#22038).
+- Go dependency discovery fails closed on a `go` run that exits 0 with
+  unverified stderr, on cgo probe anomalies, and on a missing vendored package
+  without a verified absence receipt (#22094). The Go build cache is validated
+  without modifying it (#21652).
+- Project listing proves Git 2.31 or newer in the listing command itself and
+  falls back safely on Git 2.17 or newer. Unreadable directories are kept as
+  omissions (#22084, #21264).
+- A Ruby constant that may name a workspace class is reported as unproven
+  (#22088), and modelled singleton summaries apply on possible targets as
+  possible-only evidence (#22050).
+- The cache schema gains a migration that stores Go predeclared builtin
+  assumptions per procedure (#22039). The C++, C#, Go, JS/TS, Kotlin, Python,
+  Scala, semantic IR, ICFG and policy cache identities rotate. The first
+  analysis after upgrade recomputes the affected artifacts.
+
+### Changed
+
+- A policy's pipeline row limit now scales with the source bytes of the
+  languages its selectors name, not with every analyzed file, so a JavaScript
+  rule no longer gets a row budget sized by the Rust files in the same change.
+  Budget telemetry lists each narrowed limit in `policy_pipeline_rows`
+  (#16267).
+- When a caller uses the whole result of a function, flow analysis now reads
+  the returned aggregate's members. Such callers close instead of staying open
+  on incomplete boundary-member coverage, and Rust and Go flows find sinks
+  they previously missed. A member path that cannot be carried through a
+  whole return fails closed (#12777).
+- The cache store's writer checkpoints its WAL inline only past 16,384 frames
+  and backfills it within about a second of going quiet. Cold builds write
+  far less, and reads after a build no longer pay for a large unbackfilled
+  WAL (#21437).
+- Rooted usage graphs resolve name-only sites instead of dropping them
+  (#22116), and rooted scans resolve C++ argument-pack sites with the closed
+  arity filter (#22202).
+- External summary aliases let a rest formal bind several actuals (#22113),
+  and task-spawn summary inputs map through the actual-to-formal and receiver
+  convention (#22121).
+- Flow analysis models JS/TS literal array and object element stores (#22031),
+  C# value flow across `??` (#22026), Scala `try` results (#22030) and Python
+  nested f-string format specifiers (#22027).
+- Scala uppercase pattern identifiers are stable references (#22237). Python
+  undecorated `__new__`, `__init_subclass__` and `__class_getitem__` take the
+  class as receiver (#21936). A Java static-imported field is typed in its
+  declaring class's scope (#22191).
+- A taint entry point skips a selected declaration that lacks the requested
+  parameter, such as a parameterless route handler, and names it in a
+  `RunIncomplete` diagnostic. The other declarations still report findings,
+  where the whole run used to fail with an internal invariant (#21673).
+
+### Fixed
+
+- C++ function-try-block bodies no longer panic the analyzer (#21884), and
+  two class-typed declarators in one declaration no longer fail a taint run
+  (#22007).
+- Go `list_function_sources` and shared inventory reads report withheld
+  (Partial) Go inventories as incomplete instead of silently omitting files
+  (#21956). A same-package declaration that shadows `copy`, `delete`,
+  `clear`, `len` or `cap` no longer leaves builtin effects unsound, and no
+  longer blocks sibling procedures in the same file (#21607, #22039).
+- Per-file declaration inventory reads, the workspace usage catalog and the
+  usage graph cache report a withheld (Partial) declaration inventory as
+  incomplete instead of complete (#21944, #21964).
+- A Captures lowering gap that drops a binding read now makes binding flow
+  queries incomplete, not only same-evaluation queries (#21571).
+- Python `del self.x` is no longer treated as a value-less assignment, so
+  instance fields fail closed on deletion (#21925). An explicit
+  `super(Base, self)` call on a modelled class respects the cursor range and
+  own-dictionary guard (#21973).
+- Rust completed-root reuse is keyed by its typed-source, finalizer and
+  provider authority, so an answer is not reused across typed sources
+  (#21342).
+- JS/TS warm ICFG and flow cache reuse survives unrelated listing omissions
+  such as tracked symlinks (#21975).
+- Policy publication no longer panics when a batch's reuse is refused
+  (#21978).
+- Flow and value analysis fail closed instead of answering complete on
+  Kotlin anonymous object initializers (#22029), Kotlin custom indexing and
+  unproved index updates (#22028), C# deconstructing assignment results
+  (#22167), C++ local reference declarations (#22018), Scala tuple
+  expressions (#22030), and non-plain JS/TS element store shapes (#22031).
+- JS/TS direct `eval` and primitive receivers see through TypeScript non-null
+  and instantiation wrappers (#21899). Module resolution uses folded workspace
+  listings as negative proof only where they cover the workspace prefix, and
+  binds refused configured-target ancestors and hosted `node_modules` names
+  (#21621, #22124, #22125).
+- Python workspace summaries fail closed on packaging roots they cannot
+  interpret (#21881).
+- RQL gap diagnostics name the located call-effect and procedure-effect sites
+  without changing proof evidence (#22096, #22051).
+
 ## [0.17.2] - 2026-12-16
 
 ### Compatibility

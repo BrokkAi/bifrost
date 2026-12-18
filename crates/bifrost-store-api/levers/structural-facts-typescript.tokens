@@ -3,3 +3,4 @@
 19257-jsts-wrapped-callee-spine
 19880-jsts-object-literal-element-coverage
 21654-typescript-body-normalized-token-count
+21899-ts-erased-wrappers-eval-primitives

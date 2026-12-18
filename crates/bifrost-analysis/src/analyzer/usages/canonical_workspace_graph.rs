@@ -54,6 +54,15 @@ impl CanonicalWorkspaceUsageCatalog {
         analyzer: &dyn IAnalyzer,
         cancellation: &CancellationToken,
     ) -> Option<Self> {
+        Self::build_for_languages(analyzer, None, cancellation)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn build_for_languages(
+        analyzer: &dyn IAnalyzer,
+        languages: Option<&[crate::analyzer::Language]>,
+        cancellation: &CancellationToken,
+    ) -> Option<Self> {
         let generation = analyzer.project().analysis_generation();
         let is_current = || {
             !cancellation.is_cancelled() && analyzer.project().analysis_generation() == generation
@@ -62,7 +71,10 @@ impl CanonicalWorkspaceUsageCatalog {
             return None;
         }
 
-        let mut files = analyzer.analyzed_files();
+        let mut files = languages.map_or_else(
+            || analyzer.analyzed_files(),
+            |languages| analyzer.analyzed_files_for_languages(languages),
+        );
         if !is_current() {
             return None;
         }
@@ -70,13 +82,25 @@ impl CanonicalWorkspaceUsageCatalog {
         files.dedup();
 
         let mut declarations = Vec::new();
+        let mut completeness =
+            crate::analyzer::i_analyzer::DeclarationInventoryCompleteness::default();
         for file in files {
             if !is_current() {
                 return None;
             }
+            if !graph_file_is_selected(analyzer, &file) {
+                continue;
+            }
             let projection = analyzer.summary_file_projection(&file);
             if !is_current() {
                 return None;
+            }
+            let parse_completeness = projection.as_ref().map_or_else(
+                || analyzer.parse_completeness(&file),
+                |projection| projection.parse_completeness,
+            );
+            if parse_completeness == crate::analyzer::ParseCompleteness::Partial {
+                completeness.partial_files.push(file.clone());
             }
             let mut seen = HashSet::default();
             if let Some(projection) = projection.as_ref() {
@@ -142,14 +166,19 @@ impl CanonicalWorkspaceUsageCatalog {
             }
         }
 
-        let catalog =
-            Self::from_declarations_with_all_ranges(declarations, generation, cancellation)?;
+        let catalog = Self::from_declarations_with_all_ranges(
+            declarations,
+            completeness,
+            generation,
+            cancellation,
+        )?;
         is_current().then_some(catalog)
     }
 
     #[doc(hidden)]
     pub fn from_declarations_with_all_ranges(
         declarations: Vec<(CodeUnit, Vec<Range>)>,
+        completeness: crate::analyzer::i_analyzer::DeclarationInventoryCompleteness,
         generation: u64,
         cancellation: &CancellationToken,
     ) -> Option<Self> {
@@ -160,7 +189,11 @@ impl CanonicalWorkspaceUsageCatalog {
             }
             primary_declarations.push((unit.clone(), primary_range(ranges)));
         }
-        let catalog = WorkspaceUsageCatalog::from_declarations(primary_declarations, cancellation)?;
+        let catalog = WorkspaceUsageCatalog::from_declarations(
+            primary_declarations,
+            completeness,
+            cancellation,
+        )?;
         let mut declaration_spans_by_node = vec![Vec::new(); catalog.nodes.len()];
         for (unit, ranges) in declarations {
             if cancellation.is_cancelled() {
@@ -263,6 +296,7 @@ type CanonicalProjectedEdgesByNodePair =
 
 #[doc(hidden)]
 pub struct CanonicalWorkspaceUsageGraphProjection {
+    pub completeness: crate::analyzer::i_analyzer::DeclarationInventoryCompleteness,
     #[doc(hidden)]
     pub nodes: Vec<WorkspaceUsageNode>,
     #[doc(hidden)]
@@ -296,6 +330,7 @@ impl CanonicalWorkspaceUsageGraphProjection {
         projected_graph_into_workspace_graph(
             self.nodes,
             self.edges,
+            self.completeness,
             cancellation,
             #[cfg(any(test, feature = "test-support"))]
             self.resolved_ecosystems,
@@ -331,12 +366,14 @@ pub fn projected_edges_into_ranking_edges(
 fn projected_graph_into_workspace_graph(
     nodes: Vec<WorkspaceUsageNode>,
     edges: Vec<CanonicalWorkspaceUsageProjectedEdge>,
+    completeness: crate::analyzer::i_analyzer::DeclarationInventoryCompleteness,
     cancellation: &CancellationToken,
     #[cfg(any(test, feature = "test-support"))] resolved_ecosystems: Vec<UsageEcosystem>,
 ) -> Option<WorkspaceUsageGraph> {
     let edges = projected_edges_into_ranking_edges(&nodes, edges, cancellation)?;
     Some(WorkspaceUsageGraph {
         nodes,
+        completeness,
         edges,
         #[cfg(any(test, feature = "test-support"))]
         resolved_ecosystems,
@@ -353,6 +390,7 @@ pub enum CanonicalWorkspaceUsageGraphProjectionOutcome {
 #[doc(hidden)]
 pub struct CanonicalWorkspaceUsageGraphAccumulator {
     nodes: Vec<WorkspaceUsageNode>,
+    completeness: crate::analyzer::i_analyzer::DeclarationInventoryCompleteness,
     indices_by_id: HashMap<DeclarationId, usize>,
     declaration_spans_by_node: Vec<Vec<(ProjectFile, Range)>>,
     generation: u64,
@@ -391,6 +429,7 @@ impl CanonicalWorkspaceUsageGraphAccumulator {
         let WorkspaceUsageCatalog {
             nodes,
             indices_by_id,
+            completeness,
         } = catalog;
         assert_eq!(
             declaration_spans_by_node.len(),
@@ -400,6 +439,7 @@ impl CanonicalWorkspaceUsageGraphAccumulator {
         Self {
             admitted_callers,
             nodes,
+            completeness,
             indices_by_id,
             declaration_spans_by_node,
             generation,
@@ -796,6 +836,7 @@ impl CanonicalWorkspaceUsageGraphAccumulator {
             .into_iter()
             .partition(|edge| edge.sites.is_empty() && edge.unproven_sites.is_empty());
         let projection = CanonicalWorkspaceUsageGraphProjection {
+            completeness: self.completeness,
             nodes: self.nodes,
             edges,
             same_owner_edges,
@@ -839,6 +880,7 @@ impl CanonicalWorkspaceUsageGraphAccumulator {
 /// non-graph declaration remains unchanged.
 #[doc(hidden)]
 pub struct SelectedWorkspaceUsageGraphProjection {
+    pub completeness: crate::analyzer::i_analyzer::DeclarationInventoryCompleteness,
     pub scope_obligations: Vec<WorkspaceUsageGraphScopeObligation>,
     /// Relative import route evidence. An unused route has no graph gap but
     /// its source operand sites still explain forward projection openness.
@@ -922,6 +964,7 @@ impl SelectedWorkspaceUsageGraphProjection {
         let graph = projected_graph_into_workspace_graph(
             self.nodes,
             self.edges,
+            self.completeness,
             cancellation,
             #[cfg(any(test, feature = "test-support"))]
             self.resolved_ecosystems,
@@ -1441,7 +1484,16 @@ pub fn aggregate_disjoint_workspace_usage_projections(
     let (same_owner_edges, edges) = edges
         .into_iter()
         .partition(|edge| edge.sites.is_empty() && edge.unproven_sites.is_empty());
+    let mut completeness = crate::analyzer::i_analyzer::DeclarationInventoryCompleteness::default();
+    for projection in projections {
+        completeness
+            .partial_files
+            .extend(projection.completeness.partial_files.iter().cloned());
+    }
+    completeness.partial_files.sort_unstable();
+    completeness.partial_files.dedup();
     let projection = SelectedWorkspaceUsageGraphProjection {
+        completeness,
         relative_import_routes: projections
             .iter()
             .flat_map(|projection| projection.relative_import_routes.iter().cloned())
@@ -1645,9 +1697,16 @@ pub fn merge_workspace_usage_graph_projections(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let mut completeness = initial.completeness;
+    completeness
+        .partial_files
+        .extend(projection.completeness.partial_files.iter().cloned());
+    completeness.partial_files.sort_unstable();
+    completeness.partial_files.dedup();
     let graph = WorkspaceUsageGraph {
         nodes,
         edges,
+        completeness,
         #[cfg(any(test, feature = "test-support"))]
         resolved_ecosystems,
     };
@@ -1676,13 +1735,17 @@ impl NativeWorkspaceUsageGraphAccumulator {
     #[doc(hidden)]
     pub fn new(
         declarations: Vec<(CodeUnit, Vec<Range>)>,
+        mut completeness: crate::analyzer::i_analyzer::DeclarationInventoryCompleteness,
         generation: u64,
         ecosystem: UsageEcosystem,
         admitted_callers: &HashSet<ProjectFile>,
         cancellation: &CancellationToken,
     ) -> Option<Self> {
+        completeness.partial_files.sort_unstable();
+        completeness.partial_files.dedup();
         let catalog = CanonicalWorkspaceUsageCatalog::from_declarations_with_all_ranges(
             declarations,
+            completeness,
             generation,
             cancellation,
         )?;
@@ -1788,6 +1851,7 @@ impl NativeWorkspaceUsageGraphAccumulator {
                 }
             };
         let projection = SelectedWorkspaceUsageGraphProjection {
+            completeness: projection.completeness,
             relative_import_routes: Vec::new(),
             scope_obligations: Vec::new(),
             nodes: projection.nodes,
@@ -1836,6 +1900,7 @@ pub struct WorkspaceUsageGraphScopeObligation {
 #[doc(hidden)]
 pub struct NativeWorkspaceGraphBuilder {
     declarations: Vec<(CodeUnit, Vec<Range>)>,
+    completeness: crate::analyzer::i_analyzer::DeclarationInventoryCompleteness,
     rooted_declarations: HashSet<CodeUnit>,
     rows: Vec<ReferenceEdgeRow>,
     unresolved_names: BTreeSet<String>,
@@ -1904,6 +1969,8 @@ impl NativeWorkspaceGraphBuilder {
         cancellation: &CancellationToken,
     ) -> Option<Self> {
         let mut declarations = Vec::new();
+        let mut completeness =
+            crate::analyzer::i_analyzer::DeclarationInventoryCompleteness::default();
         for file in admitted_callers {
             if cancellation.is_cancelled() {
                 return None;
@@ -1913,6 +1980,9 @@ impl NativeWorkspaceGraphBuilder {
                 std::slice::from_ref(file),
                 cancellation,
             )?;
+            completeness
+                .partial_files
+                .extend(catalog.completeness.partial_files);
             declarations.extend(catalog.nodes.into_iter().map(|node| node.primary));
         }
         let mut declarations_with_ranges = Vec::new();
@@ -1927,6 +1997,7 @@ impl NativeWorkspaceGraphBuilder {
         let rooted_declarations = declarations.iter().map(|(unit, _)| unit.clone()).collect();
         Some(Self {
             declarations,
+            completeness,
             rooted_declarations,
             rows: Vec::new(),
             unresolved_names: BTreeSet::new(),
@@ -2076,6 +2147,7 @@ impl NativeWorkspaceGraphBuilder {
     ) -> StoreResult<SelectedWorkspaceUsageGraphProjectionOutcome> {
         let Self {
             mut declarations,
+            completeness: inventory_completeness,
             rows,
             mut reasons,
             scope_obligations,
@@ -2133,6 +2205,7 @@ impl NativeWorkspaceGraphBuilder {
         };
         let Some(mut accumulator) = NativeWorkspaceUsageGraphAccumulator::new(
             declarations,
+            inventory_completeness,
             generation,
             ecosystem,
             &admitted_callers,
@@ -2331,9 +2404,15 @@ where
     if analyzer.project().analysis_generation() != generation {
         return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Stale);
     }
-    let Some(workspace_catalog) =
-        CanonicalWorkspaceUsageCatalog::build_with_cancellation(analyzer, cancellation)
-    else {
+    let Some(workspace_catalog) = CanonicalWorkspaceUsageCatalog::build_for_languages(
+        analyzer,
+        Some(&[
+            crate::analyzer::Language::Java,
+            crate::analyzer::Language::Kotlin,
+            crate::analyzer::Language::Scala,
+        ]),
+        cancellation,
+    ) else {
         return Ok(if cancellation.is_cancelled() {
             SelectedWorkspaceUsageGraphProjectionOutcome::Cancelled
         } else {
@@ -2420,6 +2499,7 @@ where
         }
     };
     let CanonicalWorkspaceUsageGraphProjection {
+        completeness,
         nodes,
         edges,
         same_owner_edges,
@@ -2433,6 +2513,7 @@ where
         resolved_ecosystems,
     } = projection;
     let projection = SelectedWorkspaceUsageGraphProjection {
+        completeness,
         relative_import_routes: Vec::new(),
         scope_obligations: Vec::new(),
         nodes,

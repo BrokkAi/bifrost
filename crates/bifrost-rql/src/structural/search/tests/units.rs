@@ -11287,3 +11287,127 @@ fn invalidated_operands_withhold_rows_endpoints_and_native_prefixes() {
     ));
     assert!(matches!(prefix.reuse, ReuseVerdict::ExecutionDependent(_)));
 }
+
+#[test]
+#[hardwon("#22111: prefix continuations use whole-plan step caps for root unions")]
+fn prefix_continuation_union_22111() {
+    use brokk_bifrost_rql_api::query::PlanPartitioning;
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file("a.ts", "function a() {}\nfunction b() {}\n")
+        .file("b.ts", "function c() {}\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp(
+        "(union (enclosing-decl (function :name \"a\")) (enclosing-decl (function :name \"b\")) (enclosing-decl (function :name \"c\")))",
+    ).unwrap();
+    let engine = brokk_bifrost_rql_api::engine::engine();
+    assert!(
+        engine.unit_step_output_caps(&query).len()
+            > engine.ordinary_plan_step_output_caps(&query).len()
+    );
+    assert!(matches!(
+        PlanPartitioning::classify_for_prefix(&query.plan),
+        PlanPartitioning::Prefix { .. }
+    ));
+    let files = plan_seed_files(&query.plan, &workspace.analyzer().analyzed_files());
+    let limits = CodeQueryExecutionLimits::default();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let prefixes = || {
+        files
+            .iter()
+            .map(|file| {
+                let prefix = execute_intersect_prefix(
+                    workspace.analyzer(),
+                    &flow,
+                    Some(&workspace),
+                    &query,
+                    limits,
+                    None,
+                    CodeQueryExecutionScope::for_seed_files(std::slice::from_ref(file), &files),
+                );
+                assert_eq!(prefix.reached_limit(&query, &limits), None);
+                let tight = CodeQueryExecutionLimits {
+                    max_pipeline_rows: 1,
+                    ..limits
+                };
+                assert!(matches!(
+                    prefix.reached_limit(&query, &tight),
+                    Some(MergedLimit::StepOutputs | MergedLimit::PipelineRows)
+                ));
+                prefix
+            })
+            .collect()
+    };
+    let selector = continue_selector_intersect_prefix(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        limits,
+        None,
+        &files,
+        prefixes(),
+        CodeQueryExecutionScope::whole_workspace(),
+    )
+    .into_merged_rows(&query);
+    assert_eq!(
+        selector.step_output_caps.len(),
+        selector.budgeted_work.step_outputs.as_ref().unwrap().len()
+    );
+    assert_eq!(selector.reached_limit(&limits, query.limit), None);
+    let detailed = continue_intersect_prefix(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        limits,
+        None,
+        &files,
+        prefixes(),
+        CodeQueryExecutionScope::whole_workspace(),
+    )
+    .into_merged_rows(&query);
+    assert_eq!(
+        detailed.step_output_caps.len(),
+        detailed.budgeted_work.step_outputs.as_ref().unwrap().len()
+    );
+    assert_eq!(detailed.reached_limit(&limits, query.limit), None);
+    let whole = whole_execution(&workspace, &query);
+    assert_eq!(
+        selector
+            .items
+            .iter()
+            .map(|row| (&row.path, &row.terminal))
+            .collect::<Vec<_>>(),
+        projected(&whole.result.results)
+            .iter()
+            .map(|row| (&row.path, &row.terminal))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        detailed
+            .items
+            .iter()
+            .map(|row| (&row.path, &row.terminal))
+            .collect::<Vec<_>>(),
+        selector
+            .items
+            .iter()
+            .map(|row| (&row.path, &row.terminal))
+            .collect::<Vec<_>>()
+    );
+    let withheld = continue_selector_intersect_prefix(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        limits,
+        None,
+        &files,
+        Vec::new(),
+        CodeQueryExecutionScope::whole_workspace(),
+    )
+    .into_merged_rows(&query);
+    assert!(withheld.truncated);
+    assert!(withheld.reached_limit(&limits, query.limit).is_some());
+}

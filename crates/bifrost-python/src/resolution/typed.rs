@@ -1990,6 +1990,13 @@ pub(super) fn produce(
                     "__get__" | "__set__" | "__delete__" => {
                         PythonNativeMemberRole::DescriptorCandidate
                     }
+                    // Python gives these undecorated definitions class/static binding:
+                    // the first parameter is the class object, never an instance.
+                    // Only receiver classification reads this stored code, so it must
+                    // not say the parameter is an ordinary instance receiver (#21936).
+                    "__new__" | "__init_subclass__" | "__class_getitem__" => {
+                        PythonNativeMemberRole::ClassMethodCandidate
+                    }
                     _ => PythonNativeMemberRole::OrdinaryFunction,
                 }
             }

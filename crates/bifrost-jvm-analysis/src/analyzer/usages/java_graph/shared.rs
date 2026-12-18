@@ -1,5 +1,6 @@
 use crate::analyzer::usages::java_graph::build_java_edges;
 use crate::analyzer::usages::java_graph::{java_cache_omission, java_source_omission};
+use brokk_bifrost_analysis::analyzer::usages::inverted_edges::RootedUsageEdges;
 
 use crate::analyzer::usages::java_graph::build_java_file_cache_evidence;
 
@@ -581,7 +582,7 @@ impl<'a> JavaEdgeResolver<'a> {
         analyzer: &dyn IAnalyzer,
         callers: &HashSet<String>,
         keep_file: F,
-    ) -> UsageEdges
+    ) -> RootedUsageEdges
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {

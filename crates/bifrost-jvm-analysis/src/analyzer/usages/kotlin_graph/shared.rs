@@ -9,6 +9,7 @@
 //! and dead code. Both drive the same receiver typing, member lookup, and name
 //! ladder through `super::resolver::KotlinResolutionCtx`.
 
+use brokk_bifrost_analysis::analyzer::usages::inverted_edges::RootedUsageEdges;
 use brokk_bifrost_core::analyzer::usages::accumulator::UsageAccumulator;
 
 use brokk_bifrost_jvm::kotlin::graph::KotlinGraphSource;
@@ -219,10 +220,11 @@ impl KotlinQueryResolver {
         }
 
         // A reference the scan could not prove is reported in its own channel
-        // rather than as a proven hit or as silence. A type reference never
-        // lands there — a written type either resolves to the target or does not,
-        // with no receiver to be uncertain about — but a call through a receiver
-        // whose type could not be established does.
+        // rather than as a proven hit or as silence. A call through a receiver
+        // whose type could not be established lands there, and so does a type
+        // name in a Java file that competing on-demand imports leave
+        // ambiguous between the target and a peer (the cross-language scan
+        // above).
         GraphUsageOutcome::source_incomplete(
             target,
             usages.finish(target, scan_scope.max_unproven()),
@@ -423,7 +425,7 @@ impl<'a> KotlinEdgeResolver<'a> {
         token: QueryToken<'_>,
         callers: &HashSet<String>,
         keep_file: F,
-    ) -> UsageEdges
+    ) -> RootedUsageEdges
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {

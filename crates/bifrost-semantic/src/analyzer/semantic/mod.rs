@@ -43,6 +43,8 @@ pub mod ir;
 pub mod leases;
 #[doc(hidden)]
 pub mod lowering;
+#[doc(hidden)]
+pub mod operand_obligations;
 pub mod oracle;
 pub mod partial_flow;
 pub mod property_reaching;

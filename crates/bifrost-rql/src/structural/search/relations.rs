@@ -2190,7 +2190,7 @@ pub(super) struct EnclosingPatternEvaluator<'a> {
 }
 
 struct EnclosingFile<'a> {
-    provider: &'a dyn StructuralFactProvider,
+    provider_capabilities: super::super::matcher::MatcherProviderCapabilities,
     facts: Arc<FileFacts>,
     declarations: HashMap<Range, Vec<u32>>,
     signature: Option<FileCallableSignatureOracle<'a>>,
@@ -2327,7 +2327,11 @@ impl<'a> EnclosingPatternEvaluator<'a> {
                     .constrains_callable_signature()
                     .then(|| FileCallableSignatureOracle::for_file(analyzer, owner.source()));
                 Some(EnclosingFile {
-                    provider,
+                    provider_capabilities:
+                        super::super::matcher::MatcherProviderCapabilities::from_provider(
+                            provider,
+                            crate::structural::capabilities::pattern_constrains_kwargs(pattern),
+                        ),
                     facts,
                     declarations,
                     signature,
@@ -2345,7 +2349,7 @@ impl<'a> EnclosingPatternEvaluator<'a> {
             return None;
         };
         let incomplete = super::super::matcher::CallableSignatureIncomplete::default();
-        incomplete.set_provider(file.provider);
+        incomplete.set_provider_capabilities(file.provider_capabilities);
         let previous_work = budget.fact_nodes.saturating_add(budget.examined_references);
         let mut examined = u64::try_from(previous_work).unwrap_or(u64::MAX);
         let mut budget_stopped = false;

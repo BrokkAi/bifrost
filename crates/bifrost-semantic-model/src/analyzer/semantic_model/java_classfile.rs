@@ -409,6 +409,25 @@ fn lower_java_api_facts(
                 .signature
                 .as_ref()
                 .map_or(&[], |signature| signature.type_parameters.as_slice());
+            // For a certified Java self-return, hash the outer return type by
+            // the owning class's canonical JVM name, as binary lowering does
+            // before certification. The signature keeps the declared type.
+            // This is the Java-source case of #21630's rule that a declared
+            // type hashes by its canonical name.
+            let identity_return = member.signature.as_ref().and_then(|signature| {
+                signature.returns.as_ref().map(|returns| match returns {
+                    TypeRef::Declared {
+                        id,
+                        arguments,
+                        nullable,
+                    } if id == &type_id => TypeRef::Named {
+                        name: owner_name.clone(),
+                        arguments: arguments.clone(),
+                        nullable: *nullable,
+                    },
+                    other => other.clone(),
+                })
+            });
             let id = member_declaration_id(MemberIdentity {
                 owner_id: &type_id,
                 kind: member.member_kind,
@@ -419,10 +438,7 @@ fn lower_java_api_facts(
                 parameter_types: &parameter_types,
                 parameter_variadics: &[],
                 extension_receiver: None,
-                return_type: member
-                    .signature
-                    .as_ref()
-                    .and_then(|signature| signature.returns.as_ref()),
+                return_type: identity_return.as_ref(),
                 method_type_parameters,
                 type_parameter_bounds: &member.type_parameter_bounds,
             });

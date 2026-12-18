@@ -1993,8 +1993,10 @@ impl ExternalSummaryTarget {
         // The opaque Python binding relates an actual locator carrying a
         // typed call-mapping namespace to its artifact-qualified formal
         // locator. Their declaration prefixes intentionally differ. A default
-        // may leave formal slots without actuals, so the map is injective into
-        // the formal slots rather than necessarily a full permutation.
+        // may leave formal slots without actuals, so the map need not be a
+        // full permutation. Several actuals may share one (rest) formal, but
+        // only if no port of the summary names that formal; the caller checks
+        // that with `mapped_summary_uses_supported_transfer_ports`.
         actual_last.kind() == formal_last.kind()
             && actual_last.name() == formal_last.name()
             && actual_last.anchor() == formal_last.anchor()
@@ -2002,27 +2004,15 @@ impl ExternalSummaryTarget {
     }
 }
 
+/// Every entry names a formal slot. A rest formal binds any number of actuals,
+/// so entries may repeat and the map may be longer than the formal count; a
+/// repeated formal that a summary port names is rejected by
+/// `mapped_summary_uses_supported_transfer_ports`.
 fn is_valid_actual_to_formal_mapping(mapping: &[u32], formal_parameter_count: u32) -> bool {
-    if u32::try_from(mapping.len()).is_err() {
-        return false;
-    }
-    let Ok(formal_parameter_count) = usize::try_from(formal_parameter_count) else {
-        return false;
-    };
-    if mapping.len() > formal_parameter_count {
-        return false;
-    }
-    let mut seen = vec![false; formal_parameter_count];
-    mapping.iter().all(|formal| {
-        let Ok(index) = usize::try_from(*formal) else {
-            return false;
-        };
-        if index >= seen.len() || seen[index] {
-            return false;
-        }
-        seen[index] = true;
-        true
-    })
+    u32::try_from(mapping.len()).is_ok()
+        && mapping
+            .iter()
+            .all(|formal| *formal < formal_parameter_count)
 }
 
 fn is_identity_actual_to_formal_mapping(mapping: &[u32]) -> bool {
@@ -2038,13 +2028,18 @@ fn is_identity_actual_to_formal_mapping(mapping: &[u32]) -> bool {
 /// effect against the transfer's formal ports, so any effect whose ports are
 /// formal parameters, the receiver or a return is mapping-independent. A
 /// capture or heap port, and a concurrency effect, has no proven translation.
+/// A parameter port is read through at most one actual: a formal that several
+/// actuals share (a rest formal) cannot be named by any port, because call-site
+/// readers take the single actual bound to a port's formal.
 fn mapped_summary_uses_supported_transfer_ports(
     summary: &SemanticProcedureSummary,
     formal_parameter_count: usize,
+    mapping: &[u32],
 ) -> bool {
     let supported = |port: &SummaryPort| match port.root() {
         SummaryPort::Parameter(ordinal) => {
-            usize::try_from(*ordinal).is_ok_and(|ordinal| ordinal < formal_parameter_count)
+            usize::try_from(*ordinal).is_ok_and(|index| index < formal_parameter_count)
+                && mapping.iter().filter(|formal| *formal == ordinal).count() <= 1
         }
         SummaryPort::Capture(_) | SummaryPort::Heap(_) => false,
         SummaryPort::Receiver
@@ -2093,6 +2088,9 @@ fn push_call_shape_fingerprint(bytes: &mut Vec<u8>, shape: ExternalSummaryCallSh
     }
     if shape.authority == ExternalSummaryShapeAuthority::ResolverValidated {
         bytes.extend_from_slice(b"bifrost.external-summary-resolver-validated-shape.v1\0");
+    }
+    if shape.authority == ExternalSummaryShapeAuthority::PossibleRuntimeTarget {
+        bytes.extend_from_slice(b"bifrost.external-summary-possible-shape.v1\0");
     }
 }
 
@@ -2215,6 +2213,7 @@ pub enum ExternalSummaryShapeAuthority {
     #[default]
     Unchecked,
     ResolverValidated,
+    PossibleRuntimeTarget,
 }
 
 /// How one bound target's call actuals reach its summary's formals.
@@ -2340,14 +2339,22 @@ impl ExternalSemanticSummarySet {
                 Some(mapping) if receiver_binds_first_formal => {
                     formal_parameter_count.is_some_and(|formal_count| {
                         actual.is_receiver_first_alias_of(&formal, mapping)
-                            && mapped_summary_uses_supported_transfer_ports(&summary, formal_count)
+                            && mapped_summary_uses_supported_transfer_ports(
+                                &summary,
+                                formal_count,
+                                mapping,
+                            )
                     })
                 }
                 None if receiver_binds_first_formal => false,
                 Some(mapping) => formal_parameter_count.is_some_and(|formal_count| {
                     actual.is_mapped_call_shape_alias_of(&formal, mapping)
                         && (is_identity_actual_to_formal_mapping(mapping)
-                            || mapped_summary_uses_supported_transfer_ports(&summary, formal_count))
+                            || mapped_summary_uses_supported_transfer_ports(
+                                &summary,
+                                formal_count,
+                                mapping,
+                            ))
                 }),
                 None => actual.is_call_shape_alias_of(&formal),
             };
@@ -2365,7 +2372,11 @@ impl ExternalSemanticSummarySet {
                 summary,
                 actual_to_formal,
                 receiver_binds_first_formal,
-                authority: ExternalSummaryShapeAuthority::ResolverValidated,
+                authority: if binding.possible_runtime_target {
+                    ExternalSummaryShapeAuthority::PossibleRuntimeTarget
+                } else {
+                    ExternalSummaryShapeAuthority::ResolverValidated
+                },
             });
         }
         Self::try_new_entries(entries, compatibility)
@@ -2414,7 +2425,11 @@ impl ExternalSemanticSummarySet {
              }| {
                 *target != ExternalSummaryTarget::from_summary(summary)
                     || mapping.is_some()
-                    || matches!(authority, ExternalSummaryShapeAuthority::ResolverValidated)
+                    || matches!(
+                        authority,
+                        ExternalSummaryShapeAuthority::ResolverValidated
+                            | ExternalSummaryShapeAuthority::PossibleRuntimeTarget
+                    )
             },
         );
         let mut bytes = Vec::with_capacity(48usize.saturating_add(entries.len() * 64));
@@ -3971,12 +3986,15 @@ mod external_summary_mapping_tests {
     use super::is_valid_actual_to_formal_mapping;
 
     #[test]
-    fn actual_to_formal_maps_can_omit_defaulted_formals_but_must_be_injective() {
+    fn actual_to_formal_maps_can_omit_defaulted_formals_and_repeat_a_rest_formal() {
         assert!(is_valid_actual_to_formal_mapping(&[0], 2));
         assert!(is_valid_actual_to_formal_mapping(&[0, 2], 3));
+        assert!(is_valid_actual_to_formal_mapping(&[0, 1], 2));
         assert!(is_valid_actual_to_formal_mapping(&[], 2));
+        // Several actuals share the rest formal 1, even past the formal count.
+        assert!(is_valid_actual_to_formal_mapping(&[0, 1, 1], 6));
+        assert!(is_valid_actual_to_formal_mapping(&[1; 7], 6));
         assert!(!is_valid_actual_to_formal_mapping(&[2], 2));
-        assert!(!is_valid_actual_to_formal_mapping(&[0, 0], 2));
         assert!(!is_valid_actual_to_formal_mapping(&[0, 1, 2], 2));
     }
 }

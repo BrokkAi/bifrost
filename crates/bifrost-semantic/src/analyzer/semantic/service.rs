@@ -1394,14 +1394,16 @@ pub fn publish_lowered(
     request: &mut SemanticRequest<'_>,
 ) -> Result<SemanticOutcome<Arc<SemanticArtifact>>, SemanticProviderError> {
     staged_budget.share_construction_from(request.budget);
+    let live_source_coverage = base_publication.is_none() && construction_peak.is_none();
     macro_rules! publish_parts {
-        ($parts:expr, $work:expr) => {{
+        ($parts:expr, $work:expr, $live_source_coverage:expr) => {{
             let publication = match publish(
                 retention_budget,
                 key.clone(),
                 capabilities.clone(),
                 base_publication,
                 construction_peak,
+                $live_source_coverage,
                 request.budget.lowering_memory().cloned(),
                 $parts,
                 &mut staged_budget,
@@ -1464,7 +1466,7 @@ pub fn publish_lowered(
 
     match lowered {
         SemanticOutcome::Complete { value, work } => {
-            let artifact = publish_parts!(value, work);
+            let artifact = publish_parts!(value, work, live_source_coverage);
             let total_work = source_work
                 .component_max(work)
                 .component_max(artifact.work());
@@ -1490,7 +1492,7 @@ pub fn publish_lowered(
             })
         }
         SemanticOutcome::Ambiguous { candidates, work } => {
-            let candidates = publish_parts!(candidates, work);
+            let candidates = publish_parts!(candidates, work, false);
             let total_work = source_work
                 .component_max(work)
                 .component_max(candidates.work());
@@ -1504,7 +1506,7 @@ pub fn publish_lowered(
         }
         SemanticOutcome::Unknown { partial, work } => {
             let partial = match partial {
-                Some(partial) => Some(publish_parts!(partial, work)),
+                Some(partial) => Some(publish_parts!(partial, work, false)),
                 None => None,
             };
             let artifact_work = partial
@@ -1534,7 +1536,7 @@ pub fn publish_lowered(
             work,
         } => {
             let partial = match partial {
-                Some(partial) => Some(publish_parts!(partial, work)),
+                Some(partial) => Some(publish_parts!(partial, work, false)),
                 None => None,
             };
             let artifact_work = partial
@@ -1561,7 +1563,7 @@ pub fn publish_lowered(
             }
         }
         SemanticOutcome::Unproven { partial, work } => {
-            let partial = publish_parts!(partial, work);
+            let partial = publish_parts!(partial, work, false);
             let total_work = source_work
                 .component_max(work)
                 .component_max(partial.work());
@@ -1579,7 +1581,7 @@ pub fn publish_lowered(
             work,
         } => {
             let partial = match partial {
-                Some(partial) => Some(publish_parts!(partial, work)),
+                Some(partial) => Some(publish_parts!(partial, work, false)),
                 None => None,
             };
             let artifact_work = partial
@@ -1614,7 +1616,7 @@ pub fn publish_lowered(
         }
         SemanticOutcome::Cancelled { partial, work } => {
             let partial = match partial {
-                Some(partial) => Some(publish_parts!(partial, work)),
+                Some(partial) => Some(publish_parts!(partial, work, false)),
                 None => None,
             };
             let artifact_work = partial
@@ -1665,6 +1667,7 @@ fn publish(
     capabilities: SemanticCapabilities,
     base_publication: Option<(crate::analyzer::semantic::StableDigest, Box<[u32]>)>,
     construction_peak: Option<u64>,
+    live_source_coverage: bool,
     lowering_memory: Option<Arc<Mutex<super::LoweringMemory>>>,
     parts: Vec<ProcedureSemanticsParts>,
     budget: &mut crate::analyzer::semantic::SemanticBudget,
@@ -1672,6 +1675,14 @@ fn publish(
 ) -> Result<Publication, SemanticProviderError> {
     let built = if construction_peak.is_some() {
         SemanticArtifact::try_new_with_prepaid_validation(
+            key,
+            capabilities,
+            parts,
+            budget,
+            cancellation,
+        )
+    } else if live_source_coverage && base_publication.is_none() {
+        SemanticArtifact::try_new_with_live_source_coverage_and_budget(
             key,
             capabilities,
             parts,
@@ -2852,6 +2863,7 @@ mod cached_semantic_artifact_reclaim_forwarding {
                 Default::default(),
                 None,
                 None,
+                false,
                 lowering,
                 vec![],
                 &mut budget,
@@ -2963,6 +2975,7 @@ mod cached_semantic_artifact_reclaim_forwarding {
             Default::default(),
             None,
             Some(123),
+            false,
             lowered,
             vec![],
             &mut budget,
@@ -2999,6 +3012,7 @@ mod cached_semantic_artifact_reclaim_forwarding {
             Default::default(),
             None,
             None,
+            false,
             lowering,
             vec![],
             &mut budget,

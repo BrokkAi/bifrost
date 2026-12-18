@@ -733,8 +733,13 @@ pub fn find_files_containing(
 /// A walk that failed under part of the tree still searches the files it did
 /// enumerate, so one unreadable directory does not erase the whole answer.
 fn listed_files(project: &dyn Project) -> (BTreeSet<ProjectFile>, Vec<String>) {
-    match project.all_files() {
-        Ok(files) => (files, Vec::new()),
+    match project.all_files_with_omissions() {
+        Ok(listing) => {
+            let reasons = listing.omissions().iter().filter(|row|
+                row.reason == brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason::WalkError
+            ).map(|row| format!("workspace listing incomplete at {}", row.path.display())).collect();
+            (listing.files().as_ref().clone(), reasons)
+        }
         Err(err) => (
             PartialWorkspaceListing::files_of(&err)
                 .cloned()

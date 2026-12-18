@@ -171,7 +171,7 @@ checksum = "36f64beae40a84da1b4b26ff2761a5b895c12adc41dc25aaee1c4f2bbfe97a6e"
 
 [[package]]
 name = "brokk-bifrost"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "bincode",
  "brokk-bifrost-analysis",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-analysis"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "arc-swap",
  "brokk-bifrost-core",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-core"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "bincode",
  "brokk-bifrost-test-macros",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-cpp"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-cpp-analysis"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-csharp"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-csharp-analysis"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-flow"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-flow-api"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-flow-lib"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -475,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-go"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-go-analysis"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -504,6 +504,7 @@ dependencies = [
  "brokk-bifrost-store",
  "brokk-bifrost-test-macros",
  "git2",
+ "libc",
  "rusqlite",
  "schemars",
  "semver",
@@ -517,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-js-ts"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -536,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-js-ts-analysis"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -561,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-jvm"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -578,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-jvm-analysis"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -607,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-language-registry"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -627,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-mcp"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -668,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-php"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -684,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-php-analysis"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -704,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-policy"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -740,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-policy-api"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -762,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-python"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -777,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-python-analysis"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -810,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-python-ext"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost",
  "pyo3",
@@ -820,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-resolution"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-go",
@@ -844,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-resolution-api"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-go",
@@ -866,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-rql"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -912,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-rql-api"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -933,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-ruby"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -946,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-ruby-analysis"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -967,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-runtime"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-flow",
@@ -989,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-rust"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -1012,7 +1013,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-rust-analysis"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -1045,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-semantic"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-cpp",
@@ -1070,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-semantic-api"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -1085,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-semantic-model"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-cpp",
@@ -1120,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-semantic-packs"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-csharp-analysis",
@@ -1156,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-store"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "bincode",
  "brokk-bifrost-core",
@@ -1205,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-store-api"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-semantic-api",
@@ -1217,14 +1218,14 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-test-macros"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "workspace-hack",
 ]
 
 [[package]]
 name = "brokk-bifrost-tools"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",

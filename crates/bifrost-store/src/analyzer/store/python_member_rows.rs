@@ -213,6 +213,22 @@ fn code<T: PartialEq>(variants: &[T], value: &T) -> i64 {
         .expect("known source variant") as i64
 }
 
+/// The persisted code of one member role, in the order the rows are written.
+pub(crate) fn member_role_code(role: PythonNativeMemberRole) -> i64 {
+    code(
+        &[
+            PythonNativeMemberRole::OrdinaryFunction,
+            PythonNativeMemberRole::ClassMethodCandidate,
+            PythonNativeMemberRole::StaticMethodCandidate,
+            PythonNativeMemberRole::PropertyCandidate,
+            PythonNativeMemberRole::DescriptorCandidate,
+            PythonNativeMemberRole::OrdinaryValue,
+            PythonNativeMemberRole::Unknown,
+        ],
+        &role,
+    )
+}
+
 pub(crate) fn decorator_role_code(role: PythonNativeDecoratorRole) -> i64 {
     code(
         &[
@@ -1249,25 +1265,452 @@ pub fn implicit_inputs(
     }))
 }
 
-/// The retained role identifies a direct class-body function and its first
-/// positional parameter. Decorator spellings remain observations, never proof.
-/// Implicit static/class hooks stay open until their special binding is modeled.
-#[doc(hidden)]
+/// How one decorated class-body function binds after its whole decorator
+/// stack is applied. `Unknown` absorbs: one unproven decorator poisons the
+/// stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PythonAccessRole {
+    Function,
+    ClassMethod,
+    StaticMethod,
+    Property,
+    /// `functools.cached_property`: the function keeps its first-argument
+    /// binding, but the member is a non-data descriptor and no accessor chains
+    /// off it.
+    CachedProperty,
+    Value,
+    Unknown,
+}
+
+// Immutable inputs are shared only within one query. The decorator list is
+// ordered outermost first; decorators apply inside out.
+#[derive(Debug)]
+pub(crate) struct PythonMemberRoleInputs {
+    pub(crate) kind: u32,
+    pub(crate) parameter: Option<u32>,
+    pub(crate) site: u32,
+    pub(crate) owner: u32,
+    pub(crate) scope: u32,
+    pub(crate) start: usize,
+    pub(crate) function: bool,
+    pub(crate) decorators: Vec<PythonDecoratorInput>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PythonDecoratorInput {
+    /// The decorator expression's reference. Absent when the expression is not
+    /// a reference (a call such as `vendor.hook(1)`): that decorator is an
+    /// unmodelled transformation and poisons the stack.
+    Reference(Option<u32>),
+    /// A structural `@x.getter`, `@x.setter` or `@x.deleter` with its bare
+    /// receiver reference, when that receiver is a plain class-scope name.
+    PropertyAccessor(Option<u32>),
+}
+
+/// The decorator evidence one proof reads. Every answer is read-only and
+/// already settled; the proof never resolves a reference itself.
+pub(crate) trait DecoratorEvidence {
+    /// The selected binding of `reference`, `None` until it settles. A reader
+    /// that exposes answers also demands every reference asked about.
+    fn answer(
+        &self,
+        reference: SemanticId,
+    ) -> Option<crate::analyzer::resolution::fact_source::SettledReferenceAnswer>;
+    fn model_symbol(
+        &self,
+        token: SemanticId,
+    ) -> Result<Option<crate::analyzer::resolution::fact_source::ConditionalModelSymbol>>;
+    fn role_inputs(
+        &self,
+        definition: SemanticId,
+    ) -> Result<Option<std::rc::Rc<PythonMemberRoleInputs>>>;
+    fn selection(&self) -> &SelectedResolutionMountInventory<'_>;
+    /// False once the work is cancelled or out of budget.
+    fn step(&self) -> bool;
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DecoratorProof {
+    pub(crate) role: PythonAccessRole,
+    pub(crate) completion: ResolutionCompletion,
+}
+
+/// A reduced definition with the class-body position an accessor checks.
+#[derive(Clone, Debug)]
+pub(crate) struct ProvenDefinition {
+    proof: DecoratorProof,
+    owner: u32,
+    scope: u32,
+    start: usize,
+}
+
+/// The definitions reduced for one set of settled answers.
+pub(crate) type ProvenDefinitions = crate::hash::HashMap<SemanticId, ProvenDefinition>;
+
+#[derive(Debug)]
+pub(crate) enum DecoratorPoll {
+    /// The innermost decorator reference with no settled answer yet.
+    Need(SemanticId),
+    Ready(DecoratorProof),
+    Cancelled,
+}
+
+/// Identities come from the shared language universe, never source spelling.
+pub(crate) fn python_builtin_identity(
+    selection: &SelectedResolutionMountInventory<'_>,
+    name: &str,
+) -> Option<SemanticId> {
+    use crate::analyzer::resolution::universe;
+    universe::lookup(
+        crate::analyzer::Language::Python,
+        ResolutionNamespace::TypeOrValue,
+        name,
+    )
+    .map(|entry| {
+        SemanticId::shared_name(
+            selection
+                .shared_names()
+                .intern(universe::identity_digest(entry)),
+        )
+    })
+}
+
+/// The admitted stdlib function decorator a selected model declaration is.
+fn admitted_function_decorator(
+    symbol: &crate::analyzer::resolution::fact_source::ConditionalModelSymbol,
+) -> Option<brokk_bifrost_python::intrinsics::FunctionDecoratorEffect> {
+    if symbol.ambiguous {
+        return None;
+    }
+    brokk_bifrost_python::intrinsics::BINDING_PRESERVING_FUNCTION_DECORATORS
+        .iter()
+        .find(|entry| {
+            let kind_matches = if entry.class {
+                symbol.class
+            } else {
+                symbol.function
+            };
+            kind_matches
+                && symbol
+                    .qualified_name
+                    .strip_prefix(entry.module)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    == Some(entry.member)
+        })
+        .map(|entry| entry.effect)
+}
+
+/// Reduces one function's decorator stack inside out. The bare `property`,
+/// `classmethod` and `staticmethod` builtins and the admitted stdlib decorators
+/// of `BINDING_PRESERVING_FUNCTION_DECORATORS` (identified by their selected
+/// model declaration) transform a function; a structural accessor transforms
+/// it only when its bare receiver selects exactly one earlier definition of
+/// the same class body whose own stack proves a property. Anything else
+/// (an unresolved or ambiguous answer, a shadowed name, a call decorator, an
+/// unmodelled decorator) makes the role `Unknown`.
+///
+/// Each decorator visited is charged through `DecoratorEvidence::step`. `proven`
+/// holds the definitions already reduced for these answers, including every
+/// earlier definition an accessor reached; the root is added when it is ready.
+pub(crate) fn decorator_role(
+    evidence: &dyn DecoratorEvidence,
+    definition: SemanticId,
+    inputs: &std::rc::Rc<PythonMemberRoleInputs>,
+    proven: &mut ProvenDefinitions,
+) -> Result<DecoratorPoll> {
+    use brokk_bifrost_python::intrinsics::FunctionDecoratorEffect;
+    struct Frame {
+        definition: SemanticId,
+        inputs: std::rc::Rc<PythonMemberRoleInputs>,
+        remaining: usize,
+        proof: DecoratorProof,
+    }
+    let frame = |definition, inputs: std::rc::Rc<PythonMemberRoleInputs>| Frame {
+        definition,
+        remaining: inputs.decorators.len(),
+        proof: DecoratorProof {
+            role: if inputs.function {
+                PythonAccessRole::Function
+            } else {
+                PythonAccessRole::Value
+            },
+            completion: ResolutionCompletion::Complete,
+        },
+        inputs,
+    };
+    if let Some(known) = proven.get(&definition) {
+        return Ok(DecoratorPoll::Ready(known.proof.clone()));
+    }
+    let mut stack = vec![frame(definition, std::rc::Rc::clone(inputs))];
+    while let Some(current) = stack.last_mut() {
+        if !evidence.step() {
+            return Ok(DecoratorPoll::Cancelled);
+        }
+        let mount = current.definition.ordinal().expect("source member mount");
+        let Some(position) = current.remaining.checked_sub(1) else {
+            let current = stack.pop().expect("completed role frame");
+            let proof = current.proof.clone();
+            proven.insert(
+                current.definition,
+                ProvenDefinition {
+                    proof: current.proof,
+                    owner: current.inputs.owner,
+                    scope: current.inputs.scope,
+                    start: current.inputs.start,
+                },
+            );
+            if stack.is_empty() {
+                return Ok(DecoratorPoll::Ready(proof));
+            }
+            continue;
+        };
+        let decorator = current.inputs.decorators[position];
+        current.remaining = position;
+        let reference = match decorator {
+            PythonDecoratorInput::Reference(Some(key))
+            | PythonDecoratorInput::PropertyAccessor(Some(key)) => SemanticId::local(mount, key),
+            PythonDecoratorInput::Reference(None)
+            | PythonDecoratorInput::PropertyAccessor(None) => {
+                current.proof.role = PythonAccessRole::Unknown;
+                continue;
+            }
+        };
+        let Some(answer) = evidence.answer(reference) else {
+            return Ok(DecoratorPoll::Need(reference));
+        };
+        current.proof.completion = current.proof.completion.combine(&answer.completion);
+        let selected = (answer.completion == ResolutionCompletion::Complete
+            && answer.targets.len() == 1)
+            .then(|| answer.targets[0]);
+        if matches!(decorator, PythonDecoratorInput::PropertyAccessor(_)) {
+            // An accessor extends an earlier property over a plain function.
+            if current.proof.role != PythonAccessRole::Function {
+                current.proof.role = PythonAccessRole::Unknown;
+                continue;
+            }
+            let Some(target) =
+                selected.filter(|target| target.ordinal() == current.definition.ordinal())
+            else {
+                current.proof.role = PythonAccessRole::Unknown;
+                continue;
+            };
+            // A definition already reduced for these answers is reused without
+            // reading its rows again.
+            if let Some(known) = proven.get(&target) {
+                if known.owner == current.inputs.owner
+                    && known.scope == current.inputs.scope
+                    && known.start < current.inputs.start
+                {
+                    current.proof.completion =
+                        current.proof.completion.combine(&known.proof.completion);
+                    current.proof.role = if known.proof.role == PythonAccessRole::Property {
+                        PythonAccessRole::Property
+                    } else {
+                        PythonAccessRole::Unknown
+                    };
+                } else {
+                    current.proof.role = PythonAccessRole::Unknown;
+                }
+                continue;
+            }
+            let prior = evidence.role_inputs(target)?.filter(|prior| {
+                prior.owner == current.inputs.owner
+                    && prior.scope == current.inputs.scope
+                    && prior.start < current.inputs.start
+            });
+            let Some(input) = prior else {
+                current.proof.role = PythonAccessRole::Unknown;
+                continue;
+            };
+            // Reduce the earlier definition first, then visit this accessor
+            // again with its proof. The earlier start strictly decreases.
+            current.remaining = position + 1;
+            stack.push(frame(target, input));
+            continue;
+        }
+        let role = current.proof.role;
+        current.proof.role = match (role, selected) {
+            (PythonAccessRole::Function, Some(target)) => {
+                if python_builtin_identity(evidence.selection(), "classmethod") == Some(target) {
+                    PythonAccessRole::ClassMethod
+                } else if python_builtin_identity(evidence.selection(), "staticmethod")
+                    == Some(target)
+                {
+                    PythonAccessRole::StaticMethod
+                } else if python_builtin_identity(evidence.selection(), "property") == Some(target)
+                {
+                    PythonAccessRole::Property
+                } else {
+                    match evidence
+                        .model_symbol(target)?
+                        .as_ref()
+                        .and_then(admitted_function_decorator)
+                    {
+                        Some(FunctionDecoratorEffect::PreservesFunction) => {
+                            PythonAccessRole::Function
+                        }
+                        Some(FunctionDecoratorEffect::CachedProperty) => {
+                            PythonAccessRole::CachedProperty
+                        }
+                        None => PythonAccessRole::Unknown,
+                    }
+                }
+            }
+            _ => PythonAccessRole::Unknown,
+        };
+    }
+    unreachable!("root role frame returns its proof")
+}
+
+/// One member's role inputs. A decorator whose expression has no reference
+/// site (a call, for example) is kept as an unreferenced decorator so the
+/// stack cannot silently shrink.
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-pub fn receiver_seed(
+fn load_member_role_inputs(
+    selection: &SelectedResolutionMountInventory<'_>,
+    definition: SemanticId,
+) -> Result<Option<PythonMemberRoleInputs>> {
+    let (Some(ordinal), Some(key)) = (definition.ordinal(), definition.local_key()) else {
+        return Ok(None);
+    };
+    let mount = selection.mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
+    let conn = selection.connection();
+    let metadata = conn.prepare_cached(
+        "SELECT role.kind,param.semantic_key,role.member,role.owner,site.scope,site.start_byte,role.callable IS NOT NULL
+         FROM resolution_semantic_sites semantic
+         JOIN python_member_member_roles role ON role.blob_id=semantic.blob_id AND role.member=semantic.source_site
+         JOIN python_member_sites site ON site.blob_id=role.blob_id AND site.site=role.member
+         LEFT JOIN resolution_semantic_sites param ON param.blob_id=role.blob_id
+          AND param.source_site=role.receiver_parameter AND param.semantic_role='definition'
+         WHERE semantic.blob_id=?1 AND semantic.semantic_key=?2 AND semantic.semantic_role='definition'"
+    )?.query_row(params![mount.blob_id(),key], |row| Ok(PythonMemberRoleInputs {
+        kind: row.get(0)?, parameter: row.get(1)?, site: row.get(2)?, owner: row.get(3)?,
+        scope: row.get(4)?, start: row.get(5)?, function: row.get(6)?, decorators: Vec::new(),
+    })).optional()?;
+    let Some(mut input) = metadata else {
+        return Ok(None);
+    };
+    let value_reference = super::resolution_prepare::resolution_rows::site_kind_code(
+        ResolutionSiteKind::ValueReference,
+    );
+    input.decorators = conn.prepare_cached(
+        "SELECT reference.semantic_key,
+                decorator.role IN (?3,?4,?5) AND decorator.receiver IS NOT NULL,
+                bare.semantic_key
+         FROM python_member_decorators decorator
+         LEFT JOIN resolution_semantic_sites reference ON reference.blob_id=decorator.blob_id
+          AND reference.source_site=decorator.expression_site AND reference.semantic_role='reference'
+         LEFT JOIN python_member_sites location ON location.blob_id=decorator.blob_id AND location.site=decorator.receiver
+         LEFT JOIN resolution_sites syntax ON syntax.blob_id=decorator.blob_id AND syntax.site=decorator.receiver AND syntax.site_kind=?6
+         LEFT JOIN resolution_semantic_sites bare ON bare.blob_id=syntax.blob_id AND bare.source_site=syntax.site
+          AND bare.semantic_role='reference' AND location.scope=?7
+          AND NOT EXISTS(SELECT 1 FROM resolution_qualified_routes qualified WHERE qualified.blob_id=bare.blob_id AND qualified.reference=bare.semantic_key)
+         WHERE decorator.blob_id=?1 AND decorator.declaration=?2 ORDER BY decorator.ordinal"
+    )?.query_map(params![mount.blob_id(),input.site,
+        decorator_role_code(PythonNativeDecoratorRole::PropertyGetter),
+        decorator_role_code(PythonNativeDecoratorRole::PropertySetter),
+        decorator_role_code(PythonNativeDecoratorRole::PropertyDeleter),value_reference,input.scope], |row| {
+            if row.get::<_,bool>(1)? { Ok(PythonDecoratorInput::PropertyAccessor(row.get(2)?)) }
+            else { Ok(PythonDecoratorInput::Reference(row.get(0)?)) }
+    })?.collect::<std::result::Result<Vec<_>,_>>()?;
+    Ok(Some(input))
+}
+
+/// The role inputs of one definition, read once per request.
+pub(crate) fn member_role_inputs(
+    selection: &SelectedResolutionMountInventory<'_>,
+    definition: SemanticId,
+) -> Result<Option<std::rc::Rc<PythonMemberRoleInputs>>> {
+    let (Some(ordinal), Some(key)) = (definition.ordinal(), definition.local_key()) else {
+        return Ok(None);
+    };
+    let mount = selection.mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
+    let cache_key = (mount.blob_id(), key);
+    if let Some(input) = selection.python_member_role_rows.borrow().get(&cache_key) {
+        return Ok(input.clone());
+    }
+    let input = load_member_role_inputs(selection, definition)?.map(std::rc::Rc::new);
+    assert!(
+        selection
+            .python_member_role_rows
+            .borrow_mut()
+            .insert(cache_key, input.clone())
+            .is_none()
+    );
+    Ok(input)
+}
+
+/// What the seed of one receiver parameter reads from the store. It is read
+/// once per request and shared by `receiver_seed` and `nominal_receiver`.
+#[derive(Debug)]
+pub(crate) enum PythonReceiverFacts {
+    /// This hook covers ordinary instance/class methods only. Other slots and
+    /// the excluded special class receivers have no seed.
+    NotProvided,
+    /// The parameter has several exact owner rows.
+    AmbiguousOwner,
+    Method(PythonReceiverMethod),
+}
+
+/// The first positional parameter of one direct class-body function: the slot
+/// a receiver seed may type.
+#[derive(Debug)]
+pub(crate) struct PythonReceiverMethod {
+    /// The owner class's definition key.
+    owner: u32,
+    /// The method's definition key.
+    definition: u32,
+    decorated: bool,
+    /// The parameter is written only by its own definition.
+    parameter_unchanged: bool,
+    /// The other writers of the method's name in its class body, sorted: whether
+    /// the writer is not a decorated definition (an assignment, for example),
+    /// and its definition key. A decorated writer with no definition row has no
+    /// key.
+    competing_writers: Vec<(bool, Option<u32>)>,
+    /// The parameter's own unannotated-parameter gap reasons.
+    discharged_gap_reasons: Vec<u32>,
+}
+
+/// The writers of a method's name, other than its own definition, that can
+/// change how its first parameter binds: every non-definition write and every
+/// other decorated definition. `?1` is the blob and `?2` the method's
+/// declaration site. The caller sorts and deduplicates the few rows, so the plan
+/// needs no temporary b-tree.
+pub(super) const PYTHON_RECEIVER_COMPETING_WRITERS_SQL: &str =
+    "SELECT writes.kind<>6 OR writes.authored IS NULL, semantic.semantic_key
+ FROM resolution_binding_events writes INDEXED BY resolution_binding_events_cell
+ LEFT JOIN resolution_semantic_sites semantic ON semantic.blob_id=writes.blob_id
+  AND semantic.source_site=writes.authored AND semantic.semantic_role='definition'
+ WHERE writes.blob_id=?1 AND writes.kind<>4 AND writes.slot=(
+   SELECT def.slot FROM resolution_binding_events def INDEXED BY resolution_binding_events_authored
+   WHERE def.blob_id=?1 AND def.authored=?2 AND def.kind=6 LIMIT 1)
+  AND (writes.kind<>6 OR writes.authored IS NULL OR (writes.authored<>?2 AND EXISTS(
+   SELECT 1 FROM python_member_decorators decorator
+   WHERE decorator.blob_id=writes.blob_id AND decorator.declaration=writes.authored)))";
+
+/// Whether the parameter is bound only by its own definition. `?1` is the
+/// blob, `?2` the parameter's slot and `?3` the method's declaration site.
+pub(super) const PYTHON_RECEIVER_PARAMETER_UNCHANGED_SQL: &str = "SELECT COUNT(*)=1 AND EXISTS(SELECT 1 FROM resolution_binding_events def INDEXED BY resolution_binding_events_authored
+  WHERE def.blob_id=?1 AND def.authored=?3 AND def.kind=6)
+ FROM resolution_binding_events e INDEXED BY resolution_binding_events_cell
+ WHERE e.blob_id=?1 AND e.kind<>4 AND e.slot=(
+   SELECT parameter.slot FROM resolution_declaration_types d
+   CROSS JOIN resolution_semantic_sites site ON site.blob_id=d.blob_id AND site.semantic_key=d.definition AND site.semantic_role='definition'
+   CROSS JOIN resolution_binding_events parameter INDEXED BY resolution_binding_events_authored
+     ON parameter.blob_id=d.blob_id AND parameter.authored=site.source_site
+   WHERE d.blob_id=?1 AND d.slot=?2 AND parameter.kind=0
+     AND EXISTS(SELECT 1 FROM resolution_binding_slots slot WHERE slot.blob_id=parameter.blob_id AND slot.slot=parameter.slot)
+   LIMIT 1)";
+
+/// The facts of one receiver slot, with its mount ordinal.
+#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+fn receiver_facts(
     selection: &SelectedResolutionMountInventory<'_>,
     slot: SemanticId,
-    context: &crate::analyzer::resolution::ConditionalTypeSeedContext<'_>,
-    cancellation: &CancellationToken,
-) -> Result<crate::analyzer::resolution::ConditionalTypeSeedRead> {
-    use crate::analyzer::resolution::{
-        ConditionalTypeSeed, ConditionalTypeSeedRead, ResolutionSlotValue, ResolutionTypeRef,
-    };
-    if cancellation.is_cancelled() {
-        return Ok(context.cancelled(slot));
-    }
+) -> Result<Option<(u32, std::rc::Rc<PythonReceiverFacts>)>> {
     let (Some(ordinal), Some(key)) = (slot.ordinal(), slot.local_key()) else {
-        return Ok(ConditionalTypeSeedRead::NotProvided);
+        return Ok(None);
     };
     let mount = selection.mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
     let conn = selection.connection();
@@ -1277,11 +1720,13 @@ pub fn receiver_seed(
         .borrow()
         .get(&memo_key)
         .cloned();
-    let rows = if let Some(rows) = cached {
-        rows
-    } else {
-        let rows = conn.prepare_cached(
-        "SELECT DISTINCT owner.semantic_key,role.member
+    if let Some(facts) = cached {
+        return Ok(Some((ordinal, facts)));
+    }
+    let rows = conn.prepare_cached(
+        "SELECT DISTINCT owner.semantic_key,role.member,callable.semantic_key,
+           EXISTS(SELECT 1 FROM python_member_decorators decorator
+             WHERE decorator.blob_id=role.blob_id AND decorator.declaration=role.member)
          FROM resolution_declaration_types declaration
          JOIN resolution_semantic_sites parameter ON parameter.blob_id=declaration.blob_id
            AND parameter.semantic_key=declaration.definition AND parameter.semantic_role='definition'
@@ -1298,155 +1743,364 @@ pub fn receiver_seed(
          WHERE declaration.blob_id=?1 AND declaration.slot=?2 AND declaration.role=?4
            AND member.member_name NOT IN ('__new__','__init_subclass__','__class_getitem__')")?
         .query_map(params![mount.blob_id(),key,super::python_binding_rows::NATIVE_SOURCE_FORMAT,
-            code(ALL_DECLARATION_TYPE_ROLES,&DeclarationTypeRole::Parameter)], |r| Ok((r.get::<_,u32>(0)?,r.get::<_,u32>(1)?)))?
+            code(ALL_DECLARATION_TYPE_ROLES,&DeclarationTypeRole::Parameter)], |r| Ok((
+                r.get::<_,u32>(0)?,r.get::<_,u32>(1)?,r.get::<_,u32>(2)?,r.get::<_,bool>(3)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert!(
-            selection
-                .python_receiver_rows
-                .borrow_mut()
-                .insert(memo_key, rows.clone())
-                .is_none()
-        );
-        rows
-    };
-    let [(owner, member)] = rows.as_slice() else {
-        return Ok(if rows.is_empty() {
-            // This hook covers ordinary instance/class methods only. Other
-            // slots and the excluded special class receivers have no seed.
-            ConditionalTypeSeedRead::NotProvided
-        } else {
-            context.open(
-                slot,
-                brokk_bifrost_store_api::resolution::FrozenLabel::PythonReceiverOwnerAmbiguous,
-                "The selected receiver has multiple exact owner rows",
-            )
-        });
-    };
-    let decorators = conn
-        .prepare_cached(
-            "SELECT decorator.ordinal,semantic.semantic_key FROM python_member_decorators decorator
-         LEFT JOIN resolution_semantic_sites semantic ON semantic.blob_id=decorator.blob_id
-          AND semantic.source_site=decorator.expression_site AND semantic.semantic_role='reference'
-         WHERE decorator.blob_id=?1 AND decorator.declaration=?2 ORDER BY decorator.ordinal",
-        )?
-        .query_map(params![mount.blob_id(), member], |r| {
-            Ok((r.get::<_, u32>(0)?, r.get::<_, Option<u32>>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if cancellation.is_cancelled() {
-        return Ok(context.cancelled(slot));
-    }
-    let ty = ResolutionTypeRef::new(SemanticId::local(ordinal, *owner), 0);
-    // An unchanged first parameter of an unreplaced method denotes its owner.
-    // Alternative ordinary definitions retain that identity. A value
-    // replacement or another decorated definition can change argument binding;
-    // the method's own decorator is judged by the match below.
-    let unchanged: bool = conn
-        .prepare_cached(
-            "SELECT COUNT(*)=1 AND
-                   EXISTS(SELECT 1 FROM resolution_binding_events def
-                    WHERE def.blob_id=?1 AND def.authored=?3 AND def.kind=6)
-                   AND NOT EXISTS(SELECT 1 FROM resolution_binding_events writes
-                    WHERE writes.blob_id=?1 AND writes.kind<>4 AND writes.slot=(
-                      SELECT def.slot FROM resolution_binding_events def
-                      WHERE def.blob_id=?1 AND def.authored=?3 AND def.kind=6 LIMIT 1)
-                    AND (writes.kind<>6 OR writes.authored IS NULL OR EXISTS(
-                      SELECT 1 FROM python_member_decorators decorator
-                      WHERE decorator.blob_id=writes.blob_id
-                       AND decorator.declaration=writes.authored
-                       AND writes.authored<>?3)))
-                 FROM resolution_binding_events e
-                 WHERE e.blob_id=?1 AND e.kind<>4 AND e.slot=(
-                   SELECT parameter.slot FROM resolution_binding_events parameter
-                   JOIN resolution_declaration_types d ON d.blob_id=parameter.blob_id
-                   JOIN resolution_semantic_sites site ON site.blob_id=d.blob_id
-                    AND site.semantic_key=d.definition AND site.semantic_role='definition'
-                   WHERE d.blob_id=?1 AND d.slot=?2 AND parameter.authored=site.source_site
-                    AND parameter.kind=0 AND EXISTS (
-                      SELECT 1 FROM resolution_binding_slots slot
-                      WHERE slot.blob_id=parameter.blob_id AND slot.slot=parameter.slot
-                       ) LIMIT 1)",
-        )?
-        .query_row(params![mount.blob_id(), key, *member], |row| row.get(0))?;
-    let (value, prerequisites, discharged_gap_reasons) = match decorators.as_slice() {
-        [] => {
-            let value = ResolutionSlotValue::runtime(ty, false);
-            (
-                if unchanged {
-                    value
-                } else {
-                    value.with_receiver_subclass_obligation()
-                },
-                Vec::new(),
-                Vec::new(),
-            )
-        }
-        [(_, Some(reference))] => {
-            // Only one proven classmethod can transform a function into a
-            // class-bound callable. All other/stacked transformations stay open.
-            let Some(entry) = crate::analyzer::resolution::universe::lookup(
-                crate::analyzer::Language::Python,
-                ResolutionNamespace::TypeOrValue,
-                "classmethod",
-            ) else {
-                return Ok(context.open(
-                    slot,
-                    brokk_bifrost_store_api::resolution::FrozenLabel::PythonClassmethodIdentityUnavailable,
-                    "The selected classmethod builtin identity is unavailable",
-                ));
+    let facts = match rows.as_slice() {
+        [] => PythonReceiverFacts::NotProvided,
+        [(owner, member, definition, decorated)] => {
+            let parameter_unchanged: bool = conn
+                .prepare_cached(PYTHON_RECEIVER_PARAMETER_UNCHANGED_SQL)?
+                .query_row(params![mount.blob_id(), key, *member], |row| row.get(0))?;
+            // Every consumer reads the writers only for an unchanged parameter.
+            let competing_writers = if parameter_unchanged {
+                let mut writers = conn
+                    .prepare_cached(PYTHON_RECEIVER_COMPETING_WRITERS_SQL)?
+                    .query_map(params![mount.blob_id(), *member], |row| {
+                        Ok((row.get::<_, bool>(0)?, row.get::<_, Option<u32>>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                writers.sort_unstable();
+                writers.dedup();
+                writers
+            } else {
+                Vec::new()
             };
-            let identity = SemanticId::shared_name(selection.shared_names().intern(
-                crate::analyzer::resolution::universe::identity_digest(entry),
-            ));
-            // The seed supersedes only this parameter's own unannotated-parameter
-            // gap. The shared activation removes it in the step that applies the
+            // Only a decorated method's seed discharges anything. It supersedes
+            // only this parameter's own unannotated-parameter gap. The shared activation removes it in the step that applies the
             // seed, so a failed decorator proof keeps the gap.
-            let discharged_gap_reasons = if unchanged {
+            let discharged_gap_reasons = if *decorated && parameter_unchanged {
                 let origin = super::resolution_prepare::resolution_rows::gap_origin_code(
                     crate::analyzer::resolution::LoweringGapOrigin::Extracted(
                         ResolutionGapKind::UnsupportedExpressionType,
                     ),
                 );
-                conn
-                    .prepare_cached(
+                conn.prepare_cached(
                     "SELECT DISTINCT reason.reason FROM resolution_gap_reasons reason
                      JOIN resolution_declaration_types declaration ON declaration.blob_id=reason.blob_id
                      JOIN resolution_semantic_sites parameter ON parameter.blob_id=declaration.blob_id
                       AND parameter.semantic_key=declaration.definition AND parameter.semantic_role='definition'
                      WHERE declaration.blob_id=?1 AND declaration.slot=?2 AND declaration.role=?3
                       AND reason.site=parameter.source_site AND reason.origin=?4",
-                    )?
-                    .query_map(
-                        params![
-                            mount.blob_id(),
-                            key,
-                            code(ALL_DECLARATION_TYPE_ROLES, &DeclarationTypeRole::Parameter),
-                            origin
-                        ],
-                        |row| Ok(SemanticId::local(ordinal, row.get::<_, u32>(0)?)),
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
+                )?
+                .query_map(
+                    params![
+                        mount.blob_id(),
+                        key,
+                        code(ALL_DECLARATION_TYPE_ROLES, &DeclarationTypeRole::Parameter),
+                        origin
+                    ],
+                    |row| row.get::<_, u32>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
             } else {
                 Vec::new()
             };
-            (
-                ResolutionSlotValue::type_object(ty).with_receiver_subclass_obligation(),
-                vec![(SemanticId::local(ordinal, *reference), identity)],
+            PythonReceiverFacts::Method(PythonReceiverMethod {
+                owner: *owner,
+                definition: *definition,
+                decorated: *decorated,
+                parameter_unchanged,
+                competing_writers,
                 discharged_gap_reasons,
-            )
+            })
         }
-        _ => {
+        _ => PythonReceiverFacts::AmbiguousOwner,
+    };
+    let facts = std::rc::Rc::new(facts);
+    assert!(
+        selection
+            .python_receiver_rows
+            .borrow_mut()
+            .insert(memo_key, std::rc::Rc::clone(&facts))
+            .is_none()
+    );
+    Ok(Some((ordinal, facts)))
+}
+
+/// How the receiver of a decorated method relates to the typed solver, read
+/// without any answer. The parameter's type is a candidate only; a decorator
+/// that is not proven leaves the slot open, so this never claims a value.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NominalReceiver {
+    /// Not the first parameter of one direct class-body function.
+    NotReceiver,
+    /// The parameter has several exact owner rows.
+    AmbiguousOwner,
+    /// The first parameter of one direct class-body function; `unchanged` is
+    /// whether its seed can carry no receiver-subclass obligation.
+    Candidate { unchanged: bool },
+}
+
+/// What `nominal_parameter_receiver` needs to know about a receiver seed: the
+/// structure of the seed, not its decorator proof. The proof can only remove
+/// the seed, and a missing member of any runtime receiver stays uncertain
+/// while the receiver is nominal.
+pub(crate) fn nominal_receiver(
+    selection: &SelectedResolutionMountInventory<'_>,
+    slot: SemanticId,
+) -> Result<NominalReceiver> {
+    let Some((_, facts)) = receiver_facts(selection, slot)? else {
+        return Ok(NominalReceiver::NotReceiver);
+    };
+    Ok(match &*facts {
+        PythonReceiverFacts::NotProvided => NominalReceiver::NotReceiver,
+        PythonReceiverFacts::AmbiguousOwner => NominalReceiver::AmbiguousOwner,
+        // A decorated method keeps only its opaque writers as vetoes: another
+        // decorated definition is judged when the seed is proven.
+        PythonReceiverFacts::Method(method) => NominalReceiver::Candidate {
+            unchanged: method.parameter_unchanged
+                && if method.decorated {
+                    !method.competing_writers.iter().any(|(opaque, _)| *opaque)
+                } else {
+                    method.competing_writers.is_empty()
+                },
+        },
+    })
+}
+
+/// The seed's own evidence: settled reference answers from the evaluating
+/// round, and the selected model authority.
+struct SeedEvidence<'a, 'b> {
+    selection: &'a SelectedResolutionMountInventory<'b>,
+    context: &'a crate::analyzer::resolution::ConditionalTypeSeedContext<'a>,
+    cancellation: &'a CancellationToken,
+}
+
+impl DecoratorEvidence for SeedEvidence<'_, '_> {
+    fn answer(
+        &self,
+        reference: SemanticId,
+    ) -> Option<crate::analyzer::resolution::fact_source::SettledReferenceAnswer> {
+        self.context.reference_answer(reference)
+    }
+
+    fn model_symbol(
+        &self,
+        token: SemanticId,
+    ) -> Result<Option<crate::analyzer::resolution::fact_source::ConditionalModelSymbol>> {
+        self.context.model_symbol(token, self.cancellation)
+    }
+
+    fn role_inputs(
+        &self,
+        definition: SemanticId,
+    ) -> Result<Option<std::rc::Rc<PythonMemberRoleInputs>>> {
+        member_role_inputs(self.selection, definition)
+    }
+
+    fn selection(&self) -> &SelectedResolutionMountInventory<'_> {
+        self.selection
+    }
+
+    fn step(&self) -> bool {
+        !self.cancellation.is_cancelled()
+    }
+}
+
+/// The open seed of a receiver parameter with several exact owner rows.
+pub(crate) fn receiver_owner_ambiguous(
+    context: &crate::analyzer::resolution::ConditionalTypeSeedContext<'_>,
+    slot: SemanticId,
+) -> crate::analyzer::resolution::ConditionalTypeSeedRead {
+    context.open(
+        slot,
+        brokk_bifrost_store_api::resolution::FrozenLabel::PythonReceiverOwnerAmbiguous,
+        "The selected receiver has multiple exact owner rows",
+    )
+}
+
+/// The retained role identifies a direct class-body function and its first
+/// positional parameter. A decorator's spelling is never proof: the stack is
+/// reduced inside out over the selected bindings of its references, which the
+/// evaluating round settles before this hook decides (`DecoratorPoll::Need`
+/// leaves the slot open for that round only). A stack that transforms the
+/// function into an instance method, property or cached property types the
+/// parameter as the owner's runtime value; a proven classmethod types it as
+/// the owner's class object; any other transformation stays open.
+#[doc(hidden)]
+pub fn receiver_seed(
+    selection: &SelectedResolutionMountInventory<'_>,
+    slot: SemanticId,
+    context: &crate::analyzer::resolution::ConditionalTypeSeedContext<'_>,
+    cancellation: &CancellationToken,
+) -> Result<crate::analyzer::resolution::ConditionalTypeSeedRead> {
+    use crate::analyzer::resolution::{
+        ConditionalTypeSeed, ConditionalTypeSeedRead, ResolutionSlotValue, ResolutionTypeRef,
+    };
+    if cancellation.is_cancelled() {
+        return Ok(context.cancelled(slot));
+    }
+    let Some((ordinal, facts)) = receiver_facts(selection, slot)? else {
+        return Ok(ConditionalTypeSeedRead::NotProvided);
+    };
+    let method = match &*facts {
+        PythonReceiverFacts::NotProvided => return Ok(ConditionalTypeSeedRead::NotProvided),
+        PythonReceiverFacts::AmbiguousOwner => return Ok(receiver_owner_ambiguous(context, slot)),
+        PythonReceiverFacts::Method(method) => method,
+    };
+    let ty = ResolutionTypeRef::new(SemanticId::local(ordinal, method.owner), 0);
+    // An unchanged first parameter of an unreplaced method denotes its owner.
+    // A value replacement or another decorated definition can change argument
+    // binding; the method's own decorators are judged by the stack below.
+    if !method.decorated {
+        let value = ResolutionSlotValue::runtime(ty, false);
+        let value = if method.parameter_unchanged && method.competing_writers.is_empty() {
+            value
+        } else {
+            value.with_receiver_subclass_obligation()
+        };
+        return Ok(ConditionalTypeSeedRead::Ready(ConditionalTypeSeed {
+            slot,
+            value,
+            prerequisites: Vec::new(),
+            discharged_gap_reasons: Vec::new(),
+        }));
+    }
+    let evidence = SeedEvidence {
+        selection,
+        context,
+        cancellation,
+    };
+    let definition = SemanticId::local(ordinal, method.definition);
+    let Some(inputs) = evidence.role_inputs(definition)? else {
+        return Ok(context.open(
+            slot,
+            brokk_bifrost_store_api::resolution::FrozenLabel::PythonReceiverDecoratorOpen,
+            "The selected method has no retained decorator stack",
+        ));
+    };
+    // Another decorated definition of the name keeps this parameter's binding
+    // only when it is itself a plain function, property or cached property.
+    // Any other writer, or a decorated one with no definition row, replaces it.
+    let mut unchanged = method.parameter_unchanged;
+    let mut writers = Vec::new();
+    if unchanged {
+        for (opaque, key) in &method.competing_writers {
+            let writer = match (opaque, key) {
+                (false, Some(key)) => SemanticId::local(ordinal, *key),
+                _ => {
+                    unchanged = false;
+                    break;
+                }
+            };
+            match evidence.role_inputs(writer)? {
+                Some(writer_inputs) => writers.push((writer, writer_inputs)),
+                None => {
+                    unchanged = false;
+                    break;
+                }
+            }
+        }
+    }
+    // Ask for every direct decorator reference of every stack to be judged at
+    // once, so one scheduler round settles the whole set.
+    let mut asked = crate::hash::HashSet::<SemanticId>::default();
+    let stacks = std::iter::once(&inputs).chain(writers.iter().map(|(_, inputs)| inputs));
+    for stack in stacks {
+        for decorator in &stack.decorators {
+            let (PythonDecoratorInput::Reference(Some(key))
+            | PythonDecoratorInput::PropertyAccessor(Some(key))) = decorator
+            else {
+                continue;
+            };
+            if cancellation.is_cancelled() {
+                return Ok(context.cancelled(slot));
+            }
+            let reference = SemanticId::local(ordinal, *key);
+            if asked.insert(reference) {
+                context.reference_answer(reference);
+            }
+        }
+    }
+    let mut proven = ProvenDefinitions::default();
+    let mut others_completion = ResolutionCompletion::Complete;
+    let mut others_proven = true;
+    for (writer, writer_inputs) in &writers {
+        match decorator_role(&evidence, *writer, writer_inputs, &mut proven)? {
+            DecoratorPoll::Need(_) => {
+                // The evaluating round demands every reference read above and
+                // evaluates this slot again when their answers settle.
+                return Ok(context.open(
+                    slot,
+                    brokk_bifrost_store_api::resolution::FrozenLabel::PythonReceiverDecoratorOpen,
+                    "The selected method's decorator references are not settled",
+                ));
+            }
+            DecoratorPoll::Cancelled => return Ok(context.cancelled(slot)),
+            DecoratorPoll::Ready(proof) => {
+                others_completion = others_completion.combine(&proof.completion);
+                others_proven &= proof.completion == ResolutionCompletion::Complete
+                    && matches!(
+                        proof.role,
+                        PythonAccessRole::Function
+                            | PythonAccessRole::Property
+                            | PythonAccessRole::CachedProperty
+                    );
+            }
+        }
+    }
+    let proof = match decorator_role(&evidence, definition, &inputs, &mut proven)? {
+        DecoratorPoll::Need(_) => {
             return Ok(context.open(
                 slot,
                 brokk_bifrost_store_api::resolution::FrozenLabel::PythonReceiverDecoratorOpen,
-                "The selected method has an unsupported or unresolved decorator transformation",
+                "The selected method's decorator references are not settled",
             ));
         }
+        DecoratorPoll::Cancelled => return Ok(context.cancelled(slot)),
+        DecoratorPoll::Ready(proof) => proof,
+    };
+    unchanged &= others_proven;
+    let proven_stack = proof.completion == ResolutionCompletion::Complete;
+    let value = match proof.role {
+        PythonAccessRole::Function
+        | PythonAccessRole::Property
+        | PythonAccessRole::CachedProperty
+            if proven_stack =>
+        {
+            let value = ResolutionSlotValue::runtime(ty, false);
+            if unchanged {
+                value
+            } else {
+                value.with_receiver_subclass_obligation()
+            }
+        }
+        // Only one proven classmethod can transform a function into a
+        // class-bound callable. All other transformations stay open.
+        PythonAccessRole::ClassMethod if proven_stack => {
+            ResolutionSlotValue::type_object(ty).with_receiver_subclass_obligation()
+        }
+        _ => {
+            let open = context.open(
+                slot,
+                brokk_bifrost_store_api::resolution::FrozenLabel::PythonReceiverDecoratorOpen,
+                "The selected method has an unsupported or unresolved decorator transformation",
+            );
+            let ConditionalTypeSeedRead::Open { slot, completion } = open else {
+                unreachable!("an open seed read is open");
+            };
+            return Ok(ConditionalTypeSeedRead::Open {
+                slot,
+                completion: completion
+                    .combine(&proof.completion)
+                    .combine(&others_completion),
+            });
+        }
+    };
+    let discharged_gap_reasons = if unchanged {
+        method
+            .discharged_gap_reasons
+            .iter()
+            .map(|reason| SemanticId::local(ordinal, *reason))
+            .collect()
+    } else {
+        Vec::new()
     };
     Ok(ConditionalTypeSeedRead::Ready(ConditionalTypeSeed {
         slot,
         value,
-        prerequisites,
+        prerequisites: Vec::new(),
         discharged_gap_reasons,
     }))
 }
@@ -1755,4 +2409,144 @@ pub(crate) fn dataclass_keyword_field(
         }
     }
     Ok(Some(true))
+}
+
+#[cfg(test)]
+mod decorator_charge_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+    use std::cell::Cell;
+
+    const DECORATORS: u32 = 200;
+
+    /// Settles every reference at or above `unsettled_below` with an answer
+    /// that selects nothing, and admits `allowed` steps.
+    struct Counting {
+        steps: Cell<usize>,
+        allowed: usize,
+        unsettled_below: u32,
+    }
+
+    impl Counting {
+        fn new(allowed: usize, unsettled_below: u32) -> Self {
+            Self {
+                steps: Cell::new(0),
+                allowed,
+                unsettled_below,
+            }
+        }
+    }
+
+    impl DecoratorEvidence for Counting {
+        fn answer(
+            &self,
+            reference: SemanticId,
+        ) -> Option<crate::analyzer::resolution::fact_source::SettledReferenceAnswer> {
+            (reference.local_key()? >= self.unsettled_below).then(|| {
+                crate::analyzer::resolution::fact_source::SettledReferenceAnswer {
+                    completion: ResolutionCompletion::Complete,
+                    targets: Vec::new(),
+                }
+            })
+        }
+
+        fn model_symbol(
+            &self,
+            _: SemanticId,
+        ) -> Result<Option<crate::analyzer::resolution::fact_source::ConditionalModelSymbol>>
+        {
+            unimplemented!("no answer selects a target")
+        }
+
+        fn role_inputs(
+            &self,
+            _: SemanticId,
+        ) -> Result<Option<std::rc::Rc<PythonMemberRoleInputs>>> {
+            unimplemented!("no accessor decorates the stack")
+        }
+
+        fn selection(&self) -> &SelectedResolutionMountInventory<'_> {
+            unimplemented!("no answer selects a target")
+        }
+
+        fn step(&self) -> bool {
+            self.steps.set(self.steps.get() + 1);
+            self.steps.get() <= self.allowed
+        }
+    }
+
+    fn stack() -> (SemanticId, std::rc::Rc<PythonMemberRoleInputs>) {
+        (
+            SemanticId::local(7, 1),
+            std::rc::Rc::new(PythonMemberRoleInputs {
+                kind: 0,
+                parameter: Some(1),
+                site: 1,
+                owner: 1,
+                scope: 1,
+                start: 10,
+                function: true,
+                decorators: (0..DECORATORS)
+                    .map(|key| PythonDecoratorInput::Reference(Some(key)))
+                    .collect(),
+            }),
+        )
+    }
+
+    #[test]
+    #[hardwon(
+        "#22038: a long decorator stack was reduced without charging each decorator it visited"
+    )]
+    fn every_visited_decorator_is_charged_and_a_tight_budget_stops_the_proof() {
+        let (definition, inputs) = stack();
+        // One step per decorator and one to finish the definition.
+        let evidence = Counting::new(usize::MAX, 0);
+        let poll = decorator_role(
+            &evidence,
+            definition,
+            &inputs,
+            &mut ProvenDefinitions::default(),
+        )
+        .unwrap();
+        assert!(
+            matches!(&poll, DecoratorPoll::Ready(proof) if proof.role == PythonAccessRole::Unknown),
+            "{poll:?}"
+        );
+        assert_eq!(evidence.steps.get(), DECORATORS as usize + 1);
+        // A budget that admits 50 steps stops at the 51st.
+        let evidence = Counting::new(50, 0);
+        let poll = decorator_role(
+            &evidence,
+            definition,
+            &inputs,
+            &mut ProvenDefinitions::default(),
+        )
+        .unwrap();
+        assert!(matches!(poll, DecoratorPoll::Cancelled), "{poll:?}");
+        assert_eq!(evidence.steps.get(), 51);
+    }
+
+    #[test]
+    #[hardwon(
+        "#22038: the proof asked for every unsettled decorator reference of the stack before reducing any"
+    )]
+    fn the_innermost_unsettled_decorator_is_the_only_one_asked_for() {
+        let (definition, inputs) = stack();
+        // Decorators apply inside out, so keys 199 down to 151 settle and
+        // key 150 is the first with no answer.
+        let evidence = Counting::new(usize::MAX, 151);
+        let poll = decorator_role(
+            &evidence,
+            definition,
+            &inputs,
+            &mut ProvenDefinitions::default(),
+        )
+        .unwrap();
+        assert!(
+            matches!(poll, DecoratorPoll::Need(reference) if reference == SemanticId::local(7, 150)),
+            "{poll:?}"
+        );
+        // The 49 settled decorators and the one that needs an answer.
+        assert_eq!(evidence.steps.get(), 50);
+    }
 }

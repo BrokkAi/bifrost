@@ -658,8 +658,11 @@ fn with_one_policy<T>(
     };
     // The same per-policy budget an ordinary run would use, scaled the same
     // way, so a re-executed prefix is bounded exactly as the original was.
-    let mut budget =
-        policy_budget_for_workspace(*PolicyBatchBudget::default().per_policy(), Some(workspace));
+    let mut budget = policy_budget_for_workspace(
+        *PolicyBatchBudget::default().per_policy(),
+        Some(workspace),
+        Some(policy),
+    );
     check_explanation_cancellation(cancellation)?;
     answer(policy, &context, &mut budget, &activation)
 }

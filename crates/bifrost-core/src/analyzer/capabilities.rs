@@ -378,6 +378,12 @@ pub trait ImportAnalysisProvider: Send + Sync {
     ) -> Arc<crate::retention_budget::Accounted<HashSet<CodeUnit>>>;
     fn referencing_files_of(&self, file: &ProjectFile) -> HashSet<ProjectFile>;
 
+    /// Return import-reachable candidates beyond the confirmed importers.
+    /// A fully qualified reference with no import remains a known gap (#19803).
+    fn extra_possible_referencing_files_of(&self, _file: &ProjectFile) -> HashSet<ProjectFile> {
+        HashSet::default()
+    }
+
     /// Return each target's workspace importers and whether the batch completed.
     ///
     /// A depth-bounded caller already knows both sets and must not be forced to

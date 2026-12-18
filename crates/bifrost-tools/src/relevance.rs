@@ -71,6 +71,37 @@ pub use crate::relevance::selected_exact_relevance::SelectedExactRelevanceTeleme
 pub use crate::relevance::selected_exact_relevance::SelectedExactUsageGraphLifecycle;
 
 const ALPHA: f64 = 0.85;
+pub(crate) fn selected_usage_ecosystems<'a>(
+    analyzer: &dyn IAnalyzer,
+    files: impl IntoIterator<Item = &'a ProjectFile>,
+) -> BTreeSet<UsageEcosystem> {
+    selected_usage_files(analyzer, files)
+        .into_iter()
+        .map(|file| UsageEcosystem::of(file.declaration_language()))
+        .collect()
+}
+
+fn selected_usage_files<'a>(
+    analyzer: &dyn IAnalyzer,
+    files: impl IntoIterator<Item = &'a ProjectFile>,
+) -> Vec<&'a ProjectFile> {
+    let files: Vec<_> = files.into_iter().collect();
+    let claimed: HashSet<_> = if files
+        .iter()
+        .any(|file| file.language() == brokk_bifrost_core::analyzer::model::Language::None)
+    {
+        analyzer.claimed_files().into_iter().collect()
+    } else {
+        HashSet::default()
+    };
+    files
+        .into_iter()
+        .filter(|file| {
+            file.language() != brokk_bifrost_core::analyzer::model::Language::None
+                || claimed.contains(*file)
+        })
+        .collect()
+}
 const CONVERGENCE_EPSILON: f64 = 1.0e-6;
 const SCORE_BUCKET_SCALE: f64 = 1.0e9;
 const MAX_ITERS: usize = 75;
@@ -942,14 +973,7 @@ fn build_usage_ranking_graph_with_kind_and_cancellation(
     graph_kind: WorkspaceUsageGraphKind,
     cancellation: &CancellationToken,
 ) -> Cancellable<Arc<brokk_bifrost_core::retention_budget::Accounted<UsageRankingGraph>>> {
-    let selected_ecosystems: BTreeSet<_> = seed_weights
-        .keys()
-        .map(|file| {
-            UsageEcosystem::of(brokk_bifrost_core::analyzer::common::language_for_file(
-                file,
-            ))
-        })
-        .collect();
+    let selected_ecosystems = selected_usage_ecosystems(analyzer, seed_weights.keys());
     if profiling::enabled() {
         profiling::note(format!(
             "usage-graph kind={graph_kind:?} selected_ecosystems={}",
@@ -1138,7 +1162,11 @@ fn acquire_usage_ranking_graph_with_cancellation(
     match acquisition {
         Ok(UsageGraphAcquisition::Complete(graph, lifecycle)) => {
             let _ = lifecycle;
-            Cancellable::Complete(graph)
+            if graph.completeness.partial_files.is_empty() {
+                Cancellable::Complete(graph)
+            } else {
+                Cancellable::Incomplete(graph)
+            }
         }
         Ok(UsageGraphAcquisition::Incomplete(graph)) => Cancellable::Incomplete(graph),
         Ok(UsageGraphAcquisition::Cancelled | UsageGraphAcquisition::Stale) => {
@@ -1209,64 +1237,44 @@ fn acquire_usage_ranking_graph_from_builder<E>(
                 selected_ecosystems.iter().copied(),
                 workspace_content,
             );
-            let acquisition =
-                cache.acquire_fallible(analyzer, key, cancellation, &mut build, || {
-                    ecosystem_content(analyzer) == Some(workspace_content)
-                })?;
-            match acquisition {
-                WorkspaceUsageGraphCacheAcquisition::Ready {
-                    graph,
-                    lifecycle,
-                    wait,
-                } => {
-                    if profiling::enabled() {
-                        let (retained, invalidated) = cache.verdicts().totals();
-                        profiling::note(format!(
-                            "usage-graph cache={lifecycle:?} producer={producer:?} waits={} wait_ms={:.1} retained={retained} rebuilt={invalidated}",
-                            wait.waits,
-                            wait.wait_ns as f64 / 1_000_000.0
-                        ));
-                    }
-                    UsageGraphAcquisition::Complete(graph, Some(lifecycle))
-                }
-                WorkspaceUsageGraphCacheAcquisition::Incomplete(graph) => {
-                    UsageGraphAcquisition::Incomplete(graph)
-                }
-                WorkspaceUsageGraphCacheAcquisition::Cancelled => UsageGraphAcquisition::Cancelled,
-                WorkspaceUsageGraphCacheAcquisition::Stale => UsageGraphAcquisition::Stale,
-            }
+            cache.acquire_fallible(analyzer, key, cancellation, &mut build, || {
+                ecosystem_content(analyzer) == Some(workspace_content)
+            })?
         } else {
-            let build_result = build();
-            if cancellation.is_cancelled() {
-                return Ok(UsageGraphAcquisition::Cancelled);
-            }
-            let build_outcome = build_result?;
-            match build_outcome {
-                WorkspaceUsageGraphCacheBuildOutcome::Complete(graph) => {
-                    UsageGraphAcquisition::Complete(
-                        Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
-                            graph,
-                        )),
-                        None,
-                    )
-                }
-                WorkspaceUsageGraphCacheBuildOutcome::Incomplete(graph) => {
-                    UsageGraphAcquisition::Incomplete(Arc::new(
-                        brokk_bifrost_core::retention_budget::Accounted::uncharged(graph),
-                    ))
-                }
-                WorkspaceUsageGraphCacheBuildOutcome::Cancelled => UsageGraphAcquisition::Cancelled,
-                WorkspaceUsageGraphCacheBuildOutcome::Stale => UsageGraphAcquisition::Stale,
-            }
+            let generation = analyzer.project().analysis_generation();
+            brokk_bifrost_analysis::analyzer::usages::workspace_graph_cache::acquire_uncached_graph_fallible(
+                analyzer, graph_kind, cancellation, &mut build,
+                || analyzer.project().analysis_generation() == generation,
+            )?
         };
         match acquisition {
-            UsageGraphAcquisition::Stale => continue,
-            _other if cancellation.is_cancelled() => {
+            WorkspaceUsageGraphCacheAcquisition::Ready {
+                graph,
+                lifecycle,
+                wait,
+            } => {
+                if profiling::enabled()
+                    && let Some(cache) = cache
+                {
+                    let (retained, invalidated) = cache.verdicts().totals();
+                    profiling::note(format!(
+                        "usage-graph cache={lifecycle:?} producer={producer:?} waits={} wait_ms={:.1} retained={retained} rebuilt={invalidated}",
+                        wait.waits,
+                        wait.wait_ns as f64 / 1_000_000.0
+                    ));
+                }
+                return Ok(UsageGraphAcquisition::Complete(graph, Some(lifecycle)));
+            }
+            WorkspaceUsageGraphCacheAcquisition::Incomplete(graph) => {
+                return Ok(UsageGraphAcquisition::Incomplete(graph));
+            }
+            WorkspaceUsageGraphCacheAcquisition::Cancelled => {
                 return Ok(UsageGraphAcquisition::Cancelled);
             }
-            other => return Ok(other),
+            WorkspaceUsageGraphCacheAcquisition::Stale => continue,
         }
     }
+
     Ok(UsageGraphAcquisition::Stale)
 }
 
@@ -1300,7 +1308,11 @@ fn build_usage_ranking_graph_uncached(
     }
     let catalog = {
         let _scope = profiling::scope("relevance::usage_graph_catalog");
-        WorkspaceUsageCatalog::build_with_cancellation(analyzer, cancellation)
+        WorkspaceUsageCatalog::build_for_ecosystems_with_cancellation(
+            analyzer,
+            selected_ecosystems,
+            cancellation,
+        )
     };
     let (catalog, catalog_unavailable) = match catalog {
         Some(catalog) => (catalog, false),
@@ -1309,7 +1321,7 @@ fn build_usage_ranking_graph_uncached(
             // The declaration authority can be unavailable independently of
             // cancellation. Carry that state through the selected ecosystem
             // readiness checks so the result is incomplete and never cached.
-            let Some(catalog) = WorkspaceUsageCatalog::from_declarations(Vec::new(), cancellation)
+            let Some(catalog) = WorkspaceUsageCatalog::from_declarations(Vec::new(), brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(), cancellation)
             else {
                 return Cancellable::Cancelled;
             };
@@ -2097,7 +2109,10 @@ fn build_import_graph_with_cancellation(
     let mut imports_complete = true;
     let mut import_cache = HashMap::default();
     let mut reverse_cache = HashMap::default();
-    let mut frontier: VecDeque<_> = seed_weights.keys().cloned().collect();
+    let mut frontier: VecDeque<_> = selected_usage_files(analyzer, seed_weights.keys())
+        .into_iter()
+        .cloned()
+        .collect();
     let mut expanded_nodes = 0usize;
     let mut forward_edges = 0usize;
     let mut reverse_edges = 0usize;
@@ -3959,6 +3974,42 @@ mod tests {
         K: Eq + std::hash::Hash,
     {
         entries.into_iter().collect()
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22067: shadowed Java wildcard imports added unrelated relevance neighbours"
+    )]
+    fn java_shadowed_wildcard_does_not_add_relevance_neighbour() {
+        use brokk_bifrost_core::hash::HashSet;
+
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let shadowed = write_file(root, "p/Widget.java", "package p; public class Widget {}");
+        let selected = write_file(root, "q/Widget.java", "package q; public class Widget {}");
+        let importer = write_file(
+            root,
+            "u/Use.java",
+            "package u; import p.*; import q.Widget; class Use { Widget w; }",
+        );
+        let wildcard_importer = write_file(
+            root,
+            "u/Wildcard.java",
+            "package u; import q.*; import p.*; class Wildcard { Widget w; }",
+        );
+        let analyzer = java_analyzer(root);
+        let cancellation = CancellationToken::new();
+        for (seed, expected) in [(shadowed, false), (selected, true)] {
+            let (neighbours, complete) = super::import_neighbourhood(
+                &analyzer,
+                Some(&analyzer),
+                &HashSet::from_iter([seed]),
+                &cancellation,
+            );
+            assert!(complete);
+            assert_eq!(neighbours.contains(&importer), expected);
+            assert_eq!(neighbours.contains(&wildcard_importer), expected);
+        }
     }
 
     #[test]

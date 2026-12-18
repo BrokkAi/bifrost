@@ -47,9 +47,13 @@ mod tests {
                 authoritative.push((file_scope, range));
             }
         }
-        let expected =
-            WorkspaceUsageCatalog::from_declarations(authoritative, &CancellationToken::default())
-                .expect("uncancelled authoritative catalog");
+        let expected = WorkspaceUsageCatalog::from_declarations(
+            authoritative,
+            brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(
+            ),
+            &CancellationToken::default(),
+        )
+        .expect("uncancelled authoritative catalog");
 
         CATALOG_FILES_ENUMERATED.store(0, std::sync::atomic::Ordering::Relaxed);
         let actual = WorkspaceUsageCatalog::build(&analyzer);
@@ -147,9 +151,13 @@ mod tests {
         assert!(graph_rows > 0, "the fixture must produce graph rows");
 
         CATALOG_DECLARATION_IDENTITIES.store(0, std::sync::atomic::Ordering::Relaxed);
-        let catalog =
-            WorkspaceUsageCatalog::from_declarations(declarations, &CancellationToken::default())
-                .expect("uncancelled catalog");
+        let catalog = WorkspaceUsageCatalog::from_declarations(
+            declarations,
+            brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(
+            ),
+            &CancellationToken::default(),
+        )
+        .expect("uncancelled catalog");
         assert_eq!(
             CATALOG_DECLARATION_IDENTITIES.load(std::sync::atomic::Ordering::Relaxed),
             graph_rows,
@@ -176,14 +184,14 @@ mod tests {
 
         let token = CancellationToken::cancel_after_checks_for_test(3);
         assert!(
-            WorkspaceUsageCatalog::from_declarations(declarations.clone(), &token).is_none(),
+            WorkspaceUsageCatalog::from_declarations(declarations.clone(), brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(), &token).is_none(),
             "a token that trips partway through grouping must discard the whole catalog"
         );
 
         // The same rows still build a complete catalog once nothing cancels,
         // so the check above failed on cancellation and not on the fixture.
         assert!(
-            WorkspaceUsageCatalog::from_declarations(declarations, &CancellationToken::default())
+            WorkspaceUsageCatalog::from_declarations(declarations, brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(), &CancellationToken::default())
                 .is_some()
         );
     }

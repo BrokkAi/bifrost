@@ -83,11 +83,6 @@ pub trait AnalyzerStoreDeclarationIndexApi: Send + Sync {
         generations: &HashMap<String, GenerationId>,
         kind: CodeUnitType,
     ) -> Result<Vec<HydratedCandidatePrimaryRangeRow>>;
-    fn declaration_candidate_rows_with_primary_ranges_for_langs(
-        &self,
-        langs: &[String],
-        generations: &HashMap<String, GenerationId>,
-    ) -> Result<Vec<(HydratedCandidateRow, Option<Range>)>>;
     fn declaration_member_rows_for_owner_for_langs_limited(
         &self,
         langs: &[String],
@@ -148,20 +143,25 @@ pub trait AnalyzerStoreDeclarationIndexApi: Send + Sync {
         langs: &[String],
         generations: &HashMap<String, GenerationId>,
         entries: &[(String, BlobKey)],
-    ) -> Result<Vec<HydratedMountedCandidateRow>>;
+    ) -> Result<(Vec<HydratedMountedCandidateRow>, Vec<String>)>;
     fn mounted_declaration_rows_for_langs(
         &self,
         workspace_snapshots: &WorkspaceSnapshots,
         langs: &[String],
         generations: &HashMap<String, GenerationId>,
-    ) -> Result<Vec<HydratedMountedCandidateRow>>;
+    ) -> Result<(Vec<HydratedMountedCandidateRow>, Vec<String>)>;
     fn mounted_declaration_rows_with_primary_ranges_for_langs(
         &self,
         workspace_snapshots: &WorkspaceSnapshots,
         langs: &[String],
         generations: &HashMap<String, GenerationId>,
         cancellation: &CancellationToken,
-    ) -> Result<Option<Vec<HydratedMountedCandidatePrimaryRangeRow>>>;
+    ) -> Result<Option<(Vec<HydratedMountedCandidatePrimaryRangeRow>, Vec<String>)>>;
+    fn declaration_candidate_rows_with_primary_ranges_for_langs(
+        &self,
+        langs: &[String],
+        generations: &HashMap<String, GenerationId>,
+    ) -> Result<Vec<(HydratedCandidateRow, Option<Range>)>>;
     fn path_symbol_rows_by_fqns_set_at_snapshots(
         &self,
         _workspace_snapshots: &WorkspaceSnapshots,

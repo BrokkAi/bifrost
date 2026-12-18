@@ -7015,7 +7015,22 @@ pub mod pinned_plans {
                 super::super::relational_query::callable_metadata_sql(),
                 vec![integer(1), integer(0), integer(0)],
             ),
+            pin(
+                "python_receiver_competing_writers",
+                super::super::python_member_rows::PYTHON_RECEIVER_COMPETING_WRITERS_SQL,
+                vec![integer(1), integer(1)],
+            ),
+            pin(
+                "python_receiver_parameter_unchanged",
+                super::super::python_member_rows::PYTHON_RECEIVER_PARAMETER_UNCHANGED_SQL,
+                vec![integer(1), integer(1), integer(1)],
+            ),
         ]);
+        queries.push(pin(
+            "python_admitted_spellings",
+            super::super::selected_read::queries::python::PYTHON_ADMITTED_SPELLINGS_SQL,
+            vec![integer(1), text("src/x.py")],
+        ));
         queries
     }
 
@@ -17285,5 +17300,47 @@ pub mod rust_tests_test_support {
     #[doc(hidden)]
     pub fn statistics_env_lock() -> &'static std::sync::Mutex<()> {
         brokk_bifrost_core::cache_gc::planner_statistics_test_lock()
+    }
+}
+
+#[cfg(test)]
+mod python_receiver_plans {
+    use super::pinned_plans::{explain_pin, pinned};
+    use crate::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#22038: the receiver writer reads scanned resolution_binding_events and built temp b-trees for every decorated method"
+    )]
+    fn python_receiver_writer_reads_seek_binding_events() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            state.install(&conn);
+            for name in [
+                "python_receiver_competing_writers",
+                "python_receiver_parameter_unchanged",
+            ] {
+                let plan = explain_pin(&conn, &pinned(name));
+                for index in [
+                    "resolution_binding_events_cell",
+                    "resolution_binding_events_authored",
+                ] {
+                    assert!(
+                        plan.iter()
+                            .any(|line| line.starts_with("SEARCH ") && line.contains(index)),
+                        "{state:?} {name} must search {index}: {plan:#?}"
+                    );
+                }
+                for forbidden in ["SCAN ", "AUTOMATIC", "CO-ROUTINE", "TEMP B-TREE"] {
+                    assert!(
+                        !plan.iter().any(|line| line.contains(forbidden)),
+                        "{state:?} {name} must not contain {forbidden:?}: {plan:#?}"
+                    );
+                }
+            }
+        }
     }
 }

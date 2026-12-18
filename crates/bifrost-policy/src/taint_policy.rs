@@ -858,6 +858,37 @@ fn selector_gap_sites(
     }
 }
 
+#[derive(Default)]
+struct EntryParameterSkipLedger {
+    order: Vec<String>,
+    by_key: HashMap<String, RefusalNotice>,
+}
+
+impl EntryParameterSkipLedger {
+    fn record(&mut self, key: String, notice: RefusalNotice) {
+        if !self.by_key.contains_key(&key) {
+            self.order.push(key.clone());
+            self.by_key.insert(key, notice);
+        }
+    }
+
+    fn flush_into(mut self, notices: &mut Vec<RefusalNotice>) {
+        let mut messages: HashSet<String> = notices
+            .iter()
+            .map(|notice| notice.message.clone())
+            .collect();
+        for key in self.order {
+            let notice = self
+                .by_key
+                .remove(&key)
+                .expect("ordered entry notice exists");
+            if messages.insert(notice.message.clone()) {
+                notices.push(notice);
+            }
+        }
+    }
+}
+
 /// The payload for a compile that produced plans or an empty selection.
 ///
 /// `refusals` carries one message per selector row the compile declined to
@@ -1165,12 +1196,20 @@ fn empty_selection_diagnostics(
             .named()
             .into_iter()
             .filter_map(|set| {
-                PolicyDiagnostic::empty_selection(format!(
-                    "taint policy `{}` bound no {set} endpoint: its {set} selectors matched no \
+                let message = if set == "source" && empty.sources_skipped_entry_parameter {
+                    format!(
+                        "taint policy `{}` bound no source endpoint: matched entry-point declarations did not expose the requested parameter, so this run reports zero findings vacuously rather than proving that no flow exists",
+                        policy_id.as_str()
+                    )
+                } else {
+                    format!(
+                        "taint policy `{}` bound no {set} endpoint: its {set} selectors matched no \
                  location in the scanned workspace, so this run reports zero findings \
                  vacuously rather than proving that no flow exists",
-                    policy_id.as_str()
-                ))
+                        policy_id.as_str()
+                    )
+                };
+                PolicyDiagnostic::empty_selection(message)
                 .ok()
             })
             .collect::<Vec<_>>(),
@@ -2791,6 +2830,7 @@ struct StoreKeyMetrics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EmptyEndpointSets {
     sources: bool,
+    sources_skipped_entry_parameter: bool,
     sinks: bool,
     source_filtered_by_threat_model: bool,
 }
@@ -8040,7 +8080,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                     "selection": self.selection_answer.expect("plans have a selection answer").to_string(),
                     "engine": compiled.first().map(|root| &root.engine),
                     "scope": compiled.first().and_then(|root| root.scope.as_ref()),
-                    "refusals": refusal_messages(&self.refused_sites).iter().map(|r| serde_json::json!({
+                    "refusals": refusal_messages(&self.refused_sites).iter().chain(&self.fallback_refusals).map(|r| serde_json::json!({
                         "message": r.message,
                         "impact": r.impact,
                         "record": r.record,
@@ -8094,11 +8134,15 @@ impl<'a> TaintPolicyCompiler<'a> {
             Ok(CompiledPolicy::NoSinkInRange { engine, scope }) => {
                 Ok(TaintPolicyCompilation::Clean {
                     work,
-                    refusals: refusal_messages(&self.refused_sites),
+                    refusals: refusal_messages(&self.refused_sites)
+                        .into_iter()
+                        .chain(self.fallback_refusals.drain(..))
+                        .collect(),
                     // No endpoint set is empty: the sources bound, and the
                     // sinks bound nothing in the range, which claims nothing.
                     empty_endpoints: EmptyEndpointSets {
                         sources: false,
+                        sources_skipped_entry_parameter: false,
                         sinks: false,
                         source_filtered_by_threat_model: false,
                     },
@@ -8121,8 +8165,12 @@ impl<'a> TaintPolicyCompiler<'a> {
                         .map(|path| (path, TaintSelectorEffect::FindingReducing)),
                 );
                 let mut incomplete_selectors = self.selectors.take_incomplete_taint_selectors();
-                let empty_side_unproven =
-                    !empty_endpoints.proves_no_flow(spec, &incomplete_selectors);
+                let empty_side_unproven = !empty_endpoints
+                    .proves_no_flow(spec, &incomplete_selectors)
+                    || self
+                        .fallback_refusals
+                        .iter()
+                        .any(|notice| notice.impact == PolicyDiagnosticImpact::RunIncomplete);
                 let advisory_selector_gaps = if !empty_side_unproven {
                     std::mem::take(&mut incomplete_selectors)
                 } else {
@@ -8130,7 +8178,10 @@ impl<'a> TaintPolicyCompiler<'a> {
                 };
                 Ok(TaintPolicyCompilation::Clean {
                     work,
-                    refusals: refusal_messages(&self.refused_sites),
+                    refusals: refusal_messages(&self.refused_sites)
+                        .into_iter()
+                        .chain(self.fallback_refusals.drain(..))
+                        .collect(),
                     empty_endpoints,
                     incomplete_selectors,
                     advisory_selector_gaps,
@@ -8755,6 +8806,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                 execution_procedures.push(procedure);
             }
         }
+        let mut skipped_declarations = EntryParameterSkipLedger::default();
         for entry_point in &spec.entry_points {
             let selector = required_selector(&selectors, &entry_point.definition.selector_path)?;
             let mut bound_ports = HashSet::new();
@@ -8763,9 +8815,12 @@ impl<'a> TaintPolicyCompiler<'a> {
                 &entry_point.definition.bind,
                 TaintSelectorEffect::FindingReducing,
             )? {
-                for resolved in self
-                    .resolve_entry_point_parameter_values(selected, &entry_point.definition.bind)?
-                {
+                for resolved in self.resolve_entry_point_parameter_values(
+                    selected,
+                    &entry_point.definition.bind,
+                    &entry_point.identity,
+                    &mut skipped_declarations,
+                )? {
                     // One declaration can surface as several selector rows
                     // (a definition node and its binding occurrence); they
                     // name one formal port and must bind it once.
@@ -8810,6 +8865,8 @@ impl<'a> TaintPolicyCompiler<'a> {
             // The shared empty-endpoint check below still refuses a policy
             // that bound no source-shaped endpoint at all.
         }
+        let skipped_entry_parameter = !skipped_declarations.order.is_empty();
+        skipped_declarations.flush_into(&mut self.fallback_refusals);
         execution_roots.sort_unstable();
         execution_roots.dedup();
         // Persistence-store ends. A write binds its declared input carrier at
@@ -9112,17 +9169,19 @@ impl<'a> TaintPolicyCompiler<'a> {
         // first one the compiler happened to reach (#2659).
         // The composition matches sources on the frontier, so only a policy
         // with no active source definition is known to bind none.
+        let sources_empty = match engine {
+            TaintEngine::Composition => {
+                all_sources.is_empty()
+                    && (all_sinks.is_empty()
+                        || !spec.sources.iter().any(|source| {
+                            threat_model_source_is_active(source, &spec.threat_models)
+                        }))
+            }
+            TaintEngine::Icfg { .. } => all_sources.is_empty(),
+        };
         let empty = EmptyEndpointSets {
-            sources: match engine {
-                TaintEngine::Composition => {
-                    all_sources.is_empty()
-                        && (all_sinks.is_empty()
-                            || !spec.sources.iter().any(|source| {
-                                threat_model_source_is_active(source, &spec.threat_models)
-                            }))
-                }
-                TaintEngine::Icfg { .. } => all_sources.is_empty(),
-            },
+            sources: sources_empty,
+            sources_skipped_entry_parameter: sources_empty && skipped_entry_parameter,
             // A composed changed-range run's sinks are the ones in its files,
             // so an empty set there is an answer about that range, not an
             // empty selection. An ICFG answer rebound its sinks whole.
@@ -14958,7 +15017,7 @@ impl<'a> TaintPolicyCompiler<'a> {
     fn resolve_entry_point_procedure(
         &mut self,
         selection: &SelectedSite,
-    ) -> Result<ProcedureHandle, TaintPolicyCompileError> {
+    ) -> Result<Option<ProcedureHandle>, TaintPolicyCompileError> {
         let artifact = self
             .selectors
             .materialize_with_artifact_continuation(&selection.file)
@@ -15022,9 +15081,7 @@ impl<'a> TaintPolicyCompiler<'a> {
             ))
         });
         let Some((inexact, length, _, procedure)) = candidates.first() else {
-            return Err(TaintPolicyCompileError::SemanticUnavailable(
-                "selected entry-point row does not identify a procedure declaration".to_owned(),
-            ));
+            return Ok(None);
         };
         let mut tied = candidates
             .iter()
@@ -15033,67 +15090,115 @@ impl<'a> TaintPolicyCompiler<'a> {
             .collect::<Vec<_>>();
         tied.dedup();
         if tied.len() > 1 {
-            return Err(TaintPolicyCompileError::AmbiguousSemanticSite(
-                "selected entry-point row names more than one procedure declaration".to_owned(),
-            ));
+            return Ok(None);
         }
-        Ok(procedure.clone())
+        Ok(Some(procedure.clone()))
     }
 
     fn resolve_entry_point_parameter_values(
         &mut self,
         selection: SelectedSite,
         parameter: &PolicyPort,
+        identity: &ResolvedEndpointIdentity,
+        skipped_declarations: &mut EntryParameterSkipLedger,
     ) -> Result<Vec<ResolvedTaintValue>, TaintPolicyCompileError> {
-        let procedure = self.resolve_entry_point_procedure(&selection)?;
-        let ordinal = match parameter {
-            PolicyPort::ArgumentIndex { index } => *index,
-            PolicyPort::ArgumentName { name } => {
-                let Some(formals) = self.formal_ir_names(&procedure)? else {
-                    return Err(TaintPolicyCompileError::SemanticUnavailable(
-                        "entry-point formal parameter names are unavailable for the selected declaration".to_owned(),
-                    ));
-                };
-                let matched = formals
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, slot)| parameter_names_match(slot, name))
-                    .map(|(ordinal, _)| ordinal)
-                    .collect::<Vec<_>>();
-                match matched.as_slice() {
-                    [ordinal] => u32::try_from(*ordinal)
-                        .expect("formal parameter ordinals fit the semantic port width"),
-                    [] => {
-                        return Err(TaintPolicyCompileError::Model(format!(
-                            "entry-point parameter `{name}` does not name a formal of the selected declaration; formals: {formals:?}"
-                        )));
-                    }
-                    _ => {
-                        return Err(TaintPolicyCompileError::AmbiguousSemanticSite(format!(
-                            "entry-point parameter `{name}` names more than one formal of the selected declaration"
-                        )));
+        let Some(procedure) = self.resolve_entry_point_procedure(&selection)? else {
+            self.entry_parameter_skip(
+                &selection,
+                parameter,
+                identity,
+                skipped_declarations,
+                None,
+                "no unique procedure",
+            );
+            return Ok(Vec::new());
+        };
+        let (ordinal, reason) = match parameter {
+            PolicyPort::ArgumentIndex { index } => {
+                (Some(*index), "formal parameter port is unavailable")
+            }
+            PolicyPort::ArgumentName { name } => match self.formal_ir_names(&procedure)? {
+                None => (None, "formal parameter names are unavailable"),
+                Some(formals) => {
+                    let matched = formals
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, slot)| parameter_names_match(slot, name))
+                        .map(|(ordinal, _)| ordinal)
+                        .collect::<Vec<_>>();
+                    match matched.as_slice() {
+                        [ordinal] => (
+                            Some(u32::try_from(*ordinal).expect("formal ordinals fit u32")),
+                            "formal parameter port is unavailable",
+                        ),
+                        [] => (None, "formal parameter is absent"),
+                        _ => (None, "formal parameter name is ambiguous"),
                     }
                 }
-            }
-            PolicyPort::MatchedValue
-            | PolicyPort::Receiver
-            | PolicyPort::ReturnValue { .. }
-            | PolicyPort::ResultIndex { .. }
-            | PolicyPort::FieldOf { .. } => {
-                unreachable!("entry-point parameter decoding admits only argument ports")
-            }
+            },
+            _ => unreachable!("entry-point parameter decoding admits only argument ports"),
         };
-        let port = ProcedurePortHandle::parameter(procedure.clone(), ordinal).map_err(|error| {
-            TaintPolicyCompileError::Model(format!(
-                "entry-point parameter {ordinal} has no matching procedure port on the selected declaration: {error}"
-            ))
-        })?;
-        Ok(vec![resolved_entry_parameter_value(
-            &procedure,
-            port,
-            selection.proof,
-            selection.completeness,
-        )])
+        if let Some(ordinal) = ordinal
+            && let Ok(port) = ProcedurePortHandle::parameter(procedure.clone(), ordinal)
+        {
+            return Ok(vec![resolved_entry_parameter_value(
+                &procedure,
+                port,
+                selection.proof,
+                selection.completeness,
+            )]);
+        }
+        self.entry_parameter_skip(
+            &selection,
+            parameter,
+            identity,
+            skipped_declarations,
+            Some(&procedure),
+            reason,
+        );
+        Ok(Vec::new())
+    }
+
+    fn entry_parameter_skip(
+        &mut self,
+        selection: &SelectedSite,
+        parameter: &PolicyPort,
+        identity: &ResolvedEndpointIdentity,
+        skipped_declarations: &mut EntryParameterSkipLedger,
+        procedure: Option<&ProcedureHandle>,
+        reason: &str,
+    ) {
+        let declaration = procedure
+            .map(|procedure| format!("{:?}", procedure.durable_key()))
+            .unwrap_or_else(|| {
+                format!("{}:{:?}", rel_path_string(&selection.file), selection.span)
+            });
+        let entry_identity = format!("{identity:?}");
+        let key = format!("{}:{entry_identity}{declaration}", entry_identity.len());
+        let entry = match identity {
+            ResolvedEndpointIdentity::Local { entry_id, .. }
+            | ResolvedEndpointIdentity::Catalog { entry_id, .. } => entry_id.as_str(),
+            ResolvedEndpointIdentity::MatchEndpoint { endpoint_id } => endpoint_id.as_str(),
+        };
+        let name = procedure
+            .map(procedure_display_name)
+            .unwrap_or_else(|| "unknown declaration".to_owned());
+        let path = rel_path_string(&selection.file);
+        let port = operand_port_label(parameter);
+        let message = brokk_bifrost_core::bounded_prose!(
+            "entry-point {entry} skipped {name} at {path}:{}..{} for {port}: {reason}",
+            selection.span.start,
+            selection.span.end
+        )
+        .to_string();
+        skipped_declarations.record(
+            key,
+            RefusalNotice {
+                message,
+                impact: PolicyDiagnosticImpact::RunIncomplete,
+                record: None,
+            },
+        );
     }
 
     fn discover_value_flow(
@@ -15924,8 +16029,11 @@ impl<'a> TaintPolicyCompiler<'a> {
         // materialized-external binding above is untouched.
         let mut unmaterialized_families = HashMap::<usize, SelectedSummaryFamily>::new();
         for target in unmaterialized {
-            let matched =
-                self.admit_summary_match(active.procedure_summaries_for_external_target(target));
+            let matched = self.admit_summary_match(if target.is_possible_runtime_target() {
+                active.procedure_summaries_for_possible_ruby_singleton(target)
+            } else {
+                active.procedure_summaries_for_external_target(target)
+            });
             if summary_refused_for_stale_membership(&matched) {
                 stale.unmaterialized.insert(target.clone());
             }
@@ -16036,9 +16144,12 @@ impl<'a> TaintPolicyCompiler<'a> {
                 });
                 let mut applicable = Vec::new();
                 for target in candidates {
-                    let matched = self.admit_summary_match(
-                        active.procedure_summaries_for_external_target(target),
-                    );
+                    let matched =
+                        self.admit_summary_match(if target.is_possible_runtime_target() {
+                            active.procedure_summaries_for_possible_ruby_singleton(target)
+                        } else {
+                            active.procedure_summaries_for_external_target(target)
+                        });
                     let Some(selected) = select_unmaterialized_flow_summary(&matched)? else {
                         continue;
                     };
@@ -16054,11 +16165,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                 }
                 // Calls with the same resolver-owned target locator share one
                 // semantic alias even when their argument value IDs differ.
-                applicable.sort_unstable_by(|left, right| {
-                    left.1.actual_locator().cmp(right.1.actual_locator())
-                });
-                applicable
-                    .dedup_by(|left, right| left.1.actual_locator() == right.1.actual_locator());
+                dedup_unmaterialized_bindings(&mut applicable);
                 let Some((target, first_binding)) = applicable.first() else {
                     return Err(binding_error());
                 };
@@ -16357,6 +16464,23 @@ fn is_exact_python_constructor_boundary(boundary: &DispatchBoundary) -> bool {
         && matches!(&boundary.kind, DispatchBoundaryKind::External(Some(locator)) if locator == target.locator())
         && matches!(&boundary.proof, ProofStatus::Proven)
         && matches!(&boundary.completeness, EvidenceCompleteness::Complete)
+}
+
+fn dedup_unmaterialized_bindings<T>(
+    bindings: &mut Vec<(T, UnmaterializedExternalSummaryCallShapeBinding)>,
+) {
+    bindings.sort_unstable_by(|left, right| {
+        left.1
+            .actual_locator()
+            .cmp(right.1.actual_locator())
+            .then_with(|| {
+                right
+                    .1
+                    .possible_runtime_target
+                    .cmp(&left.1.possible_runtime_target)
+            })
+    });
+    bindings.dedup_by(|left, right| left.1.actual_locator() == right.1.actual_locator());
 }
 
 fn select_unmaterialized_flow_summary(
@@ -45706,5 +45830,76 @@ mod issue_17731_field_operand_labels {
         assert_ne!(file, cwd);
         assert!(file.contains("file"));
         assert!(cwd.contains("cwd"));
+    }
+}
+
+#[cfg(test)]
+mod issue_21673_entry_notice_tests {
+    use super::{EntryParameterSkipLedger, PolicyDiagnosticImpact, RefusalNotice};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21673: empty endpoint diagnostics distinguish skipped entries from empty selectors"
+    )]
+    fn issue_21673_empty_selection_reports_skipped_declarations() {
+        let policy = super::PolicyId::new("test.21673").unwrap();
+        let mut empty = super::EmptyEndpointSets {
+            sources: true,
+            sources_skipped_entry_parameter: true,
+            sinks: true,
+            source_filtered_by_threat_model: false,
+        };
+        let diagnostics = super::empty_selection_diagnostics(&policy, empty);
+        assert!(
+            diagnostics[0].message().contains(
+                "matched entry-point declarations did not expose the requested parameter"
+            )
+        );
+        assert!(
+            diagnostics[1]
+                .message()
+                .contains("sink selectors matched no location")
+        );
+        empty.sources_skipped_entry_parameter = false;
+        let diagnostics = super::empty_selection_diagnostics(&policy, empty);
+        assert!(
+            diagnostics[0]
+                .message()
+                .contains("source selectors matched no location")
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#21673: entry notices deduplicate in first-seen order")]
+    fn issue_21673_entry_notice_deduplicates() {
+        let notice = |message: &str| RefusalNotice {
+            message: message.to_owned(),
+            impact: PolicyDiagnosticImpact::RunIncomplete,
+            record: None,
+        };
+        let mut notices = vec![notice("existing")];
+        let mut ledger = EntryParameterSkipLedger::default();
+        for (key, message) in [
+            ("one", "first"),
+            ("two", "second"),
+            ("one", "ignored"),
+            ("three", "second"),
+            ("four", "existing"),
+        ] {
+            ledger.record(key.into(), notice(message));
+        }
+        ledger.flush_into(&mut notices);
+        assert_eq!(
+            notices
+                .iter()
+                .map(|n| n.message.as_str())
+                .collect::<Vec<_>>(),
+            ["existing", "first", "second"]
+        );
+        assert!(
+            notices
+                .iter()
+                .all(|n| n.impact == PolicyDiagnosticImpact::RunIncomplete)
+        );
     }
 }

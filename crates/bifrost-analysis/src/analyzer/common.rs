@@ -524,6 +524,59 @@ impl<T> ReplayableQueryCacheValue<T> {
 }
 
 impl QueryCacheBuildReceipt {
+    /// A graph key covers content reads, but not transient effects or gaps
+    /// outside its selected declaration inventory.
+    pub(crate) fn admits_workspace_graph(
+        &self,
+        completeness: &crate::analyzer::i_analyzer::DeclarationInventoryCompleteness,
+    ) -> bool {
+        let channels = self.channels;
+        if channels.unattributed_reads != 0
+            || channels.reuse_refused
+            || channels.persistence_refusals != 0
+            || channels.store_failed
+            || channels.execution_dependences != 0
+            || channels.budget_dependences != 0
+            || channels.request_pinned_dependences != 0
+            || channels.refused_dependences != 0
+            || channels.has_noncontent_verdict()
+        {
+            return false;
+        }
+        if !self.workspace_graph_completion_fits() {
+            return false;
+        }
+        if self.reasons.is_empty() {
+            return true;
+        }
+        let allowed: crate::hash::HashMap<_, _> = completeness
+            .partial_files
+            .iter()
+            .map(|file| {
+                let crate::analyzer::QueryReadIncomplete::SemanticEvidenceGap(detail) =
+                    crate::analyzer::i_analyzer::declaration_inventory_gap(file)
+                else {
+                    unreachable!("inventory gaps have one canonical variant")
+                };
+                (detail.detail.clone(), detail)
+            })
+            .collect();
+        self.reasons.iter().all(|reason| matches!(reason,
+            crate::analyzer::QueryReadIncomplete::SemanticEvidenceGap(detail) if allowed.get(detail.detail.as_ref()).is_some_and(|expected| expected == detail)
+        ))
+    }
+
+    pub(crate) fn workspace_graph_completion_fits(&self) -> bool {
+        let mut heap = RetainedHeap::allocated();
+        self.retain_completion(&mut heap);
+        heap.total() <= MAX_REPLAYABLE_RECEIPT_BYTES
+    }
+
+    #[doc(hidden)]
+    pub fn contains_reason(&self, reason: &crate::analyzer::QueryReadIncomplete) -> bool {
+        self.reasons.contains(reason)
+    }
+
     pub fn replayable_within_cap_labeled(
         &self,
         producer: &str,
@@ -915,6 +968,12 @@ impl QueryCacheCompletionReceipt {
     pub fn replay(&self) {
         if let Some(completion) = &self.completion {
             completion.replay();
+        }
+    }
+
+    pub(crate) fn replay_stable(&self) {
+        if let Some(completion) = &self.completion {
+            completion.replay_stable();
         }
     }
 

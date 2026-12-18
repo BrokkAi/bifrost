@@ -23,8 +23,9 @@ use super::resolver::{
     argument_list_arity, constructor_method_reference_receiver, is_ignored_type_context,
     is_module_type_reference, is_non_type_module_reference, is_record_pattern_type_reference,
     java_callable_arity, method_reference_parts, node_text, resolve_field_access_type,
-    resolve_full_type_from_node, resolve_nested_type_for_owner, resolve_non_nested_type_for_graph,
-    resolve_type_segments, super_member_is_accessible, super_receiver_superclass,
+    resolve_full_type_from_node, resolve_nested_type_for_owner,
+    resolve_non_nested_type_resolution_for_graph, resolve_type_segments_with_ambiguity,
+    super_member_is_accessible, super_receiver_superclass,
 };
 use super::return_type::{
     FileReturnCache, JavaReturnTypeContext, METHOD_RECEIVER_CHAIN_LIMIT,
@@ -32,7 +33,10 @@ use super::return_type::{
     merge_receiver_type_outcomes, method_return_type_for_owner_fqn,
 };
 use crate::java::declarations::{JavaScopeDeclaration, java_scope_declarations};
-use crate::java::graph_support::{JavaSource, resolve_java_usage_type_components_in};
+use crate::java::graph_support::{
+    JavaSource, JavaUsageTypeResolution, java_member_types_named,
+    resolve_java_usage_type_components_in,
+};
 use crate::java::hierarchy::{
     JavaHierarchyFactError, JavaSuperclass, java_nearest_declaring_ancestors,
 };
@@ -132,8 +136,21 @@ impl JavaScan<'_> {
         )
     }
 
+    /// Keeps only a unique answer, for callers that need one type (a receiver,
+    /// a creation). A name that competing on-demand imports leave ambiguous has
+    /// no unique type here; [`Self::record_type_reference`] reports it as an
+    /// unproven edge to each viable candidate instead (#22061).
     fn resolve_non_nested_type(&self, token: QueryToken<'_>, node: Node<'_>) -> Option<CodeUnit> {
-        resolve_non_nested_type_for_graph(
+        self.resolve_non_nested_type_resolution(token, node)
+            .into_unique()
+    }
+
+    fn resolve_non_nested_type_resolution(
+        &self,
+        token: QueryToken<'_>,
+        node: Node<'_>,
+    ) -> JavaUsageTypeResolution {
+        resolve_non_nested_type_resolution_for_graph(
             self.java,
             token,
             self.graph,
@@ -141,6 +158,46 @@ impl JavaScan<'_> {
             self.source,
             node,
         )
+    }
+
+    /// Record every class a type reference names. A segment that resolves
+    /// uniquely is a proven edge; each viable candidate of a segment that
+    /// competing bindings leave ambiguous is an unproven edge, so a type whose
+    /// only reference is ambiguous is never reported dead (#22061). A candidate
+    /// that cannot be the reference is never recorded.
+    fn record_type_reference(&mut self, token: QueryToken<'_>, node: Node<'_>) {
+        let segments = resolve_type_segments_with_ambiguity(
+            node,
+            self.source,
+            |candidate| self.resolve_non_nested_type_resolution(token, candidate),
+            |owner, name| self.resolve_nested_type(owner, name),
+        );
+        for (resolved, segment) in segments.resolved {
+            self.record(resolved.fq_name(), segment);
+        }
+        // A token after an ambiguous prefix has no known owner, so it may name
+        // any member type of that spelling: each is an unproven edge.
+        for token_node in segments.open {
+            for candidate in java_member_types_named(
+                self.graph.relational_definitions,
+                node_text(token_node, self.source),
+            ) {
+                self.edges.record_unproven(
+                    self.input,
+                    candidate.fq_name(),
+                    token_node.start_byte(),
+                    token_node.end_byte(),
+                );
+            }
+        }
+        for (candidate, segment) in segments.ambiguous {
+            self.edges.record_unproven(
+                self.input,
+                candidate.fq_name(),
+                segment.start_byte(),
+                segment.end_byte(),
+            );
+        }
     }
 
     /// Resolve a spelled type name through Java's own import and package tiers,
@@ -326,34 +383,13 @@ fn record_reference(
             {
                 return;
             }
-            for (resolved, segment) in resolve_type_segments(
-                node,
-                ctx.source,
-                |candidate| ctx.resolve_type(token, candidate),
-                |owner, name| ctx.resolve_nested_type(owner, name),
-            ) {
-                ctx.record(resolved.fq_name(), segment);
-            }
+            ctx.record_type_reference(token, node);
         }
         "identifier" if is_module_type_reference(node) => {
-            for (resolved, segment) in resolve_type_segments(
-                node,
-                ctx.source,
-                |candidate| ctx.resolve_type(token, candidate),
-                |owner, name| ctx.resolve_nested_type(owner, name),
-            ) {
-                ctx.record(resolved.fq_name(), segment);
-            }
+            ctx.record_type_reference(token, node);
         }
         "identifier" if is_record_pattern_type_reference(node) => {
-            for (resolved, segment) in resolve_type_segments(
-                node,
-                ctx.source,
-                |candidate| ctx.resolve_type(token, candidate),
-                |owner, name| ctx.resolve_nested_type(owner, name),
-            ) {
-                ctx.record(resolved.fq_name(), segment);
-            }
+            ctx.record_type_reference(token, node);
         }
         "method_invocation" => {
             let Some(name_node) = node.child_by_field_name("name") else {
@@ -801,9 +837,22 @@ fn seed_variable_declaration(
     ctx: &JavaScan<'_>,
     bindings: &mut LocalInferenceEngine<String>,
 ) {
-    let resolved_type = node
-        .child_by_field_name("type")
-        .and_then(|type_node| ctx.resolve_type_fqn(token, type_node));
+    let type_node = node.child_by_field_name("type");
+    let inferred = node.kind() == "local_variable_declaration"
+        && type_node
+            .is_some_and(|ty| ty.kind() == "type_identifier" && node_text(ty, ctx.source) == "var");
+    let resolved_type = type_node
+        .filter(|ty| {
+            !inferred
+                && !(ty.kind() == "type_identifier"
+                    && crate::java::graph_support::java_type_parameter_in_scope(
+                        *ty,
+                        ctx.source,
+                        node_text(*ty, ctx.source),
+                    )
+                    .is_some())
+        })
+        .and_then(|ty| ctx.resolve_type_fqn(token, ty));
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if child.kind() != "variable_declarator" {
@@ -820,8 +869,9 @@ fn seed_variable_declaration(
             bindings.seed_or_shadow(binding_name.to_string(), Some(fqn.clone()));
             continue;
         }
-        let target = match child
-            .child_by_field_name("value")
+        let target = match inferred
+            .then(|| child.child_by_field_name("value"))
+            .flatten()
             .map(|value| receiver_type_outcome(value, token, ctx, bindings))
         {
             Some(ReceiverAnalysisOutcome::Precise(values)) if values.len() == 1 => {

@@ -29,7 +29,7 @@
 
 pub(crate) use brokk_bifrost_core::analyzer::usages::inverted_edges::{
     CallSite, ClassRangeIndex, FileDeclarations, FileEdgeScanInput, JsTsScopedUsageEdges, NodeKey,
-    PerFileEdges, UnprovenCallSite, UsageEdgeWeights, UsageEdges, UsageNodeKey,
+    PendingNameSite, PerFileEdges, UnprovenCallSite, UsageEdgeWeights, UsageEdges, UsageNodeKey,
     UsageReferenceCounts,
 };
 
@@ -42,7 +42,7 @@ use crate::analyzer::usages::parsed_tree::{ParseSpec, ParsedTreeHandle, parse_tr
 use crate::analyzer::{AnalyzerQueryScope, CodeUnit, IAnalyzer, ProjectFile, QueryScope, Range};
 use crate::hash::{HashMap, HashSet};
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -387,6 +387,10 @@ impl<K: NodeKey + Send> UsageEdgeBuildOutput<K> for UsageEdges<K> {
     }
 
     fn finish(partial: Self::Partial) -> Self {
+        assert!(
+            partial.pending_name_sites.is_empty(),
+            "a rooted scan defers name-only sites; build it as RootedUsageEdges and resolve it"
+        );
         partial.finish()
     }
 }
@@ -761,7 +765,9 @@ where
     let default_catalog;
     let (callers, callees, catalog) = match domain {
         EdgeNodeDomain::Closed(nodes) => {
-            default_catalog = terminal_index(knowledge, nodes, |_| vec![CodeUnitType::Function]);
+            default_catalog = terminal_index(knowledge, nodes, |_| {
+                knowledge.terminal_catalog_kinds(&[CodeUnitType::Function])
+            });
             (Some(nodes), Some(nodes), &default_catalog)
         }
         EdgeNodeDomain::ClosedWithCatalog(nodes, catalog) => (Some(nodes), Some(nodes), catalog),
@@ -770,7 +776,9 @@ where
             (Some(callers), None, &default_catalog)
         }
         EdgeNodeDomain::Inbound(callees) => {
-            default_catalog = terminal_index(knowledge, callees, |_| vec![CodeUnitType::Function]);
+            default_catalog = terminal_index(knowledge, callees, |_| {
+                knowledge.terminal_catalog_kinds(&[CodeUnitType::Function])
+            });
             (None, Some(callees), &default_catalog)
         }
     };
@@ -787,6 +795,9 @@ where
         catalog,
     );
     let mut out = scan(&input);
+    // The same-name memo indexes `declarations`, which dies here; dropping it
+    // keeps it from outliving its input in the merged per-file results.
+    out.same_name_definitions = Default::default();
     out.path = crate::path_utils::rel_path_string(file);
     out
 }
@@ -884,6 +895,7 @@ pub struct EdgeSitesPartial<K: NodeKey> {
     callsites: BTreeMap<K, usize>,
     unproven_inbound: BTreeMap<K, usize>,
     unproven_sites: BTreeMap<(Option<K>, String), Vec<UnprovenCallSite>>,
+    pending_name_sites: Vec<(Arc<str>, PendingNameSite<K>)>,
     unresolved_relative_imports: BTreeMap<
         String,
         Vec<brokk_bifrost_core::analyzer::usages::inverted_edges::RelativeImportGap>,
@@ -897,6 +909,7 @@ impl<K: NodeKey> Default for EdgeSitesPartial<K> {
             callsites: BTreeMap::new(),
             unproven_inbound: BTreeMap::new(),
             unproven_sites: BTreeMap::new(),
+            pending_name_sites: Vec::new(),
             unresolved_relative_imports: BTreeMap::new(),
         }
     }
@@ -923,6 +936,11 @@ impl<K: NodeKey> EdgeSitesPartial<K> {
             }));
         }
         let unproven_path: Arc<str> = file.path.into();
+        self.pending_name_sites.extend(
+            file.pending_name_sites
+                .into_iter()
+                .map(|site| (Arc::clone(&unproven_path), site)),
+        );
         for (key, ranges) in file.unproven_sites {
             self.unproven_sites
                 .entry(key)
@@ -954,6 +972,7 @@ impl<K: NodeKey> EdgeSitesPartial<K> {
         for (key, sites) in other.unproven_sites {
             self.unproven_sites.entry(key).or_default().extend(sites);
         }
+        self.pending_name_sites.extend(other.pending_name_sites);
         for (key, sites) in other.edge_sites {
             self.edge_sites.entry(key).or_default().extend(sites);
         }
@@ -979,6 +998,312 @@ impl<K: NodeKey> EdgeSitesPartial<K> {
         }
         result
     }
+}
+
+/// The output of a rooted scan, before its name-only sites are resolved.
+///
+/// A rooted scan has no callee catalog, so its per-file scans defer every
+/// name-only site as a [`PendingNameSite`]. The sites become unproven rows only
+/// against the workspace declarations, which a scan does not hold. Its
+/// [`UsageEdgeBuildOutput::finish`] therefore applies no call-site cap and
+/// returns this wrapper, whose only way out is [`Self::resolve`]: the type
+/// refuses an unresolved rooted result, and the one cap runs after the
+/// deferred rows join the direct ones.
+#[doc(hidden)]
+pub struct RootedUsageEdges<K: NodeKey = String> {
+    partial: EdgeSitesPartial<K>,
+    incomplete_inventory:
+        Option<Vec<brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason>>,
+}
+
+impl<K: NodeKey + Send> UsageEdgeBuildOutput<K> for RootedUsageEdges<K> {
+    type Partial = EdgeSitesPartial<K>;
+
+    fn absorb(partial: &mut Self::Partial, per_file: PerFileEdges<K>) {
+        partial.absorb(per_file);
+    }
+
+    fn combine(mut left: Self::Partial, right: Self::Partial) -> Self::Partial {
+        left.combine(right);
+        left
+    }
+
+    fn finish(partial: Self::Partial) -> Self {
+        Self {
+            partial,
+            incomplete_inventory: None,
+        }
+    }
+}
+
+impl<K: NodeKey> Default for RootedUsageEdges<K> {
+    fn default() -> Self {
+        Self {
+            partial: EdgeSitesPartial::default(),
+            incomplete_inventory: None,
+        }
+    }
+}
+
+impl<K: NodeKey> RootedUsageEdges<K> {
+    /// Join the result of another build over disjoint files (a second JS/TS
+    /// dialect), so the cap runs once over every row.
+    #[doc(hidden)]
+    pub fn merge(mut self, other: Self) -> Self {
+        self.partial.combine(other.partial);
+        self
+    }
+
+    /// Name the incomplete source inventory the edges were resolved over.
+    #[doc(hidden)]
+    pub fn with_incomplete_inventory(
+        mut self,
+        reasons: Option<Vec<brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason>>,
+    ) -> Self {
+        self.incomplete_inventory = reasons;
+        self
+    }
+
+    /// Resolve the deferred name-only sites against the workspace declarations
+    /// and apply the call-site cap once.
+    ///
+    /// Emits the rows [`Closed`](EdgeNodeDomain::Closed) would emit had its
+    /// catalog held every workspace graph declaration of the ecosystem: the
+    /// candidates are looked up with one batched identifier query per language
+    /// of the ecosystem, admitted by the graph inventory's own rule, indexed
+    /// with [`terminal_index`] and read as the closed recorder reads its
+    /// catalog. A lookup that is cancelled, hits a store error or cannot answer
+    /// from a complete declaration index clears `unproven_sites_complete`, as
+    /// does a (language, kind) whose catalog folds ASCII case (the identifier
+    /// index is exact-spelling). Without a filter hook, filtered sites fail closed.
+    ///
+    /// One difference from Closed is deliberate (#22151): a JS/TS object-literal
+    /// key that contains a dot, such as `"a.b"() {}`, is one declaration
+    /// segment that the closed catalog files under the fragment after the last
+    /// dot. A lookup by that fragment cannot find it, and no source reference
+    /// spells it, so the rooted scan reports no row for it. The same holds for
+    /// a nested type rendered with `$` between its enclosing types (`Foo$Inner`):
+    /// the closed catalog files it under the whole chain, a reference spells
+    /// the short name, which matches in neither domain, and only a literal
+    /// `Foo$Inner` spelling would differ.
+    #[doc(hidden)]
+    pub fn resolve(
+        self,
+        analyzer: &dyn IAnalyzer,
+        cancellation: &crate::cancellation::CancellationToken,
+    ) -> UsageEdges<K> {
+        self.resolve_with(analyzer, cancellation, |_, _| None)
+    }
+
+    /// Resolve filtered sites with the language's request-scoped predicate.
+    pub fn resolve_with(
+        self,
+        analyzer: &dyn IAnalyzer,
+        cancellation: &crate::cancellation::CancellationToken,
+        filter: impl Fn(
+            &brokk_bifrost_core::analyzer::usages::inverted_edges::PendingArityFilter,
+            &K,
+        ) -> Option<bool>,
+    ) -> UsageEdges<K> {
+        let scope = AnalyzerQueryScope::with_optional_cancellation(analyzer, Some(cancellation));
+        let (admitted, lookup_complete) =
+            admit_name_only_candidates(analyzer, cancellation, &self.partial.pending_name_sites);
+        let mut edges = self.resolve_against(&admitted, lookup_complete, cancellation, &filter);
+        edges.unproven_sites_complete &=
+            !cancellation.is_cancelled() && scope.read_completion().is_ok();
+        edges
+    }
+
+    /// [`Self::resolve`] over already admitted declarations; `lookup_complete`
+    /// is whether the lookup that produced them could not have missed one.
+    fn resolve_against(
+        mut self,
+        admitted: &[CodeUnit],
+        lookup_complete: bool,
+        cancellation: &crate::cancellation::CancellationToken,
+        filter: &impl Fn(
+            &brokk_bifrost_core::analyzer::usages::inverted_edges::PendingArityFilter,
+            &K,
+        ) -> Option<bool>,
+    ) -> UsageEdges<K> {
+        let pending = std::mem::take(&mut self.partial.pending_name_sites);
+        let mut resolved = match_pending_name_sites(pending, admitted, cancellation, filter);
+        resolved.complete &= lookup_complete;
+        for (key, sites) in resolved.rows {
+            self.partial
+                .unproven_sites
+                .entry(key)
+                .or_default()
+                .extend(sites);
+        }
+        let mut edges = self.partial.finish();
+        edges.unproven_sites_complete &= resolved.complete;
+        edges.incomplete_inventory = self.incomplete_inventory;
+        edges
+    }
+}
+
+/// Rows a rooted scan's name-only sites resolve to, and whether the answer is
+/// known to be complete.
+struct NameOnlyRows<K> {
+    rows: BTreeMap<(Option<K>, String), Vec<UnprovenCallSite>>,
+    complete: bool,
+}
+
+/// The language whose spelling rules name the declarations of the file at
+/// `path`, which is the language the catalog is normalized by.
+fn pending_site_language(path: &str) -> crate::analyzer::Language {
+    crate::analyzer::common::declaration_language_for_rel_path(std::path::Path::new(path))
+}
+
+/// Look up the declarations the pending sites may name and admit the ones the
+/// graph inventory would hold. The flag is whether the lookup was complete.
+fn admit_name_only_candidates<K: NodeKey>(
+    analyzer: &dyn IAnalyzer,
+    cancellation: &crate::cancellation::CancellationToken,
+    pending: &[(Arc<str>, PendingNameSite<K>)],
+) -> (Vec<CodeUnit>, bool) {
+    if pending.is_empty() {
+        return (Vec::new(), true);
+    }
+    let scope = AnalyzerQueryScope::with_optional_cancellation(analyzer, Some(cancellation));
+    let mut identifiers: HashSet<String> = HashSet::default();
+    let mut ecosystems = BTreeSet::new();
+    for (path, site) in pending {
+        identifiers.insert(site.normalized.clone());
+        identifiers.insert(site.name.clone());
+        ecosystems.insert(
+            crate::analyzer::usages::workspace_graph::UsageEcosystem::of(pending_site_language(
+                path,
+            )),
+        );
+    }
+    // The closed graph's node set is every graph declaration of the ecosystem,
+    // whichever of its languages declares it: a Scala site can name a Java
+    // method.
+    let mut admitted: BTreeSet<CodeUnit> = BTreeSet::new();
+    let mut lookup_complete = analyzer.has_complete_symbol_lookup_index();
+    if lookup_complete {
+        for language in analyzer.languages().into_iter().filter(|language| {
+            ecosystems
+                .contains(&crate::analyzer::usages::workspace_graph::UsageEcosystem::of(*language))
+        }) {
+            for (_, units) in analyzer.lookup_candidates_by_identifiers_for_language(
+                language,
+                &identifiers,
+                Some(cancellation),
+            ) {
+                admitted.extend(units.into_iter().filter(|unit| {
+                    crate::analyzer::usages::workspace_graph::is_selected_graph_declaration(
+                        analyzer, unit,
+                    )
+                }));
+            }
+        }
+        lookup_complete = !cancellation.is_cancelled() && scope.read_completion().is_ok();
+    }
+    (admitted.into_iter().collect(), lookup_complete)
+}
+
+/// Match deferred name-only sites against admitted graph declarations exactly
+/// as the closed recorder matches its catalog: index the declarations with
+/// [`terminal_index`] under the scanning language's knowledge and kinds rule,
+/// and emit a row when the site's `(kind, normalized name)` entry holds a
+/// declaration other than the site's own.
+fn match_pending_name_sites<K: NodeKey>(
+    pending: Vec<(Arc<str>, PendingNameSite<K>)>,
+    admitted: &[CodeUnit],
+    cancellation: &crate::cancellation::CancellationToken,
+    filter: &impl Fn(
+        &brokk_bifrost_core::analyzer::usages::inverted_edges::PendingArityFilter,
+        &K,
+    ) -> Option<bool>,
+) -> NameOnlyRows<K> {
+    let mut resolved = NameOnlyRows {
+        rows: BTreeMap::new(),
+        complete: true,
+    };
+    // Unfiltered work uses a stride; filtered sites can perform expensive reads
+    // and check cancellation before each site and after matching.
+    const CANCELLATION_STRIDE: usize = 256;
+    let mut declared_kinds: HashMap<K, Vec<CodeUnitType>> = HashMap::default();
+    for (index, unit) in admitted.iter().enumerate() {
+        if index % CANCELLATION_STRIDE == 0 && cancellation.is_cancelled() {
+            resolved.complete = false;
+            return resolved;
+        }
+        let kinds = declared_kinds.entry(K::from_unit(unit)).or_default();
+        if !kinds.contains(&unit.kind()) {
+            kinds.push(unit.kind());
+        }
+    }
+    let keys: HashSet<K> = declared_kinds.keys().cloned().collect();
+    let mut catalogs: HashMap<crate::analyzer::Language, TerminalCatalog<'_, K>> =
+        HashMap::default();
+    for (index, (path, site)) in pending.into_iter().enumerate() {
+        if (site.arity_filter.is_some() || index % CANCELLATION_STRIDE == 0)
+            && cancellation.is_cancelled()
+        {
+            resolved.complete = false;
+            return resolved;
+        }
+        let language = pending_site_language(&path);
+        let knowledge = crate::analyzer::languages::language_knowledge(language)
+            .expect("edge scans require registered language knowledge");
+        // The identifier index is exact-spelling: a declaration whose name
+        // differs from the site's only by ASCII case is invisible to the
+        // lookup, so a folding (language, kind) can be missing rows.
+        if knowledge.folds_terminal_case(site.kind) {
+            resolved.complete = false;
+        }
+        let catalog = catalogs.entry(language).or_insert_with(|| {
+            terminal_index(knowledge, &keys, |key| {
+                knowledge.terminal_catalog_kinds(&declared_kinds[key])
+            })
+        });
+        // The site yields one row once any candidate is kept, so the scan
+        // stops there; an unknown verdict matters only when none is kept.
+        let mut named = false;
+        let mut unknown = false;
+        if let Some(candidates) = catalog
+            .get(&site.kind)
+            .and_then(|index| index.get(site.normalized.as_str()))
+        {
+            for key in candidates.iter().filter(|key| !site.own.contains(key)) {
+                match site
+                    .arity_filter
+                    .as_ref()
+                    .map_or(Some(true), |evidence| filter(evidence, key))
+                {
+                    Some(true) => {
+                        named = true;
+                        break;
+                    }
+                    Some(false) => {}
+                    None => unknown = true,
+                }
+            }
+        }
+        if cancellation.is_cancelled() {
+            resolved.complete = false;
+            return resolved;
+        }
+        if !named {
+            resolved.complete &= !unknown;
+            continue;
+        }
+        resolved
+            .rows
+            .entry((site.caller, site.normalized))
+            .or_default()
+            .push(UnprovenCallSite {
+                path,
+                range: site.range,
+                enclosing: site.enclosing,
+                name: site.name,
+            });
+    }
+    resolved
 }
 
 #[doc(hidden)]
@@ -1010,7 +1335,9 @@ fn cap_edge_sites<K: NodeKey>(
     let mut unproven_sites_complete = true;
     unproven_sites.retain(|_, sites| {
         sites.sort_unstable();
-        sites.dedup();
+        // One row per source range: a closed scan's per-file map keeps one, and
+        // a deferred name-only site can coincide with a directly recorded one.
+        sites.dedup_by(|later, kept| later.path == kept.path && later.range == kept.range);
         if sites.len() > MAX_CALLSITES {
             unproven_sites_complete = false;
             return false;
@@ -1777,5 +2104,356 @@ mod tests {
         assert_eq!(ordinary.edges, checked.edges);
         assert_eq!(ordinary.truncated, checked.truncated);
         assert_eq!(ordinary.unproven_inbound, checked.unproven_inbound);
+    }
+
+    type FilteredTestSite = (&'static str, Vec<(&'static str, bool)>, usize, usize);
+
+    /// One file of the closed/rooted differential: where the declarations sit
+    /// and which name-only, exact and filtered sites the scan records.
+    struct DifferentialFile {
+        path: &'static str,
+        enclosers: Vec<(usize, usize, &'static str)>,
+        definitions: Vec<(&'static str, (usize, usize))>,
+        /// `(name, kind, start, end)` for `record_unproven_name_kind`.
+        name_only: Vec<(String, CodeUnitType, usize, usize)>,
+        /// `(callee fqn, start, end)` for `record_unproven`.
+        exact: Vec<(&'static str, usize, usize)>,
+        /// `(name, per-key verdicts, start, end)` for `record_unproven_name_filtered`.
+        filtered: Vec<FilteredTestSite>,
+    }
+
+    impl DifferentialFile {
+        fn new(path: &'static str) -> Self {
+            Self {
+                path,
+                enclosers: Vec::new(),
+                definitions: Vec::new(),
+                name_only: Vec::new(),
+                exact: Vec::new(),
+                filtered: Vec::new(),
+            }
+        }
+
+        fn name(mut self, name: &str, kind: CodeUnitType, start: usize, end: usize) -> Self {
+            self.name_only.push((name.to_string(), kind, start, end));
+            self
+        }
+    }
+
+    fn differential_unit(path: &str, kind: CodeUnitType, package: &str, short: &str) -> CodeUnit {
+        CodeUnit::new(
+            ProjectFile::new(std::env::temp_dir(), path),
+            kind,
+            package,
+            short,
+        )
+    }
+
+    /// Record `file`'s sites as a closed scan over `graph` (whose catalog holds
+    /// every graph declaration) and as a rooted scan resolved against `graph`,
+    /// and return both results after the one cap.
+    fn closed_and_rooted(
+        file: &DifferentialFile,
+        graph: &[CodeUnit],
+        frontier: &HashSet<String>,
+    ) -> (UsageEdges, UsageEdges) {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .unwrap();
+        let tree = parser.parse("x", None).unwrap();
+        let language = crate::analyzer::common::declaration_language_for_rel_path(
+            std::path::Path::new(file.path),
+        );
+        let knowledge = crate::analyzer::languages::language_knowledge(language)
+            .expect("the language under test is registered");
+        let nodes: HashSet<String> = graph.iter().map(CodeUnit::fq_name).collect();
+        let mut declared: HashMap<String, Vec<CodeUnitType>> = HashMap::default();
+        for unit in graph {
+            let kinds = declared.entry(unit.fq_name()).or_default();
+            if !kinds.contains(&unit.kind()) {
+                kinds.push(unit.kind());
+            }
+        }
+        let closed_catalog = terminal_index(knowledge, &nodes, |key| {
+            knowledge.terminal_catalog_kinds(&declared[key])
+        });
+        let open_catalog = TerminalCatalog::default();
+        let declarations = FileDeclarations {
+            enclosers: file
+                .enclosers
+                .iter()
+                .map(|(start, end, key)| (*start, *end, key.to_string()))
+                .collect(),
+            enclosing_units: HashMap::default(),
+            definitions: file
+                .definitions
+                .iter()
+                .map(|(key, span)| (key.to_string(), vec![*span]))
+                .collect(),
+        };
+        let syntax = || brokk_bifrost_core::analyzer::usages::inverted_edges::FileEdgeSyntax {
+            tree: &tree,
+            source: "x",
+            line_starts: &[0],
+        };
+        let closed_input = FileEdgeScanInput::new(
+            syntax(),
+            knowledge,
+            Some(frontier),
+            Some(&nodes),
+            &declarations,
+            &closed_catalog,
+        );
+        let rooted_input = FileEdgeScanInput::new(
+            syntax(),
+            knowledge,
+            Some(frontier),
+            None,
+            &declarations,
+            &open_catalog,
+        );
+        let record = |input: &FileEdgeScanInput<'_, String>| {
+            let mut edges = PerFileEdges::default();
+            for (name, kind, start, end) in &file.name_only {
+                edges.record_unproven_name_kind(input, name, *kind, *start, *end);
+            }
+            for (callee, start, end) in &file.exact {
+                edges.record_unproven(input, callee.to_string(), *start, *end);
+            }
+            for (name, verdicts, start, end) in &file.filtered {
+                edges.record_unproven_name_filtered(
+                    input,
+                    name,
+                    *start,
+                    *end,
+                    brokk_bifrost_core::analyzer::usages::inverted_edges::PendingArityFilter {
+                        file: ProjectFile::new(std::env::temp_dir(), file.path),
+                        call_start: *start,
+                        minimum_arguments: 0,
+                    },
+                    |key| {
+                        verdicts
+                            .iter()
+                            .find(|(candidate, _)| *candidate == key)
+                            .is_some_and(|(_, keep)| *keep)
+                    },
+                );
+            }
+            edges.path = file.path.to_string();
+            edges
+        };
+        let mut closed = EdgeSitesPartial::default();
+        closed.absorb(record(&closed_input));
+        let mut rooted = EdgeSitesPartial::default();
+        rooted.absorb(record(&rooted_input));
+        let rooted = <RootedUsageEdges as UsageEdgeBuildOutput<String>>::finish(rooted)
+            .resolve_against(
+                graph,
+                true,
+                &crate::cancellation::CancellationToken::default(),
+                &|evidence, key| {
+                    file.filtered
+                        .iter()
+                        .find(|(_, _, start, _)| *start == evidence.call_start)
+                        .and_then(|(_, verdicts, _, _)| {
+                            verdicts
+                                .iter()
+                                .find(|(candidate, _)| *candidate == key)
+                                .map(|(_, verdict)| *verdict)
+                        })
+                },
+            );
+        (closed.finish(), rooted)
+    }
+
+    fn assert_same_rows(case: &str, closed: &UsageEdges, rooted: &UsageEdges) {
+        assert_eq!(
+            closed.unproven_sites, rooted.unproven_sites,
+            "{case}: rows differ"
+        );
+        assert_eq!(
+            closed.unproven_sites_complete, rooted.unproven_sites_complete,
+            "{case}: completeness differs"
+        );
+    }
+
+    /// The rooted resolver runs the closed recorder's own catalog read, so a
+    /// scan over the same declarations must publish the same rows, cap and
+    /// completeness. Round-2 review of #22116 found two hand-copied stages
+    /// diverging: `finish` dropped an over-cap group and the resolver then
+    /// recreated it from the deferred rows alone, and the resolver filtered
+    /// JS/TS class targets that the closed catalog files under `Function`.
+    #[test]
+    #[hardwon(
+        "#22116: the rooted name-only resolver recreated a dropped over-cap group and skipped the closed catalog's Function bucket"
+    )]
+    fn rooted_name_only_sites_match_the_closed_catalog() {
+        let ts =
+            |kind, package: &str, short: &str| differential_unit("src/a.ts", kind, package, short);
+        let graph = vec![
+            ts(CodeUnitType::Function, "app", "run"),
+            ts(CodeUnitType::Function, "app", "helper"),
+            ts(CodeUnitType::Function, "app", "outer"),
+            ts(CodeUnitType::Function, "app", "cap"),
+            ts(CodeUnitType::Function, "app", "other"),
+            ts(CodeUnitType::Function, "app", "fmt"),
+            // A class is filed under `Function` by the closed catalog of every
+            // language but PHP, so an ambiguous import of it still matches.
+            ts(CodeUnitType::Class, "app", "Widget"),
+            // A struct sharing the function `fmt`'s key: C++ filters keep it.
+            ts(CodeUnitType::Class, "app", "fmt"),
+            differential_unit("p/Util.java", CodeUnitType::Function, "p", "Util.exec"),
+            differential_unit("lib.php", CodeUnitType::Function, "", "Foo"),
+            differential_unit("lib.php", CodeUnitType::Class, "", "Shape"),
+            differential_unit("lib.php", CodeUnitType::Function, "", "area"),
+        ];
+        let frontier: HashSet<String> = [
+            "app.run",
+            "app.helper",
+            "app.outer",
+            "app.cap",
+            "app.other",
+            "app.Widget",
+            "p.Util.exec",
+            "Foo",
+            "area",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        // Recursive site, site inside a same-named definition, a site outside
+        // the frontier, a top-level site, a class target and an unrelated
+        // surviving group.
+        let mut file = DifferentialFile::new("src/a.ts")
+            .name("run", CodeUnitType::Function, 10, 13)
+            .name("run", CodeUnitType::Function, 62, 65)
+            .name("helper", CodeUnitType::Function, 45, 51)
+            .name("helper", CodeUnitType::Function, 70, 76)
+            .name("run", CodeUnitType::Function, 210, 213)
+            .name("run", CodeUnitType::Function, 400, 403)
+            .name("Widget", CodeUnitType::Function, 80, 86)
+            .name("other", CodeUnitType::Function, 90, 95)
+            .name("absent", CodeUnitType::Function, 96, 102);
+        file.enclosers = vec![
+            (0, 30, "app.run"),
+            (0, 100, "app.outer"),
+            (200, 300, "app.outsider"),
+        ];
+        file.definitions = vec![("app.helper", (40, 60)), ("app.run", (0, 30))];
+        let (closed, rooted) = closed_and_rooted(&file, &graph, &frontier);
+        let groups: Vec<_> = closed
+            .unproven_sites
+            .iter()
+            .map(|((caller, name), sites)| (caller.as_deref(), name.as_str(), sites.len()))
+            .collect();
+        assert_eq!(
+            groups,
+            vec![
+                (None, "run", 1),
+                (Some("app.outer"), "Widget", 1),
+                (Some("app.outer"), "helper", 1),
+                (Some("app.outer"), "other", 1),
+                (Some("app.outer"), "run", 1),
+            ],
+            "the cases exercise the closed recorder"
+        );
+        assert_same_rows("ts mix", &closed, &rooted);
+        assert!(rooted.unproven_sites_complete);
+
+        // An over-cap group mixing exact and name-only rows is dropped whole
+        // and reports incomplete; a group of exactly the cap survives with its
+        // duplicated ranges counted once; an unrelated group survives.
+        let mut file = DifferentialFile::new("src/a.ts");
+        file.exact = (0..600).map(|i| ("app.cap", i * 2, i * 2 + 1)).collect();
+        for i in 600..1100 {
+            file = file.name("cap", CodeUnitType::Function, i * 2, i * 2 + 1);
+        }
+        file = file.name("other", CodeUnitType::Function, 5000, 5005);
+        let (closed, rooted) = closed_and_rooted(&file, &graph, &frontier);
+        assert!(!closed.unproven_sites_complete);
+        assert_same_rows("over cap", &closed, &rooted);
+        assert_eq!(rooted.unproven_sites.len(), 1, "the unrelated group stays");
+
+        let mut file = DifferentialFile::new("src/a.ts");
+        file.exact = (0..1000).map(|i| ("app.cap", i * 2, i * 2 + 1)).collect();
+        for i in 0..10 {
+            file = file.name("cap", CodeUnitType::Function, i * 2, i * 2 + 1);
+        }
+        let (closed, rooted) = closed_and_rooted(&file, &graph, &frontier);
+        assert!(closed.unproven_sites_complete);
+        assert_same_rows("duplicate at the cap", &closed, &rooted);
+
+        // A Scala site whose only `exec` is a Java declaration: the closed JVM
+        // node set holds every language of the ecosystem.
+        let file =
+            DifferentialFile::new("src/Main.scala").name("exec", CodeUnitType::Function, 10, 13);
+        let (closed, rooted) = closed_and_rooted(&file, &graph, &frontier);
+        assert_eq!(closed.unproven_sites.len(), 1);
+        assert_same_rows("mixed JVM", &closed, &rooted);
+
+        // PHP keeps functions, types and fields apart, and folds function
+        // names: `foo()` finds `Foo`, a type `Shape` is not a function target,
+        // a field is no graph declaration. The exact-spelling lookup cannot
+        // see a folded spelling, so the rooted scan alone reports incomplete.
+        let file = DifferentialFile::new("src/page.php")
+            .name("area", CodeUnitType::Function, 10, 14)
+            .name("foo", CodeUnitType::Function, 20, 23)
+            .name("Shape", CodeUnitType::Function, 30, 35)
+            .name("Shape", CodeUnitType::Class, 40, 45)
+            .name("value", CodeUnitType::Field, 50, 55);
+        let (closed, rooted) = closed_and_rooted(&file, &graph, &frontier);
+        assert!(!closed.unproven_sites.is_empty());
+        assert_eq!(closed.unproven_sites, rooted.unproven_sites, "php rows");
+        assert!(closed.unproven_sites_complete);
+        assert!(
+            !rooted.unproven_sites_complete,
+            "a folded name fails closed"
+        );
+
+        let mut mixed_graph = graph.clone();
+        mixed_graph.push(ts(CodeUnitType::Function, "other", "fmt"));
+        for (label, verdicts, expected) in [
+            ("all kept", vec![("app.fmt", true), ("other.fmt", true)], 1),
+            (
+                "all refuted",
+                vec![("app.fmt", false), ("other.fmt", false)],
+                0,
+            ),
+            ("mixed", vec![("app.fmt", false), ("other.fmt", true)], 1),
+        ] {
+            let mut file = DifferentialFile::new("src/a.cpp");
+            file.filtered = vec![("fmt", verdicts, 10, 13)];
+            let (closed, rooted) = closed_and_rooted(&file, &mixed_graph, &frontier);
+            assert_eq!(closed.unproven_sites.len(), expected, "{label}");
+            assert_same_rows(label, &closed, &rooted);
+        }
+        let mut file = DifferentialFile::new("src/a.cpp");
+        file.enclosers = vec![(0, 100, "app.fmt")];
+        file.filtered = vec![("fmt", vec![("app.fmt", true)], 10, 13)];
+        let mut own_frontier = frontier.clone();
+        own_frontier.insert("app.fmt".to_string());
+        let (closed, rooted) = closed_and_rooted(&file, &graph, &own_frontier);
+        assert!(closed.unproven_sites.is_empty());
+        assert_same_rows("own only", &closed, &rooted);
+
+        // Per-key decisions reproduce the closed catalog, including a key
+        // shared by a function and a class.
+        for (label, verdicts, expected) in [
+            ("kept", vec![("app.fmt", true)], 1),
+            ("refuted", vec![("app.fmt", false)], 0),
+            ("same-key class", vec![("app.fmt", true)], 1),
+        ] {
+            let mut file = DifferentialFile::new("src/a.cpp");
+            file.filtered = vec![("fmt", verdicts, 10, 13)];
+            let (closed, rooted) = closed_and_rooted(&file, &graph, &frontier);
+            assert_eq!(closed.unproven_sites.len(), expected, "{label}");
+            assert_same_rows(label, &closed, &rooted);
+        }
+        let mut file = DifferentialFile::new("src/a.cpp");
+        file.filtered = vec![("absent", vec![], 20, 26)];
+        let (closed, rooted) = closed_and_rooted(&file, &graph, &frontier);
+        assert_same_rows("filtered without candidate", &closed, &rooted);
     }
 }

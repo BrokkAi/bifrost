@@ -13,7 +13,7 @@ use super::ir::{
 use super::schema::{QueryStepOp, QueryStepShape};
 
 use crate::structural::DiagnosticLanguageFamily;
-use crate::structural::capabilities::{QueryFeatures, spec_supports_feature};
+use crate::structural::capabilities::{QueryFeatures, spec_unsupported_features};
 use brokk_bifrost_analysis::analyzer::structural_spec_for;
 use brokk_bifrost_core::analyzer::Language;
 use brokk_bifrost_core::analyzer::structural::occurrences::{OccurrenceClass, OccurrenceRole};
@@ -382,11 +382,8 @@ fn seed_features_have_adapter_support(seed: &CodeQuerySeed) -> bool {
         seed.languages.as_slice()
     };
     languages.iter().all(|&language| {
-        structural_spec_for(language).is_some_and(|spec| {
-            features
-                .unsupported_by(|feature| spec_supports_feature(spec, feature))
-                .is_empty()
-        })
+        structural_spec_for(language)
+            .is_some_and(|spec| spec_unsupported_features(spec, &features).is_empty())
     })
 }
 
@@ -3264,6 +3261,20 @@ mod tests {
             PlanPartitioning::classify(&declarations),
             PlanPartitioning::BySeedExcept
         );
+    }
+
+    #[test]
+    fn unsupported_kind_role_prevents_file_local_exclusion() {
+        let supported = json!({ "languages": ["python"], "match": { "kind": "loop" } });
+        let unsupported = json!({ "languages": ["python"], "match": { "kind": "loop", "test": { "name": "x" } } });
+        let except = plan(json!({ "except": [supported.clone(), unsupported] }));
+        assert!(!PlanPartitioning::is_resident_selected_roots_file_local(
+            &except
+        ));
+        let control = plan(json!({ "except": [supported.clone(), supported] }));
+        assert!(PlanPartitioning::is_resident_selected_roots_file_local(
+            &control
+        ));
     }
 
     #[test]

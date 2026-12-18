@@ -195,6 +195,11 @@ Publication requires:
    to the requesting caller but is never published as a reusable complete
    value.
 
+A finished workspace usage-ranking graph can retain a deterministic partial
+declaration inventory when its witness is retained and replayed with the graph.
+That graph remains incomplete to its consumers; the cache does not promote its
+partial evidence into a complete answer.
+
 Eviction can require a later rebuild. The rebuilt value follows the same
 publication contract, so its published meaning remains bound to its key.
 For durable class-set summaries, a changed child or dispatch read triggers
@@ -501,7 +506,7 @@ teardown off the activation request does not detach its scheduled work.
 | Share content rows, isolate workspace projections | Cross-worktree reuse without cross-worktree path leakage | Every query must pass through the selected live view |
 | Rotate per-language generations from semantic epochs | Immediate logical invalidation with isolated blast radius | Old rows need later physical reclamation |
 | Use one writer and serialize whole-store reconciliation | Predictable publication and less duplicate build work | Simultaneous cold starts for one cache do not all build independently |
-| Cache only complete immutable derived values | Reuse cannot promote partial work into certainty | Cancelled or bounded work may be recomputed |
+| Cache finished immutable derived values with their completion evidence | Reuse cannot promote partial work into certainty | Cancelled or bounded work may be recomputed |
 | Separate semantic-pack objects from analyzer rows | Independent provenance, sharing, and retention boundaries | Operators must reason about two stores with distinct lifetimes |
 
 ## Compositional resolution fragments

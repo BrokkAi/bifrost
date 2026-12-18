@@ -97,6 +97,11 @@ impl LanguageClosure {
 /// Language-specific root selection and context preparation used by the
 /// shared request-scoped demand provider.
 pub(crate) trait DemandLanguage {
+    /// Called for every root at lookup and retention; must not record reads, gaps, or perform I/O.
+    fn provider_authority(&self) -> Option<[u8; 32]> {
+        None
+    }
+
     fn root_frame<'a>(&self, _question: &'a Self::RootQuestion) -> Option<&'a RootFrame> {
         None
     }
@@ -420,6 +425,15 @@ impl<L: DemandLanguage> RetainedFrame for DemandProvider<L> {
 }
 
 impl<L: DemandLanguage> RootProvider for DemandProvider<L> {
+    fn provider_authority(&self) -> Option<[u8; 32]> {
+        self.language.provider_authority().map(|authority| {
+            brokk_bifrost_core::analyzer::canonical_hash::hash_domain_bytes(
+                b"bifrost-demand-provider-authority-v1",
+                &authority,
+            )
+        })
+    }
+
     fn certify_external_owner(
         &self,
         reference: SemanticId,

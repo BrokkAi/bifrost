@@ -1732,6 +1732,7 @@ impl<'a> IndexedModeledGraph<'a> {
         &self,
         effects: &[SummaryEffect],
         input: ValueFlowCarrierId,
+        binding: SummaryCallBinding<'_>,
         mut visitor: impl FnMut(BoundBoundaryTransfer) -> bool,
     ) {
         let mut reached: HashMap<ValueFlowCarrierId, Vec<Box<str>>> = HashMap::default();
@@ -1787,7 +1788,8 @@ impl<'a> IndexedModeledGraph<'a> {
                 policy_input: None,
                 policy_output: None,
                 model_fingerprint: None,
-                proven_complete: summary_evidence_is_proven_complete(transfer.evidence()),
+                proven_complete: binding
+                    .transfer_is_proven(summary_evidence_is_proven_complete(transfer.evidence())),
                 authored_complete: false,
                 removed_labels,
             }) {
@@ -9190,6 +9192,9 @@ impl ValueFlowPlan {
         requirement: SummaryProofRequirement,
         actual_to_formal: SummaryCallBinding<'_>,
     ) -> bool {
+        if actual_to_formal.is_possible_runtime_target() {
+            return false;
+        }
         transfers.iter().all(|transfer| {
             let evidence = transfer.evidence();
             let evidence_ok = match requirement {
@@ -9801,10 +9806,15 @@ impl ValueFlowPlan {
         boundary: &DispatchBoundaryKind,
     ) -> Option<(&SemanticProcedureSummary, SummaryCallBinding<'_>)> {
         let target = self.body_summary_target(call, boundary)?;
-        self.backbone
+        let (summary, shape) = self
+            .backbone
             .external_summaries
-            .summary_and_actual_to_formal_for(target)
-            .map(|(summary, shape)| (summary, SummaryCallBinding::new(target, shape)))
+            .summary_and_actual_to_formal_for(target)?;
+        let binding = SummaryCallBinding::new(target, shape);
+        if binding.is_possible_runtime_target() && self.curated_model_for_call(call).is_some() {
+            return None;
+        }
+        Some((summary, binding))
     }
 
     fn body_summary_target<'a>(
@@ -9940,7 +9950,8 @@ impl ValueFlowPlan {
             if self.is_exact_class_residual(call, boundary) {
                 continue;
             }
-            let complete = summary.completeness().is_complete()
+            let complete = !mapping.is_possible_runtime_target()
+                && summary.completeness().is_complete()
                 && (matches!(
                     summary.key().identity().origin(),
                     SummaryOrigin::External(_)
@@ -9960,7 +9971,11 @@ impl ValueFlowPlan {
             self.collect_modeled_write_candidates(
                 call,
                 summary.transfers(),
-                summary.effects(),
+                if mapping.is_possible_runtime_target() {
+                    &[]
+                } else {
+                    summary.effects()
+                },
                 mapping,
                 complete,
                 &proof,
@@ -10044,18 +10059,24 @@ impl ValueFlowPlan {
                     .all(|(receiver, graph, complete, effects)| {
                         let mut applied = *receiver != Some(input);
                         let mut same = true;
-                        graph.visit(effects, input, |transfer| {
-                            same &= transfer.target == input && transfer.removed_labels.is_empty();
-                            applied = true;
-                            true
-                        });
+                        graph.visit(
+                            effects,
+                            input,
+                            SummaryCallBinding::receiver_adjustment(),
+                            |transfer| {
+                                same &=
+                                    transfer.target == input && transfer.removed_labels.is_empty();
+                                applied = true;
+                                true
+                            },
+                        );
                         *complete && applied && same
                     });
                 if !admitted {
                     continue;
                 }
                 let mut overflow = false;
-                graph.visit(effects, input, |transfer| {
+                graph.visit(effects, input, mapping, |transfer| {
                     if transfer.output_port.as_ref().is_some_and(|port| {
                         matches!(
                             port.root(),
@@ -10066,15 +10087,16 @@ impl ValueFlowPlan {
                             overflow = true;
                             return false;
                         }
-                        let writeback_proven = proof.proven(
-                            call,
-                            transfer.target,
-                            transfer
-                                .output_port
-                                .as_ref()
-                                .expect("selected write has a port"),
-                            kind,
-                        );
+                        let writeback_proven = !mapping.is_possible_runtime_target()
+                            && proof.proven(
+                                call,
+                                transfer.target,
+                                transfer
+                                    .output_port
+                                    .as_ref()
+                                    .expect("selected write has a port"),
+                                kind,
+                            );
                         candidates.push(BoundModeledWriteCandidate {
                             call: call.clone(),
                             input,
@@ -10726,6 +10748,9 @@ impl ValueFlowPlan {
                 let mut removed_labels = Vec::new();
                 if let Some((effects, binding, _)) = model {
                     for effect in effects {
+                        if !binding.admits_taint_effect(effect) {
+                            continue;
+                        }
                         if let SummaryEffectKey::Sanitize {
                             input: source_port,
                             output: target_port,
@@ -10769,51 +10794,53 @@ impl ValueFlowPlan {
             boundary.and_then(|boundary| self.external_summary_for_boundary(call, boundary))
         {
             let transfers = self.collection_cell_transfers(call, kind, summary.transfers());
-            return mark_closed_unavailable(
-                self.visit_modeled_transfers(
-                    call,
-                    kind,
-                    input,
-                    &transfers,
-                    summary.effects(),
-                    actual_to_formal,
-                    summary.completeness().is_complete()
+            let possible = actual_to_formal.is_possible_runtime_target();
+            let mut keep_visiting = true;
+            let application = self.visit_modeled_transfers(
+                call,
+                kind,
+                input,
+                &transfers,
+                summary.effects(),
+                actual_to_formal,
+                !possible
+                    && summary.completeness().is_complete()
+                    && !caller_conversion_may_run_user_code
+                    && (matches!(
+                        summary.key().identity().origin(),
+                        SummaryOrigin::External(_)
+                    ) && boundary
+                        .and_then(|boundary| self.body_summary_target(call, boundary))
+                        .is_some_and(|target| {
+                            self.authored_target_closure(call, &OracleCallContext::empty(), target)
+                                .is_some()
+                        })
+                        || summary.transfers().iter().all(|transfer| {
+                            summary_evidence_is_proven_complete(transfer.evidence())
+                        })),
+                |mut transfer| {
+                    transfer.model_fingerprint = Some(summary.key().fingerprint());
+                    transfer.proven_complete &= !caller_conversion_may_run_user_code;
+                    transfer.authored_complete = !possible
                         && !caller_conversion_may_run_user_code
-                        && (matches!(
+                        && matches!(
                             summary.key().identity().origin(),
                             SummaryOrigin::External(_)
-                        ) && boundary
-                            .and_then(|boundary| self.body_summary_target(call, boundary))
-                            .is_some_and(|target| {
-                                self.authored_target_closure(
-                                    call,
-                                    &OracleCallContext::empty(),
-                                    target,
-                                )
-                                .is_some()
-                            })
-                            || summary.transfers().iter().all(|transfer| {
-                                summary_evidence_is_proven_complete(transfer.evidence())
-                            })),
-                    |mut transfer| {
-                        transfer.model_fingerprint = Some(summary.key().fingerprint());
-                        transfer.proven_complete &= !caller_conversion_may_run_user_code;
-                        transfer.authored_complete = !caller_conversion_may_run_user_code
-                            && matches!(
-                                summary.key().identity().origin(),
-                                SummaryOrigin::External(_)
-                            )
-                            && summary.completeness().is_complete()
-                            && self.model_is_fully_bindable(
-                                call,
-                                summary.transfers(),
-                                SummaryProofRequirement::AcceptAuthoredComplete,
-                                actual_to_formal,
-                            );
-                        visitor(transfer)
-                    },
-                ),
+                        )
+                        && summary.completeness().is_complete()
+                        && self.model_is_fully_bindable(
+                            call,
+                            summary.transfers(),
+                            SummaryProofRequirement::AcceptAuthoredComplete,
+                            actual_to_formal,
+                        );
+                    keep_visiting = visitor(transfer);
+                    keep_visiting
+                },
             );
+            if !possible || !keep_visiting {
+                return mark_closed_unavailable(application);
+            }
         }
         if let Some(model) = self.curated_model_for_call(call) {
             let transfers = self.collection_cell_transfers(call, kind, model.transfers());
@@ -10895,7 +10922,24 @@ impl ValueFlowPlan {
                 abstained: false,
             };
         };
-        Self::emit_modeled_transfers(&carrier_bound, effects, input, visitor);
+        let admitted_effects = if actual_to_formal.is_possible_runtime_target() {
+            std::borrow::Cow::Owned(
+                effects
+                    .iter()
+                    .filter(|effect| actual_to_formal.admits_taint_effect(effect))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(effects)
+        };
+        Self::emit_modeled_transfers(
+            &carrier_bound,
+            &admitted_effects,
+            input,
+            actual_to_formal,
+            visitor,
+        );
         BoundaryTransferApplication {
             modeled: true,
             complete,
@@ -10942,7 +10986,9 @@ impl ValueFlowPlan {
                     match self.summary_port_carrier(call, transfer.exit().port(), actual_to_formal)
                     {
                         Some(target) => {
-                            complete &= summary_evidence_is_proven_complete(transfer.evidence());
+                            complete &= actual_to_formal.transfer_is_proven(
+                                summary_evidence_is_proven_complete(transfer.evidence()),
+                            );
                             carrier_bound.push((source, target, transfer));
                             if self.endpoint_projections {
                                 let mut append_candidate = |candidate_id: ValueFlowCarrierId| {
@@ -10996,7 +11042,9 @@ impl ValueFlowPlan {
                     }
                 }
                 SummaryInputBinding::VacuousConstant | SummaryInputBinding::OmittedArgument => {
-                    complete &= summary_evidence_is_proven_complete(transfer.evidence());
+                    complete &= actual_to_formal.transfer_is_proven(
+                        summary_evidence_is_proven_complete(transfer.evidence()),
+                    );
                 }
                 // A live value without a carrier cannot receive a fact through
                 // this transfer either, so it is incomplete for this plan just
@@ -11016,6 +11064,7 @@ impl ValueFlowPlan {
         carrier_bound: &ModeledTransferGraph<'_>,
         effects: &[SummaryEffect],
         input: ValueFlowCarrierId,
+        binding: SummaryCallBinding<'_>,
         mut visitor: impl FnMut(BoundBoundaryTransfer) -> bool,
     ) {
         let mut reached: Vec<(ValueFlowCarrierId, Vec<Box<str>>)> = vec![(input, Vec::new())];
@@ -11071,7 +11120,8 @@ impl ValueFlowPlan {
                 policy_input: None,
                 policy_output: None,
                 model_fingerprint: None,
-                proven_complete: summary_evidence_is_proven_complete(transfer.evidence()),
+                proven_complete: binding
+                    .transfer_is_proven(summary_evidence_is_proven_complete(transfer.evidence())),
                 authored_complete: false,
                 removed_labels,
             }) {
@@ -12248,15 +12298,23 @@ pub fn glob_only() {}
     }
 
     fn value_flow_plan_from_source(source: &str) -> ValueFlowPlan {
-        let project = InlineTestProject::with_language(Language::Go)
-            .file("flow.go", source)
+        value_flow_plan_from_language(Language::Go, "flow.go", source)
+    }
+
+    fn value_flow_plan_from_language(
+        language: Language,
+        path: &str,
+        source: &str,
+    ) -> ValueFlowPlan {
+        let project = InlineTestProject::with_language(language)
+            .file(path, source)
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
         let artifact = workspace
             .materialize_program_semantics(
-                &project.file("flow.go"),
+                &project.file(path),
                 &mut SemanticRequest::new(&mut budget, &cancellation),
             )
             .expect("fixture semantics materialize")
@@ -12378,6 +12436,177 @@ pub fn glob_only() {}
         assert!(union.discovery_complete());
         assert!(union.endpoint_discovery_complete);
         assert!(covered.discovery_complete() && plain.discovery_complete());
+    }
+
+    #[test]
+    #[hardwon("#22050: (review round 5) possible summary proof and curated precedence must agree")]
+    fn possible_summary_proof_and_curated_precedence() {
+        use crate::dataflow::{
+            ExternalSummaryCompatibilityKey, ExternalSummaryContentHash, ExternalSummaryModelId,
+            ExternalSummaryOrigin, ExternalSummaryTarget, ProcedureSummaryIdentity,
+            ProcedureSummaryKey, SummaryBehaviorKey, SummaryCompleteness, SummaryContextKey,
+            SummaryExit, SummarySchemaVersion, SummarySemanticsVersion,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::SemanticArtifactKey;
+        use brokk_bifrost_analysis::analyzer::semantic_model::UnmaterializedExternalSummaryCallShapeBinding;
+
+        let mut plan = value_flow_plan_from_language(
+            Language::Ruby,
+            "flow.rb",
+            "def run(value)\n Foo.bar(value)\nend\n",
+        );
+        let site = &plan.root().semantics().call_sites()[0];
+        let call = plan.root().call_site_handle(site.id).unwrap();
+        let locator =
+            brokk_bifrost_analysis::analyzer::semantic::UnmaterializedExternalTarget::new_modeled(
+                "test.Owner",
+                "sink",
+                brokk_bifrost_analysis::analyzer::semantic::SemanticLanguage::Standard(
+                    Language::Go,
+                ),
+                1,
+                false,
+            )
+            .unwrap()
+            .locator()
+            .clone();
+        let origin = ExternalSummaryOrigin::new(
+            ExternalSummaryModelId::new("test.possible").unwrap(),
+            ExternalSummaryContentHash::hash_bytes(b"possible"),
+            1,
+            true,
+        )
+        .unwrap();
+        let internal =
+            ExternalSummaryTarget::internal_summary_locator(&locator, origin.model().as_str())
+                .unwrap();
+        let key = plan.root().artifact().key();
+        let artifact = SemanticArtifactKey::new(
+            internal.mount(),
+            internal.path().clone(),
+            internal.language(),
+            key.revision(),
+            key.adapter().clone(),
+            key.ir_version(),
+            key.configuration(),
+            key.dependencies(),
+        );
+        let schema = SummarySchemaVersion::CURRENT;
+        let semantics = SummarySemanticsVersion::hash_bytes(b"possible");
+        let context = SummaryContextKey::hash_bytes(b"possible");
+        let behavior = SummaryBehaviorKey::hash_bytes(b"possible");
+        let identity = ProcedureSummaryIdentity::new(
+            artifact,
+            internal.declaration().clone(),
+            schema,
+            semantics,
+            context,
+            behavior,
+            SummaryOrigin::External(origin.clone()),
+        );
+        let transfer = SummaryTransfer::try_new(
+            SummaryPort::Parameter(0),
+            SummaryExit::try_new(SummaryExitKind::Normal, SummaryPort::NormalReturn).unwrap(),
+            SummaryEvidence::proven_complete(),
+        )
+        .unwrap();
+        let summary = SemanticProcedureSummary::try_new(
+            ProcedureSummaryKey::try_new(identity, &[], None).unwrap(),
+            vec![transfer],
+            vec![],
+            vec![],
+            SummaryCompleteness::Complete,
+        )
+        .unwrap();
+        let binding = UnmaterializedExternalSummaryCallShapeBinding {
+            actual_locator: locator.clone(),
+            formal_locator: locator.clone(),
+            actual_to_formal: None,
+            receiver_binds_first_formal: false,
+            model_id: origin.model().as_str().into(),
+            content: origin.content().digest(),
+            contract_version: 1,
+            covers_overrides: true,
+            possible_runtime_target: true,
+        };
+        let compatibility = ExternalSummaryCompatibilityKey::new(
+            schema,
+            semantics,
+            context,
+            behavior,
+            key.dependencies(),
+            plan.unmodeled_call_behavior,
+        );
+        let set = ExternalSemanticSummarySet::try_new_with_unmaterialized_call_shape_bindings(
+            vec![],
+            vec![(binding, summary)],
+            compatibility,
+        )
+        .unwrap();
+        Arc::make_mut(&mut plan.backbone).external_summaries = set;
+        let boundary = DispatchBoundaryKind::External(Some(locator));
+        assert!(
+            plan.external_summary_for_boundary(&call, &boundary)
+                .unwrap()
+                .1
+                .is_possible_runtime_target()
+        );
+        let collect = |plan: &ValueFlowPlan| {
+            let mut result = Vec::new();
+            for input in plan
+                .backbone
+                .carriers
+                .iter()
+                .filter_map(|carrier| plan.carrier_id(carrier))
+            {
+                plan.visit_boundary_transfers(
+                    &call,
+                    Some(&boundary),
+                    IcfgEdgeKind::CallToNormalContinuation,
+                    false,
+                    false,
+                    input,
+                    |transfer| {
+                        result.push(transfer);
+                        true
+                    },
+                );
+            }
+            result
+        };
+        let possible = collect(&plan);
+        assert!(
+            possible
+                .iter()
+                .any(|transfer| transfer.model_fingerprint.is_some()),
+            "the proven authored transfer ran: {possible:?}"
+        );
+        assert!(
+            possible.iter().all(|transfer| !transfer.proven_complete),
+            "{possible:?}"
+        );
+
+        let curated = CuratedCallModel::try_new(
+            ExternalSummaryModelId::new("test.curated").unwrap(),
+            ExternalSummaryContentHash::hash_bytes(b"curated"),
+            vec![],
+        )
+        .unwrap();
+        Arc::make_mut(&mut plan.backbone).curated_call_models =
+            vec![ValueFlowCuratedCallModel::new(call.clone(), curated)].into_boxed_slice();
+        assert!(plan.curated_model_for_call(&call).is_some());
+        assert!(
+            plan.external_summary_for_boundary(&call, &boundary)
+                .is_none()
+        );
+        let mut curated_only = plan.clone();
+        Arc::make_mut(&mut curated_only.backbone).external_summaries =
+            ExternalSemanticSummarySet::try_new(vec![], compatibility).unwrap();
+        assert_eq!(
+            collect(&plan),
+            collect(&curated_only),
+            "curated model must select the same edges as without the possible summary"
+        );
     }
 
     #[test]
@@ -16050,6 +16279,11 @@ fn projected_model_read_collapse(
             else {
                 return false;
             };
+            if mapping.authority
+                == crate::dataflow::ExternalSummaryShapeAuthority::PossibleRuntimeTarget
+            {
+                return false;
+            }
             let Some(row) = call.procedure().semantics().call_site(call.id()) else {
                 return false;
             };
@@ -16554,6 +16788,10 @@ fn authored_summary_closure(
     bindable: impl FnOnce(&[SummaryTransfer], SummaryCallBinding<'_>) -> bool,
 ) -> Option<AuthoredArmClosure> {
     let (summary, call_shape) = summaries.summary_and_actual_to_formal_for(target)?;
+    if call_shape.authority == crate::dataflow::ExternalSummaryShapeAuthority::PossibleRuntimeTarget
+    {
+        return None;
+    }
     let SummaryOrigin::External(origin) = summary.key().identity().origin() else {
         // An inferred summary is derived from a body Bifrost read, so it is
         // not an authored claim and has no authored identity to record.

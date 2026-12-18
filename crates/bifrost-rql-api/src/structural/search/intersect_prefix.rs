@@ -6,8 +6,11 @@ use crate::engine::{engine, handle::BackendBox};
 use crate::query::CodeQuery;
 use crate::structural::results::*;
 use brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict;
-fn unit_step_output_caps(query: &CodeQuery) -> Vec<Option<super::unit_limits::StepOutputCap>> {
-    engine().unit_step_output_caps(query)
+// Continuations execute the whole plan, not flattened union leaves.
+fn ordinary_plan_step_output_caps(
+    query: &CodeQuery,
+) -> Vec<Option<super::unit_limits::StepOutputCap>> {
+    engine().ordinary_plan_step_output_caps(query)
 }
 /// A continuation either yields a complete detailed answer or withholds it.
 /// An incomplete prefix never contributes a partial intersect membership.
@@ -55,7 +58,7 @@ impl SelectorContinuationResult {
                     truncated: detailed.result.truncated,
                     depth_bound_status: detailed.result.depth_bound_status,
                     fair_share_divisor: 1,
-                    step_output_caps: unit_step_output_caps(query),
+                    step_output_caps: ordinary_plan_step_output_caps(query),
                     reuse,
                     memory_reservation: unit.memory_reservation,
                     owner_reservation: None,
@@ -72,7 +75,7 @@ impl SelectorContinuationResult {
                 truncated: true,
                 depth_bound_status: self.depth_bound_status,
                 fair_share_divisor: 1,
-                step_output_caps: unit_step_output_caps(query),
+                step_output_caps: ordinary_plan_step_output_caps(query),
                 reuse,
                 memory_reservation: None,
                 owner_reservation: None,
@@ -109,7 +112,7 @@ impl IntersectContinuationResult {
                     truncated: detailed.result.truncated,
                     depth_bound_status: detailed.result.depth_bound_status,
                     fair_share_divisor: 1,
-                    step_output_caps: unit_step_output_caps(query),
+                    step_output_caps: ordinary_plan_step_output_caps(query),
                     reuse,
                     memory_reservation: None,
                     owner_reservation: None,
@@ -126,7 +129,7 @@ impl IntersectContinuationResult {
                 truncated: true,
                 depth_bound_status: self.depth_bound_status,
                 fair_share_divisor: 1,
-                step_output_caps: unit_step_output_caps(query),
+                step_output_caps: ordinary_plan_step_output_caps(query),
                 reuse,
                 memory_reservation: None,
                 owner_reservation: None,

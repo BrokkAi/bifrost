@@ -1537,6 +1537,12 @@ impl ScalaAnalyzer {
     pub(crate) fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
         let mut clone = self.clone();
         clone.inner = clone.inner.clone_with_project(project);
+        clone.selection_authority =
+            crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority::new(
+                clone.java_config.clone(),
+                clone.inner.shared_project(),
+                clone.inner.analyzer_store(),
+            );
         let budget = clone.inner.analyzer_store().retention_budget();
         clone.imported_code_units = crate::analyzer::jvm::hierarchy::derived_memo(
             budget,
@@ -1612,6 +1618,12 @@ impl ScalaAnalyzer {
     pub(crate) fn clone_for_index_warm(&self, project: Arc<dyn Project>) -> Self {
         let mut clone = self.clone();
         clone.inner = clone.inner.clone_with_project(project);
+        clone.selection_authority =
+            crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority::new(
+                clone.java_config.clone(),
+                clone.inner.shared_project(),
+                clone.inner.analyzer_store(),
+            );
         clone
     }
 
@@ -1635,13 +1647,10 @@ impl ScalaAnalyzer {
         memo_budget: u64,
         java_config: JvmAnalyzerConfig,
     ) -> Self {
-        let selection_authority = Arc::new(
-            crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority {
-                config: java_config.clone(),
-                project: inner.shared_project(),
-                digests: inner.analyzer_store().content_digests(),
-                verifications: inner.analyzer_store().toolchain_verifications(),
-            },
+        let selection_authority = crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority::new(
+            java_config.clone(),
+            inner.shared_project(),
+            inner.analyzer_store(),
         );
         let budget = inner.analyzer_store().retention_budget().clone();
         let referencing_files = new_scala_referencing_files_authority(
@@ -2882,6 +2891,15 @@ impl CodeUnitIndex for ScalaAnalyzer {
     fn lookup_candidates_by_identifier(&self, identifier: &str) -> BTreeSet<CodeUnit> {
         self.inner.lookup_declarations_by_identifier(identifier)
     }
+
+    delegate_inner_methods! {
+        fn lookup_candidates_by_identifiers_for_language(
+            &self,
+            language: Language,
+            identifiers: &brokk_bifrost_core::hash::HashSet<String>,
+            cancellation: Option<&brokk_bifrost_core::CancellationToken>,
+        ) -> brokk_bifrost_core::hash::HashMap<String, BTreeSet<CodeUnit>>;
+    }
 }
 
 impl IAnalyzer for ScalaAnalyzer {
@@ -3011,16 +3029,10 @@ impl IAnalyzer for ScalaAnalyzer {
     ) -> Option<
         Arc<dyn brokk_bifrost_analysis::analyzer::store::model_catalog::RequestRowReaderSource>,
     > {
-        let project = self.inner.shared_project();
-        Some(Arc::new(
-            crate::analyzer::jvm::catalog_reader::JvmRequestRowReaderSource {
-                questions_digest: Default::default(),
-                authority: self.selection_authority.clone(),
-                project,
-                catalog: catalog.clone(),
-                store: Arc::clone(self.inner.analyzer_store()),
-            },
-        ))
+        Some(
+            self.selection_authority
+                .request_row_reader_source(catalog, self.inner.analyzer_store()),
+        )
     }
 
     delegate_inner_methods! {

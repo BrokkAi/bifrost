@@ -2406,6 +2406,8 @@ mod selected_java_outer_relevance_tests {
             })
             .collect();
         let graph = WorkspaceUsageRankingGraph {
+            completion: None,
+            completeness: brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
             nodes,
             edges: edges
                 .iter()

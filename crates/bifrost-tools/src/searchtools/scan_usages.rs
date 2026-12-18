@@ -2048,7 +2048,7 @@ pub(crate) fn resolve_scan_usages_target(
     };
     if matching_units.is_empty()
         && !lookup_only_candidates.is_empty()
-        && UsageEcosystem::of(language_for_file(&file)).is_module_scoped()
+        && UsageEcosystem::of(file.declaration_language()).is_module_scoped()
     {
         matching_units = location_units(
             lookup_only_candidates.clone(),
@@ -4223,6 +4223,7 @@ pub(crate) fn selected_usage_graph_result(
     cancellation: &CancellationToken,
 ) -> Option<UsageGraphResult> {
     let SelectedWorkspaceUsageGraphProjection {
+        completeness,
         scope_obligations,
         mut nodes,
         edges,
@@ -4236,6 +4237,14 @@ pub(crate) fn selected_usage_graph_result(
         ..
     } = projection;
     let mut incomplete = BTreeSet::new();
+    if !completeness.partial_files.is_empty() {
+        incomplete.insert((
+            "read_incomplete".to_owned(),
+            crate::searchtools::summaries::read_incomplete_notice(Some(
+                crate::searchtools::summaries::SummaryIncompleteReason::SemanticEvidenceGap,
+            )),
+        ));
+    }
     if !projection_complete
         && ((build_selection_unavailable.is_none()
             && domain_discovery_failures.is_empty()
@@ -4280,13 +4289,13 @@ pub(crate) fn selected_usage_graph_result(
             && ids.insert(target.declaration_id())
         {
             let catalog = WorkspaceUsageCatalog::from_declarations(
-                vec![(target.clone(), None)],
+                vec![(target.clone(), None)], brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
                 cancellation,
             )?;
             nodes.extend(catalog.nodes);
         }
     }
-    let catalog = WorkspaceUsageCatalog::from_reduced_nodes(nodes, cancellation)?;
+    let catalog = WorkspaceUsageCatalog::from_reduced_nodes(nodes, completeness, cancellation)?;
     let public_withheld = render_usage_graph_withheld_references(&catalog, &withheld_references);
     // The ranking reducer's raw cap counts distinct byte offsets. The public
     // contract caps distinct `(path, line)` sites, so its finalizer must derive
@@ -4611,7 +4620,11 @@ pub(crate) fn usage_graph_at_lines(
         })
         .map(|unit| (unit.clone(), primary_range(analyzer, unit)))
         .collect();
-    let Some(catalog) = WorkspaceUsageCatalog::from_declarations(declarations, cancellation) else {
+    let Some(catalog) = WorkspaceUsageCatalog::from_declarations(
+        declarations,
+        brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
+        cancellation,
+    ) else {
         return unavailable_usage_graph_result(
             analyzer,
             &UsageGraphPathDiagnostics::default(),
@@ -4942,16 +4955,15 @@ fn usage_graph_in_request(
     // The pass each refusal reason in `incomplete` belongs to, so the reason
     // carries its ecosystem as data.
     let mut refused_ecosystems: BTreeMap<(String, String), &'static str> = BTreeMap::new();
+    let rooted_ecosystems =
+        rooted.then(|| crate::relevance::selected_usage_ecosystems(analyzer, root_files.iter()));
     for entry in passes {
         if cancellation.is_cancelled() {
             return cancelled();
         }
-        if rooted
-            && !root_files.iter().any(|file| {
-                UsageEcosystem::of(brokk_bifrost_core::analyzer::common::language_for_file(
-                    file,
-                )) == entry.ecosystem
-            })
+        if rooted_ecosystems
+            .as_ref()
+            .is_some_and(|selected| !selected.contains(&entry.ecosystem))
         {
             continue;
         }
@@ -5020,7 +5032,7 @@ fn usage_graph_in_request(
                     ));
                 }
                 let catalog = WorkspaceUsageCatalog::from_declarations(
-                    Vec::new(),
+                    Vec::new(), brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
                     &CancellationToken::default(),
                 )
                 .expect("uncancelled unavailable usage graph catalog construction");
@@ -5037,6 +5049,21 @@ fn usage_graph_in_request(
             catalog
         }
     };
+
+    let selected_root_files: HashSet<_> = root_files.iter().collect();
+    if root_catalog
+        .completeness
+        .partial_files
+        .iter()
+        .any(|file| selected_root_files.contains(file))
+    {
+        incomplete.insert((
+            "read_incomplete".to_owned(),
+            crate::searchtools::summaries::read_incomplete_notice(Some(
+                crate::searchtools::summaries::SummaryIncompleteReason::SemanticEvidenceGap,
+            )),
+        ));
+    }
 
     let mut declarations: Vec<(CodeUnit, Option<Range>)> = root_catalog
         .nodes
@@ -5135,6 +5162,7 @@ fn usage_graph_in_request(
                     .iter()
                     .map(|(unit, _)| (unit.clone(), None))
                     .collect(),
+                root_catalog.completeness.clone(),
                 cancellation,
             ) else {
                 return cancelled();
@@ -5165,9 +5193,8 @@ fn usage_graph_in_request(
                     let files = scan_files
                         .iter()
                         .filter(|file| {
-                            entry.languages.contains(
-                                &brokk_bifrost_core::analyzer::common::language_for_file(file),
-                            ) && !native_admitted_callers.contains(*file)
+                            entry.languages.contains(&file.declaration_language())
+                                && !native_admitted_callers.contains(*file)
                                 && test_files.as_ref().is_none_or(|exclusion| {
                                     match exclusion.excludes(file) {
                                         Ok(true) => false,
@@ -5248,6 +5275,14 @@ fn usage_graph_in_request(
                     }
                     let expected_callers = files.into_iter().collect::<HashSet<_>>();
                     projection.certify_callers(&expected_callers);
+                    if !projection.completeness.partial_files.is_empty() {
+                        incomplete.insert((
+                            "read_incomplete".to_owned(),
+                            crate::searchtools::summaries::read_incomplete_notice(Some(
+                                crate::searchtools::summaries::SummaryIncompleteReason::SemanticEvidenceGap,
+                            )),
+                        ));
+                    }
                     native_admitted_callers.extend(expected_callers);
                     skipped_callers.extend(projection.skipped_callers.clone());
                     domain_discovery_failures
@@ -6334,7 +6369,11 @@ fn usage_graph_in_request(
             declarations.push((target.clone(), primary_range(analyzer, target)));
         }
     }
-    let Some(catalog) = WorkspaceUsageCatalog::from_declarations(declarations, cancellation) else {
+    let Some(catalog) = WorkspaceUsageCatalog::from_declarations(
+        declarations,
+        root_catalog.completeness.clone(),
+        cancellation,
+    ) else {
         return cancelled();
     };
     let public_withheld = render_usage_graph_withheld_references(&catalog, withheld);
@@ -6624,9 +6663,12 @@ fn unavailable_usage_graph_result(
     reason_kind: &str,
     reason: String,
 ) -> UsageGraphResult {
-    let catalog =
-        WorkspaceUsageCatalog::from_declarations(Vec::new(), &CancellationToken::default())
-            .expect("uncancelled empty graph catalog construction");
+    let catalog = WorkspaceUsageCatalog::from_declarations(
+        Vec::new(),
+        brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
+        &CancellationToken::default(),
+    )
+    .expect("uncancelled empty graph catalog construction");
     finalize_usage_graph_result(
         analyzer,
         path_diagnostics,
@@ -7052,6 +7094,7 @@ fn ecosystem_languages(ecosystem: UsageEcosystem) -> &'static [Language] {
 fn unique_graph_unit(units: &[CodeUnit]) -> Option<CodeUnit> {
     let catalog = WorkspaceUsageCatalog::from_declarations(
         units.iter().cloned().map(|unit| (unit, None)).collect(),
+        brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
         &CancellationToken::default(),
     )?;
     (catalog.nodes.len() == 1).then(|| catalog.nodes[0].primary.clone())
@@ -7065,6 +7108,7 @@ fn canonical_graph_unit_for_id(units: &[CodeUnit], id: &DeclarationId) -> Option
 fn graph_node_for_id(units: &[CodeUnit], id: &DeclarationId) -> Option<WorkspaceUsageNode> {
     let mut catalog = WorkspaceUsageCatalog::from_declarations(
         units.iter().cloned().map(|unit| (unit, None)).collect(),
+        brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
         &CancellationToken::default(),
     )?;
     let index = catalog.index_for_id(id)?;
@@ -7078,6 +7122,7 @@ fn inverse_target_has_unique_callable_shape(
 ) -> bool {
     let catalog = WorkspaceUsageCatalog::from_declarations(
         units.iter().cloned().map(|unit| (unit, None)).collect(),
+        brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
         &CancellationToken::default(),
     );
     let Some(catalog) = catalog else {
@@ -9896,6 +9941,8 @@ shards:
         };
         let catalog = WorkspaceUsageCatalog::from_declarations(
             vec![(caller.clone(), Some(range)), (target.clone(), Some(range))],
+            brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(
+            ),
             &CancellationToken::default(),
         )
         .expect("the selected public-result fixture catalog must build");
@@ -9917,6 +9964,7 @@ shards:
         let mut raw_proven_inbound = vec![0; nodes.len()];
         raw_proven_inbound[target_index] = raw_truncated_inbound.unwrap_or(sites.len());
         SelectedWorkspaceUsageGraphProjection {
+            completeness: brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
             relative_import_routes: Vec::new(),
             scope_obligations: Vec::new(),
             nodes,
@@ -10746,7 +10794,7 @@ shards:
                             let range = analyzer.ranges(&unit).first().copied();
                             (unit, range)
                         })
-                        .collect(),
+                        .collect(), brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
                     cancellation,
                 )
                 .unwrap();
@@ -10783,6 +10831,7 @@ shards:
                 let edge_count = edges.len();
                 Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Complete(
                     SelectedWorkspaceUsageGraphProjection {
+                        completeness: brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
                         relative_import_routes: Vec::new(),
                         scope_obligations: Vec::new(),
                         nodes: catalog.nodes,

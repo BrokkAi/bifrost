@@ -133,6 +133,7 @@ pub(super) struct StoredProcedure {
     pub(super) body: String,
     pub(super) partial_flows: Option<String>,
     pub(super) coverage: Option<String>,
+    pub(super) go_predeclared_builtins: Option<String>,
 }
 
 /// One side (ordinary or candidate-macro) of a blob's stored IR.
@@ -235,6 +236,10 @@ impl StoredIr {
                         + procedure.body.len()
                         + procedure.partial_flows.as_ref().map_or(0, String::len)
                         + procedure.coverage.as_ref().map_or(0, String::len)
+                        + procedure
+                            .go_predeclared_builtins
+                            .as_ref()
+                            .map_or(0, String::len)
                 })
                 .sum::<usize>()
     }
@@ -752,6 +757,7 @@ fn assemble_cancellable(
             body,
             partial_flows: partial_flows.remove(&procedure),
             coverage: coverage.remove(&procedure),
+            go_predeclared_builtins: rows.go_builtins.get(&procedure).cloned(),
         });
     }
     assert!(
@@ -922,6 +928,7 @@ impl<'a> RowRef<'a> {
 #[derive(Debug)]
 pub(super) struct ProcedureImage {
     pub(super) procedure: u32,
+    pub(super) go_predeclared_builtins: Option<String>,
     procedure_cell: Cell,
     /// The header row as stored: `procedure` first. Empty when the reader did
     /// not load headers.
@@ -1212,6 +1219,7 @@ impl ProcedureImage {
             .ok_or_else(|| StoreError::corrupt("a semantic IR procedure header has no id"))?;
         Ok(Self {
             procedure,
+            go_predeclared_builtins: None,
             procedure_cell: Cell::Uint(u64::from(procedure)),
             header: Some(header),
             places: Default::default(),
@@ -1222,6 +1230,7 @@ impl ProcedureImage {
     pub(super) fn new(procedure: u32) -> Self {
         Self {
             procedure,
+            go_predeclared_builtins: None,
             procedure_cell: Cell::Uint(u64::from(procedure)),
             header: None,
             places: Default::default(),

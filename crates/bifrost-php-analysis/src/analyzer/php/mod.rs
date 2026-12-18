@@ -645,6 +645,7 @@ impl CodeUnitIndex for PhpAnalyzer {
         location_declarations,
         location_ranges,
         lookup_candidates_by_identifier,
+        lookup_candidates_by_identifiers_for_language,
         lookup_candidates_by_short_name,
         owns_source_file,
         project,
@@ -1186,8 +1187,10 @@ impl LanguageEdgePass for PhpEdgePass {
     }
 
     fn edge_sites(&self, ctx: &EdgeSiteScanCtx<'_>) -> Option<LanguageEdgeSites> {
-        build_rooted_php_usage_edges(ctx.analyzer, ctx.fqns, ctx.keep_file)
-            .map(LanguageEdgeSites::Fqn)
+        brokk_bifrost_analysis::analyzer::languages::resolved_fqn_edge_sites(
+            ctx,
+            build_rooted_php_usage_edges(ctx.analyzer, ctx.fqns, ctx.keep_file),
+        )
     }
 
     fn edge_weights(&self, ctx: &EdgeWeightScanCtx<'_>) -> Option<LanguageEdgeWeights> {

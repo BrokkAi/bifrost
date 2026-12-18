@@ -583,9 +583,9 @@ fn js_ts_alias_preference(unit: &CodeUnit) -> (usize, String) {
 
 /// The call whose callee is `identifier`, either directly or through only the
 /// wrappers `ts_unwrap_expression` removes (parentheses and TS `as`,
-/// `satisfies` and type assertions). Call lowering unwraps the same wrappers,
-/// so both see one call position. A sequence `(0, f)()`, a non-null `f!()` and
-/// `new` are not admitted.
+/// `satisfies`, type assertions, non-null `!` and instantiation `<T>`). Call
+/// lowering unwraps the same wrappers, so both see one call position. A
+/// sequence `(0, f)()` and `new` are not admitted.
 pub(crate) fn wrapped_call_callee(identifier: Node<'_>) -> Option<Node<'_>> {
     let mut effective = identifier;
     while let Some(parent) = effective.parent() {

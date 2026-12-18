@@ -5160,6 +5160,7 @@ pub mod tests {
         ];
         let catalog = CanonicalWorkspaceUsageCatalog::from_declarations_with_all_ranges(
             declarations,
+            crate::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
             batch.generation(),
             &cancellation,
         )

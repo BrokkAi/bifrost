@@ -344,6 +344,18 @@ pub trait CodeUnitIndex: Send + Sync {
 
     fn all_declarations(&self) -> Box<dyn Iterator<Item = CodeUnit> + '_>;
 
+    /// Enumerate only selected language delegates before observing inventory gaps.
+    fn all_declarations_for_languages(
+        &self,
+        languages: &[Language],
+    ) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
+        let languages = languages.to_vec();
+        Box::new(
+            self.all_declarations()
+                .filter(move |unit| languages.contains(&unit.source().language())),
+        )
+    }
+
     /// The declaration inventory restricted to exact indexed files. Implementations
     /// must preserve the dependencies of those files and fail closed on unreadable
     /// selected products. No current-source fallback is permitted.
@@ -484,6 +496,50 @@ pub trait CodeUnitIndex: Send + Sync {
             .into_iter()
             .filter(|unit| crate::analyzer::common::language_for_file(unit.source()) == language)
             .collect()
+    }
+
+    /// Identifier candidates for a set of identifiers at once, restricted to the
+    /// language that names the declaration (`declaration_language_for_file`:
+    /// an unclaimed header adopted by C++ is a C++ declaration), which is the
+    /// identity a usage graph's catalog uses. This differs from
+    /// [`Self::lookup_candidates_by_identifier_for_language`], whose
+    /// `language_for_file` identity matches declaration-side procedure keys.
+    /// Persisted analyzers override it to answer the whole set with one indexed
+    /// query per bounded chunk; the default asks one identifier at a time. A
+    /// cancelled call returns what it had found, and the caller reads
+    /// cancellation from its own token. Identifiers without a candidate are
+    /// absent from the result.
+    ///
+    /// The answer is the graph inventory's declaration set, not general
+    /// relational definitions: an analyzer that composes extra declarations
+    /// from macros or overlays forwards this to its persisted inventory, which
+    /// is what the closed usage graph admits.
+    fn lookup_candidates_by_identifiers_for_language(
+        &self,
+        language: Language,
+        identifiers: &crate::hash::HashSet<String>,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> HashMap<String, BTreeSet<CodeUnit>> {
+        let mut ordered = identifiers.iter().collect::<Vec<_>>();
+        ordered.sort_unstable();
+        let mut grouped = HashMap::default();
+        for identifier in ordered {
+            if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
+                break;
+            }
+            let candidates = self
+                .lookup_candidates_by_identifier(identifier)
+                .into_iter()
+                .filter(|unit| {
+                    crate::analyzer::common::declaration_language_for_file(unit.source())
+                        == language
+                })
+                .collect::<BTreeSet<_>>();
+            if !candidates.is_empty() {
+                grouped.insert(identifier.clone(), candidates);
+            }
+        }
+        grouped
     }
 
     fn search_definitions(&self, pattern: &str, auto_quote: bool) -> BTreeSet<CodeUnit>;

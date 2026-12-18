@@ -1,6 +1,7 @@
 use crate::analyzer::usages::csharp_graph::build_csharp_edges;
 
 use crate::analyzer::usages::csharp_graph::csharp_graph_source;
+use brokk_bifrost_analysis::analyzer::usages::inverted_edges::RootedUsageEdges;
 
 use brokk_bifrost_analysis::analyzer::usages::common::analyzed_files_for_language;
 
@@ -439,7 +440,7 @@ impl<'a> CSharpEdgeResolver<'a> {
         token: QueryToken<'_>,
         callers: &HashSet<String>,
         keep_file: F,
-    ) -> UsageEdges
+    ) -> RootedUsageEdges
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {

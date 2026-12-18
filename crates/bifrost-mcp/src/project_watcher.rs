@@ -846,13 +846,22 @@ fn handle_event_with_exclude_directory(
 }
 
 /// Whether an event can change the cached workspace listing. Content and
-/// metadata writes cannot, except to a `.gitignore`, whose rules the listing
-/// walk applies. An in-place content write to `.bifrostignore` is not listed
-/// here: the file is still reported as a changed project file, and the
-/// analyzer revalidates its ignore inputs on the next update (file-tool
-/// membership is unchanged by it). Every other kind (create, remove, rename,
-/// and the backend's unclassified `Any`/`Other`) can change the listing.
+/// metadata writes to regular files cannot, except to a `.gitignore`, whose
+/// rules the listing walk applies. Metadata writes to non-regular entries
+/// (such as directory permission changes that hide or reveal a subtree, or
+/// entries that cannot be inspected) still invalidate the cached listing. An
+/// in-place content write to `.bifrostignore` is not listed here: the file is
+/// still reported as a changed project file, and the analyzer revalidates its
+/// ignore inputs on the next update (file-tool membership is unchanged by it).
+/// Every other kind (create, remove, rename, and the backend's unclassified
+/// `Any`/`Other`) can change the listing.
 fn listing_may_change(event: &Event, paths: &[&Path]) -> bool {
+    if matches!(event.kind, EventKind::Modify(ModifyKind::Metadata(_)))
+        && paths.iter().any(|path| !is_non_symlink_regular_file(path))
+    {
+        return true;
+    }
+
     let content_write = matches!(
         event.kind,
         EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
@@ -1727,6 +1736,149 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#21264: directory permission events must invalidate the cached listing")]
+    fn directory_metadata_events_invalidate_listing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        let directory = root.join("src");
+        fs::create_dir(&directory).unwrap();
+        let _restore = Restore(directory.clone());
+        let source = directory.join("file.rs");
+        fs::write(&source, "fn main() {}\n").unwrap();
+        let cache = Arc::new(crate::WorkspaceFileListingCache::new(root.clone()));
+        let project: Arc<dyn crate::Project> =
+            Arc::new(FilesystemProject::with_cached_listing(root, Arc::clone(&cache)).unwrap());
+        let pending = Arc::new(Mutex::new(PendingChanges::default()));
+        let owned = AnalyzerOwnedPaths::new(project.root());
+        let extra = ProjectFile::new(project.root().to_path_buf(), "extra.rs");
+        cache.files().unwrap();
+        fs::write(extra.abs_path(), "fn extra() {}\n").unwrap();
+        let kind = EventKind::Modify(ModifyKind::Metadata(
+            notify::event::MetadataKind::Permissions,
+        ));
+        handle_event(
+            &project,
+            &owned,
+            &pending,
+            Event::new(kind).add_path(source),
+        );
+        assert!(!cache.files().unwrap().contains(&extra));
+        for (index, mode) in [0o000, 0o700].into_iter().enumerate() {
+            let newly_added =
+                ProjectFile::new(project.root().to_path_buf(), format!("extra{index}.rs"));
+            fs::write(newly_added.abs_path(), "fn extra() {}\n").unwrap();
+            if fs::read_dir(&directory).is_ok() {
+                assert!(!cache.files().unwrap().contains(&newly_added));
+            }
+            fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
+            handle_event(
+                &project,
+                &owned,
+                &pending,
+                Event::new(kind).add_path(directory.clone()),
+            );
+            if fs::read_dir(&directory).is_err() {
+                assert!(cache.files().is_err());
+            } else {
+                assert!(cache.files().unwrap().contains(&extra));
+                assert!(cache.files().unwrap().contains(&newly_added));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#21264: an unreadable untracked directory must open configuration queries")]
+    fn unreadable_git_directory_opens_rql_configuration() {
+        use brokk_bifrost_analysis::{AnalyzerConfig, WorkspaceAnalyzer};
+        use brokk_bifrost_rql::{CodeQuery, CodeQueryDiagnosticImpact, execute_workspace};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        let repo = git2::Repository::init(&root).unwrap();
+        fs::write(root.join("Main.java"), "class Main {}\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("Main.java")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("Test", "test@example.invalid").unwrap();
+        repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
+            .unwrap();
+        fs::write(root.join("visible.json"), "{\"visible\": 1}").unwrap();
+        let run = |key: &str| {
+            let project: Arc<dyn crate::Project> =
+                Arc::new(FilesystemProject::new(root.clone()).unwrap());
+            let workspace =
+                WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
+                    .unwrap();
+            let query = CodeQuery::from_json(&serde_json::json!({
+                "configuration_facts": {"formats": ["json"], "keys": [key]}
+            }))
+            .unwrap();
+            execute_workspace(
+                &workspace,
+                &brokk_bifrost_flow_lib::FlowWorkspaceState::default(),
+                &query,
+            )
+        };
+        let visible = run("visible");
+        assert!(!visible.results.is_empty(), "{}", visible.render_text());
+        fs::remove_file(root.join("visible.json")).unwrap();
+        let baseline = run("hidden");
+        assert!(baseline.results.is_empty());
+        let inspection = FilesystemProject::new(root.clone())
+            .unwrap()
+            .all_files_with_omissions()
+            .unwrap();
+        assert!(
+            !baseline
+                .diagnostics
+                .iter()
+                .any(|d| d.impact() == CodeQueryDiagnosticImpact::Incomplete),
+            "{}; omissions={:?}",
+            baseline.render_text(),
+            inspection.omissions()
+        );
+
+        let directory = root.join("unreadable");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("inside.json"), "{\"hidden\": 1}").unwrap();
+        let _restore = Restore(directory.clone());
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&directory).is_ok() {
+            return;
+        }
+        let result = run("hidden");
+        assert!(result.results.is_empty());
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.impact() == CodeQueryDiagnosticImpact::Incomplete),
+            "{}",
+            result.render_text()
+        );
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(

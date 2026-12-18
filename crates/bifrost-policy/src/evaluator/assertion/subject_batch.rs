@@ -23,7 +23,11 @@ use super::*;
 /// that declares `inconclusive-on [depth_bound_reached]`, and without it for
 /// every other consumer. A product computed without the subproduct must never
 /// satisfy an opt-in consumer, so the opt-in bit is part of the key.
-type QueryKey = (String, bool, bool, Option<String>);
+///
+/// The last element is the consumer's pipeline row lane, which follows the
+/// languages its policy can match (#16267): a product a wider lane completed
+/// must not answer a consumer whose own lane would have stopped short.
+type QueryKey = (String, bool, bool, Option<String>, usize);
 
 pub(crate) fn match_guard_batch_identity(policy: &LoadedPolicy) -> Option<String> {
     let PolicyAnalysis::Match { spec } = &policy.definition().analysis else {
@@ -296,6 +300,7 @@ impl<'a> SubjectQueryBatch<'a> {
             analyzer,
             policies,
             budget,
+            &|_| *budget,
             crate::anchor_verifier::AnchorHostCache::new(None),
         )
     }
@@ -304,11 +309,13 @@ impl<'a> SubjectQueryBatch<'a> {
         analyzer: &'a dyn IAnalyzer,
         policies: impl Iterator<Item = &'p LoadedPolicy>,
         budget: &PolicyBudget,
+        policy_budget: &dyn Fn(&LoadedPolicy) -> PolicyBudget,
         anchor_hosts: Arc<crate::anchor_verifier::AnchorHostCache>,
     ) -> Self {
         let mut consumers = HashMap::<QueryKey, usize>::new();
         let mut observers = HashMap::<QueryKey, BoundObservers>::new();
         for policy in policies {
+            let budget = &policy_budget(policy);
             // Invalid selectors still fail in the ordinary evaluator. Planning
             // reuse must neither replace nor preempt that policy-local result.
             // Only a match policy can opt into depth-bound probing; an assertion
@@ -332,6 +339,7 @@ impl<'a> SubjectQueryBatch<'a> {
                     depth_opt_in,
                     policy.definition().barrier_out_at_sinks(),
                     guard_identity,
+                    budget.query_limits().max_pipeline_rows,
                 );
                 *consumers.entry(key.clone()).or_default() += 1;
                 let output_bearing = match &policy.definition().analysis {
@@ -418,6 +426,7 @@ impl<'a> SubjectQueryBatch<'a> {
             depth_opt_in,
             barrier_out_at_sinks,
             guard_identity.clone(),
+            budget.query_limits().max_pipeline_rows,
         );
         let execute = || {
             let _timing = brokk_bifrost_analysis::profiling::scope("policy.subject_scan");
@@ -595,8 +604,13 @@ impl<'a> SubjectQueryBatch<'a> {
             std::ptr::addr_eq(self.analyzer, analyzer),
             "subject batches belong to exactly one analyzer snapshot"
         );
+        // The row lane is part of the key; every other limit is the batch's.
+        let batch_limits = brokk_bifrost_rql_api::structural::results::CodeQueryExecutionLimits {
+            max_pipeline_rows: limits.max_pipeline_rows,
+            ..self.limits
+        };
         if self.repeated.is_empty()
-            || self.limits != limits
+            || batch_limits != limits
             || self.content.is_none()
             || self.content != analyzer.workspace_content_identity()
         {
@@ -607,6 +621,7 @@ impl<'a> SubjectQueryBatch<'a> {
             depth_opt_in,
             barrier_out_at_sinks,
             guard_identity,
+            limits.max_pipeline_rows,
         );
         self.repeated.contains(&key).then_some(key)
     }
@@ -842,7 +857,13 @@ mod tests {
                 workspace.analyzer(),
                 None,
                 |retained| &mut retained.subjects,
-                (query.to_canonical_json().to_string(), false, false, None),
+                (
+                    query.to_canonical_json().to_string(),
+                    false,
+                    false,
+                    None,
+                    budget.query_limits().max_pipeline_rows,
+                ),
                 None,
                 || {
                     let detailed = brokk_bifrost_rql::structural::search::execute_code_query_detailed_eager_index_workspace(

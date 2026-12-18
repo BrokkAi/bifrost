@@ -7,7 +7,9 @@ use crate::analyzer::tree_sitter_analyzer::{
     PinnedSourceRecord, pinned_source_size,
 };
 use brokk_bifrost_core::allocation_size::allocation_size;
-use brokk_bifrost_core::analyzer::project::{AsProject, ProjectFileSnapshot};
+use brokk_bifrost_core::analyzer::project::{
+    AsProject, BinarySourceRejection, ProjectFileSnapshot, is_nul_binary_source,
+};
 use brokk_bifrost_core::analyzer::project::{
     ObservedWorkspaceFileListing, ProjectCoverage, ProjectViewStamp, SelectedPathAbsence,
     SharedWorkspaceFileListing, WorkspaceFileOmissionReason,
@@ -32,6 +34,7 @@ pub(super) fn with_project_read_slot(project: Arc<dyn Project>) -> Arc<dyn Proje
             listing: None,
             pinned: None,
             configuration_omissions_complete: false,
+            listing_covered_prefixes: None,
             listing_membership: None,
         })
     }
@@ -59,12 +62,14 @@ fn with_pinned_sources(
     paths.register_sources(&sources);
     let owned_paths = project.analyzer_owned_paths();
     let pinned = PinnedSourceView::new(project.root(), paths, sources, None, None, owned_paths);
+    let listing_covered_prefixes = project.listing_covered_prefixes();
     Arc::new(ProjectReadFacade {
         delegate: ProjectDelegate::Owned(project),
         project_reads: ProjectReadSlot::default(),
         listing: Some(listing),
         pinned: Some(pinned),
         configuration_omissions_complete: false,
+        listing_covered_prefixes,
         listing_membership: None,
     })
 }
@@ -96,12 +101,14 @@ pub(super) fn with_live_empty_pinned_sources_with_contract(
         Some(Arc::clone(&project)),
         owned_paths,
     );
+    let listing_covered_prefixes = project.listing_covered_prefixes();
     Arc::new(ProjectReadFacade {
         delegate: ProjectDelegate::Owned(project),
         project_reads: ProjectReadSlot::default(),
         listing: Some(listing),
         pinned: Some(pinned),
         configuration_omissions_complete,
+        listing_covered_prefixes,
         listing_membership: None,
     })
 }
@@ -180,12 +187,14 @@ pub(super) fn with_pinned_sources_and_configuration_with_contract(
         live_project,
         owned_paths,
     );
+    let listing_covered_prefixes = project.listing_covered_prefixes();
     Arc::new(ProjectReadFacade {
         delegate: ProjectDelegate::Owned(project),
         project_reads: ProjectReadSlot::default(),
         listing: Some(listing),
         pinned: Some(pinned),
         configuration_omissions_complete,
+        listing_covered_prefixes,
         listing_membership: None,
     })
 }
@@ -382,11 +391,38 @@ enum ConfigurationAnswer {
 
 enum PinnedLiveError {
     Refused(brokk_bifrost_core::contained_read::ContainedReadRefusal),
+    /// The live project's own read refused the bytes as binary.
+    Binary,
     Other(Box<str>),
     Oversized(usize),
 }
 
-type PinnedLiveFile = (Result<Box<[u8]>, PinnedLiveError>, AllocationCharge);
+impl PinnedLiveError {
+    /// The error every reader replays for this observation. `None` for the
+    /// source cap's oversized verdict, which readers answer as no source.
+    fn to_io_error(&self) -> Option<io::Error> {
+        match self {
+            Self::Refused(refusal) => Some(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                refusal.clone(),
+            )),
+            Self::Binary => Some(io::Error::new(
+                io::ErrorKind::InvalidData,
+                BinarySourceRejection,
+            )),
+            Self::Other(message) => Some(io::Error::other(message.to_string())),
+            Self::Oversized(_) => None,
+        }
+    }
+}
+
+type LiveObservation = Result<Box<[u8]>, PinnedLiveError>;
+
+/// The view's single immutable observation of one live unindexed file (bytes,
+/// or the error that stands for them) and its charge. The first publication
+/// wins, and every reader is a pure projection of it.
+type PinnedLiveFile = (LiveObservation, AllocationCharge);
+
 /// One charged path index shared by all facades of a pinned generation.
 #[doc(hidden)]
 pub struct PinnedPathIndex {
@@ -1014,74 +1050,88 @@ impl PinnedSourceView {
         Ok(project)
     }
 
-    // The generation records no bytes for these files. Capture one raw read
-    // for the view, and hold its charge and outcome for every later reader.
-    // Only the unbounded source APIs use this path; bounded metadata reads go
-    // through `live_unindexed_snapshot_limited` and never take a raw read.
-    fn live_unindexed_bytes(&self, file: &ProjectFile) -> io::Result<Option<Vec<u8>>> {
+    /// Publish the view's observation of a live unindexed file unless one
+    /// exists. Disk I/O stays outside this lock; only the first publication
+    /// under it allocates a charge and wins.
+    fn publish_live(&self, file: &ProjectFile, result: LiveObservation) {
+        let bytes = live_memo_charge_bytes(file, &result);
+        let mut memo = self.paths.live_files.lock().expect("pinned memo poisoned");
+        memo.entry(file.rel_path().to_owned()).or_insert_with(|| {
+            (
+                result,
+                AllocationCharge::acquire_required(&self.paths.budget, bytes),
+            )
+        });
+    }
+
+    /// The live unindexed file's raw bytes when they fit `max`, from the
+    /// view's single observation.
+    fn live_unindexed_raw(&self, file: &ProjectFile, max: usize) -> io::Result<Option<Vec<u8>>> {
         let project = self.live_unindexed_project(file)?;
-        let cached = self
+        self.live_raw_from(project, file, max)
+    }
+
+    fn live_raw_from(
+        &self,
+        project: &dyn Project,
+        file: &ProjectFile,
+        max: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.acquire_live_raw(project, file, max);
+        self.published_raw_answer(file, max).unwrap_or(Ok(None))
+    }
+
+    /// Fill a vacant entry with one bounded raw read at the source cap (never
+    /// beyond it, whatever `max` asks). A read over a smaller `max` publishes
+    /// nothing, so a later reader with a larger bound may still observe.
+    fn acquire_live_raw(&self, project: &dyn Project, file: &ProjectFile, max: usize) {
+        if self
             .paths
             .live_files
             .lock()
             .expect("pinned memo poisoned")
-            .contains_key(file.rel_path());
-        if !cached {
-            #[cfg(test)]
-            LIVE_UNINDEXED_READS.with(|reads| reads.set(reads.get() + 1));
-            // Perform disk I/O without holding the shared memo lock.
-            let result: Result<Box<[u8]>, PinnedLiveError> = project
-                .read_file_snapshot(file)
-                .map_err(|error| {
-                    if let Some(refusal) = brokk_bifrost_core::contained_read::refusal(&error) {
-                        PinnedLiveError::Refused(refusal.clone())
-                    } else {
-                        PinnedLiveError::Other(error.to_string().into_boxed_str())
-                    }
-                })
-                .and_then(|snapshot| {
-                    let bytes = snapshot.bytes();
-                    if bytes.len() > super::source_admission::MAX_SOURCE_BYTES {
-                        Err(PinnedLiveError::Oversized(bytes.len()))
-                    } else {
-                        Ok(bytes.into())
-                    }
-                });
-            let bytes = live_memo_charge_bytes(file, &result);
-            let mut memo = self.paths.live_files.lock().expect("pinned memo poisoned");
-            memo.entry(file.rel_path().to_owned()).or_insert_with(|| {
-                (
-                    result,
-                    AllocationCharge::acquire_required(&self.paths.budget, bytes),
-                )
-            });
+            .contains_key(file.rel_path())
+        {
+            return;
         }
-        let memo = self.paths.live_files.lock().expect("pinned memo poisoned");
-        let entry = memo
-            .get(file.rel_path())
-            .expect("pinned memo entry missing");
-        match &entry.0 {
-            Ok(bytes) => Ok(Some(bytes.to_vec())),
-            Err(PinnedLiveError::Refused(refusal)) => Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                refusal.clone(),
-            )),
-            Err(PinnedLiveError::Other(message)) => Err(io::Error::other(message.to_string())),
-            Err(PinnedLiveError::Oversized(len)) => {
-                debug_assert!(*len > super::source_admission::MAX_SOURCE_BYTES);
-                Ok(None)
-            }
+        let cap = super::source_admission::MAX_SOURCE_BYTES;
+        let limit = max.min(cap);
+        #[cfg(test)]
+        LIVE_UNINDEXED_READS.with(|reads| reads.set(reads.get() + 1));
+        // Perform disk I/O without holding the shared memo lock.
+        match project.read_file_snapshot_limited(file, limit) {
+            Ok(Some(snapshot)) => self.publish_live(file, Ok(snapshot.bytes().into())),
+            Ok(None) if max >= cap => self.publish_live(
+                file,
+                Err(PinnedLiveError::Oversized(limit.saturating_add(1))),
+            ),
+            Ok(None) => {}
+            Err(error) => self.publish_live(file, Err(live_error(&error))),
         }
     }
 
+    /// The live unindexed file's bytes for an unbounded text reader: the
+    /// view's observation, checked to be lossless text.
+    fn live_unindexed_text_bytes(&self, file: &ProjectFile) -> io::Result<Option<Vec<u8>>> {
+        let project = self.live_unindexed_project(file)?;
+        let bytes = self.live_raw_from(project, file, usize::MAX)?;
+        if let Some(bytes) = &bytes {
+            check_live_text_bytes(file, bytes)?;
+        }
+        Ok(bytes)
+    }
+
     /// The live unindexed file's bounded snapshot. The project's limited
-    /// reader checks the file's size before loading it where it can, and it
-    /// preserves the raw blob identity for the digest. A metadata read never
-    /// falls back to the unbounded [`Self::live_unindexed_bytes`] path.
+    /// text reader checks the file's size before loading it where it can, and
+    /// it preserves the raw blob identity for the digest. A metadata read
+    /// never falls back to the unbounded raw path.
     ///
     /// The live memo can already hold a raw read's outcome or the source cap's
     /// oversized verdict; both govern this path too, so a bounded read cannot
-    /// resurrect a file the source cap already refused.
+    /// resurrect a file the source cap already refused. A text read that
+    /// refuses the bytes publishes no verdict of its own: the view pins the
+    /// raw bytes with one bounded raw read, and every reader, this one
+    /// included, projects that observation.
     fn live_unindexed_snapshot_limited(
         &self,
         file: &ProjectFile,
@@ -1093,110 +1143,71 @@ impl PinnedSourceView {
         // is remembered so an unbounded reader cannot later load it either.
         let source_capped = max_bytes >= super::source_admission::MAX_SOURCE_BYTES;
         let limit = max_bytes.min(super::source_admission::MAX_SOURCE_BYTES);
-        if let Some(answer) = self.published_live_answer(file, limit) {
+        if let Some(answer) = self.published_text_answer(file, limit) {
             return answer;
         }
         match project.read_source_snapshot_limited(file, limit) {
+            // The text cannot stand for the bytes (lossy decoding changed
+            // them, or they are binary): pin the raw bytes instead.
             Ok(Some(snapshot)) if snapshot_is_lossy(&snapshot) => {
-                // The snapshot's text cannot reproduce its blob identity (the
-                // decoder replaced invalid UTF-8). Memoizing that text would
-                // change the bytes and their length for every later reader, so
-                // the first observation is unavailable and every reader agrees.
-                let result: Result<Box<[u8]>, PinnedLiveError> = Err(PinnedLiveError::Other(
-                    format!(
-                        "pinned live bytes for {} do not decode to their blob identity",
-                        file.rel_path().display()
-                    )
-                    .into_boxed_str(),
-                ));
-                let charge = live_memo_charge_bytes(file, &result);
-                {
-                    let mut memo = self.paths.live_files.lock().expect("pinned memo poisoned");
-                    memo.entry(file.rel_path().to_owned()).or_insert_with(|| {
-                        (
-                            result,
-                            AllocationCharge::acquire_required(&self.paths.budget, charge),
-                        )
-                    });
-                }
-                self.published_live_answer(file, limit)
-                    .expect("a published live memo entry exists")
+                self.acquire_live_raw(project, file, max_bytes)
             }
-            Ok(Some(snapshot)) => {
-                // The first observation is the view's bytes for the rest of
-                // its life. Every reader, including this one, then takes the
-                // published memo entry rather than its own observation.
-                let bytes: Box<[u8]> = snapshot.source().as_bytes().to_vec().into_boxed_slice();
-                let charge = live_memo_bytes_charge(file, bytes.len());
-                {
-                    let mut memo = self.paths.live_files.lock().expect("pinned memo poisoned");
-                    memo.entry(file.rel_path().to_owned()).or_insert_with(|| {
-                        (
-                            Ok(bytes),
-                            AllocationCharge::acquire_required(&self.paths.budget, charge),
-                        )
-                    });
-                }
-                self.published_live_answer(file, limit)
-                    .expect("a published live memo entry exists")
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<BinarySourceRejection>()) =>
+            {
+                self.acquire_live_raw(project, file, max_bytes)
             }
-            Ok(None) => {
-                if source_capped {
-                    let result: Result<Box<[u8]>, PinnedLiveError> =
-                        Err(PinnedLiveError::Oversized(limit.saturating_add(1)));
-                    let bytes = live_memo_charge_bytes(file, &result);
-                    let mut memo = self.paths.live_files.lock().expect("pinned memo poisoned");
-                    memo.entry(file.rel_path().to_owned()).or_insert_with(|| {
-                        (
-                            result,
-                            AllocationCharge::acquire_required(&self.paths.budget, bytes),
-                        )
-                    });
-                }
-                match self.published_live_answer(file, limit) {
-                    Some(answer) => answer,
-                    None => Ok(None),
-                }
-            }
-            Err(error) => {
-                // A listed path whose bytes are missing from the live project
-                // is unavailable, never absent: absence for a listed path is
-                // not this read's to prove. Memoize the same verdict and
-                // return the published entry so every reader agrees.
-                let refusal = brokk_bifrost_core::contained_read::refusal(&error).cloned();
-                let message = error.to_string();
-                let result: Result<Box<[u8]>, PinnedLiveError> = Err(match &refusal {
-                    Some(refusal) => PinnedLiveError::Refused(refusal.clone()),
-                    None => PinnedLiveError::Other(message.clone().into_boxed_str()),
-                });
-                let charge = live_memo_charge_bytes(file, &result);
-                {
-                    let mut memo = self.paths.live_files.lock().expect("pinned memo poisoned");
-                    memo.entry(file.rel_path().to_owned()).or_insert_with(|| {
-                        (
-                            result,
-                            AllocationCharge::acquire_required(&self.paths.budget, charge),
-                        )
-                    });
-                }
-                self.published_live_answer(file, limit)
-                    .expect("a published live memo entry exists")
-            }
+            Ok(Some(snapshot)) => self.publish_live(file, Ok(snapshot.source().as_bytes().into())),
+            Ok(None) if source_capped => self.publish_live(
+                file,
+                Err(PinnedLiveError::Oversized(limit.saturating_add(1))),
+            ),
+            Ok(None) => {}
+            // A listed path whose bytes are missing from the live project is
+            // unavailable, never absent: absence for a listed path is not this
+            // read's to prove.
+            Err(error) => self.publish_live(file, Err(live_error(&error))),
         }
+        self.published_text_answer(file, limit).unwrap_or(Ok(None))
     }
 
-    /// The published live-file outcome for `file`, projected through this
-    /// caller's bound. `None` when the view has not published one yet. This is
-    /// the only reader of `live_files`, so a concurrent fill's loser returns
-    /// the winner's entry instead of its own observation.
-    fn published_live_answer(
+    /// The published live-file observation projected through a bounded text
+    /// reader's limit. `None` when the view has not observed the file. A
+    /// concurrent fill's loser returns the winner's entry, not its own read.
+    fn published_text_answer(
         &self,
         file: &ProjectFile,
         limit: usize,
     ) -> Option<io::Result<Option<ProjectSourceSnapshot>>> {
         let memo = self.paths.live_files.lock().expect("pinned memo poisoned");
-        let entry = memo.get(file.rel_path())?;
-        Some(project_live_memo_answer(&entry.0, limit))
+        let (observed, _) = memo.get(file.rel_path())?;
+        Some(project_live_memo_answer(file, observed, limit))
+    }
+
+    /// The published observation projected through a raw caller's bound, or
+    /// `None` when the view has not observed the file. Bytes beyond `max` are
+    /// refused before they are copied.
+    fn published_raw_answer(
+        &self,
+        file: &ProjectFile,
+        max: usize,
+    ) -> Option<io::Result<Option<Vec<u8>>>> {
+        let memo = self.paths.live_files.lock().expect("pinned memo poisoned");
+        let (observed, _) = memo.get(file.rel_path())?;
+        Some(match observed {
+            Ok(bytes) if bytes.len() > max => Ok(None),
+            Ok(bytes) => Ok(Some(bytes.to_vec())),
+            Err(error) => match error.to_io_error() {
+                Some(error) => Err(error),
+                None => {
+                    debug_assert!(matches!(error, PinnedLiveError::Oversized(len)
+                        if *len > super::source_admission::MAX_SOURCE_BYTES));
+                    Ok(None)
+                }
+            },
+        })
     }
 
     /// The pinned source's byte length, or the live file's length, proved
@@ -1257,17 +1268,12 @@ impl PinnedSourceView {
             if let Some((answer, _)) = memo.get(file.rel_path()) {
                 return match answer {
                     Ok(bytes) => Ok(Some(bytes.len() as u64)),
-                    Err(PinnedLiveError::Refused(refusal)) => Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        refusal.clone(),
-                    )),
-                    Err(PinnedLiveError::Other(message)) => {
-                        Err(io::Error::other(message.to_string()))
-                    }
-                    Err(PinnedLiveError::Oversized(_)) => Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "pinned live file exceeds the source limit",
-                    )),
+                    Err(error) => Err(error.to_io_error().unwrap_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "pinned live file exceeds the source limit",
+                        )
+                    })),
                 };
             }
         }
@@ -1280,7 +1286,7 @@ impl PinnedSourceView {
             return match self.configuration_bytes(file)? {
                 Some(bytes) => ProjectSourceSnapshot::disk_bytes(bytes),
                 None => ProjectSourceSnapshot::disk_bytes(
-                    self.live_unindexed_bytes(file)?
+                    self.live_unindexed_text_bytes(file)?
                         .ok_or_else(|| self.unavailable_bytes(file))?,
                 ),
             };
@@ -1325,7 +1331,7 @@ impl PinnedSourceView {
         let Some(oid) = self.oid_for(file) else {
             return self.configuration_bytes(file)?.map_or_else(
                 || {
-                    self.live_unindexed_bytes(file)?
+                    self.live_unindexed_raw(file, usize::MAX)?
                         .ok_or_else(|| self.unavailable_bytes(file))
                 },
                 Ok,
@@ -1339,6 +1345,31 @@ impl PinnedSourceView {
 
     fn file_snapshot(&self, file: &ProjectFile) -> io::Result<ProjectFileSnapshot> {
         Ok(ProjectFileSnapshot::disk(self.bytes(file)?))
+    }
+
+    /// The pinned raw bytes only when they fit `max_bytes`, refused before
+    /// they are copied from a retained record, the Git object header, the
+    /// selected configuration's length or the live file's own size.
+    fn file_snapshot_limited(
+        &self,
+        file: &ProjectFile,
+        max_bytes: usize,
+    ) -> io::Result<Option<ProjectFileSnapshot>> {
+        let Some(oid) = self.oid_for(file) else {
+            return match self.configuration_bytes_limited(file, Some(max_bytes))? {
+                ConfigurationAnswer::Bytes(bytes) => Ok(Some(ProjectFileSnapshot::disk(bytes))),
+                ConfigurationAnswer::OverBound => Ok(None),
+                ConfigurationAnswer::Absent => Ok(self
+                    .live_unindexed_raw(file, max_bytes)?
+                    .map(ProjectFileSnapshot::disk)),
+            };
+        };
+        if let Some(record) = self.retained(file, oid) {
+            return Ok((record.byte_len <= max_bytes)
+                .then(|| ProjectFileSnapshot::disk(record.bytes.to_vec())));
+        }
+        Ok(read_pinned_blob_limited(&self.root, file, oid, max_bytes)?
+            .map(ProjectFileSnapshot::disk))
     }
 }
 
@@ -1370,11 +1401,53 @@ fn snapshot_is_lossy(snapshot: &ProjectSourceSnapshot) -> bool {
         .map_or(true, |oid| oid != snapshot.oid())
 }
 
+/// The memoized form of a live read's acquisition error.
+fn live_error(error: &io::Error) -> PinnedLiveError {
+    if let Some(refusal) = brokk_bifrost_core::contained_read::refusal(error) {
+        return PinnedLiveError::Refused(refusal.clone());
+    }
+    if error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<BinarySourceRejection>())
+    {
+        return PinnedLiveError::Binary;
+    }
+    PinnedLiveError::Other(error.to_string().into_boxed_str())
+}
+
+/// The refusal text for live bytes whose lossy decoding would not reproduce
+/// their blob identity.
+fn lossy_live_bytes_message(file: &ProjectFile) -> Box<str> {
+    format!(
+        "pinned live bytes for {} do not decode to their blob identity",
+        file.rel_path().display()
+    )
+    .into_boxed_str()
+}
+
+/// Whether raw live bytes are lossless text, with the refusal every text
+/// reader gives otherwise, whichever reader observed the file first.
+fn check_live_text_bytes(file: &ProjectFile, bytes: &[u8]) -> io::Result<()> {
+    if is_nul_binary_source(bytes) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            BinarySourceRejection,
+        ));
+    }
+    if std::str::from_utf8(bytes).is_err() {
+        return Err(io::Error::other(
+            lossy_live_bytes_message(file).into_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Project one published live-file memo entry through a caller's bound:
 /// bytes when they fit, `None` for an over-bound answer or the source cap's
 /// oversized verdict, and the published error otherwise. All readers use this
 /// projection, so a concurrent fill's loser agrees with the winner.
 fn project_live_memo_answer(
+    file: &ProjectFile,
     entry: &Result<Box<[u8]>, PinnedLiveError>,
     limit: usize,
 ) -> io::Result<Option<ProjectSourceSnapshot>> {
@@ -1383,14 +1456,10 @@ fn project_live_memo_answer(
             if bytes.len() > limit {
                 return Ok(None);
             }
+            check_live_text_bytes(file, bytes)?;
             ProjectSourceSnapshot::disk_bytes_limited(bytes.to_vec(), limit)
         }
-        Err(PinnedLiveError::Refused(refusal)) => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            refusal.clone(),
-        )),
-        Err(PinnedLiveError::Other(message)) => Err(io::Error::other(message.to_string())),
-        Err(PinnedLiveError::Oversized(_)) => Ok(None),
+        Err(error) => error.to_io_error().map_or(Ok(None), Err),
     }
 }
 
@@ -1423,6 +1492,7 @@ fn live_memo_error_charge(file: &ProjectFile, error: &PinnedLiveError) -> usize 
         .saturating_mul(4)
         .saturating_add(match error {
             PinnedLiveError::Refused(refusal) => refusal.rel_path.as_os_str().len() * 4,
+            PinnedLiveError::Binary => BinarySourceRejection.to_string().len(),
             PinnedLiveError::Other(message) => message.len(),
             PinnedLiveError::Oversized(_) => 0,
         })
@@ -1508,12 +1578,19 @@ fn with_workspace_file_listing_and_contract_evidence(
     // Share the host project's recorder slot so the dependency discovery
     // capture attributes the listing and file reads that discovery performs.
     let project_reads = project.project_read_slot().cloned().unwrap_or_default();
+    // A generation's own capture decides the domain; a caller-owned listing
+    // answers for the delegate's.
+    let listing_covered_prefixes = listing_membership.as_ref().map_or_else(
+        || project.listing_covered_prefixes(),
+        |membership| membership.listing_covered_prefixes(),
+    );
     Arc::new(ProjectReadFacade {
         delegate: ProjectDelegate::Borrowed(project),
         project_reads,
         listing: Some(Ok(listing)),
         pinned: None,
         configuration_omissions_complete,
+        listing_covered_prefixes,
         listing_membership,
     })
 }
@@ -1540,6 +1617,7 @@ pub(super) fn for_generation(analyzer: &dyn super::IAnalyzer) -> Arc<dyn Project
         listing: Some(membership.listing().cloned()),
         pinned: None,
         configuration_omissions_complete: false,
+        listing_covered_prefixes: None,
         listing_membership,
     })
 }
@@ -1571,6 +1649,10 @@ struct ProjectReadFacade<'a> {
     /// The pinned generation served instead of the delegate's working tree.
     pinned: Option<PinnedSourceView>,
     configuration_omissions_complete: bool,
+    /// The workspace-relative prefixes `listing` answers for (`None` covers
+    /// the whole workspace), captured with the certification so a rebuilt
+    /// observed listing keeps the domain the certification was proved over.
+    listing_covered_prefixes: Option<Arc<[PathBuf]>>,
     /// The generation whose listing this view serves. Its captured ignore
     /// decisions answer per-file observations; without them, or for files
     /// outside its listing, observations come from the delegate.
@@ -1630,6 +1712,13 @@ impl ProjectReadFacade<'_> {
     }
 }
 impl Project for ProjectReadFacade<'_> {
+    fn listing_covered_prefixes(&self) -> Option<Arc<[PathBuf]>> {
+        if self.listing.is_some() {
+            self.listing_covered_prefixes.clone()
+        } else {
+            self.delegate.listing_covered_prefixes()
+        }
+    }
     fn configuration_listing_omissions_complete(&self) -> bool {
         let certified = brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
             if self.listing.is_some() {
@@ -2489,6 +2578,21 @@ impl Project for ProjectReadFacade<'_> {
             |snapshot| Some(snapshot.oid()),
         )
     }
+    fn read_file_snapshot_limited(
+        &self,
+        file: &ProjectFile,
+        max: usize,
+    ) -> io::Result<Option<ProjectFileSnapshot>> {
+        self.project_reads.source(
+            self.as_project(),
+            file,
+            || match &self.pinned {
+                Some(pinned) => pinned.file_snapshot_limited(file, max),
+                None => self.delegate.read_file_snapshot_limited(file, max),
+            },
+            |snapshot| snapshot.as_ref().map(ProjectFileSnapshot::oid),
+        )
+    }
     fn read_source_snapshot(&self, file: &ProjectFile) -> io::Result<ProjectSourceSnapshot> {
         if let Some(pinned) = &self.pinned {
             return self.project_reads.source(
@@ -2534,7 +2638,8 @@ impl Project for ProjectReadFacade<'_> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use brokk_bifrost_core::analyzer::project::{
@@ -2700,6 +2805,7 @@ mod tests {
             listing: None,
             pinned: None,
             configuration_omissions_complete: false,
+            listing_covered_prefixes: None,
             listing_membership: None,
         };
         assert!(delegate.view_stamp().is_some());
@@ -2744,6 +2850,7 @@ mod tests {
             listing: None,
             pinned: None,
             configuration_omissions_complete: false,
+            listing_covered_prefixes: None,
             listing_membership: None,
         };
         let listing = facade.all_files_with_omissions().unwrap();
@@ -3085,19 +3192,28 @@ mod tests {
     fn published_live_memo_entry_governs_every_reader() {
         let published: Result<Box<[u8]>, PinnedLiveError> =
             Ok(b"first".to_vec().into_boxed_slice());
-        let answer = project_live_memo_answer(&published, 1024).unwrap().unwrap();
+        let file = ProjectFile::new(PathBuf::from("/root"), "f.txt");
+        let answer = project_live_memo_answer(&file, &published, 1024)
+            .unwrap()
+            .unwrap();
         assert_eq!(answer.source(), "first");
         assert!(
-            project_live_memo_answer(&published, 2).unwrap().is_none(),
+            project_live_memo_answer(&file, &published, 2)
+                .unwrap()
+                .is_none(),
             "a smaller bound applies to the published bytes"
         );
         let unavailable: Result<Box<[u8]>, PinnedLiveError> =
             Err(PinnedLiveError::Other("gone".into()));
-        assert!(project_live_memo_answer(&unavailable, 1024).is_err());
+        assert!(project_live_memo_answer(&file, &unavailable, 1024).is_err());
         let capped: Result<Box<[u8]>, PinnedLiveError> = Err(PinnedLiveError::Oversized(
             super::super::source_admission::MAX_SOURCE_BYTES + 1,
         ));
-        assert!(project_live_memo_answer(&capped, 1024).unwrap().is_none());
+        assert!(
+            project_live_memo_answer(&file, &capped, 1024)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -3239,6 +3355,7 @@ mod tests {
             listing: Some(listing),
             pinned: Some(pinned),
             configuration_omissions_complete: false,
+            listing_covered_prefixes: None,
             listing_membership: None,
         };
         for _ in 0..2 {
@@ -3450,6 +3567,7 @@ mod tests {
             listing: None,
             pinned: None,
             configuration_omissions_complete: false,
+            listing_covered_prefixes: None,
             listing_membership: None,
         };
         assert!(
@@ -3508,6 +3626,7 @@ mod tests {
                 listing: None,
                 pinned: None,
                 configuration_omissions_complete: false,
+                listing_covered_prefixes: None,
                 listing_membership: None,
             };
             assert!(
@@ -4121,5 +4240,850 @@ mod tests {
             &mut LookupMemo::new(),
         );
         assert!(!verdict.is_unchanged(), "{verdict:?}");
+    }
+
+    /// A pinned live view over one listed, unindexed file, plus the view itself.
+    fn live_view_with(root: &Path, name: &str, body: &[u8]) -> (ProjectFile, Arc<dyn Project>) {
+        std::fs::write(root.join(name), body).unwrap();
+        let file = ProjectFile::new(root.to_path_buf(), name);
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root).unwrap());
+        let listing = Ok(SharedWorkspaceFileListing::new(
+            Arc::new(BTreeSet::from([file.clone()])),
+            Arc::new(Vec::new()),
+        ));
+        let view = with_live_empty_pinned_sources(project, listing, &RetentionBudget::for_tests());
+        (file, view)
+    }
+
+    fn live_pinned_view(
+        root: &Path,
+        file: &ProjectFile,
+        budget: &RetentionBudget,
+    ) -> Arc<PinnedSourceView> {
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root).unwrap());
+        let listing = Ok(SharedWorkspaceFileListing::new(
+            Arc::new(BTreeSet::from([file.clone()])),
+            Arc::new(Vec::new()),
+        ));
+        let paths = PinnedPathIndex::new(root, &listing, budget);
+        paths.register_source_claims(Language::ANALYZABLE.to_vec(), BTreeSet::new());
+        let owned_paths = project.analyzer_owned_paths();
+        Arc::new(PinnedSourceView::new(
+            root,
+            paths,
+            Vec::new(),
+            None,
+            Some(project),
+            owned_paths,
+        ))
+    }
+
+    /// The raw observation of one fixture, in the order a test asks for it.
+    fn raw_outcome(view: &dyn Project, file: &ProjectFile, max: usize) -> Option<(Vec<u8>, Oid)> {
+        view.read_file_snapshot_limited(file, max)
+            .unwrap()
+            .map(|snapshot| (snapshot.bytes().to_vec(), snapshot.oid()))
+    }
+
+    fn fixture_bytes(class: &str) -> Vec<u8> {
+        match class {
+            "valid" => "caf\u{e9} text\n".as_bytes().to_vec(),
+            "valid_utf8_with_nul" => b"a\0b".to_vec(),
+            "invalid_utf8" => vec![0xff, 0xfe, b'a'],
+            "nul_binary" => vec![0xff, 0x00, b'a'],
+            // A byte-order mark makes UTF-16 invalid UTF-8; without one, ASCII
+            // text in UTF-16 happens to be valid UTF-8 with NULs.
+            "utf16" => "\u{feff}hi\n"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            "oversized" => vec![b'a'; super::super::source_admission::MAX_SOURCE_BYTES + 1],
+            other => panic!("unknown fixture class {other}"),
+        }
+    }
+
+    const MAX_SOURCE: usize = super::super::source_admission::MAX_SOURCE_BYTES;
+
+    /// A comparable description of one text read, including its error type.
+    fn text_desc(result: io::Result<Option<ProjectSourceSnapshot>>) -> String {
+        let description = match result {
+            Ok(Some(snapshot)) => format!("ok {:?} {}", snapshot.source(), snapshot.oid()),
+            Ok(None) => "none".to_owned(),
+            Err(error) => format!(
+                "err {:?} binary={} {error}",
+                error.kind(),
+                error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<BinarySourceRejection>())
+            ),
+        };
+        // Each fixture view has its own temporary root; mask it in messages.
+        match description.split_once("pinned view \"") {
+            Some((head, rest)) => match rest.split_once('"') {
+                Some((_, tail)) => format!("{head}pinned view <root>{tail}"),
+                None => description,
+            },
+            None => description,
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21893: a pinned live file's raw bytes and text refusals depended on whether a text or raw reader asked first"
+    )]
+    fn pinned_live_raw_bytes_do_not_depend_on_text_or_raw_read_order() {
+        let classes = [
+            "valid",
+            "valid_utf8_with_nul",
+            "invalid_utf8",
+            "nul_binary",
+            "utf16",
+            "oversized",
+        ];
+        for class in classes {
+            let view_for = || {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let (file, view) = live_view_with(&root, "f.bin", &fixture_bytes(class));
+                (dir, file, view)
+            };
+            let (_a, file, text_first) = view_for();
+            let (_b, raw_first_file, raw_first) = view_for();
+            let (_c, unbounded_file, unbounded_first) = view_for();
+
+            let before = live_unindexed_reads_for_test();
+            let bounded = text_desc(text_first.read_source_snapshot_limited(&file, MAX_SOURCE));
+            // Text the view can use takes no raw read; a refusal pins the
+            // raw bytes with exactly one.
+            let refused = matches!(class, "invalid_utf8" | "nul_binary" | "utf16");
+            assert_eq!(
+                live_unindexed_reads_for_test(),
+                before + usize::from(refused),
+                "{class}: raw reads for a bounded text read"
+            );
+            let unbounded = text_desc(text_first.read_source_snapshot(&file).map(Some));
+
+            // Raw first: the raw reader observes the file, then text reads.
+            let raw_then = raw_outcome(raw_first.as_ref(), &raw_first_file, MAX_SOURCE);
+            let text_after =
+                text_desc(raw_first.read_source_snapshot_limited(&raw_first_file, MAX_SOURCE));
+            let unbounded_after =
+                text_desc(raw_first.read_source_snapshot(&raw_first_file).map(Some));
+            assert_eq!(text_after, bounded, "{class}: bounded text by read order");
+            assert_eq!(
+                unbounded_after, unbounded,
+                "{class}: unbounded text by read order"
+            );
+
+            // Unbounded text first agrees with both.
+            assert_eq!(
+                text_desc(
+                    unbounded_first
+                        .read_source_snapshot(&unbounded_file)
+                        .map(Some)
+                ),
+                unbounded,
+                "{class}: unbounded-first"
+            );
+            assert_eq!(
+                text_desc(
+                    unbounded_first.read_source_snapshot_limited(&unbounded_file, MAX_SOURCE)
+                ),
+                bounded,
+                "{class}: bounded after unbounded"
+            );
+
+            // Raw outcomes are identical whichever reader came first.
+            let text_then_raw = raw_outcome(text_first.as_ref(), &file, MAX_SOURCE);
+            assert_eq!(
+                text_then_raw, raw_then,
+                "{class}: raw outcome by read order"
+            );
+            assert_eq!(
+                raw_outcome(unbounded_first.as_ref(), &unbounded_file, MAX_SOURCE),
+                raw_then,
+                "{class}: raw after unbounded text"
+            );
+            if class == "oversized" {
+                assert!(text_then_raw.is_none(), "{class}");
+                assert_eq!(bounded, "none", "{class}");
+            } else {
+                let (bytes, oid) = text_then_raw.expect("the raw bytes are admitted");
+                assert_eq!(bytes, fixture_bytes(class), "{class}");
+                assert_eq!(
+                    oid,
+                    ProjectFileSnapshot::disk(fixture_bytes(class)).oid(),
+                    "{class}: the raw OID names the original bytes"
+                );
+                // The unbounded raw readers agree with the bounded one.
+                assert_eq!(
+                    text_first.read_file_snapshot(&file).unwrap().bytes(),
+                    bytes.as_slice(),
+                    "{class}"
+                );
+                assert_eq!(
+                    raw_first.read_disk_bytes(&raw_first_file).unwrap(),
+                    bytes,
+                    "{class}"
+                );
+            }
+
+            match class {
+                "valid" | "valid_utf8_with_nul" => {
+                    assert!(bounded.starts_with("ok "), "{class}: {bounded}");
+                    assert!(unbounded.starts_with("ok "), "{class}: {unbounded}");
+                }
+                "invalid_utf8" => {
+                    assert!(
+                        bounded.contains("err Other binary=false")
+                            && bounded.contains("do not decode to their blob identity"),
+                        "{bounded}"
+                    );
+                    assert_eq!(unbounded, bounded);
+                }
+                "nul_binary" | "utf16" => {
+                    assert!(
+                        bounded.starts_with("err InvalidData binary=true"),
+                        "{class}: {bounded}"
+                    );
+                    assert_eq!(unbounded, bounded);
+                }
+                _ => {}
+            }
+            // A refusal replays to every later text reader, in both views.
+            for _ in 0..2 {
+                for (view, file) in [(&text_first, &file), (&raw_first, &raw_first_file)] {
+                    assert_eq!(
+                        text_desc(view.read_source_snapshot_limited(file, MAX_SOURCE)),
+                        bounded,
+                        "{class}"
+                    );
+                    assert_eq!(
+                        text_desc(view.read_source_snapshot(file).map(Some)),
+                        unbounded,
+                        "{class}"
+                    );
+                }
+            }
+
+            // A small bound refuses identically on a fresh view, whether or
+            // not a raw read came first.
+            if class != "oversized" {
+                let (_d, small_file, text_small) = view_for();
+                let (_e, small_raw_file, raw_small) = view_for();
+                raw_outcome(raw_small.as_ref(), &small_raw_file, MAX_SOURCE).unwrap();
+                assert_eq!(
+                    text_desc(text_small.read_source_snapshot_limited(&small_file, 1)),
+                    "none",
+                    "{class}"
+                );
+                assert_eq!(
+                    text_desc(raw_small.read_source_snapshot_limited(&small_raw_file, 1)),
+                    "none",
+                    "{class}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21893: a cached text refusal ignored a smaller caller bound that every other read order answers with none"
+    )]
+    fn cached_text_refusal_respects_the_callers_byte_bound() {
+        for class in ["invalid_utf8", "nul_binary", "utf16"] {
+            let len = fixture_bytes(class).len();
+            let make = || {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let (file, view) = live_view_with(&root, "f.bin", &fixture_bytes(class));
+                (dir, file, view)
+            };
+            let (_a, file, text_first) = make();
+            let refused = text_desc(text_first.read_source_snapshot_limited(&file, MAX_SOURCE));
+            assert!(refused.starts_with("err "), "{class}: {refused}");
+            assert_eq!(
+                text_desc(text_first.read_source_snapshot_limited(&file, 1)),
+                "none",
+                "{class}: a bound the bytes exceed is none after a cached refusal"
+            );
+            assert_eq!(
+                text_desc(text_first.read_source_snapshot_limited(&file, len - 1)),
+                "none",
+                "{class}"
+            );
+            assert_eq!(
+                text_desc(text_first.read_source_snapshot_limited(&file, len)),
+                refused,
+                "{class}: a bound the bytes fit replays the typed refusal"
+            );
+            assert_eq!(
+                text_desc(text_first.read_source_snapshot(&file).map(Some)),
+                refused,
+                "{class}: unbounded text replays the refusal"
+            );
+
+            let (_b, fresh_file, fresh) = make();
+            assert_eq!(
+                text_desc(fresh.read_source_snapshot_limited(&fresh_file, 1)),
+                "none",
+                "{class}"
+            );
+            let (_c, raw_file, raw_first) = make();
+            raw_outcome(raw_first.as_ref(), &raw_file, MAX_SOURCE).unwrap();
+            assert_eq!(
+                text_desc(raw_first.read_source_snapshot_limited(&raw_file, 1)),
+                "none",
+                "{class}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21893: a refused bounded text read left the pinned bytes to be re-read, so later readers could see a replacement"
+    )]
+    fn pinned_live_text_refusal_pins_the_bytes_with_one_raw_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (file, view) = live_view_with(&root, "f.bin", &fixture_bytes("nul_binary"));
+        let before = live_unindexed_reads_for_test();
+        view.read_source_snapshot_limited(&file, 1024).unwrap_err();
+        assert_eq!(live_unindexed_reads_for_test(), before + 1);
+        view.read_source_snapshot(&file).unwrap_err();
+        assert_eq!(
+            view.source_len(&file).unwrap(),
+            Some(fixture_bytes("nul_binary").len() as u64)
+        );
+        let raw = raw_outcome(view.as_ref(), &file, 1024).unwrap();
+        assert_eq!(raw.0, fixture_bytes("nul_binary"));
+        std::fs::write(root.join("f.bin"), b"changed").unwrap();
+        assert_eq!(raw_outcome(view.as_ref(), &file, 1024).unwrap(), raw);
+        assert_eq!(
+            live_unindexed_reads_for_test(),
+            before + 1,
+            "every later reader projects the pinned observation"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21893: a replaced live file after a refused text read gave raw and text readers different bytes"
+    )]
+    fn pinned_live_text_refusal_survives_replacement_of_the_file() {
+        enum Replacement {
+            Longer,
+            Shorter,
+            EqualLength,
+            Unlinked,
+        }
+        for class in ["nul_binary", "invalid_utf8", "utf16"] {
+            for replacement in [
+                Replacement::Longer,
+                Replacement::Shorter,
+                Replacement::EqualLength,
+                Replacement::Unlinked,
+            ] {
+                let original = fixture_bytes(class);
+                let n = original.len();
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let (file, view) = live_view_with(&root, "f.bin", &original);
+                let refused = text_desc(view.read_source_snapshot_limited(&file, n));
+                assert!(refused.starts_with("err "), "{class}: {refused}");
+                let reads = live_unindexed_reads_for_test();
+
+                let replaced: Option<Vec<u8>> = match replacement {
+                    Replacement::Longer => Some(b"ten bytes!".to_vec()),
+                    Replacement::Shorter => Some(b"x".to_vec()),
+                    Replacement::EqualLength => Some(vec![b'a'; n]),
+                    Replacement::Unlinked => None,
+                };
+                match &replaced {
+                    Some(bytes) => std::fs::write(root.join("f.bin"), bytes).unwrap(),
+                    None => std::fs::remove_file(root.join("f.bin")).unwrap(),
+                }
+
+                let expected = (
+                    original.clone(),
+                    ProjectFileSnapshot::disk(original.clone()).oid(),
+                );
+                assert_eq!(
+                    raw_outcome(view.as_ref(), &file, n).as_ref(),
+                    Some(&expected),
+                    "{class}"
+                );
+                assert_eq!(
+                    raw_outcome(view.as_ref(), &file, usize::MAX).as_ref(),
+                    Some(&expected),
+                    "{class}"
+                );
+                assert_eq!(view.read_disk_bytes(&file).unwrap(), original, "{class}");
+                assert_eq!(view.source_len(&file).unwrap(), Some(n as u64), "{class}");
+                assert_eq!(
+                    text_desc(view.read_source_snapshot_limited(&file, n)),
+                    refused,
+                    "{class}: the typed refusal replays"
+                );
+                assert_eq!(
+                    text_desc(view.read_source_snapshot(&file).map(Some)),
+                    refused,
+                    "{class}"
+                );
+                assert_eq!(
+                    text_desc(view.read_source_snapshot_limited(&file, n - 1)),
+                    "none",
+                    "{class}"
+                );
+                assert_eq!(
+                    live_unindexed_reads_for_test(),
+                    reads,
+                    "{class}: no read after the pin"
+                );
+
+                // A fresh view sees the replacement.
+                let listing = Ok(SharedWorkspaceFileListing::new(
+                    Arc::new(BTreeSet::from([file.clone()])),
+                    Arc::new(Vec::new()),
+                ));
+                let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+                let fresh =
+                    with_live_empty_pinned_sources(project, listing, &RetentionBudget::for_tests());
+                match replaced {
+                    Some(bytes) => assert_eq!(
+                        raw_outcome(fresh.as_ref(), &file, MAX_SOURCE).unwrap().0,
+                        bytes,
+                        "{class}"
+                    ),
+                    None => assert!(fresh.read_file_snapshot(&file).is_err(), "{class}"),
+                }
+            }
+        }
+    }
+
+    /// A project whose text and raw readers answer from separate cells, so a
+    /// test can replace the file between a text read and the raw read that
+    /// follows it, and whose size probe is unsupported.
+    struct ReplacingProject {
+        delegate: FilesystemProject,
+        text_content: Arc<Mutex<Vec<u8>>>,
+        raw_content: Arc<Mutex<Vec<u8>>>,
+        raw_is_binary_error: bool,
+    }
+
+    impl Project for ReplacingProject {
+        fn root(&self) -> &Path {
+            self.delegate.root()
+        }
+        fn analyzer_languages(&self) -> BTreeSet<Language> {
+            self.delegate.analyzer_languages()
+        }
+        fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+            self.delegate.all_files()
+        }
+        fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+            self.delegate.analyzable_files(language)
+        }
+        fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+            self.delegate.file_by_rel_path(rel_path)
+        }
+        fn read_source_snapshot_limited(
+            &self,
+            _file: &ProjectFile,
+            max_bytes: usize,
+        ) -> io::Result<Option<ProjectSourceSnapshot>> {
+            let bytes = self.text_content.lock().unwrap().clone();
+            ProjectSourceSnapshot::disk_bytes_limited(bytes, max_bytes)
+        }
+        fn read_file_snapshot_limited(
+            &self,
+            _file: &ProjectFile,
+            max_bytes: usize,
+        ) -> io::Result<Option<ProjectFileSnapshot>> {
+            if self.raw_is_binary_error {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    BinarySourceRejection,
+                ));
+            }
+            let bytes = self.raw_content.lock().unwrap().clone();
+            Ok((bytes.len() <= max_bytes).then(|| ProjectFileSnapshot::disk(bytes)))
+        }
+    }
+
+    type ReplacingViewFixture = (
+        tempfile::TempDir,
+        ProjectFile,
+        Arc<dyn Project>,
+        Arc<Mutex<Vec<u8>>>,
+        Arc<Mutex<Vec<u8>>>,
+    );
+
+    fn replacing_view(text: &[u8], raw: &[u8], raw_is_binary_error: bool) -> ReplacingViewFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("f.bin"), b"unused").unwrap();
+        let file = ProjectFile::new(root.clone(), "f.bin");
+        let text_content = Arc::new(Mutex::new(text.to_vec()));
+        let raw_content = Arc::new(Mutex::new(raw.to_vec()));
+        let project: Arc<dyn Project> = Arc::new(ReplacingProject {
+            delegate: FilesystemProject::new(&root).unwrap(),
+            text_content: Arc::clone(&text_content),
+            raw_content: Arc::clone(&raw_content),
+            raw_is_binary_error,
+        });
+        let listing = Ok(SharedWorkspaceFileListing::new(
+            Arc::new(BTreeSet::from([file.clone()])),
+            Arc::new(Vec::new()),
+        ));
+        let view = with_live_empty_pinned_sources(project, listing, &RetentionBudget::for_tests());
+        (dir, file, view, text_content, raw_content)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21893: a project without a size probe let a replaced file change the answer after a refused text read"
+    )]
+    fn pinned_live_refusal_without_a_size_probe_pins_the_bytes() {
+        let binary = vec![0xff, 0x00, b'a'];
+        let (_dir, file, view, text, raw) = replacing_view(&binary, &binary, false);
+        assert!(view.source_len(&file).is_err(), "the probe is unsupported");
+        let refused = text_desc(view.read_source_snapshot_limited(&file, 3));
+        assert!(
+            refused.starts_with("err InvalidData binary=true"),
+            "{refused}"
+        );
+        *text.lock().unwrap() = b"x".to_vec();
+        *raw.lock().unwrap() = b"x".to_vec();
+        assert_eq!(
+            text_desc(view.read_source_snapshot_limited(&file, 2)),
+            "none"
+        );
+        assert_eq!(
+            text_desc(view.read_source_snapshot_limited(&file, 3)),
+            refused
+        );
+        assert_eq!(view.source_len(&file).unwrap(), Some(3));
+        assert_eq!(raw_outcome(view.as_ref(), &file, 3).unwrap().0, binary);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21893: a file replaced between a text refusal and the raw read behind it gave two answers"
+    )]
+    fn pinned_live_refusal_then_replacement_uses_the_raw_observation() {
+        // The raw read finds valid text: text readers use it too.
+        let (_dir, file, view, _text, _raw) = replacing_view(&[0xff, 0x00, b'a'], b"abc", false);
+        let answer = view
+            .read_source_snapshot_limited(&file, 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.source(), "abc");
+        assert_eq!(raw_outcome(view.as_ref(), &file, 3).unwrap().0, b"abc");
+        assert_eq!(view.read_source_snapshot(&file).unwrap().source(), "abc");
+        assert_eq!(view.source_len(&file).unwrap(), Some(3));
+
+        // The raw read finds the file grown past the bound: nothing is
+        // published, and a later raw reader makes the observation.
+        let (_dir, file, view, _text, raw) =
+            replacing_view(&[0xff, 0x00, b'a'], b"ten bytes!", false);
+        let before = live_unindexed_reads_for_test();
+        assert_eq!(
+            text_desc(view.read_source_snapshot_limited(&file, 3)),
+            "none"
+        );
+        assert_eq!(live_unindexed_reads_for_test(), before + 1);
+        *raw.lock().unwrap() = b"later".to_vec();
+        assert_eq!(raw_outcome(view.as_ref(), &file, 100).unwrap().0, b"later");
+        assert_eq!(live_unindexed_reads_for_test(), before + 2);
+
+        // A project whose own raw read refuses the bytes as binary replays
+        // that typed refusal to every reader.
+        let (_dir, file, view, _text, _raw) =
+            replacing_view(&[0xff, 0x00, b'a'], &[0xff, 0x00, b'a'], true);
+        let refused = text_desc(view.read_source_snapshot_limited(&file, 3));
+        assert!(
+            refused.starts_with("err InvalidData binary=true"),
+            "{refused}"
+        );
+        let raw_error = view.read_file_snapshot_limited(&file, 3).unwrap_err();
+        assert_eq!(raw_error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            raw_error
+                .get_ref()
+                .is_some_and(|c| c.is::<BinarySourceRejection>())
+        );
+        assert_eq!(
+            text_desc(view.read_source_snapshot(&file).map(Some)),
+            refused
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21893: a small raw bound or the source cap was not applied to the one pinned observation"
+    )]
+    fn pinned_live_raw_bounds_share_one_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (file, view) = live_view_with(&root, "f.txt", b"0123456789");
+        assert!(raw_outcome(view.as_ref(), &file, 4).is_none());
+        std::fs::write(root.join("f.txt"), b"abc").unwrap();
+        let larger = raw_outcome(view.as_ref(), &file, 100).unwrap();
+        assert_eq!(larger.0, b"abc", "a refused small bound publishes nothing");
+        std::fs::write(root.join("f.txt"), b"changed after the observation").unwrap();
+        assert!(
+            raw_outcome(view.as_ref(), &file, 2).is_none(),
+            "bound applies to the memo"
+        );
+        assert_eq!(raw_outcome(view.as_ref(), &file, 100).unwrap(), larger);
+
+        // The source cap is sticky, whichever reader meets it first.
+        for text_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let (file, view) = live_view_with(&root, "big.txt", &fixture_bytes("oversized"));
+            if text_first {
+                assert!(
+                    view.read_source_snapshot_limited(&file, usize::MAX)
+                        .unwrap()
+                        .is_none()
+                );
+            } else {
+                assert!(raw_outcome(view.as_ref(), &file, usize::MAX).is_none());
+            }
+            std::fs::write(root.join("big.txt"), b"small now").unwrap();
+            assert!(raw_outcome(view.as_ref(), &file, usize::MAX).is_none());
+            assert!(view.read_file_snapshot(&file).is_err());
+            assert!(
+                view.read_source_snapshot_limited(&file, usize::MAX)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21893: concurrent text and raw readers of a pinned live file did not agree on one observation"
+    )]
+    fn pinned_live_publication_races_resolve_to_one_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = ProjectFile::new(root.clone(), "f.bin");
+        std::fs::write(root.join("f.bin"), fixture_bytes("invalid_utf8")).unwrap();
+
+        // The first publication wins, whichever reader it came from, and only
+        // the winner is charged.
+        let budget = RetentionBudget::for_tests();
+        let view = live_pinned_view(&root, &file, &budget);
+        let before = budget.accounted_bytes();
+        view.publish_live(&file, Ok(b"first".to_vec().into_boxed_slice()));
+        let charged = budget.accounted_bytes();
+        assert!(charged > before);
+        view.publish_live(&file, Ok(b"a longer second".to_vec().into_boxed_slice()));
+        view.publish_live(&file, Err(PinnedLiveError::Other("late".into())));
+        assert_eq!(budget.accounted_bytes(), charged, "a loser is not charged");
+        assert_eq!(
+            view.published_raw_answer(&file, 100)
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            view.published_text_answer(&file, 100)
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .source(),
+            "first"
+        );
+        assert_eq!(view.source_len(&file).unwrap(), Some(5));
+
+        // Raw and bounded text readers on different bytes derive from the
+        // one observation that won, in either order and under contention.
+        for raw_first in [true, false] {
+            let (_dir, file, view, _text, _raw) = replacing_view(b"text!", b"raw!!!", false);
+            let (raw, text) = if raw_first {
+                let raw = raw_outcome(view.as_ref(), &file, MAX_SOURCE).unwrap();
+                (raw, view.read_source_snapshot_limited(&file, MAX_SOURCE))
+            } else {
+                let text = view.read_source_snapshot_limited(&file, MAX_SOURCE);
+                (raw_outcome(view.as_ref(), &file, MAX_SOURCE).unwrap(), text)
+            };
+            assert_eq!(
+                raw.0,
+                if raw_first {
+                    b"raw!!!".to_vec()
+                } else {
+                    b"text!".to_vec()
+                }
+            );
+            assert_eq!(text.unwrap().unwrap().source().as_bytes(), raw.0.as_slice());
+            assert_eq!(view.source_len(&file).unwrap(), Some(raw.0.len() as u64));
+        }
+        for _ in 0..20 {
+            let (_dir, file, view, _text, _raw) = replacing_view(b"text!", b"raw!!!", false);
+            let outcomes: Vec<_> = std::thread::scope(|scope| {
+                (0..8)
+                    .map(|index| {
+                        let (view, file) = (&view, &file);
+                        scope.spawn(move || {
+                            let text = (index % 2 == 0)
+                                .then(|| view.read_source_snapshot_limited(file, MAX_SOURCE));
+                            (text, raw_outcome(view.as_ref(), file, MAX_SOURCE))
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap())
+                    .collect()
+            });
+            let winner = outcomes[0].1.clone().unwrap();
+            for (text, raw) in outcomes {
+                assert_eq!(raw.unwrap(), winner);
+                if let Some(text) = text {
+                    assert_eq!(
+                        text.unwrap().unwrap().source().as_bytes(),
+                        winner.0.as_slice()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unpinned_facade_forwards_the_bounded_raw_read_to_its_delegate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("f.bin"), [0xff, 0x00, b'a']).unwrap();
+        let file = ProjectFile::new(root.clone(), "f.bin");
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let facade = ProjectReadFacade {
+            delegate: ProjectDelegate::Owned(project),
+            project_reads: ProjectReadSlot::default(),
+            listing: None,
+            pinned: None,
+            configuration_omissions_complete: false,
+            listing_covered_prefixes: None,
+            listing_membership: None,
+        };
+        assert_eq!(
+            raw_outcome(&facade, &file, 3).unwrap().0,
+            [0xff, 0x00, b'a']
+        );
+        assert!(raw_outcome(&facade, &file, 2).is_none());
+    }
+
+    #[test]
+    fn pinned_retained_bounded_raw_read_is_refused_before_copying() {
+        use crate::analyzer::store::liveness::{LivePathEntry, LivePathMap};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("source.rs"), "fn disk() {}\n").unwrap();
+        std::fs::write(root.join("other.cfg"), "listed\n").unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let source = ProjectFile::new(root.clone(), "source.rs");
+        let other = ProjectFile::new(root.clone(), "other.cfg");
+        let snapshot = ProjectSourceSnapshot::disk("fn pinned() {}\n");
+        let map = LivePathMap::trust_filesystem_generation();
+        map.replace_all([LivePathEntry::filesystem_hashed(
+            source.clone(),
+            snapshot.oid(),
+        )]);
+        let budget = RetentionBudget::for_tests();
+        let pinned = Arc::new(PinnedSourceBytes::charged(
+            &budget,
+            [(source.clone(), snapshot.clone(), None)],
+        ));
+        let listing: SharedWorkspaceFileListing = SharedWorkspaceFileListing::new(
+            Arc::new(BTreeSet::from([source.clone(), other.clone()])),
+            Arc::new(Vec::new()),
+        );
+        let view = with_pinned_sources(
+            project,
+            Ok(listing),
+            vec![(map.snapshot(), pinned)],
+            &budget,
+        );
+        let len = snapshot.source().len();
+        let retained = view
+            .read_file_snapshot_limited(&source, len)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.bytes(), snapshot.source().as_bytes());
+        assert_eq!(retained.oid(), snapshot.oid());
+        assert!(
+            view.read_file_snapshot_limited(&source, len - 1)
+                .unwrap()
+                .is_none()
+        );
+        let unretained = view.read_file_snapshot_limited(&other, 4096).unwrap_err();
+        assert_eq!(unretained.kind(), io::ErrorKind::Other);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22124: pinned generation facade must preserve MultiRootProject enrolled-root coverage alongside omission certification"
+    )]
+    fn a_generation_facade_keeps_the_enrolled_roots_with_the_omission_certification() {
+        use crate::analyzer::workspace::SelectedConfigurationProject;
+        use brokk_bifrost_core::analyzer::project::MultiRootProject;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for (dir, name) in [("first", "a.ts"), ("second", "b.ts")] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(name), "export const x = 1;\n").unwrap();
+        }
+        let props = Path::new("Directory.Build.props");
+        std::fs::write(root.join(props), "<Project/>\n").unwrap();
+        let multi = MultiRootProject::new([root.join("first"), root.join("second")]).unwrap();
+        let budget = RetentionBudget::for_tests();
+        let membership = GenerationWorkspaceMembership::observe_captured(
+            multi.all_files_with_ignore_observation().unwrap(),
+            &multi,
+            &budget,
+        );
+        assert!(membership.configuration_omissions_complete());
+        assert!(membership.covers_relative_path(Path::new("first/a.ts")));
+        assert!(!membership.covers_relative_path(props));
+        assert!(!membership.covers_relative_path(Path::new("first2/a.ts")));
+
+        let view = with_workspace_file_listing_and_contract_evidence(
+            &multi,
+            membership.listing().unwrap().clone(),
+            membership.configuration_omissions_complete(),
+            Some(Arc::clone(&membership)),
+        );
+        let observed = view.all_files_with_ignore_observation().unwrap();
+        assert!(observed.configuration_omissions_complete);
+        for rel in ["first/a.ts", "second/b.ts"] {
+            assert!(observed.covers_relative_path(Path::new(rel)), "{rel}");
+        }
+        for rel in ["Directory.Build.props", "other/c.ts", "../first/a.ts"] {
+            assert!(!observed.covers_relative_path(Path::new(rel)), "{rel}");
+        }
+        assert_eq!(
+            view.lookup_literal(props),
+            (None, WorkspacePathKind::Refused)
+        );
+
+        drop(view);
+
+        // A selected-configuration wrapper forwards the enrolled roots.
+        let live: Arc<dyn Project> = Arc::new(multi);
+        let selected = SelectedConfigurationProject::captured(
+            live,
+            Language::TypeScript,
+            Arc::new(Vec::new()),
+            &[],
+        );
+        assert_eq!(
+            selected.listing_covered_prefixes().as_deref(),
+            Some([PathBuf::from("first"), PathBuf::from("second")].as_slice())
+        );
     }
 }

@@ -39,6 +39,105 @@ fn free_this_scan_honors_cancellation() {
 
 use brokk_bifrost_test_macros::hardwon;
 
+#[test]
+#[hardwon("#22029: Kotlin anonymous object initialization was not linked to construction")]
+fn anonymous_object_initialization_gaps_follow_allocation() {
+    use brokk_bifrost_core::analyzer::model::LanguageDialect;
+    use brokk_bifrost_core::analyzer::prepared_syntax::{
+        PreparedSourceOrigin, PreparedSyntaxSource,
+    };
+    use brokk_bifrost_core::text_utils::compute_line_starts;
+    use std::sync::Arc;
+    for (body, executable, property) in [
+        ("", false, false),
+        ("fun f() {}", false, false),
+        ("val x: String", false, false),
+        ("val x = t", true, true),
+        ("val x by lazy { t }", true, true),
+        ("init { consume(t) }", true, false),
+        ("class Inner { val x = t }", false, false),
+    ] {
+        let source: Arc<str> =
+            format!("fun run(t: String) {{ val o = object {{ {body} }} }}").into();
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Kotlin)
+            .file("C.kt", source.as_ref())
+            .build();
+        let file = fixture.file("C.kt");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&brokk_bifrost_jvm::kotlin::language::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source.as_ref(), None).unwrap();
+        let prepared = PreparedSyntaxTree::new(
+            PreparedSyntaxSource::Exact(Arc::clone(&source)),
+            tree,
+            compute_line_starts(&source),
+            LanguageDialect::for_path(Language::Kotlin, file.rel_path()),
+            PreparedSourceOrigin::Disk,
+        );
+        let SemanticOutcome::Complete { value: parts, .. } = KotlinSemanticLowerer
+            .lower(
+                &file,
+                &prepared,
+                &SemanticBudget::default(),
+                &CancellationToken::default(),
+                &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+            )
+            .unwrap()
+        else {
+            panic!("lowering incomplete: {body}")
+        };
+        let run = parts
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("run"))
+            .unwrap();
+        let calls = run
+            .gaps
+            .iter()
+            .filter(|g| g.detail.contains("anonymous object initializer execution"))
+            .collect::<Vec<_>>();
+        let fields = run
+            .gaps
+            .iter()
+            .filter(|g| g.detail.contains("anonymous object initialized properties"))
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), usize::from(executable), "{body}");
+        assert_eq!(fields.len(), usize::from(property), "{body}");
+        if let Some(gap) = calls.first() {
+            for impact in [
+                SemanticGapImpact::HeapRead,
+                SemanticGapImpact::HeapWrite,
+                SemanticGapImpact::Aliasing,
+                SemanticGapImpact::CallEvaluation,
+                SemanticGapImpact::DispatchCoverage,
+            ] {
+                assert!(gap.impacts.contains(impact), "{body}: {gap:?}");
+            }
+            assert!(
+                run.control_edges
+                    .iter()
+                    .any(|e| e.source_point == gap.point && e.kind == ControlEdgeKind::Exceptional),
+                "{body}"
+            );
+            assert!(
+                run.control_edges.iter().any(|e| e.target_point == gap.point
+                    && run.points[e.source_point.index()]
+                        .events
+                        .iter()
+                        .any(|event| matches!(event.effect, SemanticEffect::Allocation { .. }))),
+                "{body}"
+            );
+        }
+        if let Some(gap) = fields.first() {
+            assert!(
+                matches!(gap.subject, SemanticGapSubject::Value(_)),
+                "{body}"
+            );
+            assert!(gap.impacts.contains(SemanticGapImpact::HeapWrite));
+        }
+    }
+}
+
 /// Whether the adapter proves a first iteration for `for (i in <iterable>)`.
 fn proves_first_iteration(iterable: &str) -> bool {
     let source =
@@ -998,4 +1097,494 @@ fn formal_parameter_emission_honors_cancellation() {
         ),
         "cancellation must stop after some but before all 20 formal values are emitted"
     );
+}
+
+#[test]
+#[hardwon("#22028: Kotlin multi-index reads and writes omitted operands or evaluated them twice")]
+fn multi_index_operands_execute_once_and_keep_unsupported_effects_open() {
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+    let source = r#"
+fun receiver(): Matrix = Matrix()
+fun maybeReceiver(): Matrix? = Matrix()
+fun first(): Int = 0
+fun second(): Int = 1
+fun rhs(): Int = 1
+fun caught(value: Any) {}
+class Matrix {
+    var field: Any = 0
+    operator fun get(a: Int): Int = a
+    operator fun get(a: Int, b: Int): Int = a + b
+    operator fun set(a: Int, v: Int) {}
+    operator fun set(a: Int, b: Int, v: Int) {}
+}
+class Holder(val matrix: Matrix)
+fun read() { receiver()[first(), /* comment */ second(),] }
+fun read1() { receiver()[first()] }
+fun write() { receiver()[first(), second()] = rhs() }
+fun write1() { receiver()[first()] = rhs() }
+fun compound() { receiver()[first(), second()] += rhs() }
+fun compound1() { receiver()[first()] += rhs() }
+fun post() { receiver()[first(), second()]++ }
+fun pre() { ++receiver()[first(), second()] }
+fun parenPost() { (receiver()[first(), second()])++ }
+fun parenPre() { ++(receiver()[first(), second()]) }
+fun nonNullWrite() { maybeReceiver()!![first(), second()] = rhs() }
+fun tryCompound() {
+    try {
+        receiver()[first(), second()] += rhs()
+    } catch (e: RuntimeException) {
+        caught(e)
+    }
+}
+fun tryBoolUpdate() {
+    var flag = true
+    try {
+        flag++
+    } catch (e: RuntimeException) {
+        caught(e)
+    }
+}
+fun tryParenIntPostUpdate() {
+    var x: Int = 1
+    try {
+        val ignored = (x)++
+    } catch (e: RuntimeException) {
+        caught(e)
+    }
+}
+fun tryParenIntPreUpdate() {
+    var x: Int = 1
+    try {
+        ++(x)
+    } catch (e: RuntimeException) {
+        caught(e)
+    }
+}
+"#;
+    let project = InlineTestProject::with_language(Language::Kotlin)
+        .file("App.kt", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let cancellation = CancellationToken::default();
+    let mut budget = SemanticBudget::default();
+    let artifact = workspace
+        .materialize_program_semantics(
+            &project.file("App.kt"),
+            &mut SemanticRequest::new(&mut budget, &cancellation),
+        )
+        .expect("materialization")
+        .available_value()
+        .cloned()
+        .expect("artifact");
+    let find_proc = |name: &str| {
+        artifact
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some(name))
+            .unwrap_or_else(|| panic!("missing procedure {name}"))
+    };
+    let reaches = |p: &ProcedureSemantics, from: ProgramPointId, to: ProgramPointId| {
+        brokk_bifrost_analysis::analyzer::test_support::graph_reaches(from, to, |point, pending| {
+            pending.extend(
+                p.control_edges()
+                    .iter()
+                    .filter(|edge| edge.source_point == point)
+                    .map(|edge| edge.target_point),
+            );
+        })
+    };
+    let reaches_normal = |p: &ProcedureSemantics, from: ProgramPointId, to: ProgramPointId| {
+        brokk_bifrost_analysis::analyzer::test_support::graph_reaches(from, to, |point, pending| {
+            pending.extend(
+                p.control_edges()
+                    .iter()
+                    .filter(|edge| {
+                        edge.source_point == point && edge.kind != ControlEdgeKind::Exceptional
+                    })
+                    .map(|edge| edge.target_point),
+            );
+        })
+    };
+    let call_point = |p: &ProcedureSemantics, name: &str, needle: &str| {
+        let calls: Vec<_> = p
+            .call_sites()
+            .iter()
+            .filter(|call| {
+                let span = p.source_mappings()[call.source.index()]
+                    .locator
+                    .anchor()
+                    .span();
+                source
+                    .get(span.start_byte() as usize..span.end_byte() as usize)
+                    .is_some_and(|text| text == needle)
+            })
+            .collect();
+        assert_eq!(calls.len(), 1, "{name}: {needle}: {calls:?}");
+        calls[0].point
+    };
+
+    for (name, multi, has_get, has_write) in [
+        ("read", true, true, false),
+        ("read1", false, true, false),
+        ("write", true, false, true),
+        ("write1", false, false, true),
+        ("compound", true, true, true),
+        ("compound1", false, true, true),
+        ("post", true, true, true),
+        ("pre", true, true, true),
+        ("parenPost", true, true, true),
+        ("parenPre", true, true, true),
+    ] {
+        let p = find_proc(name);
+        let first = call_point(p, name, "first()");
+        let last_index = if multi {
+            let second = call_point(p, name, "second()");
+            assert!(
+                reaches(p, call_point(p, name, "receiver()"), first),
+                "{name} receiver precedes indices"
+            );
+            assert!(
+                reaches(p, first, second),
+                "{name} must evaluate indices in order"
+            );
+            second
+        } else {
+            assert!(
+                reaches(p, call_point(p, name, "receiver()"), first),
+                "{name} receiver precedes index"
+            );
+            first
+        };
+        if matches!(name, "write" | "write1" | "compound" | "compound1") {
+            assert!(
+                reaches(p, last_index, call_point(p, name, "rhs()")),
+                "{name} RHS follows indices"
+            );
+        }
+        assert!(
+            !p.points()
+                .iter()
+                .flat_map(|point| &point.events)
+                .any(|event| matches!(
+                    event.effect,
+                    SemanticEffect::MemoryLoad {
+                        kind: MemoryAccessKind::Index,
+                        ..
+                    } | SemanticEffect::MemoryStore {
+                        kind: MemoryAccessKind::Index,
+                        ..
+                    }
+                )),
+            "{name} must not invent concrete indexed heap effects without a receiver proof"
+        );
+        assert!(
+            p.gaps()
+                .iter()
+                .any(|gap| gap.capability == SemanticCapability::Calls),
+            "{name}"
+        );
+
+        if has_get {
+            let get_fault = p
+                .gaps()
+                .iter()
+                .find(|gap| {
+                    gap.subject == SemanticGapSubject::Point
+                        && gap.capability == SemanticCapability::IndexMemory
+                })
+                .unwrap_or_else(|| panic!("{name} missing IndexMemory getter fault gap"));
+            assert!(
+                get_fault.impacts.contains(SemanticGapImpact::HeapRead)
+                    && get_fault.impacts.contains(SemanticGapImpact::HeapWrite)
+                    && get_fault.impacts.contains(SemanticGapImpact::Aliasing),
+                "{name} getter fault gap must keep heap read/write/aliasing open"
+            );
+            assert!(
+                p.control_edges().iter().any(|edge| {
+                    edge.source_point == get_fault.point
+                        && edge.kind == ControlEdgeKind::Exceptional
+                }),
+                "{name} getter heap gap must sit on the exceptional edge source"
+            );
+            assert!(
+                p.points()[get_fault.point.index()]
+                    .events
+                    .iter()
+                    .all(|event| {
+                        matches!(
+                            event.effect,
+                            SemanticEffect::Gap { .. } | SemanticEffect::Throw { .. }
+                        )
+                    }),
+                "{name} getter fault point must carry no successful concrete effect: {:?}",
+                p.points()[get_fault.point.index()].events
+            );
+            assert!(
+                !p.gaps().iter().any(|gap| {
+                    gap.point == get_fault.point && gap.capability == SemanticCapability::Values
+                }),
+                "{name} getter normal result gap must stay off the throwing fault point"
+            );
+            let get_normal = p
+                .control_edges()
+                .iter()
+                .find(|edge| {
+                    edge.source_point == get_fault.point && edge.kind == ControlEdgeKind::Normal
+                })
+                .expect("getter normal successor")
+                .target_point;
+            assert!(
+                p.gaps().iter().any(|gap| {
+                    gap.point == get_normal && gap.capability == SemanticCapability::Values
+                }),
+                "{name} getter result uncertainty must sit on the normal successor"
+            );
+            assert!(
+                reaches(p, last_index, get_fault.point),
+                "{name} getter follows indices"
+            );
+            if matches!(name, "compound" | "compound1") {
+                let rhs = call_point(p, name, "rhs()");
+                assert!(
+                    reaches_normal(p, get_normal, rhs),
+                    "{name} RHS follows successful get"
+                );
+                let abort_target = p
+                    .control_edges()
+                    .iter()
+                    .find(|edge| {
+                        edge.source_point == get_fault.point
+                            && edge.kind == ControlEdgeKind::Exceptional
+                    })
+                    .expect("getter exceptional edge")
+                    .target_point;
+                assert!(
+                    !reaches(p, abort_target, rhs),
+                    "{name} throwing get must not reach RHS"
+                );
+            }
+        }
+
+        if has_write {
+            let write_fault = p
+                .gaps()
+                .iter()
+                .find(|gap| {
+                    gap.subject == SemanticGapSubject::Point
+                        && gap.capability == SemanticCapability::Assignments
+                })
+                .unwrap_or_else(|| panic!("{name} missing Assignments write fault gap"));
+            assert!(
+                write_fault.impacts.contains(SemanticGapImpact::HeapRead)
+                    && write_fault.impacts.contains(SemanticGapImpact::HeapWrite)
+                    && write_fault.impacts.contains(SemanticGapImpact::Aliasing),
+                "{name} write fault gap must keep heap read/write/aliasing open"
+            );
+            assert!(
+                p.control_edges().iter().any(|edge| {
+                    edge.source_point == write_fault.point
+                        && edge.kind == ControlEdgeKind::Exceptional
+                }),
+                "{name} write heap gap must sit on the exceptional edge source"
+            );
+            assert!(
+                p.points()[write_fault.point.index()]
+                    .events
+                    .iter()
+                    .all(|event| {
+                        matches!(
+                            event.effect,
+                            SemanticEffect::Gap { .. } | SemanticEffect::Throw { .. }
+                        )
+                    }),
+                "{name} write fault point must carry no successful concrete effect: {:?}",
+                p.points()[write_fault.point.index()].events
+            );
+            assert!(
+                reaches(p, last_index, write_fault.point)
+                    && !reaches(p, write_fault.point, last_index),
+                "{name} write fault follows all indices"
+            );
+            if matches!(name, "write" | "write1" | "compound" | "compound1") {
+                let rhs = call_point(p, name, "rhs()");
+                assert!(
+                    reaches(p, rhs, write_fault.point),
+                    "{name} write fault follows RHS"
+                );
+            }
+            if matches!(name, "post" | "pre" | "parenPost" | "parenPre") {
+                let write_normal = p
+                    .control_edges()
+                    .iter()
+                    .find(|edge| {
+                        edge.source_point == write_fault.point
+                            && edge.kind == ControlEdgeKind::Normal
+                    })
+                    .expect("update normal successor")
+                    .target_point;
+                if matches!(name, "post" | "parenPost") {
+                    assert!(
+                        p.points()[write_normal.index()]
+                            .events
+                            .iter()
+                            .any(|event| matches!(event.effect, SemanticEffect::Assignment { .. })),
+                        "postfix update must publish saved getter result on normal successor"
+                    );
+                } else {
+                    assert!(
+                        p.gaps().iter().any(|gap| {
+                            gap.point == write_normal
+                                && gap.capability == SemanticCapability::Values
+                        }),
+                        "prefix update must publish unproven result on normal successor"
+                    );
+                }
+            }
+        }
+    }
+
+    // `maybeReceiver()!![first(), second()] = rhs()` must check `!!` before
+    // evaluating indices or RHS.
+    let nn = find_proc("nonNullWrite");
+    let nn_recv = call_point(nn, "nonNullWrite", "maybeReceiver()");
+    let nn_first = call_point(nn, "nonNullWrite", "first()");
+    let nn_second = call_point(nn, "nonNullWrite", "second()");
+    let nn_rhs = call_point(nn, "nonNullWrite", "rhs()");
+    let nn_check = nn
+        .control_edges()
+        .iter()
+        .find(|edge| {
+            if edge.kind != ControlEdgeKind::Exceptional {
+                return false;
+            }
+            let point = &nn.points()[edge.source_point.index()];
+            let span = nn.source_mappings()[point.source.index()]
+                .locator
+                .anchor()
+                .span();
+            source.get(span.start_byte() as usize..span.end_byte() as usize) == Some("!!")
+        })
+        .expect("missing !! receiver check on indexed assignment")
+        .source_point;
+    assert!(
+        reaches(nn, nn_recv, nn_check)
+            && reaches_normal(nn, nn_check, nn_first)
+            && reaches_normal(nn, nn_first, nn_second)
+            && reaches_normal(nn, nn_second, nn_rhs),
+        "!! check must precede indices and RHS on indexed assignment"
+    );
+
+    // A throwing compound getter must reach catch directly from its heap-gapped
+    // fault point without evaluating RHS.
+    let tc = find_proc("tryCompound");
+    let tc_get = tc
+        .gaps()
+        .iter()
+        .find(|gap| {
+            gap.subject == SemanticGapSubject::Point
+                && gap.capability == SemanticCapability::IndexMemory
+        })
+        .expect("tryCompound getter fault")
+        .point;
+    let tc_rhs = call_point(tc, "tryCompound", "rhs()");
+    let tc_caught = call_point(tc, "tryCompound", "caught(e)");
+    let tc_abort = tc
+        .control_edges()
+        .iter()
+        .find(|edge| edge.source_point == tc_get && edge.kind == ControlEdgeKind::Exceptional)
+        .expect("tryCompound getter exceptional edge")
+        .target_point;
+    assert!(
+        reaches(tc, tc_abort, tc_caught) && !reaches(tc, tc_abort, tc_rhs),
+        "compound getter abort must reach catch without evaluating RHS"
+    );
+
+    // An unproved local update (`Boolean++`) must rebind the local to an
+    // unknown value only on normal completion, leaving the prior binding intact
+    // when `inc` throws into `catch`.
+    let tb = find_proc("tryBoolUpdate");
+    let flag_binding = tb
+        .values()
+        .iter()
+        .find(|value| {
+            value.kind == SemanticValueKind::Local && {
+                let span = tb.source_mappings()[value.source.index()]
+                    .locator
+                    .anchor()
+                    .span();
+                source
+                    .get(span.start_byte() as usize..span.end_byte() as usize)
+                    .is_some_and(|text| text.contains("flag"))
+            }
+        })
+        .expect("tryBoolUpdate flag local")
+        .id;
+    let tb_fault = tb
+        .gaps()
+        .iter()
+        .find(|gap| {
+            gap.subject == SemanticGapSubject::Point
+                && gap.capability == SemanticCapability::Assignments
+        })
+        .expect("tryBoolUpdate writeback fault")
+        .point;
+    let tb_normal = tb
+        .control_edges()
+        .iter()
+        .find(|edge| edge.source_point == tb_fault && edge.kind == ControlEdgeKind::Normal)
+        .expect("tryBoolUpdate normal successor")
+        .target_point;
+    let tb_abort = tb
+        .control_edges()
+        .iter()
+        .find(|edge| edge.source_point == tb_fault && edge.kind == ControlEdgeKind::Exceptional)
+        .expect("tryBoolUpdate exceptional edge")
+        .target_point;
+    let tb_caught = call_point(tb, "tryBoolUpdate", "caught(e)");
+    let rebind_value = tb.points()[tb_normal.index()]
+        .events
+        .iter()
+        .find_map(|event| match event.effect {
+            SemanticEffect::Assignment { target, value } if target == flag_binding => Some(value),
+            _ => None,
+        })
+        .expect("tryBoolUpdate normal successor must rebind flag");
+    assert!(
+        tb.gaps().iter().any(|gap| {
+            gap.point == tb_normal
+                && gap.subject == SemanticGapSubject::Value(rebind_value)
+                && gap.capability == SemanticCapability::Values
+        }),
+        "tryBoolUpdate rebound value must carry an unknown Values gap"
+    );
+    assert!(
+        reaches(tb, tb_abort, tb_caught) && !reaches(tb, tb_abort, tb_normal),
+        "tryBoolUpdate throwing path must reach catch without executing the normal rebinding"
+    );
+
+    for name in ["tryParenIntPostUpdate", "tryParenIntPreUpdate"] {
+        let tp = find_proc(name);
+        let tp_calls = tp
+            .gaps()
+            .iter()
+            .find(|gap| {
+                gap.subject == SemanticGapSubject::Point
+                    && gap.capability == SemanticCapability::Calls
+            })
+            .unwrap_or_else(|| panic!("{name} missing inc/dec Calls gap; gaps={:#?}", tp.gaps()));
+        let tp_abort = tp
+            .control_edges()
+            .iter()
+            .find(|edge| {
+                edge.source_point == tp_calls.point && edge.kind == ControlEdgeKind::Exceptional
+            })
+            .unwrap_or_else(|| panic!("{name} must keep exceptional edge into catch"))
+            .target_point;
+        let tp_caught = call_point(tp, name, "caught(e)");
+        assert!(
+            reaches(tp, tp_abort, tp_caught),
+            "{name} throwing update must reach catch"
+        );
+    }
 }

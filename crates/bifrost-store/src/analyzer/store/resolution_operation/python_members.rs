@@ -256,6 +256,37 @@ pub(super) struct PythonMemberContext<'a, 'store, 'input> {
 }
 
 impl PythonMemberContext<'_, '_, '_> {
+    pub(super) fn super_ordered_range(
+        &self,
+        context: &MemberAccessContext<'_>,
+        receiver: ResolutionSlotValue,
+    ) -> Option<AccessOrderedRange> {
+        self.super_cursor.as_ref().and_then(|cursor| {
+            context.selection.order.map(|order| AccessOrderedRange {
+                order,
+                root: receiver.ty().identity(),
+                start_after: cursor.start_after,
+            })
+        })
+    }
+
+    pub(super) fn super_receiver_completion(
+        &self,
+        completion: &ResolutionCompletion,
+    ) -> ResolutionCompletion {
+        if self
+            .super_cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.receiver.obligation().is_some())
+        {
+            completion.combine(&ResolutionCompletion::incomplete([
+                ResolutionIncompleteReason::UnsupportedSemantic(self.reference),
+            ]))
+        } else {
+            completion.clone()
+        }
+    }
+
     fn visit_member_owners(
         &self,
         owners: &[SemanticId],
@@ -922,7 +953,7 @@ pub(super) fn member_rows(
             continue;
         };
         let ordinal = SelectedResolutionMountOrdinal::new(ordinal);
-        let metadata = member_role_inputs(half.rules, definition)?;
+        let metadata = member_role_inputs(&half.rules.ready.inventory, definition)?;
         let (kind, parameter, site) = metadata
             .as_ref()
             .map(|input| (input.kind, input.parameter, input.site))
@@ -1037,118 +1068,81 @@ impl std::fmt::Debug for PythonMemberContext<'_, '_, '_> {
             .finish_non_exhaustive()
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PythonAccessRole {
-    Function,
-    ClassMethod,
-    StaticMethod,
-    Property,
-    Value,
-    Unknown,
+use crate::analyzer::store::python_member_rows::{
+    DecoratorEvidence, DecoratorPoll, ProvenDefinitions, decorator_role, member_role_inputs,
+};
+pub(super) use crate::analyzer::store::python_member_rows::{
+    PythonAccessRole, PythonMemberRoleInputs,
+};
+
+/// Settled decorator answers are this access's prerequisite replies.
+struct MemberDecoratorEvidence<'a, 'b, 'c, 'd> {
+    context: &'a PythonMemberContext<'b, 'c, 'd>,
+    replies: &'a [AccessPrerequisiteReply],
+    /// The reply of each reference, built when the first decorator asks. An
+    /// undecorated member never builds it.
+    index: std::cell::OnceCell<crate::hash::HashMap<SemanticId, usize>>,
 }
 
-// Immutable inputs are shared only within this forward query. The existing
-// request cache bounds admission and keeps repeated prerequisite polls off SQL.
-#[derive(Debug)]
-pub(super) struct PythonMemberRoleInputs {
-    kind: u32,
-    parameter: Option<u32>,
-    site: u32,
-    owner: u32,
-    scope: u32,
-    start: usize,
-    function: bool,
-    decorators: Vec<PythonDecoratorInput>,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum PythonDecoratorInput {
-    Reference(u32),
-    PropertyAccessor(Option<u32>),
-}
-
-#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-fn member_role_inputs(
-    rules: &PythonRules<'_, '_, '_>,
-    definition: SemanticId,
-) -> Result<Option<std::rc::Rc<PythonMemberRoleInputs>>> {
-    let (Some(ordinal), Some(key)) = (definition.ordinal(), definition.local_key()) else {
-        return Ok(None);
-    };
-    let mount = rules
-        .ready
-        .inventory
-        .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
-    let cache_key = (mount.blob_id(), key);
-    if let Some(input) = rules.member_role_rows.borrow().get(&cache_key) {
-        return Ok(input.clone());
+impl DecoratorEvidence for MemberDecoratorEvidence<'_, '_, '_, '_> {
+    fn answer(
+        &self,
+        reference: SemanticId,
+    ) -> Option<crate::analyzer::resolution::fact_source::SettledReferenceAnswer> {
+        let index = self.index.get_or_init(|| {
+            let mut index = crate::hash::HashMap::default();
+            for (position, reply) in self.replies.iter().enumerate() {
+                if let AccessPrerequisiteReply::Reference { key, .. } = reply
+                    && key.environment == self.context.environment
+                {
+                    index.entry(key.reference).or_insert(position);
+                }
+            }
+            index
+        });
+        match self.replies.get(*index.get(&reference)?)? {
+            AccessPrerequisiteReply::Reference { answer, .. } => Some(
+                crate::analyzer::resolution::fact_source::SettledReferenceAnswer {
+                    completion: answer.binding().completion().clone(),
+                    targets: answer.binding().targets().to_vec(),
+                },
+            ),
+            _ => None,
+        }
     }
-    let conn = rules.ready.inventory.connection();
-    let metadata = conn.prepare_cached(
-        "SELECT role.kind,param.semantic_key,role.member,role.owner,site.scope,site.start_byte,role.callable IS NOT NULL
-         FROM resolution_semantic_sites semantic
-         JOIN python_member_member_roles role ON role.blob_id=semantic.blob_id AND role.member=semantic.source_site
-         JOIN python_member_sites site ON site.blob_id=role.blob_id AND site.site=role.member
-         LEFT JOIN resolution_semantic_sites param ON param.blob_id=role.blob_id
-          AND param.source_site=role.receiver_parameter AND param.semantic_role='definition'
-         WHERE semantic.blob_id=?1 AND semantic.semantic_key=?2 AND semantic.semantic_role='definition'"
-    )?.query_row(rusqlite::params![mount.blob_id(),key], |row| Ok(PythonMemberRoleInputs {
-        kind: row.get(0)?, parameter: row.get(1)?, site: row.get(2)?, owner: row.get(3)?,
-        scope: row.get(4)?, start: row.get(5)?, function: row.get(6)?, decorators: Vec::new(),
-    })).optional()?;
-    let input = if let Some(mut input) = metadata {
-        use crate::analyzer::store::python_member_rows::decorator_role_code;
-        use brokk_bifrost_core::analyzer::resolution_facts::{
-            PythonNativeDecoratorRole, ResolutionSiteKind,
-        };
-        let value_reference =
-            crate::analyzer::store::resolution_prepare::resolution_rows::site_kind_code(
-                ResolutionSiteKind::ValueReference,
-            );
-        input.decorators = conn.prepare_cached(
-            "SELECT reference.semantic_key,
-                    decorator.role IN (?3,?4,?5) AND decorator.receiver IS NOT NULL,
-                    bare.semantic_key
-             FROM python_member_decorators decorator
-             JOIN resolution_semantic_sites reference ON reference.blob_id=decorator.blob_id
-              AND reference.source_site=decorator.expression_site AND reference.semantic_role='reference'
-             LEFT JOIN python_member_sites location ON location.blob_id=decorator.blob_id AND location.site=decorator.receiver
-             LEFT JOIN resolution_sites syntax ON syntax.blob_id=decorator.blob_id AND syntax.site=decorator.receiver AND syntax.site_kind=?6
-             LEFT JOIN resolution_semantic_sites bare ON bare.blob_id=syntax.blob_id AND bare.source_site=syntax.site
-              AND bare.semantic_role='reference' AND location.scope=?7
-              AND NOT EXISTS(SELECT 1 FROM resolution_qualified_routes qualified WHERE qualified.blob_id=bare.blob_id AND qualified.reference=bare.semantic_key)
-             WHERE decorator.blob_id=?1 AND decorator.declaration=?2 ORDER BY decorator.ordinal"
-        )?.query_map(rusqlite::params![mount.blob_id(),input.site,
-            decorator_role_code(PythonNativeDecoratorRole::PropertyGetter),
-            decorator_role_code(PythonNativeDecoratorRole::PropertySetter),
-            decorator_role_code(PythonNativeDecoratorRole::PropertyDeleter),value_reference,input.scope], |row| {
-                if row.get::<_,bool>(1)? { Ok(PythonDecoratorInput::PropertyAccessor(row.get(2)?)) }
-                else { Ok(PythonDecoratorInput::Reference(row.get(0)?)) }
-        })?.collect::<std::result::Result<Vec<_>,_>>()?;
-        Some(std::rc::Rc::new(input))
-    } else {
-        None
-    };
-    assert!(
-        rules
-            .member_role_rows
-            .borrow_mut()
-            .insert(cache_key, input.clone())
-            .is_none()
-    );
-    Ok(input)
-}
 
-#[derive(Clone, Debug)]
-struct DecoratorRoleProof {
-    role: PythonAccessRole,
-    completion: ResolutionCompletion,
-}
-#[derive(Debug)]
-enum DecoratorRolePoll {
-    Reference(DemandReferenceKey),
-    Ready(DecoratorRoleProof),
-    Cancelled,
+    fn model_symbol(
+        &self,
+        token: SemanticId,
+    ) -> Result<Option<crate::analyzer::resolution::fact_source::ConditionalModelSymbol>> {
+        use crate::analyzer::semantic_model::SemanticModelSymbolKind as Kind;
+        Ok(self.context.rules.model_declaration(token)?.map(|owner| {
+            let declaration = &owner.declaration;
+            crate::analyzer::resolution::fact_source::ConditionalModelSymbol {
+                qualified_name: declaration.qualified_name.clone(),
+                class: declaration.kind == Kind::Class,
+                function: matches!(declaration.kind, Kind::Function | Kind::Method),
+                ambiguous: declaration.composed_identity().ambiguous,
+            }
+        }))
+    }
+
+    fn role_inputs(
+        &self,
+        definition: SemanticId,
+    ) -> Result<Option<std::rc::Rc<PythonMemberRoleInputs>>> {
+        member_role_inputs(&self.context.rules.ready.inventory, definition)
+    }
+
+    fn selection(
+        &self,
+    ) -> &crate::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_> {
+        &self.context.rules.ready.inventory
+    }
+
+    fn step(&self) -> bool {
+        self.context.rules.session.scope_step() && !self.context.rules.cancellation.is_cancelled()
+    }
 }
 
 impl PythonMemberContext<'_, '_, '_> {
@@ -1157,128 +1151,17 @@ impl PythonMemberContext<'_, '_, '_> {
         definition: SemanticId,
         inputs: &std::rc::Rc<PythonMemberRoleInputs>,
         replies: &[AccessPrerequisiteReply],
-    ) -> Result<DecoratorRolePoll> {
-        #[derive(Debug)]
-        struct Frame {
-            definition: SemanticId,
-            inputs: std::rc::Rc<PythonMemberRoleInputs>,
-            remaining: usize,
-            proof: DecoratorRoleProof,
-        }
-        let frame = |definition, inputs: std::rc::Rc<PythonMemberRoleInputs>| Frame {
-            definition,
-            remaining: inputs.decorators.len(),
-            proof: DecoratorRoleProof {
-                role: if inputs.function {
-                    PythonAccessRole::Function
-                } else {
-                    PythonAccessRole::Value
-                },
-                completion: ResolutionCompletion::Complete,
+    ) -> Result<DecoratorPoll> {
+        decorator_role(
+            &MemberDecoratorEvidence {
+                context: self,
+                replies,
+                index: std::cell::OnceCell::new(),
             },
+            definition,
             inputs,
-        };
-        let mut stack = vec![frame(definition, std::rc::Rc::clone(inputs))];
-        let mut proven = crate::hash::HashMap::<SemanticId, DecoratorRoleProof>::default();
-        while !stack.is_empty() {
-            if !self.rules.session.scope_step() || self.rules.cancellation.is_cancelled() {
-                return Ok(DecoratorRolePoll::Cancelled);
-            }
-            let current = stack.last_mut().expect("a role frame is pending");
-            let Some(ordinal) = current.remaining.checked_sub(1) else {
-                let current = stack.pop().expect("completed role frame");
-                if stack.is_empty() {
-                    return Ok(DecoratorRolePoll::Ready(current.proof));
-                }
-                proven.insert(current.definition, current.proof);
-                continue;
-            };
-            // Decorators apply inside out. Only retained structural accessor
-            // receivers bypass the ordinary decorator-identity prerequisite.
-            let decorator = current.inputs.decorators[ordinal];
-            let reference = match decorator {
-                PythonDecoratorInput::Reference(reference)
-                | PythonDecoratorInput::PropertyAccessor(Some(reference)) => reference,
-                PythonDecoratorInput::PropertyAccessor(None) => {
-                    current.proof.role = PythonAccessRole::Unknown;
-                    current.remaining -= 1;
-                    continue;
-                }
-            };
-            let key = DemandReferenceKey {
-                reference: SemanticId::local(
-                    current.definition.ordinal().expect("source member mount"),
-                    reference,
-                ),
-                environment: self.environment,
-            };
-            let Some(answer) = replies.iter().find_map(|reply| match reply {
-                AccessPrerequisiteReply::Reference {
-                    key: answered,
-                    answer,
-                } if *answered == key => Some(answer),
-                _ => None,
-            }) else {
-                return Ok(DecoratorRolePoll::Reference(key));
-            };
-            let binding = answer.binding();
-            current.proof.completion = current.proof.completion.combine(binding.completion());
-            let selected = (binding.completion() == &ResolutionCompletion::Complete
-                && binding.targets().len() == 1)
-                .then(|| binding.targets()[0]);
-            if matches!(decorator, PythonDecoratorInput::PropertyAccessor(_)) {
-                let prior = if let Some(target) =
-                    selected.filter(|target| target.ordinal() == current.definition.ordinal())
-                {
-                    member_role_inputs(self.rules, target)?
-                        .filter(|prior| {
-                            prior.owner == current.inputs.owner
-                                && prior.scope == current.inputs.scope
-                                && prior.start < current.inputs.start
-                        })
-                        .map(|input| (target, input))
-                } else {
-                    None
-                };
-                let Some((target, input)) = prior else {
-                    current.proof.role = PythonAccessRole::Unknown;
-                    current.remaining -= 1;
-                    continue;
-                };
-                if let Some(proof) = proven.get(&target) {
-                    current.proof.completion = current.proof.completion.combine(&proof.completion);
-                    current.proof.role = if proof.role == PythonAccessRole::Property {
-                        PythonAccessRole::Property
-                    } else {
-                        PythonAccessRole::Unknown
-                    };
-                    current.remaining -= 1;
-                } else {
-                    stack.push(frame(target, input));
-                }
-            } else {
-                current.proof.role = match (current.proof.role, selected) {
-                    (PythonAccessRole::Function, Some(target))
-                        if builtin(self.rules.ready, "classmethod") == Some(target) =>
-                    {
-                        PythonAccessRole::ClassMethod
-                    }
-                    (PythonAccessRole::Function, Some(target))
-                        if builtin(self.rules.ready, "staticmethod") == Some(target) =>
-                    {
-                        PythonAccessRole::StaticMethod
-                    }
-                    (PythonAccessRole::Function, Some(target))
-                        if builtin(self.rules.ready, "property") == Some(target) =>
-                    {
-                        PythonAccessRole::Property
-                    }
-                    _ => PythonAccessRole::Unknown,
-                };
-                current.remaining -= 1;
-            }
-        }
-        unreachable!("root role frame returns its proof")
+            &mut ProvenDefinitions::default(),
+        )
     }
 }
 
@@ -1683,16 +1566,7 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
             AccessRowInput::Start => &[][..],
             AccessRowInput::Replies(replies) => replies,
         };
-        let mut completion = row.completion.clone();
-        if self
-            .super_cursor
-            .as_ref()
-            .is_some_and(|cursor| cursor.receiver.obligation().is_some())
-        {
-            completion = completion.combine(&ResolutionCompletion::incomplete([
-                ResolutionIncompleteReason::UnsupportedSemantic(self.reference),
-            ]));
-        }
+        let mut completion = self.super_receiver_completion(&row.completion);
         // Only the nested class's own creation can open this row: the owner's
         // lookup and the row itself have no gap, and nothing may write the member.
         let creation_is_only_gap = completion == ResolutionCompletion::Complete
@@ -1769,12 +1643,17 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
             && let Some(inputs) = &row.role_inputs
         {
             match self.decorator_role(row.property.definition(), inputs, replies)? {
-                DecoratorRolePoll::Reference(key) => return Ok(AccessRowPoll::Reference(key)),
-                DecoratorRolePoll::Ready(proof) => {
+                DecoratorPoll::Need(reference) => {
+                    return Ok(AccessRowPoll::Reference(DemandReferenceKey {
+                        reference,
+                        environment: self.environment,
+                    }));
+                }
+                DecoratorPoll::Ready(proof) => {
                     role = proof.role;
                     completion = completion.combine(&proof.completion);
                 }
-                DecoratorRolePoll::Cancelled => {
+                DecoratorPoll::Cancelled => {
                     return Ok(AccessRowPoll::Ready(Read::Cancelled(
                         ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
                     )));
@@ -1791,8 +1670,10 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
             (PythonAccessRole::Value, ResolutionSlotValue::Runtime { .. }, _) if instance_field => {
                 MemberBinding::Unchanged
             }
+            // A cached property calls its function with the instance, once, and
+            // stores the result in the instance dictionary.
             (
-                PythonAccessRole::Function,
+                PythonAccessRole::Function | PythonAccessRole::CachedProperty,
                 value @ ResolutionSlotValue::Runtime { .. },
                 Some(parameter),
             ) => MemberBinding::Receiver { parameter, value },
@@ -1806,6 +1687,7 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                 Some(parameter),
             ) => MemberBinding::Receiver { parameter, value },
             (PythonAccessRole::Function, ResolutionSlotValue::TypeObject(_, _), _)
+            | (PythonAccessRole::CachedProperty, ResolutionSlotValue::TypeObject(_, _), _)
             | (PythonAccessRole::Property, ResolutionSlotValue::TypeObject(_, _), _)
             | (PythonAccessRole::StaticMethod, _, _) => MemberBinding::Unchanged,
             _ => MemberBinding::Unknown,
@@ -1839,9 +1721,8 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                                     && operation.form == 7
                                     && !operation.replaces_dict))) =>
                 {
-                    // #21554 attributes form-7 writes to their receiver. #21925 tracks
-                    // distinguishing direct del self.x from value-less form-7 writes
-                    // on instance fields.
+                    // #21925 represents direct deletion as form 2; value-less
+                    // assignment, loop and context writes remain form 7.
                     // The selected MRO owner can mutate this instance's dictionary,
                     // including when the receiver is an instance of a subclass.
                     // Runtime super() instance __class__ replacements are owned at
@@ -2003,26 +1884,22 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                 AccessKey::Fixed(0),
                 match role {
                     PythonAccessRole::Property => AccessKey::Fixed(0),
+                    // A proven cached property has `__get__` without `__set__`, so
+                    // like a function it is a non-data descriptor that loses to
+                    // instance data.
                     PythonAccessRole::Function
                     | PythonAccessRole::ClassMethod
-                    | PythonAccessRole::StaticMethod => AccessKey::Fixed(2),
+                    | PythonAccessRole::StaticMethod
+                    | PythonAccessRole::CachedProperty => AccessKey::Fixed(2),
                     PythonAccessRole::Value if ordinary_nested_class => AccessKey::Fixed(2),
+                    // An unproven class entry is not ranked against instance data.
                     PythonAccessRole::Value | PythonAccessRole::Unknown => AccessKey::Unknown,
                 },
             ])
         };
         Ok(AccessRowPoll::Ready(Read::ready(Box::new(AccessFacts {
             member_owner,
-            ordered_range: self.super_cursor.as_ref().and_then(|cursor| {
-                context
-                    .selection
-                    .order
-                    .map(|order| super::member_access::AccessOrderedRange {
-                        order,
-                        root,
-                        start_after: cursor.start_after,
-                    })
-            }),
+            ordered_range: self.super_ordered_range(context, row.receiver),
             alternative: receiver_world_alternative(row.receiver),
             group: AccessGroupId(if row.annotation_only_field {
                 2

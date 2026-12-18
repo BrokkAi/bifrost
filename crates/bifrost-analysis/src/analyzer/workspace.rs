@@ -675,6 +675,8 @@ trait ConfigurationSource: Send + Sync {
         0
     }
     fn bytes(&self, path: &str) -> std::io::Result<Option<Vec<u8>>>;
+    /// The held file's length, without copying or loading its bytes.
+    fn byte_len(&self, path: &str) -> std::io::Result<Option<u64>>;
     /// Whether this provider holds the file, without copying its bytes.
     fn presence(&self, path: &str) -> std::io::Result<bool> {
         self.bytes(path).map(|bytes| bytes.is_some())
@@ -748,6 +750,12 @@ impl ConfigurationSource for CapturedConfigurationSource {
             .get(path)
             .map(|&index| self.inputs[index].source_bytes().to_vec()))
     }
+    fn byte_len(&self, path: &str) -> std::io::Result<Option<u64>> {
+        Ok(self
+            .present
+            .get(path)
+            .map(|&index| self.inputs[index].source_bytes().len() as u64))
+    }
     fn presence(&self, path: &str) -> std::io::Result<bool> {
         Ok(self.present.contains_key(path))
     }
@@ -790,6 +798,25 @@ impl StoredManifestView<'_> {
         self.unavailable
             .store(true, std::sync::atomic::Ordering::Relaxed);
         selected_store_failure(error.clone())
+    }
+}
+
+impl StoredManifestView<'_> {
+    /// [`SelectedConfigurationView::bytes`](brokk_bifrost_core::analyzer::project::SelectedConfigurationView::bytes)
+    /// answering the held length, with the same unavailable accounting.
+    fn byte_len(&self, path: &Path) -> std::io::Result<Option<u64>> {
+        self.source
+            .target_roots
+            .as_ref()
+            .map_err(|error| self.unavailable(error))?;
+        let manifests = self
+            .source
+            .manifests
+            .as_ref()
+            .map_err(|error| self.unavailable(error))?;
+        Ok(manifests
+            .get(&brokk_bifrost_core::path_utils::workspace_relative_slash_path(path))
+            .map(|bytes| bytes.len() as u64))
     }
 }
 
@@ -837,6 +864,9 @@ impl ConfigurationSource for StoredManifestSource {
             Path::new(path),
         )
     }
+    fn byte_len(&self, path: &str) -> std::io::Result<Option<u64>> {
+        self.view().byte_len(Path::new(path))
+    }
     fn retained_bytes(&self) -> usize {
         self.target_roots.as_ref().map_or_else(
             |error| error.retained_message_capacity(),
@@ -882,6 +912,11 @@ impl ConfigurationSource for StoredConfigurationSource {
     fn bytes(&self, path: &str) -> std::io::Result<Option<Vec<u8>>> {
         self.store
             .selected_configuration_source(&self.snapshot, path)
+            .map_err(selected_store_failure)
+    }
+    fn byte_len(&self, path: &str) -> std::io::Result<Option<u64>> {
+        self.store
+            .selected_configuration_source_length(&self.snapshot, path)
             .map_err(selected_store_failure)
     }
     fn bytes_with_conn(
@@ -1054,6 +1089,9 @@ impl SelectedConfigurationProject {
 }
 
 impl Project for SelectedConfigurationProject {
+    fn listing_covered_prefixes(&self) -> Option<Arc<[PathBuf]>> {
+        self.project.listing_covered_prefixes()
+    }
     fn configuration_listing_omissions_complete(&self) -> bool {
         let certified = brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
             self.project.configuration_listing_omissions_complete()
@@ -1685,6 +1723,42 @@ impl Project for SelectedConfigurationProject {
                     .filter(|snapshot| snapshot.source().len() <= max))
             },
             |source| source.as_ref().map(|source| source.oid()),
+        )
+    }
+    fn read_file_snapshot_limited(
+        &self,
+        file: &ProjectFile,
+        max: usize,
+    ) -> std::io::Result<Option<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot>> {
+        self.project_reads.source(
+            self.as_project(),
+            file,
+            || {
+                if !self.is_configuration(file.rel_path()) {
+                    return self.project.read_file_snapshot_limited(file, max);
+                }
+                // Unlike the text route, the raw bound applies to the raw bytes,
+                // and the held length refuses an oversized value before any
+                // copy or hash of its body.
+                let Some(len) = self
+                    .source
+                    .byte_len(&crate::path_utils::rel_path_string(file))?
+                else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "{} is absent from selected configuration",
+                            file.rel_path().display()
+                        ),
+                    ));
+                };
+                if len > u64::try_from(max).unwrap_or(u64::MAX) {
+                    return Ok(None);
+                }
+                Ok(Some(self.configuration_snapshot(file)?)
+                    .filter(|snapshot| snapshot.bytes().len() <= max))
+            },
+            |snapshot| snapshot.as_ref().map(|snapshot| snapshot.oid()),
         )
     }
     fn analysis_generation(&self) -> u64 {
@@ -9782,7 +9856,7 @@ impl WorkspaceAnalyzer {
         request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
     ) -> crate::analyzer::semantic::FootprintAdmission {
         use crate::analyzer::semantic::{FootprintAdmission, FootprintAdmissionRefusal};
-        let assumptions = procedure.artifact().go_predeclared_builtin_assumptions();
+        let assumptions = procedure.semantics().go_predeclared_builtin_assumptions();
         if assumptions.is_empty() || !matches!(admission, FootprintAdmission::Admitted { .. }) {
             return admission;
         }
@@ -9813,6 +9887,73 @@ impl WorkspaceAnalyzer {
         } else {
             FootprintAdmission::Refused(FootprintAdmissionRefusal::PredeclaredNameUnproven)
         }
+    }
+
+    /// Select evidence for an invocation argument before looking at coverage.
+    /// A provider with a publication contract must answer from its store even
+    /// when the row is missing or refused. For a live-only provider both the
+    /// body and its claim come from the handle held by the running solve.
+    #[doc(hidden)]
+    pub fn invocation_input_coverage(
+        &self,
+        procedure: &crate::analyzer::semantic::ProcedureHandle,
+        fresh: bool,
+        request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
+    ) -> Result<
+        crate::analyzer::semantic::FootprintAdmission,
+        crate::analyzer::semantic::SemanticProviderError,
+    > {
+        use crate::analyzer::semantic::{
+            FootprintAdmission, FootprintAdmissionRefusal, ProcedureInterpretation,
+            WorkspaceMountId,
+        };
+        let unavailable = || {
+            self.analyzer().refuse_read_reuse();
+            FootprintAdmission::Refused(FootprintAdmissionRefusal::CoverageUnavailable)
+        };
+        let key = procedure.artifact().key();
+        let root = self.analyzer().project().root();
+        if request.stop_observed() || key.mount() != WorkspaceMountId::from_root(root) {
+            return Ok(unavailable());
+        }
+        let file = ProjectFile::new(root.to_path_buf(), key.path().as_path());
+        let Some(provider) = self.program_semantics_provider_for_file(&file) else {
+            return Ok(unavailable());
+        };
+        if provider.parse_time_semantic_lowerer().is_some() {
+            return if fresh {
+                self.stored_footprint_coverage(procedure, request)
+            } else {
+                self.stored_call_control_coverage(procedure, request)
+            };
+        }
+        if procedure.interpretation() != ProcedureInterpretation::Base
+            || procedure.artifact().base_publication().is_some()
+        {
+            return Ok(unavailable());
+        }
+        let Some(coverage) = procedure.semantics().live_invocation_coverage() else {
+            return Ok(unavailable());
+        };
+        let SemanticArtifactSourceOutcome::Held(current) =
+            self.held_program_semantics_artifact_source(&file, request)?
+        else {
+            return Ok(unavailable());
+        };
+        // The snapshot hold pays for residency. Account for the read and
+        // generation comparison separately, including a stale generation.
+        request
+            .budget
+            .charge_work(crate::analyzer::semantic::SemanticWork {
+                source_bytes: current.source().len(),
+                ..Default::default()
+            });
+        if current.key() != key || request.stop_observed() {
+            return Ok(unavailable());
+        }
+        self.analyzer()
+            .record_read(crate::analyzer::ReadKey::semantic_artifact(key));
+        coverage.admission(fresh, request)
     }
 
     /// Admit the selected procedure's stored footprint through its file provider.
@@ -13650,7 +13791,17 @@ verified_raw_artifacts: Vec::new(),
         let repository = init_repo(&root);
         commit_all(&repository, "initial source files");
         #[cfg(unix)]
-        {
+        struct RestorePermissions(std::path::PathBuf);
+        #[cfg(unix)]
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700))
+                    .expect("restore directory permissions");
+            }
+        }
+        #[cfg(unix)]
+        let _restore = {
             use std::os::unix::{
                 ffi::OsStringExt,
                 fs::{PermissionsExt, symlink},
@@ -13672,14 +13823,13 @@ verified_raw_artifacts: Vec::new(),
                 Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {}
                 Err(error) => panic!("non-UTF-8 name: {error:?}"),
             }
-            std::fs::create_dir(root.join("unreadable")).unwrap();
-            std::fs::write(root.join("unreadable/inside.json"), "{}").unwrap();
-            std::fs::set_permissions(
-                root.join("unreadable"),
-                std::fs::Permissions::from_mode(0o0),
-            )
-            .unwrap();
-        }
+            let unreadable = root.join("unreadable");
+            std::fs::create_dir(&unreadable).unwrap();
+            std::fs::write(unreadable.join("inside.json"), "{}").unwrap();
+            let restore = RestorePermissions(unreadable.clone());
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o0)).unwrap();
+            restore
+        };
 
         let listing = Arc::new(crate::analyzer::WorkspaceFileListingCache::new(
             root.clone(),
@@ -13716,6 +13866,31 @@ verified_raw_artifacts: Vec::new(),
         let recaptured = pinned.all_files_with_ignore_observation().unwrap();
         assert!(recaptured.configuration_omissions_complete);
         assert_eq!(recaptured.listing, source_listing);
+
+        #[cfg(unix)]
+        if std::fs::read_dir(root.join("unreadable")).is_err() {
+            use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason;
+            for listing in [&source_listing, &pinned.all_files_with_omissions().unwrap()] {
+                assert!(listing.omissions().iter().any(|omission| {
+                    omission.reason == WorkspaceFileOmissionReason::WalkError
+                        && (omission.path.as_os_str().is_empty()
+                            || omission.path == Path::new("unreadable"))
+                }));
+            }
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                root.join("unreadable"),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+            selected.invalidate_cached_file_listing();
+            assert!(
+                selected
+                    .all_files()
+                    .unwrap()
+                    .contains(&ProjectFile::new(root.clone(), "unreadable/inside.json"))
+            );
+        }
 
         let assert_matches_fresh_project = || {
             let fresh = FilesystemProject::new(root.clone()).unwrap();
@@ -13815,5 +13990,196 @@ verified_raw_artifacts: Vec::new(),
             .expect("refreshed disk live entry")
             .oid();
         assert_ne!(old_oid, new_oid);
+    }
+
+    #[test]
+    fn selected_configuration_bounds_raw_bytes_and_forwards_other_paths() {
+        use crate::analyzer::store::WorkspaceConfigurationInput;
+        use brokk_bifrost_core::analyzer::project::ProjectFileSnapshot;
+        let _overlay = cargo_config_overlay();
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::write(root.join("lib.rs"), [0xff, 0x00, b'a']).unwrap();
+        let held = b"[package]\nname = \"held\"\n".to_vec();
+        std::fs::write(root.join("Cargo.toml"), b"live").unwrap();
+        let selected = SelectedConfigurationProject::captured(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            Language::Rust,
+            Arc::new(vec![WorkspaceConfigurationInput::new(
+                "Cargo.toml".to_owned(),
+                held.clone().into_boxed_slice(),
+            )]),
+            &[],
+        );
+        let config = ProjectFile::new(root.clone(), "Cargo.toml");
+        let other = ProjectFile::new(root.clone(), "lib.rs");
+
+        // The held bytes are bounded by their raw length, never the live file.
+        assert_eq!(
+            selected
+                .read_file_snapshot_limited(&config, held.len())
+                .unwrap(),
+            Some(ProjectFileSnapshot::disk(held.clone()))
+        );
+        assert_eq!(
+            selected
+                .read_file_snapshot_limited(&config, held.len() - 1)
+                .unwrap(),
+            None
+        );
+        // Other paths take the delegate's own bounded raw read.
+        assert_eq!(
+            selected.read_file_snapshot_limited(&other, 3).unwrap(),
+            Some(ProjectFileSnapshot::disk(vec![0xff, 0x00, b'a']))
+        );
+        assert_eq!(
+            selected.read_file_snapshot_limited(&other, 2).unwrap(),
+            None
+        );
+    }
+
+    /// Treat `Cargo.toml` as a Rust configuration input in these lib tests,
+    /// where no real language support is registered.
+    fn cargo_config_overlay() -> crate::analyzer::store::language_support::fixture_overlay::Guard {
+        use crate::analyzer::store::StoreLanguageSupport;
+        use crate::analyzer::store::language_support::fixture_overlay;
+        struct CargoConfigSupport;
+        impl StoreLanguageSupport for CargoConfigSupport {
+            fn is_configuration_input_path(&self, path: &Path) -> bool {
+                path.file_name().is_some_and(|name| name == "Cargo.toml")
+            }
+        }
+        let support: &'static dyn StoreLanguageSupport = Box::leak(Box::new(CargoConfigSupport));
+        let overlay = fixture_overlay::push([None; Language::ANALYZABLE.len()]);
+        fixture_overlay::set(Language::Rust, Box::leak(Box::new(support)));
+        overlay
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21893: a bounded raw read of selected configuration loaded and hashed the whole value before checking the bound"
+    )]
+    fn selected_configuration_length_gates_the_raw_snapshot() {
+        use crate::analyzer::store::WorkspaceConfigurationInput;
+        use brokk_bifrost_core::analyzer::project::ProjectFileSnapshot;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Reports a length but counts every body load.
+        struct CountingSource {
+            body: Vec<u8>,
+            loads: Arc<AtomicUsize>,
+        }
+        impl ConfigurationSource for CountingSource {
+            fn bytes(&self, _path: &str) -> std::io::Result<Option<Vec<u8>>> {
+                self.loads.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(self.body.clone()))
+            }
+            fn byte_len(&self, _path: &str) -> std::io::Result<Option<u64>> {
+                Ok(Some(self.body.len() as u64))
+            }
+        }
+
+        let _overlay = cargo_config_overlay();
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let held = b"[package]\nname = \"held\"\n".to_vec();
+        let config = ProjectFile::new(root.clone(), "Cargo.toml");
+        let absent = ProjectFile::new(root.clone(), "sub/Cargo.toml");
+        let input = || {
+            WorkspaceConfigurationInput::new(
+                "Cargo.toml".to_owned(),
+                held.clone().into_boxed_slice(),
+            )
+        };
+
+        let store =
+            Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+        let generation = store
+            .ensure_language_epoch_value("fixture", "test")
+            .unwrap();
+        let snapshot = store
+            .sync_workspace_inputs_for_workspace(
+                &crate::analyzer::store::WorkspaceId("b".repeat(64)),
+                "fixture",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[input()],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let delegate: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let stored = SelectedConfigurationProject::new(
+            Arc::clone(&delegate),
+            Language::Rust,
+            store,
+            snapshot,
+            None,
+        );
+        let captured = SelectedConfigurationProject::captured(
+            Arc::clone(&delegate),
+            Language::Rust,
+            Arc::new(vec![input()]),
+            &[],
+        );
+        let loads = Arc::new(AtomicUsize::new(0));
+        let mut counting = SelectedConfigurationProject::captured(
+            delegate,
+            Language::Rust,
+            Arc::new(Vec::new()),
+            &[],
+        );
+        counting.source = Arc::new(CountingSource {
+            body: held.clone(),
+            loads: Arc::clone(&loads),
+        });
+
+        for (name, selected) in [("stored", &stored), ("captured", &captured)] {
+            assert_eq!(
+                selected
+                    .read_file_snapshot_limited(&config, held.len() - 1)
+                    .unwrap(),
+                None,
+                "{name}"
+            );
+            let fits = selected
+                .read_file_snapshot_limited(&config, held.len())
+                .unwrap()
+                .expect("a bound the value fits admits it");
+            assert_eq!(fits, ProjectFileSnapshot::disk(held.clone()), "{name}");
+            assert_eq!(fits.oid(), ProjectFileSnapshot::disk(held.clone()).oid());
+            assert_eq!(
+                selected
+                    .read_file_snapshot_limited(&absent, 1 << 20)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::NotFound,
+                "{name}: an unselected configuration path is absent"
+            );
+        }
+
+        assert_eq!(
+            counting
+                .read_file_snapshot_limited(&config, held.len() - 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            loads.load(Ordering::Relaxed),
+            0,
+            "an oversized value is refused from its length, never loaded"
+        );
+        assert!(
+            counting
+                .read_file_snapshot_limited(&config, held.len())
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
     }
 }

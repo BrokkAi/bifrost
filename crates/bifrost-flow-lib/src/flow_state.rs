@@ -440,8 +440,7 @@ impl FlowStateDerivation {
             }
             let axes = capability_axes_blocked_by(gap.capability);
             if !(axes.contains(&FlowStateAxis::BindingEvents)
-                || axes.contains(&FlowStateAxis::ReachingRelation)
-                || gap.capability == SemanticCapability::Captures)
+                || axes.contains(&FlowStateAxis::ReachingRelation))
             {
                 continue;
             }
@@ -1008,14 +1007,7 @@ impl FlowStateDerivation {
                     reason,
                     FlowStateIncompleteReason::BindingWithoutEstablishment { .. }
                 ) && (reason.blocks(FlowStateAxis::BindingEvents)
-                    || reason.blocks(FlowStateAxis::ReachingRelation)
-                    || matches!(
-                        reason,
-                        FlowStateIncompleteReason::LoweringGap {
-                            capability: SemanticCapability::Captures,
-                            ..
-                        }
-                    ))
+                    || reason.blocks(FlowStateAxis::ReachingRelation))
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -1208,14 +1200,7 @@ impl FlowStateDerivation {
                     reason,
                     FlowStateIncompleteReason::BindingWithoutEstablishment { .. }
                 ) && (reason.blocks(FlowStateAxis::BindingEvents)
-                    || reason.blocks(FlowStateAxis::ReachingRelation)
-                    || matches!(
-                        reason,
-                        FlowStateIncompleteReason::LoweringGap {
-                            capability: SemanticCapability::Captures,
-                            ..
-                        }
-                    ))
+                    || reason.blocks(FlowStateAxis::ReachingRelation))
             })
             .filter(|reason| {
                 !(procedure.artifact().key().language().language() == Language::Rust
@@ -1452,6 +1437,7 @@ impl FlowStateDerivation {
                     | FlowStateIncompleteReason::ControlProjectionRejected { .. }
                     | FlowStateIncompleteReason::ModeledControlProjectionIncomplete { .. }
                     | FlowStateIncompleteReason::GoPanicTerminatorUnproven
+                    | FlowStateIncompleteReason::GoPredeclaredBuiltinUnproven
                     | FlowStateIncompleteReason::NoStructuralFacts
                     | FlowStateIncompleteReason::BudgetExhausted { .. }
                     | FlowStateIncompleteReason::PropertyBaseNotCanonical { .. }
@@ -8598,8 +8584,9 @@ fn derive_procedure(
         properties_supported && request.requested_axes.needs_property_reaching();
 
     let procedure_artifact = Arc::downgrade(procedure_handle.artifact());
-    let (property_result, mut reuse) = if properties_available {
-        let (property, reuse) = materialize_property_reaching(
+    let (property_result, mut reuse, property_has_unproven_go_assumptions) = if properties_available
+    {
+        let (property, reuse, unproven) = materialize_property_reaching(
             workspace,
             procedure_handle,
             &control_edge_mask,
@@ -8625,14 +8612,14 @@ fn derive_procedure(
                 None
             }
         };
-        (property, reuse)
+        (property, reuse, unproven)
     } else {
-        (None, ReuseVerdict::Content)
+        (None, ReuseVerdict::Content, false)
     };
     // Property reaching already reads all assumptions. With a possible panic
     // terminator, also retain which assumption failed so control proofs close
     // only when the package lookup proves that panic is predeclared.
-    let has_panic_terminator = artifact
+    let has_panic_terminator = procedure
         .go_predeclared_builtin_assumptions()
         .contains(&brokk_bifrost_analysis::analyzer::semantic::GoPredeclaredBuiltin::Panic)
         && procedure.points().iter().any(|point| {
@@ -8641,7 +8628,7 @@ fn derive_procedure(
                 .iter()
                 .any(|event| matches!(event.effect, SemanticEffect::Throw { .. }))
         });
-    if !properties_available || has_panic_terminator {
+    if property_result.is_none() || has_panic_terminator || property_has_unproven_go_assumptions {
         reuse.join_in(check_go_predeclared_assumptions(
             workspace,
             procedure_handle,
@@ -9066,13 +9053,14 @@ pub fn property_reaching_for_procedure(
     Result<PropertyReachingResult, FlowStateIncompleteReason>,
     ReuseVerdict,
 ) {
-    materialize_property_reaching(
+    let (result, reuse, _) = materialize_property_reaching(
         workspace,
         procedure,
         &ControlEdgeMask::default(),
         request,
         semantic_budget,
-    )
+    );
+    (result, reuse)
 }
 
 /// Prove the Go predeclared-identifier assumptions of one procedure's artifact
@@ -9087,13 +9075,15 @@ fn check_go_predeclared_assumptions(
     reasons: &mut Vec<FlowStateIncompleteReason>,
     has_panic_terminator: bool,
 ) -> ReuseVerdict {
-    if procedure
-        .artifact()
-        .go_predeclared_builtin_assumptions()
-        .is_empty()
-    {
+    use brokk_bifrost_analysis::analyzer::semantic::GoPredeclaredBuiltin;
+    let assumptions = procedure.semantics().go_predeclared_builtin_assumptions();
+    if assumptions.is_empty() {
         return ReuseVerdict::Content;
     }
+    let is_non_panic_builtin = |builtin: &GoPredeclaredBuiltin| {
+        !builtin.is_type() && *builtin != GoPredeclaredBuiltin::Panic
+    };
+    let has_non_panic = assumptions.iter().any(is_non_panic_builtin);
     let mut staged = WorkStager::new(&SemanticRequest::new(semantic_budget, request.cancellation));
     let oracle = workspace.semantic_oracle_provider();
     let proof = unproven_go_builtin_assumptions(
@@ -9113,13 +9103,19 @@ fn check_go_predeclared_assumptions(
             {
                 reasons.push(FlowStateIncompleteReason::GoPanicTerminatorUnproven);
             }
+            if unproven.iter().any(is_non_panic_builtin) {
+                reasons.push(FlowStateIncompleteReason::GoPredeclaredBuiltinUnproven);
+            }
             ReuseVerdict::Content
         }
         Err(stop) => {
             if has_panic_terminator {
                 reasons.push(FlowStateIncompleteReason::GoPanicTerminatorUnproven);
             }
-            push_go_assumption_stop(stop, has_panic_terminator, reasons);
+            if has_non_panic {
+                reasons.push(FlowStateIncompleteReason::GoPredeclaredBuiltinUnproven);
+            }
+            push_go_assumption_stop(stop, has_panic_terminator, has_non_panic, reasons);
             workspace.analyzer().mark_execution_dependent();
             EXECUTION_STOP
         }
@@ -9129,12 +9125,15 @@ fn check_go_predeclared_assumptions(
 fn push_go_assumption_stop(
     stop: Interruption,
     has_panic_terminator: bool,
+    has_non_panic: bool,
     reasons: &mut Vec<FlowStateIncompleteReason>,
 ) {
     match stop {
         Interruption::Cancelled => reasons.push(FlowStateIncompleteReason::Cancelled),
         Interruption::Budget(exceeded) => {
-            let axes: &[FlowStateAxis] = if has_panic_terminator {
+            let axes: &[FlowStateAxis] = if has_non_panic {
+                FLOW_STATE_AXES
+            } else if has_panic_terminator {
                 &[
                     FlowStateAxis::DominanceRelation,
                     FlowStateAxis::ReachingRelation,
@@ -9172,6 +9171,7 @@ fn materialize_property_reaching(
 ) -> (
     Result<PropertyReachingResult, FlowStateIncompleteReason>,
     ReuseVerdict,
+    bool,
 ) {
     let admissions = semantic_budget.scratch_mark();
     let outcome = match workspace.semantic_oracle_provider().procedure_relations(
@@ -9192,7 +9192,7 @@ fn materialize_property_reaching(
             let reason = FlowStateIncompleteReason::PropertyProviderFailed {
                 detail: error.to_string(),
             };
-            return (Err(reason), EXECUTION_STOP);
+            return (Err(reason), EXECUTION_STOP, false);
         }
     };
     let mut reuse = semantic_outcome_verdict(&outcome);
@@ -9219,7 +9219,7 @@ fn materialize_property_reaching(
     {
         drop(outcome);
         semantic_budget.release_scratch_since(&admissions);
-        return (Err(reason), reuse);
+        return (Err(reason), reuse, false);
     }
     let Some(snapshot) = outcome.available_value() else {
         let reason = FlowStateIncompleteReason::PropertyAnalysisPartial {
@@ -9228,8 +9228,9 @@ fn materialize_property_reaching(
                 outcome_label(&outcome)
             ),
         };
-        return (Err(reason), reuse);
+        return (Err(reason), reuse, false);
     };
+    let unproven = snapshot.has_unproven_go_builtin_assumptions();
     let Some(provider) = workspace.analyzer().property_reaching_provider() else {
         brokk_bifrost_core::profiling::note_with(|| {
             format!(
@@ -9242,6 +9243,7 @@ fn materialize_property_reaching(
         return (
             Err(FlowStateIncompleteReason::PropertyProviderUnavailable),
             reuse.join(EXECUTION_STOP),
+            unproven,
         );
     };
     let limits = PropertyReachingLimits {
@@ -9294,7 +9296,7 @@ fn materialize_property_reaching(
         workspace.analyzer().mark_execution_dependent();
         reuse.join_in(EXECUTION_STOP);
     }
-    (Ok(result), reuse)
+    (Ok(result), reuse, unproven)
 }
 
 /// What one field access presents as, before any counting.
@@ -11254,6 +11256,7 @@ fn is_unconditional_non_drop_blocker(
         | FlowStateIncompleteReason::ControlProjectionRejected { .. }
         | FlowStateIncompleteReason::ModeledControlProjectionIncomplete { .. }
         | FlowStateIncompleteReason::GoPanicTerminatorUnproven
+        | FlowStateIncompleteReason::GoPredeclaredBuiltinUnproven
         | FlowStateIncompleteReason::NoStructuralFacts
         | FlowStateIncompleteReason::BudgetExhausted { .. }
         | FlowStateIncompleteReason::PropertyBaseNotCanonical { .. }
@@ -12918,11 +12921,12 @@ impl RetainedBytes for DeadWriteCacheEntry {
     }
 }
 
-/// Local bindings that a nested callable may rebind at a call or suspension.
-pub fn rebinding_gap_bindings(
+/// The local binding that a nested callable may rebind at a call or suspension.
+pub fn rebinding_gap_binding(
     semantics: &brokk_bifrost_analysis::analyzer::semantic::ProcedureSemantics,
-) -> impl Iterator<Item = ValueId> + '_ {
-    semantics.gaps().iter().filter_map(|gap| match gap.subject {
+    gap: &SemanticGap,
+) -> Option<ValueId> {
+    match gap.subject {
         SemanticGapSubject::Value(value)
             if gap.capability == SemanticCapability::Captures
                 && gap.discharge == SemanticGapDischarge::RebindAtCallOrSuspension
@@ -12936,7 +12940,17 @@ pub fn rebinding_gap_bindings(
             Some(value)
         }
         _ => None,
-    })
+    }
+}
+
+/// Local bindings that a nested callable may rebind at a call or suspension.
+pub fn rebinding_gap_bindings(
+    semantics: &brokk_bifrost_analysis::analyzer::semantic::ProcedureSemantics,
+) -> impl Iterator<Item = ValueId> + '_ {
+    semantics
+        .gaps()
+        .iter()
+        .filter_map(|gap| rebinding_gap_binding(semantics, gap))
 }
 
 #[cfg(test)]
@@ -22984,6 +22998,75 @@ def outer():
     }
 
     #[test]
+    #[hardwon("#21571: mutable captures hide binding reads without opening CFG axes")]
+    fn mutable_capture_blocks_binding_rows_without_blocking_control_components() {
+        const SOURCE: &str = "def outer():\n    inner = None\n    x = 1\n    y = 3\n    def inner():\n        nonlocal x\n        x = 2\n    inner()\n    x = x\n    return y\n";
+        let fixture = Fixture::new(Language::Python, &[("src/main.py", SOURCE)]);
+        let state = fixture.state(0);
+        let read_y = SOURCE.find("return y").unwrap() + 7;
+        let outer = state
+            .procedures
+            .iter()
+            .find(|d| {
+                d.events.iter().any(|e| {
+                    e.event_class == StateEventClass::Read && e.site.range.start_byte == read_y
+                })
+            })
+            .expect("outer y read");
+        assert!(
+            !outer
+                .events
+                .iter()
+                .any(|e| e.event_class == StateEventClass::Read
+                    && e.site.range.start_byte == SOURCE.find("x = x").unwrap() + 4)
+        );
+        assert!(outer.completeness.reasons().iter().any(|r| matches!(
+            r,
+            FlowStateIncompleteReason::LoweringGap {
+                capability: SemanticCapability::Captures,
+                ..
+            }
+        )));
+        assert!(!outer.completeness.reasons().iter().any(|r| matches!(
+            r,
+            FlowStateIncompleteReason::BindingWithoutEstablishment { .. }
+        )));
+        assert!(!outer.completeness.covers(FlowStateAxis::BindingEvents));
+        assert!(outer.completeness.covers(FlowStateAxis::ReachingRelation));
+        assert!(outer.completeness.covers(FlowStateAxis::DominanceRelation));
+        for axis in [
+            FlowStateAxis::BindingEvents,
+            FlowStateAxis::ReachingRelation,
+            FlowStateAxis::DominanceRelation,
+            FlowStateAxis::PropertyEvents,
+        ] {
+            assert!(!outer.completeness.covers_row(axis));
+        }
+    }
+
+    #[test]
+    #[hardwon("#21571: Ruby capture uncertainty blocks binding row completeness")]
+    fn ruby_capture_gap_blocks_binding_rows() {
+        let fixture = Fixture::new(
+            Language::Ruby,
+            &[("src/main.rb", "def outer\n  x = 1\n  -> { x }\nend\n")],
+        );
+        let state = fixture.state(0);
+        assert!(
+            state
+                .procedures
+                .iter()
+                .any(|d| d.completeness.reasons().iter().any(|r| matches!(
+                    r,
+                    FlowStateIncompleteReason::LoweringGap {
+                        capability: SemanticCapability::Captures,
+                        ..
+                    }
+                )) && !d.completeness.covers_row(FlowStateAxis::BindingEvents))
+        );
+    }
+
+    #[test]
     fn exhausted_cfg_budget_keeps_binding_initialization_open() {
         let fixture = Fixture::new(
             Language::Java,
@@ -25047,7 +25130,7 @@ end
         };
         let exceeded = SemanticBudgetExceeded::new(SemanticBudgetDimension::NestedEntries, 1, 2);
         let mut reasons = Vec::new();
-        push_go_assumption_stop(Interruption::Budget(exceeded), true, &mut reasons);
+        push_go_assumption_stop(Interruption::Budget(exceeded), true, false, &mut reasons);
         for axis in [
             FlowStateAxis::DominanceRelation,
             FlowStateAxis::ReachingRelation,
@@ -25058,13 +25141,13 @@ end
         }
         assert_eq!(reasons.len(), 4);
         let mut cancelled_reasons = Vec::new();
-        push_go_assumption_stop(Interruption::Cancelled, true, &mut cancelled_reasons);
+        push_go_assumption_stop(Interruption::Cancelled, true, false, &mut cancelled_reasons);
         assert_eq!(
             cancelled_reasons,
             vec![FlowStateIncompleteReason::Cancelled]
         );
         let mut non_panic = Vec::new();
-        push_go_assumption_stop(Interruption::Budget(exceeded), false, &mut non_panic);
+        push_go_assumption_stop(Interruption::Budget(exceeded), false, false, &mut non_panic);
         assert_eq!(
             non_panic,
             vec![FlowStateIncompleteReason::BudgetExhausted {
@@ -26099,5 +26182,276 @@ fn two_drops<T>(slot_a: &mut T, a: T, slot_b: &mut T, b: T) {
             total_gaps_after > 0,
             "downstream *slot_b drop gap must remain for aliased x = 2"
         );
+    }
+    #[test]
+    #[hardwon("#21607: a sibling builtin shadow left flow-state axes falsely complete")]
+    fn go_predeclared_sibling_shadow_blocks_flow_state_axes() {
+        let fixture = Fixture::new(
+            Language::Go,
+            &[
+                (
+                    "main.go",
+                    "package main\nfunc target(s string) int { n := len(s); return n }\n",
+                ),
+                (
+                    "shadow.go",
+                    "package main\nfunc len(s string) int { return 42 }\n",
+                ),
+            ],
+        );
+        let state = fixture.state(0);
+        let derivation = state
+            .procedures
+            .iter()
+            .find(|d| {
+                fixture
+                    .procedure(0, d.procedure)
+                    .semantics()
+                    .locator()
+                    .declaration()
+                    .last_segment_name()
+                    == Some("target")
+            })
+            .expect("target procedure");
+        assert!(
+            derivation
+                .completeness
+                .reasons()
+                .iter()
+                .any(|r| matches!(r, FlowStateIncompleteReason::GoPredeclaredBuiltinUnproven)),
+            "{:?}",
+            derivation.completeness
+        );
+        for axis in FLOW_STATE_AXES {
+            assert!(!derivation.completeness.covers(*axis), "{axis:?}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#21607: property and binding-only requests missed a sibling copy shadow")]
+    fn go_predeclared_copy_shadow_and_unshadowed_control() {
+        let source = "package main\ntype item struct { field int }\nfunc target(s []int) int { x := item{}; x.field = 2; copy(s, s); return x.field }\n";
+        for (shadow, expected) in [
+            (
+                "package main\nvar copy = func(dst, src []int) int { return 0 }\n",
+                true,
+            ),
+            ("package main\n", false),
+        ] {
+            let fixture = Fixture::new(Language::Go, &[("main.go", source), ("shadow.go", shadow)]);
+            let cancellation = CancellationToken::default();
+            for axes in [
+                FlowStateAxisSet::ALL,
+                FlowStateAxisSet::of(&[
+                    FlowStateAxis::BindingEvents,
+                    FlowStateAxis::SameEvaluationRelation,
+                ]),
+            ] {
+                let mut request = test_request(&cancellation).with_requested_axes(axes);
+                let state =
+                    flow_state_for_file(&fixture.workspace, &fixture.files[0], &mut request);
+                let derivation = state
+                    .procedures
+                    .iter()
+                    .find(|d| {
+                        fixture
+                            .procedure(0, d.procedure)
+                            .semantics()
+                            .locator()
+                            .declaration()
+                            .last_segment_name()
+                            == Some("target")
+                    })
+                    .expect("target");
+                let unproven =
+                    derivation.completeness.reasons().iter().any(|r| {
+                        matches!(r, FlowStateIncompleteReason::GoPredeclaredBuiltinUnproven)
+                    });
+                assert_eq!(unproven, expected, "{:?}", derivation.completeness);
+                if expected {
+                    for axis in FLOW_STATE_AXES {
+                        assert!(!derivation.completeness.covers(*axis), "{axis:?}");
+                    }
+                    let procedure = fixture.procedure(0, derivation.procedure);
+                    let outcome = fixture
+                        .workspace
+                        .semantic_oracle_provider()
+                        .procedure_relations(
+                            &procedure,
+                            &OracleCallContext::empty(),
+                            &mut SemanticRequest::new(
+                                &mut SemanticBudget::default(),
+                                &cancellation,
+                            ),
+                        )
+                        .expect("property snapshot");
+                    let snapshot = outcome.available_value().expect("available snapshot");
+                    assert!(snapshot.has_unproven_go_builtin_assumptions());
+                    let result =
+                        brokk_bifrost_analysis::analyzer::semantic::derive_property_reaching(
+                            snapshot,
+                            PropertyReachingLimits::default(),
+                            &cancellation,
+                        );
+                    assert!(!result.evaluation_incomplete_reasons().is_empty());
+                    assert!(result.incomplete_reasons().iter().any(|reason| matches!(
+                        reason,
+                        PropertyReachingIncompleteReason::CandidateCoverage(
+                            CandidateCoverage::Open
+                        )
+                    )));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#21607: a failed non-panic package lookup must block every flow-state axis")]
+    fn go_predeclared_lookup_budget_blocks_all_axes() {
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            SemanticBudgetDimension, SemanticBudgetExceeded,
+        };
+        let exceeded = SemanticBudgetExceeded::new(SemanticBudgetDimension::NestedEntries, 1, 2);
+        let mut reasons = Vec::new();
+        push_go_assumption_stop(Interruption::Budget(exceeded), false, true, &mut reasons);
+        for axis in FLOW_STATE_AXES {
+            assert!(reasons.iter().any(|reason| reason.blocks(*axis)));
+        }
+        let mut cancelled = Vec::new();
+        push_go_assumption_stop(Interruption::Cancelled, false, true, &mut cancelled);
+        assert_eq!(cancelled, vec![FlowStateIncompleteReason::Cancelled]);
+    }
+    #[test]
+    #[hardwon("#21607: sibling builtin changes must invalidate warm flow-state completeness")]
+    fn go_predeclared_sibling_update_matches_cold() {
+        use std::collections::BTreeSet;
+        let fixture = Fixture::new(
+            Language::Go,
+            &[
+                (
+                    "main.go",
+                    "package main\nfunc target(s string) int { return len(s) }\n",
+                ),
+                ("shadow.go", "package main\n"),
+            ],
+        );
+        let target = &fixture.files[0];
+        let sibling = &fixture.files[1];
+        let check = |workspace: &WorkspaceAnalyzer| {
+            let state = flow_state_for_file(
+                workspace,
+                target,
+                &mut test_request(&CancellationToken::default()),
+            );
+            let derivation = state.procedures.first().expect("target");
+            assert!(!derivation.events.is_empty());
+            derivation
+                .completeness
+                .reasons()
+                .iter()
+                .any(|r| matches!(r, FlowStateIncompleteReason::GoPredeclaredBuiltinUnproven))
+        };
+        assert!(!check(&fixture.workspace));
+        sibling
+            .write("package main\nfunc len(s string) int { return 0 }\n")
+            .unwrap();
+        let warm = fixture.workspace.update(&BTreeSet::from([sibling.clone()]));
+        let cold = fixture
+            ._project
+            .workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&cold);
+        assert!(check(&warm));
+        assert_eq!(check(&warm), check(&cold));
+        std::fs::remove_file(sibling.abs_path()).unwrap();
+        let removed = warm.update(&BTreeSet::from([sibling.clone()]));
+        let fresh = fixture
+            ._project
+            .workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&fresh);
+        assert!(!check(&removed));
+        assert_eq!(check(&removed), check(&fresh));
+    }
+
+    #[test]
+    #[hardwon(
+        "#21607: local and same-file declarations must not be mistaken for builtin assumptions"
+    )]
+    fn go_predeclared_local_shadow_is_not_unproven() {
+        let fixture = Fixture::new(
+            Language::Go,
+            &[(
+                "main.go",
+                "package main\nfunc len(s string) int { return 1 }\nfunc target(s string) int { return len(s) }\nfunc local(len func(string) int, s string) int { return len(s) }\n",
+            )],
+        );
+        let state = fixture.state(0);
+        assert!(!state.procedures.is_empty());
+        assert!(state.procedures.iter().all(|d| {
+            !d.completeness
+                .reasons()
+                .iter()
+                .any(|r| matches!(r, FlowStateIncompleteReason::GoPredeclaredBuiltinUnproven))
+        }));
+    }
+    #[test]
+    #[hardwon("#22039: a sibling Go builtin must not open an unrelated procedure")]
+    fn go_predeclared_builtin_sibling_isolation() {
+        for (source, shadow, blocked) in [
+            (
+                "package p\nfunc usesLen(s []int) int { return len(s) }\nfunc identity(x int) int { return x }\n",
+                "package p\nfunc len(s []int) int { return 0 }\n",
+                "usesLen",
+            ),
+            (
+                "package p\nfunc panics() { panic(1) }\nfunc identity(x int) int { return x }\n",
+                "package p\nfunc panic(x int) {}\n",
+                "panics",
+            ),
+        ] {
+            let fixture = Fixture::new(Language::Go, &[("main.go", source), ("shadow.go", shadow)]);
+            let check = |workspace: &WorkspaceAnalyzer| {
+                let state = flow_state_for_file(
+                    workspace,
+                    &fixture.files[0],
+                    &mut test_request(&CancellationToken::default()),
+                );
+                let artifact = fixture.materialized(0);
+                let artifact = artifact.available_value().unwrap();
+                let find = |name: &str| {
+                    let id = artifact
+                        .procedures()
+                        .iter()
+                        .find(|p| p.locator().declaration().last_segment_name() == Some(name))
+                        .unwrap()
+                        .id();
+                    state.procedures.iter().find(|p| p.procedure == id).unwrap()
+                };
+                let clean = find("identity");
+                assert!(!clean.events.is_empty());
+                for axis in [
+                    FlowStateAxis::BindingEvents,
+                    FlowStateAxis::SameEvaluationRelation,
+                    FlowStateAxis::PropertyEvents,
+                ] {
+                    assert!(
+                        clean.completeness.covers_row(axis),
+                        "{axis:?}: {:?}",
+                        clean.completeness
+                    );
+                }
+                let affected = find(blocked);
+                assert!(
+                    !affected.completeness.is_complete(),
+                    "{:?}",
+                    affected.completeness
+                );
+            };
+            check(&fixture.workspace);
+            let reopened = fixture
+                ._project
+                .workspace_analyzer(AnalyzerConfig::default());
+            crate::test_support::ensure_test_semantic_ir(&reopened);
+            check(&reopened);
+        }
     }
 }

@@ -13547,6 +13547,100 @@ mod tests {
         ids
     }
 
+    fn source_self_return(complete: bool, nested: bool) -> (TypeFact, MemberFact) {
+        let (name, package, module, source, method, enclosing) = if nested {
+            (
+                "java.net.http.HttpRequest.Builder",
+                "java.net.http",
+                "java.net.http",
+                "package java.net.http; public class HttpRequest { public static class Builder { public Builder uri() { return this; } } }",
+                "uri",
+                vec!["HttpRequest".to_owned()],
+            )
+        } else {
+            (
+                "javax.xml.parsers.DocumentBuilderFactory",
+                "javax.xml.parsers",
+                "java.xml",
+                "package javax.xml.parsers; public abstract class DocumentBuilderFactory { public static DocumentBuilderFactory newInstance() { return null; } }",
+                "newInstance",
+                Vec::new(),
+            )
+        };
+        let entry = SourceHierarchyType {
+            is_static: false,
+            type_kind: TypeKind::Class,
+            module: module.to_owned(),
+            package: package.to_owned(),
+            enclosing,
+            visibility: Visibility::Public,
+        };
+        let map = [(name.to_owned(), vec![entry])].into_iter().collect();
+        let names = [name.to_owned()].into_iter().collect();
+        let packages = [package.to_owned()].into_iter().collect();
+        let inventory = SourceHierarchyInventory {
+            modules_by_name: &map,
+            indexed_packages: &packages,
+            graph: None,
+            graph_required: false,
+            names_complete: true,
+            complete,
+            current_module: module.to_owned(),
+        };
+        let limits = ArtifactProducerLimits::default();
+        let mut diagnostics = BoundedProducerDiagnostics::new(&limits);
+        let mut remaining = limits.max_records;
+        let mut exhausted = false;
+        let declarations = source_api_types_with_hidden(
+            "javax/xml/parsers/DocumentBuilderFactory.java",
+            source,
+            &names,
+            limits.max_signature_depth,
+            &mut remaining,
+            &mut exhausted,
+            &mut diagnostics,
+            true,
+            Some(&inventory),
+            None,
+        );
+        let (types, members) = java_api_facts(declarations, limits.max_records, &mut diagnostics);
+        let owner = types.into_iter().find(|ty| ty.name == name).unwrap();
+        let member = members
+            .into_iter()
+            .find(|m| m.owner == owner.id && m.name == method)
+            .unwrap();
+        (owner, member)
+    }
+
+    #[test]
+    #[hardwon("#22041: certified source self-returns changed released JDK member ids")]
+    fn certified_self_return_preserves_released_jdk_member_id() {
+        let (owner, member) = source_self_return(true, false);
+        assert!(
+            matches!(member.signature.as_ref().unwrap().returns.as_ref(), Some(TypeRef::Declared { id, .. }) if id == &owner.id)
+        );
+        assert_eq!(
+            member.id,
+            "member.1808fd13866afab1832f7b11dbe7f89ae53b222549f66732aee3a3f6576cfe85"
+        );
+    }
+
+    #[test]
+    #[hardwon("#22041: self-return certification changed source member identity")]
+    fn self_return_member_id_does_not_depend_on_certification() {
+        for nested in [false, true] {
+            let (owner, certified) = source_self_return(true, nested);
+            let (_, uncertified) = source_self_return(false, nested);
+            assert!(
+                matches!(certified.signature.as_ref().unwrap().returns.as_ref(), Some(TypeRef::Declared { id, .. }) if id == &owner.id)
+            );
+            assert!(
+                matches!(uncertified.signature.as_ref().unwrap().returns.as_ref(), Some(TypeRef::Named { name, .. }) if name == &owner.name)
+            );
+            assert_eq!(certified.id, uncertified.id);
+        }
+    }
+
     /// #19009: `Args.notEmpty(T, String): T` in docker-java-transport-zerodep is
     /// declared twice, once with `T extends CharSequence` and once with an
     /// unbounded `T`. The erased descriptors differ, but the generic signatures

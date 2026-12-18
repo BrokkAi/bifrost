@@ -2461,7 +2461,7 @@ impl ValueFlowSnapshot {
             selected_entry_payload_gap: None,
             coverage,
             unproven_go_builtin_assumptions: !procedure
-                .artifact()
+                .semantics()
                 .go_predeclared_builtin_assumptions()
                 .is_empty(),
         }

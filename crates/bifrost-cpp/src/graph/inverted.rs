@@ -165,6 +165,7 @@ impl CppScan<'_> {
         );
     }
 
+    /// Record possible bare-call targets, except under C semantics.
     fn record_unresolved_bare_call(
         &mut self,
         name: &str,
@@ -180,16 +181,18 @@ impl CppScan<'_> {
             .index
             .lookup_candidates_by_identifier_for_language(Language::Cpp, name)
         {
-            if candidate.kind() == CodeUnitType::Function
-                && self
-                    .visibility
-                    .callable_arity_at_reference(
-                        &self.analyzer,
-                        self.file,
-                        &candidate,
-                        call.start_byte(),
-                    )
-                    .is_none_or(|arity| evidence.accepts(arity) != Some(false))
+            if candidate.kind() != CodeUnitType::Function {
+                continue;
+            }
+            if self
+                .visibility
+                .callable_arity_at_reference(
+                    &self.analyzer,
+                    self.file,
+                    &candidate,
+                    call.start_byte(),
+                )
+                .is_none_or(|arity| evidence.accepts(arity) != Some(false))
             {
                 self.edges.record_unproven(
                     self.input,
@@ -1143,6 +1146,26 @@ fn record_qualified_callable_value(
     }
 }
 
+/// Apply the closed graph's candidate filter to one catalog key.
+pub fn keep_pack_arity_candidate(
+    analyzer: &CppGraphSource<'_>,
+    visibility: &VisibilityIndex<'_>,
+    filter: &brokk_bifrost_core::analyzer::usages::inverted_edges::PendingArityFilter,
+    fqn: &str,
+) -> bool {
+    let evidence = CallArityEvidence::AtLeast(filter.minimum_arguments);
+    let mut declarations = analyzer.definitions(fqn).peekable();
+    if declarations.peek().is_none() {
+        return true;
+    }
+    declarations.any(|candidate| {
+        !candidate.is_function()
+            || visibility
+                .callable_arity_at_reference(analyzer, &filter.file, &candidate, filter.call_start)
+                .is_none_or(|arity| evidence.accepts(arity) != Some(false))
+    })
+}
+
 fn record_call(node: Node<'_>, ctx: &mut CppScan<'_>, bindings: &LocalInferenceEngine<CodeUnit>) {
     let Some(function) = node.child_by_field_name("function") else {
         return;
@@ -1161,40 +1184,24 @@ fn record_call(node: Node<'_>, ctx: &mut CppScan<'_>, bindings: &LocalInferenceE
                 .child_by_field_name("field")
                 .or_else(|| function.child_by_field_name("name"))
                 .unwrap_or(function);
+            let CallArityEvidence::AtLeast(minimum_arguments) = evidence else {
+                unreachable!("the branch is guarded by AtLeast evidence")
+            };
+            let filter = brokk_bifrost_core::analyzer::usages::inverted_edges::PendingArityFilter {
+                file: ctx.file.clone(),
+                call_start: node.start_byte(),
+                minimum_arguments,
+            };
             let analyzer = ctx.analyzer;
             let visibility = ctx.visibility;
-            let file = ctx.file;
             ctx.edges.record_unproven_name_filtered(
                 ctx.input,
                 node_text(terminal, ctx.source),
                 terminal.start_byte(),
                 terminal.end_byte(),
-                |fqn| {
-                    let mut declarations = analyzer.definitions(fqn).peekable();
-                    if declarations.peek().is_none() {
-                        return true;
-                    }
-                    declarations.any(|candidate| {
-                        !candidate.is_function()
-                            || visibility
-                                .callable_arity_at_reference(
-                                    &analyzer,
-                                    file,
-                                    &candidate,
-                                    node.start_byte(),
-                                )
-                                .is_none_or(|arity| evidence.accepts(arity) != Some(false))
-                    })
-                },
+                filter.clone(),
+                |fqn| keep_pack_arity_candidate(&analyzer, visibility, &filter, fqn),
             );
-            if matches!(function.kind(), "identifier" | "template_function") {
-                ctx.record_unresolved_bare_call(
-                    node_text(terminal, ctx.source),
-                    terminal,
-                    node,
-                    evidence,
-                );
-            }
             return;
         }
         let name_node = function

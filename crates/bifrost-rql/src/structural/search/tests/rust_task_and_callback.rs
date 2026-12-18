@@ -1115,3 +1115,366 @@ fn external_callee_selector_attests_overload_families() {
         "a module cannot supply a callable name: {names:?}"
     );
 }
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22121: task spawn formal bindings used written argument ordinals"
+)]
+fn task_spawn_formal_mapping_uses_actual_slots() {
+    use crate::analyzer::semantic::{ArgumentDomain, CallArgumentExpansion};
+    use crate::analyzer::semantic_model::CompiledSummaryInput;
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"formal_slots\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "fn sink(_: i32, _: i32, _: i32, _: i32) {} fn example() { sink(1, 2, 3, 4); }",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    ensure_test_semantic_ir(&workspace);
+    let mut context =
+        SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+    let outcome = context
+        .materialized_outcome(&project.file("src/lib.rs"))
+        .unwrap();
+    let artifact = outcome.available_value().unwrap();
+    let proc = artifact
+        .procedures()
+        .iter()
+        .find(|p| {
+            p.locator()
+                .declaration()
+                .segments()
+                .last()
+                .and_then(|part| part.name())
+                == Some("example")
+        })
+        .unwrap();
+    let handle = artifact.procedure_handle(proc.id()).unwrap();
+    let site = &proc.call_sites()[0];
+    let bind =
+        |site: &crate::analyzer::semantic::SemanticCallSite, ordinal, mapping: Option<&[u32]>| {
+            super::super::locks::resolve_modeled_summary_input(
+                &handle,
+                site,
+                false,
+                &CompiledSummaryInput::Parameter {
+                    ordinal,
+                    path: None,
+                },
+                mapping,
+            )
+            .map(|pair| pair.0)
+        };
+    assert_eq!(bind(site, 0, Some(&[1, 0])), Some(site.arguments[1].value));
+    assert_eq!(bind(site, 1, Some(&[1, 0])), Some(site.arguments[0].value));
+    assert_eq!(bind(site, 1, Some(&[1])), Some(site.arguments[0].value));
+    assert_eq!(bind(site, 0, Some(&[1])), None);
+    assert_eq!(
+        bind(site, 2, Some(&[0, 1, 1, 2])),
+        Some(site.arguments[3].value)
+    );
+    assert_eq!(bind(site, 1, Some(&[0, 1, 1, 2])), None);
+    assert_eq!(bind(site, 1, Some(&[0, 1, 1])), None);
+    let mut named = site.clone();
+    named.arguments[0].keyword = Some("x".into());
+    assert_eq!(bind(&named, 0, None), None);
+    named.arguments[0].keyword = None;
+    named.arguments[0].expansion = CallArgumentExpansion::Spread(ArgumentDomain::Positional);
+    assert_eq!(bind(&named, 0, None), None);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22121: structured task spawn formals were bound by written ordinal"
+)]
+fn task_spawn_structured_formal_real_rust() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"spawn_formal\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn launch() { let x = String::new(); std::thread::spawn(move || drop(x)); }",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let mut model: serde_json::Value = serde_json::from_str(TASK_SPAWN_TEST_MODEL).unwrap();
+    model["schema_version"] = json!(11);
+    model["compatibility"]
+        .as_object_mut()
+        .unwrap()
+        .remove("bifrost");
+    model["shards"][1]["payload"]["summaries"][1]["target"]["formals"] =
+        json!([{ "name": "callable" }]);
+    let activation = activate_rust_pack(&workspace, &model.to_string(), "test:spawn-formal");
+    let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+        workspace.analyzer(),
+        activation,
+    );
+    let query = CodeQuery::from_json(&json!({"languages":["rust"],"match":{"kind":"function","name":"launch"},"steps":[{"op":"procedure_of"},{"op":"detached_task_transfers"}]})).unwrap();
+    let result = execute_rust_query(&workspace, query);
+    assert_eq!(
+        result.completion(),
+        CodeQueryCompletion::Complete,
+        "{result:#?}"
+    );
+    assert!(result.results.iter().any(|item| matches!(&item.value, CodeQueryResultValue::DetachedTaskTransfer { value } if value.role == "capture")), "{result:#?}");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22121: receiver-bearing task inputs skipped UFCS receiver shifting"
+)]
+fn task_spawn_formal_mapping_handles_ufcs_receiver() {
+    use crate::analyzer::semantic_model::CompiledSummaryInput;
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"ufcs_slots\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "struct T; impl T { fn spawn(&self, _: i32) {} } fn launch(t: &T) { T::spawn(t, 5); }",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    ensure_test_semantic_ir(&workspace);
+    let mut context =
+        SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+    let outcome = context
+        .materialized_outcome(&project.file("src/lib.rs"))
+        .unwrap();
+    let artifact = outcome.available_value().unwrap();
+    let proc = artifact
+        .procedures()
+        .iter()
+        .find(|p| {
+            p.locator()
+                .declaration()
+                .segments()
+                .last()
+                .and_then(|part| part.name())
+                == Some("launch")
+        })
+        .unwrap();
+    let handle = artifact.procedure_handle(proc.id()).unwrap();
+    let site = &proc.call_sites()[0];
+    let bind = |input: CompiledSummaryInput| {
+        super::super::locks::resolve_modeled_summary_input(&handle, site, true, &input, Some(&[0]))
+            .map(|pair| pair.0)
+    };
+    assert_eq!(
+        bind(CompiledSummaryInput::Receiver { path: None }),
+        Some(site.arguments[0].value)
+    );
+    assert_eq!(
+        bind(CompiledSummaryInput::Parameter {
+            ordinal: 0,
+            path: None
+        }),
+        Some(site.arguments[1].value)
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22121: missing receiver conventions must not consume an ordinary argument"
+)]
+fn task_spawn_formal_mapping_without_receiver_convention_is_unbound() {
+    use crate::analyzer::semantic_model::CompiledSummaryInput;
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("main.py", "def launch():\n    sink(1)\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    ensure_test_semantic_ir(&workspace);
+    let mut context =
+        SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+    let outcome = context
+        .materialized_outcome(&project.file("main.py"))
+        .unwrap();
+    let artifact = outcome.available_value().unwrap();
+    let proc = artifact
+        .procedures()
+        .iter()
+        .find(|p| {
+            p.locator()
+                .declaration()
+                .segments()
+                .last()
+                .and_then(|part| part.name())
+                == Some("launch")
+        })
+        .unwrap();
+    let handle = artifact.procedure_handle(proc.id()).unwrap();
+    let site = &proc.call_sites()[0];
+    assert_eq!(
+        super::super::locks::resolve_modeled_summary_input(
+            &handle,
+            site,
+            true,
+            &CompiledSummaryInput::Parameter {
+                ordinal: 0,
+                path: None
+            },
+            Some(&[0])
+        ),
+        None
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22121: target-aware task summaries must preserve their argument mapping"
+)]
+fn task_spawn_target_match_replays_keyword_mapping() {
+    use crate::analyzer::semantic::{ArgumentDomain, CallArgumentExpansion, SemanticLanguage};
+    use crate::analyzer::semantic_model::{CompiledSummaryInput, ProcedureSummaryApplicability};
+    use crate::analyzer::store::active_models::UnmaterializedExternalTarget;
+    let project = InlineTestProject::with_language(Language::Python)
+        .file(
+            "main.py",
+            "def launch(worker):\n    spawn(worker, worker, worker, worker)\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let source = json!({
+        "schema_version": 14, "pack_id": "test.task-mapping", "version": "0.1.0",
+        "producer": {"name":"fixture","version":"1.0.0"}, "language":"python", "ecosystem":"python",
+        "compatibility": {"toolchains": []}, "provenance": {"source":"test", "revision":"fixture"},
+        "license":"Apache-2.0", "completeness":"complete", "safety":{"generated_code_only":false,"review_required":false},
+        "shards":[{"id":"summaries","activation":[{}],"payload":{"kind":"procedure_summaries","summaries":[{
+            "id":"spawn","target":{"path":"fixture.py","symbol":"example.spawn","has_receiver":false,"parameter_count":2,"formals":[{"name":"a","optional":true},{"name":"worker"}]},
+            "completeness":"complete","transfers":[],"concurrency_effects":[{"kind":"task_spawn","callable":{"kind":"parameter","ordinal":1}}]
+        }]}}]
+    });
+    let pack = compile_source(
+        SourceFormat::Json,
+        source.to_string().as_bytes(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+    catalog
+        .register_session_pack(
+            &pack,
+            &SessionPackSource {
+                kind: SessionPackSourceKind::Embedded,
+                source_id: "test:task-mapping".into(),
+            },
+        )
+        .unwrap();
+    let evidence = SemanticModelActivationEvidence {
+        authored_block: None,
+        language: "python".into(),
+        ecosystem: "python".into(),
+        package: None,
+        module: None,
+        toolchain: None,
+        target: None,
+        configuration: None,
+        production_input_digest: None,
+        verified_raw_artifacts: Vec::new(),
+    };
+    let (activation, read) = acquire_active_semantic_models_with_read(workspace.analyzer(), &catalog, None, &SemanticModelActivationRequest {
+        release_selection: Default::default(), host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(), approximate_standard_libraries:Vec::new(), bifrost_version:Version::parse(env!("CARGO_PKG_VERSION")).unwrap(), evidence:vec![evidence.clone()], controls:Vec::new(), limits:SemanticModelRuntimeLimits::default()
+    }, &CancellationToken::default());
+    assert!(
+        matches!(activation, SemanticModelRuntimeOutcome::Ready { .. }),
+        "{activation:#?}"
+    );
+    let active = SemanticModelInput::Activation(read);
+    ensure_test_semantic_ir(&workspace);
+    let mut context =
+        SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+    let outcome = context
+        .materialized_outcome(&project.file("main.py"))
+        .unwrap();
+    let artifact = outcome.available_value().unwrap();
+    let proc = artifact
+        .procedures()
+        .iter()
+        .find(|p| {
+            p.locator()
+                .declaration()
+                .segments()
+                .last()
+                .and_then(|part| part.name())
+                == Some("launch")
+        })
+        .unwrap();
+    let handle = artifact.procedure_handle(proc.id()).unwrap();
+    let mut site = proc.call_sites()[0].clone();
+    let full_site = site.clone();
+    site.arguments = site.arguments[..1].to_vec().into_boxed_slice();
+    site.arguments[0].keyword = Some("worker".into());
+    site.arguments[0].expansion = CallArgumentExpansion::Direct(ArgumentDomain::Keyword);
+    let target = UnmaterializedExternalTarget::new_modeled(
+        "example",
+        "spawn",
+        SemanticLanguage::Standard(Language::Python),
+        1,
+        false,
+    )
+    .unwrap()
+    .with_python_formal_shape_for_test(evidence.clone(), 2, 0)
+    .with_call_arguments(&site.arguments);
+    let matched = active
+        .snapshot()
+        .unwrap()
+        .active_models()
+        .procedure_summaries_for_external_target(&target);
+    assert_eq!(
+        matched.applicability,
+        ProcedureSummaryApplicability::Complete,
+        "{matched:#?}"
+    );
+    let selected = matched.records.first().expect("selected task summary");
+    assert_eq!(selected.actual_to_formal.as_deref(), Some([1].as_slice()));
+    assert_eq!(
+        super::super::locks::resolve_modeled_summary_input(
+            &handle,
+            &site,
+            false,
+            &CompiledSummaryInput::Parameter {
+                ordinal: 1,
+                path: None
+            },
+            selected.actual_to_formal.as_deref()
+        )
+        .map(|v| v.0),
+        Some(site.arguments[0].value)
+    );
+    let mut reordered = full_site.clone();
+    reordered.arguments = reordered.arguments[..2].to_vec().into_boxed_slice();
+    reordered.arguments[0].keyword = Some("worker".into());
+    reordered.arguments[1].keyword = Some("a".into());
+    for arg in &mut reordered.arguments {
+        arg.expansion = CallArgumentExpansion::Direct(ArgumentDomain::Keyword);
+    }
+    let target = UnmaterializedExternalTarget::new_modeled(
+        "example",
+        "spawn",
+        SemanticLanguage::Standard(Language::Python),
+        2,
+        false,
+    )
+    .unwrap()
+    .with_python_formal_shape_for_test(evidence.clone(), 2, 0)
+    .with_call_arguments(&reordered.arguments);
+    let rejected = active
+        .snapshot()
+        .unwrap()
+        .active_models()
+        .procedure_summaries_for_external_target(&target);
+    assert_ne!(
+        rejected.applicability,
+        ProcedureSummaryApplicability::Complete,
+        "{rejected:#?}"
+    );
+    assert!(rejected.records.is_empty(), "{rejected:#?}");
+}

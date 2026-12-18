@@ -110,7 +110,8 @@ pub fn java_expression_lambda_result_use(
         &support,
         ReceiverAnalysisBudget::default(),
         Some(cancellation),
-    );
+    )
+    .with_type_names(&crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled());
     let scope = AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
     let file_for_lambda = file;
@@ -157,11 +158,14 @@ pub fn java_expression_lambda_result_use(
                 node: ty,
             };
             let resolved = session.query_external_optional(|| {
-                java.resolve_type_name_at(
+                java_resolve_optional_type_with_jdk_snapshot(
+                    analyzer,
                     token,
+                    java,
+                    &session,
                     model_read.clone(),
                     file,
-                    &parsed_name,
+                    &parsed_name.render(),
                     Some(
                         &crate::analyzer::jvm::external::SelectedJdkIdentity::Artifact(
                             digest.to_owned(),
@@ -253,8 +257,11 @@ pub fn java_expression_lambda_result_use(
             }
         };
         let object = session.query_external_optional(|| {
-            java.resolve_type_name_with_selected_jdk(
+            java_resolve_optional_type_with_jdk_snapshot(
+                analyzer,
                 token,
+                java,
+                &session,
                 model_read.clone(),
                 file,
                 "java.lang.Object",
@@ -263,6 +270,7 @@ pub fn java_expression_lambda_result_use(
                         digest.to_owned(),
                     ),
                 ),
+                None,
             )
         })?;
         let JavaTypeResolution::External(object) = object else {
@@ -1500,8 +1508,11 @@ fn source_signature_type(
                     "java.lang.Object".to_owned()
                 };
                 let resolved = session.query_external_optional(|| {
-                    java.resolve_type_name_with_selected_jdk(
+                    java_resolve_optional_type_with_jdk_snapshot(
+                        analyzer,
                         token,
+                        java,
+                        session,
                         model_read.clone(),
                         file,
                         &bound_name,
@@ -1510,6 +1521,7 @@ fn source_signature_type(
                                 digest.to_owned(),
                             ),
                         ),
+                        None,
                     )
                 });
                 break match resolved {
@@ -1545,8 +1557,11 @@ fn source_signature_type(
             )));
         }
         let identity = match session.query_external_optional(|| {
-            java.resolve_type_name_with_selected_jdk(
+            java_resolve_optional_type_with_jdk_snapshot(
+                analyzer,
                 token,
+                java,
+                session,
                 model_read.clone(),
                 file,
                 &name,
@@ -1555,6 +1570,7 @@ fn source_signature_type(
                         digest.to_owned(),
                     ),
                 ),
+                None,
             )
         })? {
             JavaTypeResolution::Source(unit) => SourceReference::Source(unit, dimensions),
@@ -1870,11 +1886,14 @@ fn source_method_result_use(
         || parsed_returned.as_ref().is_some_and(|parsed| {
             session
                 .query_external_optional(|| {
-                    java.resolve_type_name_at(
+                    java_resolve_optional_type_with_jdk_snapshot(
+                        analyzer,
                         token,
+                        java,
+                        session,
                         model_read.clone(),
                         file,
-                        parsed,
+                        &parsed.render(),
                         Some(
                             &crate::analyzer::jvm::external::SelectedJdkIdentity::Artifact(
                                 digest.to_owned(),

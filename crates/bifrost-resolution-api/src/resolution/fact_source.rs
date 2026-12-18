@@ -2450,6 +2450,50 @@ pub trait ConditionalOwnerApplicationReader {
     ) -> StoreResult<OwnerStaticAuthority> {
         Ok(OwnerStaticAuthority::Unknown)
     }
+
+    /// The selected binding of one reference as the evaluating round sees it.
+    /// The read is recorded as an input of the slot under evaluation, so the
+    /// slot is evaluated again whenever that answer changes. A requested
+    /// reference is also demanded from the scheduler before the round
+    /// proceeds; the evaluator never resolves it synchronously. `None` means
+    /// this reader exposes no answers.
+    fn reference_answer(&self, _reference: SemanticId) -> Option<SettledReferenceAnswer> {
+        None
+    }
+}
+
+/// A reference's selected binding, read by a language hook through
+/// [`ConditionalOwnerApplicationReader::reference_answer`].
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct SettledReferenceAnswer {
+    pub completion: ResolutionCompletion,
+    pub targets: Vec<SemanticId>,
+}
+
+/// The identity of one selected model declaration, as a language hook needs it
+/// to admit a stdlib decorator.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConditionalModelSymbol {
+    pub qualified_name: String,
+    /// The declaration is a class.
+    pub class: bool,
+    /// The declaration is a function or method.
+    pub function: bool,
+    /// Several selected providers declare it differently.
+    pub ambiguous: bool,
+}
+
+/// Reads one selected model declaration by the token a reference answer
+/// selected. `None` means the token is not a selected model declaration.
+#[doc(hidden)]
+pub trait ConditionalModelDeclarations {
+    fn model_symbol(
+        &self,
+        token: SemanticId,
+        cancellation: &CancellationToken,
+    ) -> StoreResult<Option<ConditionalModelSymbol>>;
 }
 
 /// Borrowed authority for language-owned diagnostics in one selected operation.
@@ -2457,6 +2501,7 @@ pub trait ConditionalOwnerApplicationReader {
 pub struct ConditionalTypeSeedContext<'a> {
     identities: &'a super::SelectedContextIdentities,
     reader: Option<&'a dyn ConditionalOwnerApplicationReader>,
+    models: Option<&'a dyn ConditionalModelDeclarations>,
 }
 
 impl<'a> ConditionalTypeSeedContext<'a> {
@@ -2464,12 +2509,35 @@ impl<'a> ConditionalTypeSeedContext<'a> {
         Self {
             identities,
             reader: None,
+            models: None,
         }
     }
 
     pub fn with_reader(mut self, reader: &'a dyn ConditionalOwnerApplicationReader) -> Self {
         self.reader = Some(reader);
         self
+    }
+
+    pub fn with_models(mut self, models: &'a dyn ConditionalModelDeclarations) -> Self {
+        self.models = Some(models);
+        self
+    }
+
+    /// See [`ConditionalOwnerApplicationReader::reference_answer`]. A context
+    /// without a reader exposes no answers.
+    pub fn reference_answer(&self, reference: SemanticId) -> Option<SettledReferenceAnswer> {
+        self.reader?.reference_answer(reference)
+    }
+
+    pub fn model_symbol(
+        &self,
+        token: SemanticId,
+        cancellation: &CancellationToken,
+    ) -> StoreResult<Option<ConditionalModelSymbol>> {
+        match self.models {
+            Some(models) => models.model_symbol(token, cancellation),
+            None => Ok(None),
+        }
     }
 
     pub fn owner_application(
@@ -2595,6 +2663,12 @@ pub struct ImplicitAppendedBase {
 }
 
 pub trait SelectedTypedFactSource {
+    /// Stable authority for completed-root reuse, if all inputs are attested.
+    /// Called for every root at lookup and retention; must not record reads, gaps, or perform I/O.
+    fn typed_selection_authority(&self) -> Option<[u8; 32]> {
+        None
+    }
+
     /// Closure binders among the requested slots, each with its call. Default
     /// languages publish none and perform no reads.
     fn closure_binder_contexts(

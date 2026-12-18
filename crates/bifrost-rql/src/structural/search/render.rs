@@ -5347,9 +5347,56 @@ pub(super) fn range_for_offsets(
     }
 }
 
+#[allow(dead_code)] // Single-feature counterpart to batched admission.
 pub(super) fn provider_supports_feature(
     provider: &dyn super::StructuralFactProvider,
     feature: QueryFeature,
+) -> bool {
+    let emitted = || provider.structural_emitted_kinds();
+    let legacy_role = |role| provider.structural_supports_role(role);
+    let evaluator = crate::structural::capabilities::KindRoleFeatureEvaluator::new(
+        provider.structural_language(),
+        provider.structural_kind_role_capabilities(),
+        provider.structural_supported_kind_roles(),
+        provider.structural_supported_kind_operator_values(),
+        &emitted,
+        &legacy_role,
+    );
+    provider_supports_feature_with(provider, feature, &evaluator)
+}
+pub(super) fn provider_unsupported_features(
+    provider: &dyn super::StructuralFactProvider,
+    features: &crate::structural::capabilities::QueryFeatures,
+) -> crate::structural::capabilities::UnsupportedQueryFeatures {
+    provider_unsupported_features_with_kwarg(provider, features, None)
+}
+pub(super) fn provider_unsupported_features_with_kwarg(
+    provider: &dyn super::StructuralFactProvider,
+    features: &crate::structural::capabilities::QueryFeatures,
+    kwarg: Option<bool>,
+) -> crate::structural::capabilities::UnsupportedQueryFeatures {
+    let emitted = || provider.structural_emitted_kinds();
+    let legacy_role = |role| {
+        if role == Role::Kwarg {
+            kwarg.unwrap_or_else(|| provider.structural_supports_role(role))
+        } else {
+            provider.structural_supports_role(role)
+        }
+    };
+    let evaluator = crate::structural::capabilities::KindRoleFeatureEvaluator::new(
+        provider.structural_language(),
+        provider.structural_kind_role_capabilities(),
+        provider.structural_supported_kind_roles(),
+        provider.structural_supported_kind_operator_values(),
+        &emitted,
+        &legacy_role,
+    );
+    features.unsupported_by(|feature| provider_supports_feature_with(provider, feature, &evaluator))
+}
+fn provider_supports_feature_with(
+    provider: &dyn super::StructuralFactProvider,
+    feature: QueryFeature,
+    evaluator: &crate::structural::capabilities::KindRoleFeatureEvaluator<'_>,
 ) -> bool {
     match feature {
         QueryFeature::Kind(kind) => provider.structural_supports_kind(kind),
@@ -5369,31 +5416,16 @@ pub(super) fn provider_supports_feature(
                 super::super::capabilities::KindRequirement::Named(named) => kind.satisfies(named),
             })
             .all(|kind| provider.structural_supports_declaration_type_kind(kind)),
-        QueryFeature::Role(role) => provider.structural_supports_role(role),
-        QueryFeature::KindRole(kind, role) => {
-            role.kind_capability_supported(kind, provider.structural_supported_kind_roles())
-        }
-        QueryFeature::KindRoleIfEmitted(kind, role) => {
-            !provider.structural_emitted_kinds().contains(&kind)
-                || role.kind_capability_supported(kind, provider.structural_supported_kind_roles())
-        }
-        QueryFeature::KindOperatorValue(kind, value) => {
-            super::super::capabilities::operator_value_supported(
-                kind,
-                &value,
-                provider.structural_supported_kind_roles(),
-                provider.structural_supported_kind_operator_values(),
-            )
-        }
-        QueryFeature::KindOperatorValueIfEmitted(kind, value) => {
-            !provider.structural_emitted_kinds().contains(&kind)
-                || super::super::capabilities::operator_value_supported(
-                    kind,
-                    &value,
-                    provider.structural_supported_kind_roles(),
-                    provider.structural_supported_kind_operator_values(),
-                )
-        }
+        feature @ (QueryFeature::Role(_)
+        | QueryFeature::SelectionCallRole(_)
+        | QueryFeature::KindRole(..)
+        | QueryFeature::KindRoleIfEmitted(..)
+        | QueryFeature::KindRoleBroadOwner(..)
+        | QueryFeature::KindRoleExpanded(..)
+        | QueryFeature::KindOperatorValue(..)
+        | QueryFeature::KindOperatorValueIfEmitted(..)
+        | QueryFeature::KindOperatorValueBroadOwner(..)
+        | QueryFeature::KindOperatorValueExpanded(..)) => evaluator.supports(&feature),
         QueryFeature::BooleanLiteralValue => provider.structural_supports_boolean_literal_value(),
         QueryFeature::AsyncCallableValue => provider.structural_supports_async_callable_value(),
         QueryFeature::UnsafeContext => provider.structural_supports_unsafe_context(),
@@ -5455,10 +5487,20 @@ mod operator_capability_equivalence {
         fn structural_emitted_kinds(&self) -> Vec<NormalizedKind> {
             self.0.emitted_kinds()
         }
+        fn structural_kind_role_capabilities(
+            &self,
+        ) -> Option<&'static brokk_bifrost_core::analyzer::structural::spec::KindRoleCapabilityTable>
+        {
+            self.0.kind_role_capabilities()
+        }
         fn structural_supports_role(&self, role: Role) -> bool {
-            self.0.supports_role(role)
-                && (!role.support_requires_certified_kinds()
-                    || !self.0.certified_role_kinds(role).is_empty())
+            self.0
+                .supports_role_from_capabilities(role)
+                .unwrap_or_else(|| {
+                    self.0.supports_role(role)
+                        && (!role.support_requires_certified_kinds()
+                            || !self.0.certified_role_kinds(role).is_empty())
+                })
         }
         fn structural_supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
             self.0.supported_kind_roles()
@@ -5485,6 +5527,186 @@ mod operator_capability_equivalence {
         }
         fn structural_supports_route_relation(&self, _: RouteHopKind) -> bool {
             unimplemented!()
+        }
+    }
+
+    struct UniversalSpec(bool, Language);
+    impl StructuralSpec for UniversalSpec {
+        fn language(&self) -> Language {
+            self.1
+        }
+        fn kind_table(&self) -> &'static [(&'static str, NormalizedKind)] {
+            &[
+                ("call", NormalizedKind::Call),
+                ("field_access", NormalizedKind::FieldAccess),
+                ("comparison_chain", NormalizedKind::ComparisonChain),
+            ]
+        }
+        fn kind_role_capabilities(
+            &self,
+        ) -> Option<&'static brokk_bifrost_core::analyzer::structural::spec::KindRoleCapabilityTable>
+        {
+            use brokk_bifrost_core::analyzer::structural::{
+                kinds::KindRoleSupport, spec::KindRoleCapabilityTable,
+            };
+            if self.1 == Language::Scala {
+                return if self.0 {
+                    Some(
+                        const {
+                            &KindRoleCapabilityTable::new(&[
+                                (NormalizedKind::Call, Role::Callee, KindRoleSupport::Total),
+                                (
+                                    NormalizedKind::FieldAccess,
+                                    Role::Field,
+                                    KindRoleSupport::Total,
+                                ),
+                            ])
+                        },
+                    )
+                } else {
+                    Some(
+                        const {
+                            &KindRoleCapabilityTable::new(&[(
+                                NormalizedKind::Call,
+                                Role::Callee,
+                                KindRoleSupport::Total,
+                            )])
+                        },
+                    )
+                };
+            }
+            if self.0 {
+                Some(
+                    const {
+                        &KindRoleCapabilityTable::new(&[
+                            (NormalizedKind::Call, Role::Callee, KindRoleSupport::Total),
+                            (
+                                NormalizedKind::Comparison,
+                                Role::Left,
+                                KindRoleSupport::Total,
+                            ),
+                        ])
+                    },
+                )
+            } else {
+                Some(
+                    const {
+                        &KindRoleCapabilityTable::new(&[
+                            (NormalizedKind::Call, Role::Callee, KindRoleSupport::Total),
+                            (
+                                NormalizedKind::Assignment,
+                                Role::Left,
+                                KindRoleSupport::Total,
+                            ),
+                        ])
+                    },
+                )
+            }
+        }
+        fn occurrence_role_support(
+            &self,
+        ) -> &brokk_bifrost_core::analyzer::structural::occurrences::OccurrenceRoleSupport {
+            unimplemented!()
+        }
+        fn lexical_environment_support(
+            &self,
+        ) -> &brokk_bifrost_core::analyzer::structural::resolution::LexicalEnvironmentSupport
+        {
+            unimplemented!()
+        }
+        fn materialization_support(&self) -> &brokk_bifrost_core::analyzer::structural::materialization::DeclarationMaterializationSupport{
+            unimplemented!()
+        }
+        fn reference_edge_support(
+            &self,
+        ) -> &brokk_bifrost_core::analyzer::structural::edges::ReferenceEdgeSupport {
+            unimplemented!()
+        }
+        fn identity_route_support(
+            &self,
+        ) -> &brokk_bifrost_core::analyzer::structural::routes::IdentityRouteSupport {
+            unimplemented!()
+        }
+        fn extract(
+            &self,
+            _: tree_sitter::Node<'_>,
+            _: NormalizedKind,
+            _: &mut brokk_bifrost_core::analyzer::structural::spec::RoleSink<'_>,
+        ) {
+        }
+    }
+
+    #[test]
+    fn universal_static_and_runtime_capabilities_agree() {
+        static SPEC: UniversalSpec = UniversalSpec(false, Language::Python);
+        static SUPPORTED: UniversalSpec = UniversalSpec(true, Language::Python);
+        let provider = SpecProvider(&SPEC, Language::Python);
+        for query in [
+            "(call :callee (name \"x\"))",
+            "(call :receiver (name \"x\"))",
+            "(comparison_chain :left (name \"x\"))",
+            "(comparison :left (name \"x\"))",
+        ] {
+            let query = crate::query::CodeQuery::from_source(query).unwrap();
+            let features = QueryFeatures::for_query(query.seed().unwrap());
+            assert_eq!(
+                features.unsupported_by(|f| spec_supports_feature(&SPEC, f)),
+                features.unsupported_by(|f| provider_supports_feature(&provider, f))
+            );
+        }
+        use crate::structural::capabilities::QueryFeature;
+        assert!(provider_supports_feature(
+            &provider,
+            QueryFeature::KindRole(NormalizedKind::Call, Role::Callee)
+        ));
+        assert!(!provider_supports_feature(
+            &provider,
+            QueryFeature::KindRole(NormalizedKind::Call, Role::Receiver)
+        ));
+        assert!(!provider_supports_feature(
+            &provider,
+            QueryFeature::KindRoleExpanded(NormalizedKind::ComparisonChain, Role::Left)
+        ));
+        let supported = SpecProvider(&SUPPORTED, Language::Python);
+        for (feature, expected) in [
+            (
+                QueryFeature::KindRoleExpanded(NormalizedKind::ComparisonChain, Role::Left),
+                true,
+            ),
+            (
+                QueryFeature::KindRole(NormalizedKind::ComparisonChain, Role::Left),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                provider_supports_feature(&supported, feature.clone()),
+                expected
+            );
+            assert_eq!(spec_supports_feature(&SUPPORTED, feature), expected);
+        }
+        assert!(!provider_supports_feature(
+            &provider,
+            QueryFeature::KindRole(NormalizedKind::ComparisonChain, Role::Left)
+        ));
+    }
+
+    #[test]
+    fn projected_selection_static_runtime_parity() {
+        static SCALA_MISSING: UniversalSpec = UniversalSpec(false, Language::Scala);
+        static SCALA_SUPPORTED: UniversalSpec = UniversalSpec(true, Language::Scala);
+        static RUST: UniversalSpec = UniversalSpec(false, Language::Rust);
+        let feature = QueryFeature::SelectionCallRole(Role::Callee);
+        for (spec, expected) in [
+            (&SCALA_MISSING, false),
+            (&SCALA_SUPPORTED, true),
+            (&RUST, true),
+        ] {
+            let provider = SpecProvider(spec, spec.language());
+            assert_eq!(spec_supports_feature(spec, feature.clone()), expected);
+            assert_eq!(
+                provider_supports_feature(&provider, feature.clone()),
+                expected
+            );
         }
     }
 

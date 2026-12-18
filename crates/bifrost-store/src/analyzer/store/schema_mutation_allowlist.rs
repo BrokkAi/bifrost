@@ -214,6 +214,14 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     ),
     ("bifrost-core/src/cache_gc.rs", Ddl, 1, OwnConnection),
     ("bifrost-core/src/cache_gc.rs", Pragma, 2, OwnConnection),
+    // The persistent writer actor checkpoints its WAL on the connection its
+    // thread owns once its queue goes quiet. No inventory reads through it.
+    (
+        "bifrost-store/src/analyzer/store/writer.rs",
+        Pragma,
+        1,
+        OwnConnection,
+    ),
     // GC's worklist and its TEMP deletion triggers live only on the
     // collection-owned connection and are dropped before it is released.
     (
@@ -985,7 +993,8 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     // Migration 0603 adds a nullable per-range body count on the owned schema connection.
     // Migration 0604 rebuilds the Rust reverse-gap candidate-name index on the owned schema connection.
     // The populated 0605 upgrade test constructs its predecessor on a test-owned connection.
-    ("bifrost-core/src/cache_db.rs", Ddl, 22, OwnConnection),
+    // Migration 0607 adds per-procedure Go builtin assumptions.
+    ("bifrost-core/src/cache_db.rs", Ddl, 23, OwnConnection),
     ("bifrost-mcp/src/revision_record.rs", Transaction, 1, NotSql),
     (
         "bifrost-store/src/analyzer/store/candidate_isolation.rs",

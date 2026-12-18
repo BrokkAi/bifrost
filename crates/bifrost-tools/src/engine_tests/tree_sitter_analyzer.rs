@@ -10319,4 +10319,196 @@ mod tests {
         );
         assert!(rebuilt.import_info_store_get_for_test(&file_key).is_none());
     }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21944+#21964: cached and overlay declaration inventories lost partial completeness"
+    )]
+    fn partial_inventory_tracks_projection_cache_overlay_and_incremental_updates() {
+        use brokk_bifrost_core::analyzer::model::ParseCompleteness;
+        let incomplete = format!("{}\nint recovered() {{ return 1; }}\n", "{".repeat(32));
+        let complete = "int recovered() { return 1; }\n";
+        let unrelated = "int other() { return 2; }\n";
+        for (disk, overlay, overlay_partial) in [
+            (incomplete.as_str(), complete, false),
+            (complete, incomplete.as_str(), true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let target = ProjectFile::new(&root, "target.cpp");
+            let other = ProjectFile::new(&root, "other.cpp");
+            target.write(disk).unwrap();
+            other.write(unrelated).unwrap();
+            let project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Cpp));
+            let analyzer = TreeSitterAnalyzer::new(project, CppAdapter);
+            let disk_partial = disk == incomplete;
+            assert_eq!(
+                analyzer.parse_completeness(&target) == ParseCompleteness::Partial,
+                disk_partial
+            );
+            {
+                let point = AnalyzerQueryScope::new(&analyzer);
+                analyzer.declarations(&target);
+                let point_incomplete = point.read_completion().is_err();
+                drop(point);
+                let bulk = AnalyzerQueryScope::new(&analyzer);
+                analyzer.declarations_of_files(std::slice::from_ref(&target));
+                assert_eq!(bulk.read_completion().is_err(), point_incomplete);
+                assert_eq!(point_incomplete, disk_partial);
+            }
+            for _ in 0..2 {
+                let scope = AnalyzerQueryScope::new(&analyzer);
+                analyzer
+                    .summary_file_projection(&target)
+                    .expect("summary projection");
+                assert_eq!(
+                    scope.read_completion().is_err(),
+                    disk_partial,
+                    "cold and cached projection"
+                );
+            }
+            let image = super::super::declaration_candidates::image_project_at(
+                &root,
+                &[("target.cpp", overlay), ("other.cpp", unrelated)],
+            );
+            let image_analyzer = analyzer.clone_with_project(image);
+            {
+                let scope = AnalyzerQueryScope::new(&image_analyzer);
+                image_analyzer.declarations(&other);
+                image_analyzer.declarations(&target);
+                assert_eq!(
+                    scope.read_completion().is_err(),
+                    overlay_partial,
+                    "overlay after unrelated read"
+                );
+            }
+            // The selected-file batch consumes retained overlay states; the
+            // tree-backed path must publish that identity before the batch.
+            let oid = Oid::hash_object(ObjectType::Blob, overlay.as_bytes()).unwrap();
+            image_analyzer
+                .store_context
+                .live_paths
+                .refresh([LivePathEntry::overlay(target.clone(), oid)]);
+            {
+                let scope = AnalyzerQueryScope::new(&image_analyzer);
+                image_analyzer.declarations_for_files_answer(std::slice::from_ref(&target));
+                let completion = scope.read_completion();
+                assert_eq!(
+                    completion.is_err(),
+                    overlay_partial,
+                    "selected overlay inventory: {completion:?}"
+                );
+            }
+            for _ in 0..2 {
+                let inventory = image_analyzer
+                    .workspace_declarations_with_primary_ranges(&CancellationToken::default())
+                    .expect("selected overlay inventory");
+                assert_eq!(
+                    inventory.completeness.partial_files.contains(&target),
+                    overlay_partial
+                );
+                assert!(
+                    inventory
+                        .rows
+                        .iter()
+                        .any(|(unit, _)| unit.source() == &other)
+                );
+                assert!(
+                    inventory
+                        .rows
+                        .iter()
+                        .any(|(unit, _)| unit.source() == &target)
+                );
+            }
+            target.write(overlay).unwrap();
+            let updated = analyzer.update(&BTreeSet::from([target.clone()]));
+            let fresh_project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Cpp));
+            let fresh = TreeSitterAnalyzer::new(fresh_project, CppAdapter);
+            for instance in [&updated, &fresh] {
+                let scope = AnalyzerQueryScope::new(instance);
+                instance.declarations(&target);
+                assert_eq!(
+                    scope.read_completion().is_err(),
+                    overlay_partial,
+                    "incremental versus fresh"
+                );
+                let inventory = instance
+                    .workspace_declarations_with_primary_ranges(&CancellationToken::default())
+                    .expect("updated declaration inventory");
+                assert_eq!(
+                    inventory.completeness.partial_files.contains(&target),
+                    overlay_partial
+                );
+            }
+        }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21944: a cached package inventory paired stale rows with overlay completeness"
+    )]
+    fn package_class_inventory_reconciles_overlay_after_cache_fill() {
+        let partial = format!("{}\nclass Disk {{}};\n", "{".repeat(32));
+        let clean = "class Fixed {};\n";
+        for (disk, overlay, partial_overlay) in [
+            (partial.as_str(), clean, false),
+            (clean, partial.as_str(), true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let target = ProjectFile::new(&root, "target.cpp");
+            target.write(disk).unwrap();
+            let project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Cpp));
+            let analyzer = TreeSitterAnalyzer::new(project, CppAdapter);
+            let image = super::super::declaration_candidates::image_project_at(
+                &root,
+                &[("target.cpp", overlay)],
+            );
+            let image_analyzer = analyzer.clone_with_project(image);
+            let oid = Oid::hash_object(ObjectType::Blob, overlay.as_bytes()).unwrap();
+            image_analyzer
+                .store_context
+                .live_paths
+                .refresh([LivePathEntry::overlay(target.clone(), oid)]);
+            let _request = AnalyzerQueryScope::new(&image_analyzer);
+            image_analyzer.class_declarations_in_package("");
+            let scans = image_analyzer.package_declaration_scan_count_for_test();
+            let materialized = image_analyzer.declarations(&target);
+            image_analyzer
+                .store_context
+                .live_paths
+                .refresh([LivePathEntry::overlay(target.clone(), oid)]);
+            let names: Vec<_> = materialized.iter().map(|unit| unit.identifier()).collect();
+            assert_eq!(
+                names.contains(&"Fixed"),
+                !partial_overlay,
+                "materialized: {names:?}"
+            );
+            assert!(
+                image_analyzer.live_snapshot().is_overlay_path(&target),
+                "overlay identity lost"
+            );
+            for _ in 0..2 {
+                let scope = AnalyzerQueryScope::new(&image_analyzer);
+                let classes = image_analyzer.class_declarations_in_package("");
+                let names: Vec<_> = classes.iter().map(|unit| unit.identifier()).collect();
+                assert_eq!(names.contains(&"Fixed"), !partial_overlay, "{names:?}");
+                assert!(!names.contains(&"Disk") || partial_overlay, "{names:?}");
+                let expected: HashSet<_> = materialized
+                    .iter()
+                    .filter(|unit| unit.is_class())
+                    .map(|unit| unit.declaration_id())
+                    .collect();
+                let actual: HashSet<_> = classes.iter().map(|unit| unit.declaration_id()).collect();
+                assert_eq!(
+                    actual, expected,
+                    "package class identities must match the overlay"
+                );
+                assert_eq!(scope.read_completion().is_err(), partial_overlay);
+                assert_eq!(
+                    image_analyzer.package_declaration_scan_count_for_test(),
+                    scans,
+                    "cache hit"
+                );
+            }
+        }
+    }
 }

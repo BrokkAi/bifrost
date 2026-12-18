@@ -3,6 +3,7 @@ use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 use std::sync::Arc;
 
+use brokk_bifrost_core::analyzer::model::Language;
 use brokk_bifrost_core::analyzer::model::Range;
 
 use brokk_bifrost_core::compact_graph::CompactRows;
@@ -55,6 +56,7 @@ use crate::analyzer::semantic::provider::SemanticBudget;
 
 use crate::analyzer::semantic::provider::SemanticBudgetExceeded;
 
+use crate::analyzer::semantic::provider::LiveInvocationCoverage;
 use crate::analyzer::semantic::provider::SemanticWork;
 
 use crate::analyzer::semantic::ir::model::*;
@@ -784,6 +786,7 @@ pub struct ProcedureBody {
     used_values: std::sync::OnceLock<Box<[u32]>>,
     has_indexed_return: bool,
     declared_result_classes: Option<Box<[StaticTypeClass]>>,
+    go_predeclared_builtin_assumptions: Box<[GoPredeclaredBuiltin]>,
     id: ProcedureId,
     materialization_id: ProcedureMaterializationId,
     locator: SemanticLocator,
@@ -800,7 +803,9 @@ pub struct ProcedureBody {
     value_identity_ordinals: Box<[(ValueId, u32)]>,
     allocations: Box<[AllocationSite]>,
     memory_locations: Box<[MemoryLocation]>,
-    occurrence_metadata: Option<Box<ProcedureOccurrenceMetadata>>,
+    /// Sparse, non-row metadata. Keeping this behind the existing optional
+    /// allocation avoids growing every procedure body for the live proof.
+    metadata: Option<Box<ProcedureBodyMetadata>>,
     captures: Box<[CaptureBinding]>,
     call_sites: Box<[SemanticCallSite]>,
     call_phase_points: CallPhasePointIndex,
@@ -830,6 +835,36 @@ pub struct ProcedureBody {
     entry_point: ProgramPointId,
     normal_exit_point: ProgramPointId,
     exceptional_exit_point: ProgramPointId,
+}
+
+/// Metadata allocated only for procedures that carry occurrence certificates
+/// or a validated live-source coverage proof.
+#[derive(Debug)]
+struct ProcedureBodyMetadata {
+    occurrence: Option<ProcedureOccurrenceMetadata>,
+    live_invocation_coverage: Option<Box<LiveInvocationCoverage>>,
+}
+
+impl ProcedureBodyMetadata {
+    fn new(
+        occurrence: Option<ProcedureOccurrenceMetadata>,
+        live_invocation_coverage: Option<Box<LiveInvocationCoverage>>,
+    ) -> Option<Box<Self>> {
+        (occurrence.is_some() || live_invocation_coverage.is_some()).then(|| {
+            Box::new(Self {
+                occurrence,
+                live_invocation_coverage,
+            })
+        })
+    }
+
+    fn occurrence(&self) -> Option<&ProcedureOccurrenceMetadata> {
+        self.occurrence.as_ref()
+    }
+
+    fn live_invocation_coverage(&self) -> Option<&LiveInvocationCoverage> {
+        self.live_invocation_coverage.as_deref()
+    }
 }
 
 /// Identity retained when a procedure body cannot be frozen.
@@ -1088,7 +1123,12 @@ impl ProcedureSemantics {
         entry_point: ProgramPointId,
         normal_exit_point: ProgramPointId,
         exceptional_exit_point: ProgramPointId,
+        live_source_coverage: bool,
     ) -> Result<Self, SemanticIrError> {
+        let live_invocation_coverage = (live_source_coverage
+            && LiveInvocationCoverage::candidate(&parts))
+        .then(|| LiveInvocationCoverage::from_source_parts(&mut parts))
+        .flatten();
         let guarded_alternate = parts
             .take_candidate_macro_alternate_parts()
             .map(|(parts, candidates)| {
@@ -1098,6 +1138,7 @@ impl ProcedureSemantics {
                     boundaries.entry,
                     boundaries.normal_exit,
                     boundaries.exceptional_exit,
+                    false,
                 )
                 .map(|semantics| {
                     Box::new(GuardedProcedureBody {
@@ -1111,6 +1152,8 @@ impl ProcedureSemantics {
         if let Some(metadata) = &mut occurrence_metadata {
             metadata.shrink_to_fit();
         }
+        let occurrence_metadata = occurrence_metadata.map(|metadata| *metadata);
+        let metadata = ProcedureBodyMetadata::new(occurrence_metadata, live_invocation_coverage);
         let cfg =
             ControlFlowGraph::try_from_edges(parts.id, parts.points.len(), parts.control_edges)?;
         let guard_facts = freeze_guard_facts(&cfg, &parts.guard_facts);
@@ -1118,6 +1161,10 @@ impl ProcedureSemantics {
         let (call_phase_points, call_result_sites) = index_call_phases(&parts.call_sites);
         let value_identity_ordinals =
             duplicate_value_ordinals(&parts.values, &parts.source_mappings)?;
+        parts
+            .go_predeclared_builtin_assumptions
+            .sort_unstable_by_key(|builtin| builtin.name());
+        parts.go_predeclared_builtin_assumptions.dedup();
         let mut semantics = ProcedureBody {
             callable_selection_dominance: CallableSelectionDominance::default(),
             call_gap_derived: CallGapDerived::default(),
@@ -1143,7 +1190,11 @@ impl ProcedureSemantics {
             materialization_id: ProcedureMaterializationId(StableDigest::from_array([0; 32])),
             locator: parts.locator,
             declared_result_classes: parts.declared_result_classes,
+            go_predeclared_builtin_assumptions: parts
+                .go_predeclared_builtin_assumptions
+                .into_boxed_slice(),
             source_range_holes: parts.source_range_holes.into_boxed_slice(),
+            metadata,
             lexical_parent: parts.lexical_parent,
             kind: parts.kind,
             properties: parts.properties,
@@ -1153,7 +1204,6 @@ impl ProcedureSemantics {
             value_identity_ordinals,
             allocations: parts.allocations.into_boxed_slice(),
             memory_locations: parts.memory_locations.into_boxed_slice(),
-            occurrence_metadata,
             captures: parts.captures.into_boxed_slice(),
             call_sites: parts.call_sites.into_boxed_slice(),
             call_phase_points,
@@ -1281,6 +1331,7 @@ impl ProcedureBody {
             used_values: _,
             has_indexed_return: _,
             declared_result_classes: _,
+            go_predeclared_builtin_assumptions: _,
             id: _,
             materialization_id: _,
             locator: _,
@@ -1294,7 +1345,7 @@ impl ProcedureBody {
             value_identity_ordinals: _,
             allocations: _,
             memory_locations,
-            occurrence_metadata,
+            metadata,
             captures,
             call_sites,
             call_phase_points: _,
@@ -1338,9 +1389,10 @@ impl ProcedureBody {
             origins: pointer_origins,
             incomplete: incomplete_facts,
             cleanup: cleanup_chains,
-            certified_writes: occurrence_metadata
+            certified_writes: metadata
                 .as_deref()
-                .map_or(&[], |m| m.certified_indexed_writes()),
+                .and_then(ProcedureBodyMetadata::occurrence)
+                .map_or(&[], ProcedureOccurrenceMetadata::certified_indexed_writes),
             aliases: pointer_aliases,
             accesses: pointer_accesses,
             invalidations: pointer_invalidations,
@@ -1376,8 +1428,12 @@ impl ProcedureBody {
         self.value_identity_ordinals.hash(&mut digest);
         self.allocations.hash(&mut digest);
         self.memory_locations.hash(&mut digest);
-        if let Some(metadata) = &self.occurrence_metadata {
+        if let Some(metadata) = self.occurrence_metadata() {
             metadata.hash(&mut digest);
+        }
+        if let Some(coverage) = self.live_invocation_coverage() {
+            b"live-invocation-coverage-v1".hash(&mut digest);
+            coverage.hash_into(&mut digest);
         }
         self.captures.hash(&mut digest);
         self.call_sites.hash(&mut digest);
@@ -1397,6 +1453,10 @@ impl ProcedureBody {
         self.pointer_invalidations.hash(&mut digest);
         self.incomplete_facts.hash(&mut digest);
         self.declared_result_classes.hash(&mut digest);
+        if !self.go_predeclared_builtin_assumptions.is_empty() {
+            b"go-procedure-builtins-v1".hash(&mut digest);
+            self.go_predeclared_builtin_assumptions.hash(&mut digest);
+        }
         self.receiver_type_facts.hash(&mut digest);
         if !self.guarded_pattern_projections.is_empty() {
             b"guarded-pattern-projections-v1".hash(&mut digest);
@@ -1417,6 +1477,10 @@ impl ProcedureBody {
 
     pub const fn id(&self) -> ProcedureId {
         self.id
+    }
+
+    pub fn go_predeclared_builtin_assumptions(&self) -> &[GoPredeclaredBuiltin] {
+        &self.go_predeclared_builtin_assumptions
     }
 
     /// Content identity of this procedure's parts, independent of its guarded alternative.
@@ -1499,22 +1563,39 @@ impl ProcedureBody {
     }
 
     pub fn certified_calls(&self) -> &[CertifiedCall] {
-        self.occurrence_metadata
-            .as_deref()
+        self.occurrence_metadata()
             .map_or(&[], |m| m.certified_calls())
     }
     pub fn certified_call(&self, id: CallSiteId) -> Option<&ClosedCallTransfer> {
-        self.occurrence_metadata
-            .as_deref()
-            .and_then(|m| m.certified_call(id))
+        self.occurrence_metadata()?.certified_call(id)
     }
     pub fn certified_indexed_writes(&self) -> &[CertifiedIndexedWrite] {
-        self.occurrence_metadata
-            .as_deref()
+        self.occurrence_metadata()
             .map_or(&[], |m| m.certified_indexed_writes())
     }
     pub(crate) fn occurrence_metadata(&self) -> Option<&ProcedureOccurrenceMetadata> {
-        self.occurrence_metadata.as_deref()
+        self.metadata
+            .as_deref()
+            .and_then(ProcedureBodyMetadata::occurrence)
+    }
+
+    /// Validated live-source invocation coverage attached to this exact body.
+    #[doc(hidden)]
+    pub fn live_invocation_coverage(&self) -> Option<&LiveInvocationCoverage> {
+        self.metadata
+            .as_deref()
+            .and_then(ProcedureBodyMetadata::live_invocation_coverage)
+    }
+
+    pub(crate) fn metadata_retained_bytes(&self) -> u64 {
+        self.metadata.as_deref().map_or(0, |metadata| {
+            crate::analyzer::semantic::retained_weight::heap(size_of::<ProcedureBodyMetadata>())
+                .saturating_add(
+                    metadata
+                        .live_invocation_coverage()
+                        .map_or(0, |coverage| coverage.heap_bytes() as u64),
+                )
+        })
     }
 
     /// Find one occurrence without rescanning the procedure's events.
@@ -3530,6 +3611,7 @@ impl SemanticArtifact {
             base_parts,
             budget,
             cancellation,
+            false,
         )
     }
 
@@ -3684,6 +3766,7 @@ impl SemanticArtifact {
                 boundaries.entry,
                 boundaries.normal_exit,
                 boundaries.exceptional_exit,
+                false,
             )
             .map_err(|error| error.at_source(&locator))?;
             guarded.push(original.with_guarded_alternate(GuardedProcedureBody {
@@ -3766,7 +3849,53 @@ impl SemanticArtifact {
         budget: &mut SemanticBudget,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> Result<Self, SemanticArtifactBuildError> {
-        let (scratch_bytes, index_bytes) = Self::validation_memory_bounds(&key, &procedure_parts);
+        Self::try_new_with_budget_and_source_provenance(
+            key,
+            capabilities,
+            procedure_parts,
+            budget,
+            cancellation,
+            false,
+        )
+    }
+
+    /// Build a complete artifact from live source and retain validated
+    /// invocation coverage on eligible procedure bodies.
+    pub(crate) fn try_new_with_live_source_coverage_and_budget(
+        key: SemanticArtifactKey,
+        capabilities: SemanticCapabilities,
+        procedure_parts: Vec<ProcedureSemanticsParts>,
+        budget: &mut SemanticBudget,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Result<Self, SemanticArtifactBuildError> {
+        Self::try_new_with_budget_and_source_provenance(
+            key,
+            capabilities,
+            procedure_parts,
+            budget,
+            cancellation,
+            true,
+        )
+    }
+
+    fn try_new_with_budget_and_source_provenance(
+        key: SemanticArtifactKey,
+        capabilities: SemanticCapabilities,
+        procedure_parts: Vec<ProcedureSemanticsParts>,
+        budget: &mut SemanticBudget,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        live_source_coverage: bool,
+    ) -> Result<Self, SemanticArtifactBuildError> {
+        let live_source_coverage = live_source_coverage
+            && matches!(
+                key.language().language(),
+                Language::JavaScript | Language::TypeScript | Language::Python
+            );
+        let (scratch_bytes, index_bytes) = Self::validation_memory_bounds_with_live_coverage(
+            &key,
+            &procedure_parts,
+            live_source_coverage,
+        );
         let mut scratch = budget.construction_reservation();
         let mut indexes = budget.construction_reservation();
         scratch.reserve(scratch_bytes)?;
@@ -3777,6 +3906,7 @@ impl SemanticArtifact {
             procedure_parts,
             budget,
             cancellation,
+            live_source_coverage,
         )?;
         indexes.hand_over(budget);
         Ok(artifact)
@@ -3799,12 +3929,21 @@ impl SemanticArtifact {
             procedure_parts,
             budget,
             cancellation,
+            false,
         )
     }
 
     fn validation_memory_bounds(
         key: &SemanticArtifactKey,
         procedure_parts: &[ProcedureSemanticsParts],
+    ) -> (usize, usize) {
+        Self::validation_memory_bounds_with_live_coverage(key, procedure_parts, false)
+    }
+
+    fn validation_memory_bounds_with_live_coverage(
+        key: &SemanticArtifactKey,
+        procedure_parts: &[ProcedureSemanticsParts],
+        live_source_coverage: bool,
     ) -> (usize, usize) {
         let (_, mut memory_work) = measure_artifact_work(key, procedure_parts, &[]);
         memory_work.nested_entries = procedure_parts
@@ -3818,9 +3957,20 @@ impl SemanticArtifact {
             .map(super::validation::validation_scratch_bytes)
             .max()
             .unwrap_or(0);
-        let scratch_bytes = super::validation::artifact_validation_scratch_bytes(memory_work)
+        let live_coverage_scratch = if live_source_coverage {
+            procedure_parts
+                .iter()
+                .filter(|parts| LiveInvocationCoverage::candidate(parts))
+                .map(LiveInvocationCoverage::scratch_bytes)
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let validation_scratch = super::validation::artifact_validation_scratch_bytes(memory_work)
             .saturating_add(procedure_scratch);
-        let index_bytes = Self::freeze_index_bytes(procedure_parts);
+        let scratch_bytes = validation_scratch.max(live_coverage_scratch);
+        let index_bytes = Self::freeze_index_bytes(procedure_parts, live_source_coverage);
         (
             usize::try_from(scratch_bytes).unwrap_or(usize::MAX),
             usize::try_from(index_bytes).unwrap_or(usize::MAX),
@@ -3830,7 +3980,10 @@ impl SemanticArtifact {
     /// New allocations made while freezing the supplied rows. Existing row
     /// payloads stay under the builders' parts guards and are not counted a
     /// second time here.
-    fn freeze_index_bytes(procedures: &[ProcedureSemanticsParts]) -> u64 {
+    fn freeze_index_bytes(
+        procedures: &[ProcedureSemanticsParts],
+        live_source_coverage: bool,
+    ) -> u64 {
         use crate::analyzer::semantic::construction_memory::{capacity_bytes, hash_growth_bytes};
         use crate::analyzer::semantic::retained_weight::heap;
 
@@ -3924,6 +4077,14 @@ impl SemanticArtifact {
             .saturating_add((count as u64).saturating_mul(heap(1)));
         for parts in procedures {
             bytes = bytes.saturating_add(procedure_indexes(parts));
+            let retain_live_coverage =
+                live_source_coverage && LiveInvocationCoverage::candidate(parts);
+            if parts.occurrence_metadata().is_some() || retain_live_coverage {
+                bytes = bytes.saturating_add(heap(size_of::<ProcedureBodyMetadata>()));
+            }
+            if retain_live_coverage {
+                bytes = bytes.saturating_add(heap(size_of::<LiveInvocationCoverage>()));
+            }
             bytes = bytes.saturating_add(capacity_bytes(
                 size_of::<GoPredeclaredBuiltin>(),
                 parts
@@ -3942,9 +4103,10 @@ impl SemanticArtifact {
     fn try_new_after_validation_admission(
         key: SemanticArtifactKey,
         capabilities: SemanticCapabilities,
-        mut procedure_parts: Vec<ProcedureSemanticsParts>,
+        procedure_parts: Vec<ProcedureSemanticsParts>,
         budget: &mut SemanticBudget,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        live_source_coverage: bool,
     ) -> Result<Self, SemanticArtifactBuildError> {
         match Self::prepare_full_validation(
             &key,
@@ -3954,9 +4116,6 @@ impl SemanticArtifact {
             cancellation,
         ) {
             Ok((assumptions, base_work, work, charged)) => {
-                for part in &mut procedure_parts {
-                    part.go_predeclared_builtin_assumptions.clear();
-                }
                 let input = FullyValidatedArtifact {
                     key,
                     capabilities,
@@ -3965,8 +4124,15 @@ impl SemanticArtifact {
                     base_work,
                     work,
                 };
-                Self::finish_fully_validated(input, budget, charged, cancellation, |_| ())
-                    .map(|(artifact, ())| artifact)
+                Self::finish_fully_validated(
+                    input,
+                    budget,
+                    charged,
+                    cancellation,
+                    live_source_coverage,
+                    |_| (),
+                )
+                .map(|(artifact, ())| artifact)
             }
             Err(error) => Err(error),
         }
@@ -4039,7 +4205,7 @@ impl SemanticArtifact {
     fn try_new_observing_after_admission<T>(
         key: SemanticArtifactKey,
         capabilities: SemanticCapabilities,
-        mut procedure_parts: Vec<ProcedureSemanticsParts>,
+        procedure_parts: Vec<ProcedureSemanticsParts>,
         budget: &mut SemanticBudget,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
         observe: impl FnOnce(&[ProcedureSemanticsParts]) -> T,
@@ -4051,9 +4217,6 @@ impl SemanticArtifact {
             budget,
             cancellation,
         )?;
-        for part in &mut procedure_parts {
-            part.go_predeclared_builtin_assumptions.clear();
-        }
         let input = FullyValidatedArtifact {
             key,
             capabilities,
@@ -4062,7 +4225,7 @@ impl SemanticArtifact {
             base_work,
             work,
         };
-        Self::finish_fully_validated(input, budget, charged, cancellation, observe)
+        Self::finish_fully_validated(input, budget, charged, cancellation, false, observe)
     }
 
     fn finish_fully_validated<T>(
@@ -4070,6 +4233,7 @@ impl SemanticArtifact {
         budget: &mut SemanticBudget,
         charged_budget: SemanticBudget,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        live_source_coverage: bool,
         observe: impl FnOnce(&[ProcedureSemanticsParts]) -> T,
     ) -> Result<(Self, T), SemanticArtifactBuildError> {
         let FullyValidatedArtifact {
@@ -4094,11 +4258,14 @@ impl SemanticArtifact {
                 lexical_children.entry(parent).or_default().push(id);
             }
             let boundaries = find_boundaries(&parts).map_err(|error| error.at_source(&locator))?;
+            let retain_live_coverage =
+                live_source_coverage && LiveInvocationCoverage::candidate(&parts);
             let body = ProcedureSemantics::try_from_parts(
                 parts,
                 boundaries.entry,
                 boundaries.normal_exit,
                 boundaries.exceptional_exit,
+                retain_live_coverage,
             )
             .map_err(|error| error.at_source(&locator))?;
             procedures.push(ProcedureSlot::Available(body));
@@ -4225,14 +4392,14 @@ impl SemanticArtifact {
     fn freeze_contained(
         key: SemanticArtifactKey,
         capabilities: SemanticCapabilities,
-        mut parts: Vec<ProcedureSemanticsParts>,
+        parts: Vec<ProcedureSemanticsParts>,
         budget: &mut SemanticBudget,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> Result<Self, SemanticArtifactBuildError> {
-        let mut assumptions = Vec::new();
-        for part in &mut parts {
-            assumptions.append(&mut part.go_predeclared_builtin_assumptions);
-        }
+        let mut assumptions: Vec<_> = parts
+            .iter()
+            .flat_map(|part| part.go_predeclared_builtin_assumptions.iter().copied())
+            .collect();
         assumptions.sort_unstable_by_key(|builtin| builtin.name());
         assumptions.dedup();
         let (mut base_work, mut work) = measure_artifact_work(&key, &parts, &assumptions);
@@ -4293,6 +4460,7 @@ impl SemanticArtifact {
                             boundaries.entry,
                             boundaries.normal_exit,
                             boundaries.exceptional_exit,
+                            false,
                         )
                     })
                     .map_err(|error| error.at_source(&header.locator)),
@@ -4599,7 +4767,7 @@ impl SemanticArtifact {
         let work = base.work.conservative_add(extra);
         let mut staged = budget.clone();
         staged.admit_projection_base(&base, extra)?;
-        let index_bytes = Self::freeze_index_bytes(std::slice::from_ref(&alternate));
+        let index_bytes = Self::freeze_index_bytes(std::slice::from_ref(&alternate), false);
         let mut indexes = budget.construction_reservation();
         indexes.reserve(usize::try_from(index_bytes).unwrap_or(usize::MAX))?;
         let original_rows =
@@ -4633,6 +4801,7 @@ impl SemanticArtifact {
             boundaries.entry,
             boundaries.normal_exit,
             boundaries.exceptional_exit,
+            false,
         )?;
         let target = original.with_guarded_alternate(GuardedProcedureBody {
             semantics: alternate,
@@ -6157,6 +6326,91 @@ mod tests {
 
     use crate::analyzer::semantic::ir::artifact::*;
 
+    fn live_invocation_fixture(
+        language: brokk_bifrost_core::analyzer::model::Language,
+    ) -> (SemanticArtifactKey, ProcedureSemanticsParts) {
+        use crate::analyzer::semantic::*;
+
+        let (old_key, mut parts) = observing_fixture();
+        let path = WorkspaceRelativePath::new(match language {
+            brokk_bifrost_core::analyzer::model::Language::JavaScript => "observing.js",
+            brokk_bifrost_core::analyzer::model::Language::TypeScript => "observing.ts",
+            brokk_bifrost_core::analyzer::model::Language::Python => "observing.py",
+            _ => "observing.rs",
+        })
+        .unwrap();
+        let semantic_language = SemanticLanguage::Standard(language);
+        let key = SemanticArtifactKey::new(
+            old_key.mount(),
+            path.clone(),
+            semantic_language,
+            old_key.revision(),
+            old_key.adapter().clone(),
+            old_key.ir_version(),
+            old_key.configuration(),
+            old_key.dependencies(),
+        );
+        let anchor = parts.locator.anchor();
+        let declaration = parts.locator.declaration().clone();
+        let locator = SemanticLocator::new(
+            key.mount(),
+            path.clone(),
+            semantic_language,
+            declaration.clone(),
+            SemanticRole::Procedure,
+            anchor,
+        );
+        parts.locator = locator.clone();
+        parts.source_mappings[0].locator = locator;
+        let full_execution_region = SourceMappingId::new(1);
+        parts.full_execution_region = Some(full_execution_region);
+        parts.source_mappings.push(SourceMapping {
+            id: full_execution_region,
+            locator: SemanticLocator::new(
+                key.mount(),
+                path,
+                semantic_language,
+                declaration,
+                SemanticRole::SourceMapping,
+                anchor,
+            ),
+            kind: SourceMappingKind::Exact,
+            ast_identity: None,
+        });
+        parts.evidence_rows.push(Evidence {
+            id: EvidenceId::new(1),
+            proof: ProofStatus::Proven,
+            completeness: EvidenceCompleteness::Complete,
+            sources: Box::new([full_execution_region]),
+        });
+        let excluded = FootprintDisposition::Excluded(FootprintExclusion::NoInstance);
+        parts.footprint_coverage = ProcedureFootprintCoverage {
+            contract_version: FOOTPRINT_COVERAGE_CONTRACT_VERSION,
+            boundary: Ok(()),
+            classes: [excluded; 15],
+            call_target_obligations: Vec::new(),
+            residual_conversions: Vec::new(),
+        };
+        parts.go_predeclared_builtin_assumptions.clear();
+        for class in [FootprintClass::NormalExit, FootprintClass::ExceptionalExit] {
+            parts.footprint_coverage.classes[(class.code() - 1) as usize] =
+                FootprintDisposition::Represented;
+        }
+        parts.call_control_coverage = ProcedureCallControlCoverage {
+            source_boundary: Ok(()),
+            branches: vec![CallControlBranch {
+                start: 0,
+                end: 1,
+                kind: CallControlKind::Control,
+                disposition: CallControlDisposition::Represented,
+            }],
+            call_target_obligations: Vec::new(),
+            admission: Ok(()),
+            residual_conversions: Vec::new(),
+        };
+        (key, parts)
+    }
+
     fn observing_fixture() -> (SemanticArtifactKey, ProcedureSemanticsParts) {
         use crate::analyzer::semantic::cfg::ProcedureCfgBuilder;
         use crate::analyzer::semantic::*;
@@ -6251,6 +6505,205 @@ mod tests {
             GoPredeclaredBuiltin::Len,
         ];
         (key, parts)
+    }
+
+    #[test]
+    fn live_invocation_coverage_rejects_an_excluded_executable_exit() {
+        use crate::analyzer::semantic::*;
+        use brokk_bifrost_core::analyzer::model::Language;
+
+        let (_, mut parts) = live_invocation_fixture(Language::JavaScript);
+        parts.footprint_coverage.classes[(FootprintClass::ExceptionalExit.code() - 1) as usize] =
+            FootprintDisposition::Excluded(FootprintExclusion::NoInstance);
+        let coverage = LiveInvocationCoverage::from_source_parts(&mut parts).unwrap();
+        let mut budget = SemanticBudget::default();
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        assert_eq!(
+            coverage.admission(true, &mut request).unwrap(),
+            FootprintAdmission::Refused(FootprintAdmissionRefusal::RefusedCoverage)
+        );
+        assert!(
+            coverage
+                .admission(false, &mut request)
+                .unwrap()
+                .admitted(false)
+        );
+    }
+
+    #[test]
+    fn live_invocation_coverage_is_attached_fingerprinted_and_retained_on_the_exact_body() {
+        use crate::analyzer::semantic::{FootprintAdmission, SemanticBudget, SemanticRequest};
+        use brokk_bifrost_core::analyzer::model::Language;
+
+        let (key, parts) = live_invocation_fixture(Language::JavaScript);
+        let capabilities = crate::analyzer::semantic::tree_sitter_adapter_capabilities().build();
+        let baseline =
+            SemanticArtifact::try_new(key.clone(), capabilities.clone(), vec![parts.clone()])
+                .expect("ordinary artifact validates");
+        let mut budget = SemanticBudget::producer();
+        let live = SemanticArtifact::try_new_with_live_source_coverage_and_budget(
+            key,
+            capabilities,
+            vec![parts],
+            &mut budget,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
+        )
+        .expect("live source artifact validates");
+
+        let baseline_body = baseline.procedure(ProcedureId::new(0)).unwrap();
+        let live_body = live.procedure(ProcedureId::new(0)).unwrap();
+        let coverage = live_body
+            .live_invocation_coverage()
+            .expect("eligible live source body carries its proof");
+        assert!(baseline_body.live_invocation_coverage().is_none());
+        assert_ne!(
+            baseline_body.parts_materialization_id(),
+            live_body.parts_materialization_id(),
+            "live coverage participates in the exact procedure identity"
+        );
+        let mut admission_budget = SemanticBudget::producer();
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+        let mut request = SemanticRequest::new(&mut admission_budget, &cancellation);
+        assert!(matches!(
+            coverage.admission(true, &mut request).unwrap(),
+            FootprintAdmission::Admitted { .. }
+        ));
+        assert!(matches!(
+            coverage.admission(false, &mut request).unwrap(),
+            FootprintAdmission::Admitted { .. }
+        ));
+        let baseline_rows =
+            crate::analyzer::semantic::service::frozen_procedure_row_bytes(baseline_body);
+        let live_rows = crate::analyzer::semantic::service::frozen_procedure_row_bytes(live_body);
+        assert_eq!(
+            live_rows.saturating_sub(baseline_rows),
+            live_body.metadata_retained_bytes(),
+            "the sparse wrapper and carrier allocations are retained exactly once"
+        );
+        assert!(coverage.heap_bytes() > 0);
+    }
+
+    #[test]
+    fn selected_executable_alternate_does_not_inherit_live_invocation_coverage() {
+        use crate::analyzer::semantic::{FootprintAdmission, SemanticBudget, SemanticRequest};
+        use brokk_bifrost_core::analyzer::model::Language;
+
+        let (key, parts) = live_invocation_fixture(Language::JavaScript);
+        assert!(LiveInvocationCoverage::candidate(&parts));
+        let capabilities = crate::analyzer::semantic::tree_sitter_adapter_capabilities().build();
+        let mut base_budget = SemanticBudget::producer();
+        let base = std::sync::Arc::new(
+            SemanticArtifact::try_new_with_live_source_coverage_and_budget(
+                key,
+                capabilities,
+                vec![parts.clone()],
+                &mut base_budget,
+                &brokk_bifrost_core::cancellation::CancellationToken::default(),
+            )
+            .expect("eligible live source artifact validates"),
+        );
+        let base_body = base.procedure(ProcedureId::new(0)).unwrap();
+        let coverage = base_body
+            .live_invocation_coverage()
+            .expect("eligible base body carries its live proof");
+        let mut admission_budget = SemanticBudget::producer();
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+        let mut request = SemanticRequest::new(&mut admission_budget, &cancellation);
+        assert!(matches!(
+            coverage.admission(true, &mut request).unwrap(),
+            FootprintAdmission::Admitted { .. }
+        ));
+
+        let mut projection_budget = SemanticBudget::producer();
+        let alternate = std::sync::Arc::new(
+            SemanticArtifact::try_executable_projection(
+                std::sync::Arc::clone(&base),
+                parts,
+                &mut projection_budget,
+                &cancellation,
+            )
+            .expect("eligible alternate body validates as an executable projection"),
+        );
+        let selected = alternate
+            .executable_alternate_handle(ProcedureId::new(0))
+            .expect("projection exposes its executable alternate");
+        assert!(selected.is_guarded_alternate());
+        assert_ne!(
+            selected.semantics().parts_materialization_id(),
+            base_body.parts_materialization_id(),
+            "the selected body has its own materialization identity"
+        );
+        assert!(
+            selected.semantics().live_invocation_coverage().is_none(),
+            "a selected alternate cannot reuse coverage attached to its base body"
+        );
+    }
+
+    #[test]
+    fn live_invocation_coverage_does_not_change_other_language_identity() {
+        use crate::analyzer::semantic::SemanticBudget;
+
+        let (key, parts) = observing_fixture();
+        let capabilities = crate::analyzer::semantic::tree_sitter_adapter_capabilities().build();
+        let baseline =
+            SemanticArtifact::try_new(key.clone(), capabilities.clone(), vec![parts.clone()])
+                .expect("ordinary artifact validates");
+        let mut budget = SemanticBudget::producer();
+        let live_constructor = SemanticArtifact::try_new_with_live_source_coverage_and_budget(
+            key,
+            capabilities,
+            vec![parts],
+            &mut budget,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
+        )
+        .expect("unsupported source language still validates");
+        let baseline_body = baseline.procedure(ProcedureId::new(0)).unwrap();
+        let live_body = live_constructor.procedure(ProcedureId::new(0)).unwrap();
+        assert!(live_body.live_invocation_coverage().is_none());
+        assert_eq!(
+            baseline_body.parts_materialization_id(),
+            live_body.parts_materialization_id()
+        );
+        assert_eq!(
+            baseline.materialization_id(),
+            live_constructor.materialization_id(),
+            "unsupported languages keep their existing artifact identity"
+        );
+    }
+
+    #[test]
+    fn live_invocation_coverage_skips_wholly_unclassified_supported_parts() {
+        use crate::analyzer::semantic::SemanticBudget;
+        use brokk_bifrost_core::analyzer::model::Language;
+
+        let (key, mut parts) = live_invocation_fixture(Language::JavaScript);
+        parts.footprint_coverage = ProcedureFootprintCoverage::unclassified();
+        parts.call_control_coverage = ProcedureCallControlCoverage::default();
+        let capabilities = crate::analyzer::semantic::tree_sitter_adapter_capabilities().build();
+        let baseline =
+            SemanticArtifact::try_new(key.clone(), capabilities.clone(), vec![parts.clone()])
+                .expect("ordinary artifact validates");
+        let mut budget = SemanticBudget::producer();
+        let live_constructor = SemanticArtifact::try_new_with_live_source_coverage_and_budget(
+            key,
+            capabilities,
+            vec![parts],
+            &mut budget,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
+        )
+        .expect("unclassified live source still validates");
+        let baseline_body = baseline.procedure(ProcedureId::new(0)).unwrap();
+        let live_body = live_constructor.procedure(ProcedureId::new(0)).unwrap();
+        assert!(live_body.live_invocation_coverage().is_none());
+        assert_eq!(
+            baseline_body.parts_materialization_id(),
+            live_body.parts_materialization_id()
+        );
+        assert_eq!(
+            crate::analyzer::semantic::service::frozen_procedure_row_bytes(baseline_body),
+            crate::analyzer::semantic::service::frozen_procedure_row_bytes(live_body)
+        );
     }
 
     fn containment_fixture(
@@ -7677,7 +8130,7 @@ mod tests {
             |parts| {
                 assert_eq!(parts.len(), 1);
                 assert_eq!(parts[0].id, ProcedureId::new(0));
-                assert!(parts[0].go_predeclared_builtin_assumptions.is_empty());
+                assert!(!parts[0].go_predeclared_builtin_assumptions.is_empty());
                 parts[0].id
             },
         )

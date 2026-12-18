@@ -172,6 +172,7 @@ pub enum WorkspaceUsageGraphCacheLifecycle {
     Hit,
     Built,
     UncachedOverBudget,
+    Uncached,
 }
 
 #[doc(hidden)]
@@ -196,6 +197,108 @@ pub enum WorkspaceUsageGraphCacheAcquisition {
     Incomplete(Arc<Accounted<WorkspaceUsageRankingGraph>>),
     Cancelled,
     Stale,
+}
+
+fn finish_graph(
+    graph: Arc<Accounted<WorkspaceUsageRankingGraph>>,
+    lifecycle: Option<WorkspaceUsageGraphCacheLifecycle>,
+    wait: CompleteValueWait,
+    cancellation: &CancellationToken,
+    content_is_current: &impl Fn() -> bool,
+) -> WorkspaceUsageGraphCacheAcquisition {
+    if !content_is_current() {
+        return WorkspaceUsageGraphCacheAcquisition::Stale;
+    }
+    if cancellation.is_cancelled() {
+        return WorkspaceUsageGraphCacheAcquisition::Cancelled;
+    }
+    if let Some(completion) = &graph.completion {
+        completion.replay_stable();
+    }
+    match lifecycle {
+        Some(lifecycle) => WorkspaceUsageGraphCacheAcquisition::Ready {
+            graph,
+            lifecycle,
+            wait,
+        },
+        None => WorkspaceUsageGraphCacheAcquisition::Incomplete(graph),
+    }
+}
+
+fn capture_graph_attempt<E>(
+    analyzer: &dyn crate::analyzer::IAnalyzer,
+    build: impl FnOnce() -> Result<WorkspaceUsageGraphCacheBuildOutcome, E>,
+) -> (
+    Result<WorkspaceUsageGraphCacheBuildOutcome, E>,
+    crate::analyzer::common::QueryCacheBuildReceipt,
+) {
+    let boundary =
+        crate::analyzer::AnalyzerQueryScope::capturing_candidate_classification(analyzer);
+    crate::analyzer::common::capture_query_cache_build(analyzer, || {
+        // Include stable effects produced while registering the outer boundary.
+        for cause in boundary.captured_causes() {
+            if !cause.reason().is_execution_dependent() {
+                crate::analyzer::i_analyzer::replay_captured_cause(&cause);
+            }
+        }
+        let result = build();
+        if let Ok(
+            WorkspaceUsageGraphCacheBuildOutcome::Complete(graph)
+            | WorkspaceUsageGraphCacheBuildOutcome::Incomplete(graph),
+        ) = &result
+            && let Some(reason) = graph
+                .completeness
+                .partial_files
+                .iter()
+                .map(crate::analyzer::i_analyzer::declaration_inventory_gap)
+                .min_by_key(|reason| reason.answer_order_key())
+            && !boundary.captured_read_incompleteness().contains(&reason)
+        {
+            analyzer.record_query_incomplete(reason);
+        }
+        result
+    })
+}
+
+/// Build one uncached graph with the same completion staging as cache fills.
+#[doc(hidden)]
+pub fn acquire_uncached_graph_fallible<E>(
+    analyzer: &dyn crate::analyzer::IAnalyzer,
+    kind: WorkspaceUsageGraphKind,
+    cancellation: &CancellationToken,
+    build: impl FnOnce() -> Result<WorkspaceUsageGraphCacheBuildOutcome, E>,
+    content_is_current: impl Fn() -> bool,
+) -> Result<WorkspaceUsageGraphCacheAcquisition, E> {
+    let (result, receipt) = if kind == WorkspaceUsageGraphKind::Exact {
+        capture_graph_attempt(analyzer, build)
+    } else {
+        crate::analyzer::common::capture_query_cache_build(analyzer, build)
+    };
+    if cancellation.is_cancelled() {
+        return Ok(WorkspaceUsageGraphCacheAcquisition::Cancelled);
+    }
+    let (mut graph, lifecycle) = match result? {
+        WorkspaceUsageGraphCacheBuildOutcome::Complete(graph) => {
+            (graph, Some(WorkspaceUsageGraphCacheLifecycle::Uncached))
+        }
+        WorkspaceUsageGraphCacheBuildOutcome::Incomplete(graph) => (graph, None),
+        WorkspaceUsageGraphCacheBuildOutcome::Cancelled => {
+            return Ok(WorkspaceUsageGraphCacheAcquisition::Cancelled);
+        }
+        WorkspaceUsageGraphCacheBuildOutcome::Stale => {
+            return Ok(WorkspaceUsageGraphCacheAcquisition::Stale);
+        }
+    };
+    if kind == WorkspaceUsageGraphKind::Exact {
+        graph.completion = Some(receipt.into_completion_receipt());
+    }
+    Ok(finish_graph(
+        Arc::new(Accounted::uncharged(graph)),
+        lifecycle,
+        CompleteValueWait::default(),
+        cancellation,
+        &content_is_current,
+    ))
 }
 
 /// Snapshot-owned complete usage graphs, keyed by the content they were built
@@ -226,6 +329,12 @@ impl SnapshotWorkspaceUsageGraphCache {
             ),
             verdicts: ArtifactVerdictLog::default(),
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn with_test_capacity(capacity: u64) -> Self {
+        Self::new(&RetentionBudget::for_test_capacity(capacity))
     }
 
     #[doc(hidden)]
@@ -291,13 +400,23 @@ impl SnapshotWorkspaceUsageGraphCache {
             .collect::<Vec<_>>();
         self.values.read(
             &crate::analyzer::workspace_authority::memo_attribution(analyzer),
-            |values| self.acquire_value(values, key, cancellation, build, content_is_current),
+            |values| {
+                self.acquire_value(
+                    analyzer,
+                    values,
+                    key,
+                    cancellation,
+                    build,
+                    content_is_current,
+                )
+            },
             |_| crate::analyzer::workspace_authority::AuthorityInputs::SourceOf(&languages),
         )
     }
 
     fn acquire_value<E>(
         &self,
+        analyzer: &dyn crate::analyzer::IAnalyzer,
         values: &BudgetedValueCache<
             WorkspaceUsageGraphCacheKey,
             SharedAllocation<Accounted<WorkspaceUsageRankingGraph>>,
@@ -307,20 +426,28 @@ impl SnapshotWorkspaceUsageGraphCache {
         build: impl FnOnce() -> Result<WorkspaceUsageGraphCacheBuildOutcome, E>,
         content_is_current: impl Fn() -> bool,
     ) -> Result<WorkspaceUsageGraphCacheAcquisition, E> {
+        if cancellation.is_cancelled() {
+            return Ok(WorkspaceUsageGraphCacheAcquisition::Cancelled);
+        }
         let (acquisition, wait) = values.acquire(&key, cancellation);
         Ok(match acquisition {
             BudgetedValueAcquisition::Cached { value } => {
                 if content_is_current() {
+                    if cancellation.is_cancelled() {
+                        return Ok(WorkspaceUsageGraphCacheAcquisition::Cancelled);
+                    }
                     self.verdicts.record(ArtifactVerdict::Retained(
                         RetentionReason::InputsUnchanged {
                             artifact: key.artifact(),
                         },
                     ));
-                    WorkspaceUsageGraphCacheAcquisition::Ready {
-                        graph: Arc::clone(value.arc()),
-                        lifecycle: WorkspaceUsageGraphCacheLifecycle::Hit,
+                    finish_graph(
+                        Arc::clone(value.arc()),
+                        Some(WorkspaceUsageGraphCacheLifecycle::Hit),
                         wait,
-                    }
+                        cancellation,
+                        &content_is_current,
+                    )
                 } else {
                     WorkspaceUsageGraphCacheAcquisition::Stale
                 }
@@ -331,18 +458,42 @@ impl SnapshotWorkspaceUsageGraphCache {
                         artifact: key.artifact(),
                     },
                 ));
-                let build_result = build();
+                let (build_result, receipt) = if key.kind == WorkspaceUsageGraphKind::Exact {
+                    capture_graph_attempt(analyzer, build)
+                } else {
+                    crate::analyzer::common::capture_query_cache_build(analyzer, build)
+                };
                 if cancellation.is_cancelled() {
                     return Ok(WorkspaceUsageGraphCacheAcquisition::Cancelled);
                 }
                 let build_outcome = build_result?;
                 match build_outcome {
-                    WorkspaceUsageGraphCacheBuildOutcome::Complete(graph) => {
+                    WorkspaceUsageGraphCacheBuildOutcome::Complete(mut graph) => {
                         if cancellation.is_cancelled() {
                             return Ok(WorkspaceUsageGraphCacheAcquisition::Cancelled);
                         }
                         if !content_is_current() {
                             return Ok(WorkspaceUsageGraphCacheAcquisition::Stale);
+                        }
+                        if key.kind == WorkspaceUsageGraphKind::Exact
+                            && !receipt.admits_workspace_graph(&graph.completeness)
+                        {
+                            if cancellation.is_cancelled() {
+                                return Ok(WorkspaceUsageGraphCacheAcquisition::Cancelled);
+                            }
+                            graph.completion = Some(receipt.into_completion_receipt());
+                            let graph = Arc::new(Accounted::uncharged(graph));
+                            drop(permit);
+                            return Ok(finish_graph(
+                                graph,
+                                Some(WorkspaceUsageGraphCacheLifecycle::Uncached),
+                                wait,
+                                cancellation,
+                                &content_is_current,
+                            ));
+                        }
+                        if key.kind == WorkspaceUsageGraphKind::Exact {
+                            graph.completion = Some(receipt.into_completion_receipt());
                         }
                         let graph = Arc::new(Accounted::charged(&self.budget, graph));
                         let charged = graph.allocation_charge().is_charged();
@@ -355,23 +506,30 @@ impl SnapshotWorkspaceUsageGraphCache {
                             permit.publish_request_owned(SharedAllocation::new(Arc::clone(&graph)));
                             false
                         };
-                        if !content_is_current() {
-                            return Ok(WorkspaceUsageGraphCacheAcquisition::Stale);
-                        }
-                        WorkspaceUsageGraphCacheAcquisition::Ready {
+                        finish_graph(
                             graph,
-                            lifecycle: if retained {
+                            Some(if retained {
                                 WorkspaceUsageGraphCacheLifecycle::Built
                             } else {
                                 WorkspaceUsageGraphCacheLifecycle::UncachedOverBudget
-                            },
+                            }),
                             wait,
-                        }
+                            cancellation,
+                            &content_is_current,
+                        )
                     }
-                    WorkspaceUsageGraphCacheBuildOutcome::Incomplete(graph) => {
-                        WorkspaceUsageGraphCacheAcquisition::Incomplete(Arc::new(
-                            Accounted::uncharged(graph),
-                        ))
+                    WorkspaceUsageGraphCacheBuildOutcome::Incomplete(mut graph) => {
+                        if key.kind == WorkspaceUsageGraphKind::Exact {
+                            graph.completion = Some(receipt.into_completion_receipt());
+                        }
+                        drop(permit);
+                        finish_graph(
+                            Arc::new(Accounted::uncharged(graph)),
+                            None,
+                            wait,
+                            cancellation,
+                            &content_is_current,
+                        )
                     }
                     WorkspaceUsageGraphCacheBuildOutcome::Cancelled => {
                         WorkspaceUsageGraphCacheAcquisition::Cancelled
@@ -435,5 +593,33 @@ pub fn ready_graph(
         }
         WorkspaceUsageGraphCacheAcquisition::Cancelled => panic!("unexpected cancellation"),
         WorkspaceUsageGraphCacheAcquisition::Stale => panic!("unexpected stale result"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21964: graph completion staging must forward registration failures"
+    )]
+    fn graph_attempt_forwards_registration_store_failure() {
+        let parent = MultiAnalyzer::default();
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&parent);
+        let mut failing = MultiAnalyzer::default();
+        failing.set_update_failure(crate::analyzer::store::StoreError::new(
+            "registration failure",
+        ));
+        let (outcome, receipt) = capture_graph_attempt(&failing, || {
+            Ok::<_, std::convert::Infallible>(WorkspaceUsageGraphCacheBuildOutcome::Stale)
+        });
+        assert!(matches!(
+            outcome.unwrap(),
+            WorkspaceUsageGraphCacheBuildOutcome::Stale
+        ));
+        assert!(receipt.store_failed());
+        assert!(scope.store_error().is_some());
     }
 }

@@ -323,6 +323,16 @@ impl<Fact, Function> ObjectRelation<Fact, Function> {
 
 pub use brokk_bifrost_analysis::analyzer::semantic::partial_flow::ports::bound_return_selector_matches;
 
+/// A member the callee publishes on one of its normal returns. Composition's
+/// whole-result crossing opens these, and its boundary-member coverage check
+/// counts them, so both sides share this one definition.
+pub fn is_returned_member(port: &PartialFlowPort, returned: &PartialFlowPort) -> bool {
+    matches!(
+        returned,
+        PartialFlowPort::NormalReturn | PartialFlowPort::IndexedNormalReturn { .. }
+    ) && matches!(port, PartialFlowPort::Heap { root, .. } if root.as_ref() == returned)
+}
+
 /// Match one member demand after a return pairing proves object identity.
 pub fn bound_return_member_matches(
     actual: &PartialFlowPort,

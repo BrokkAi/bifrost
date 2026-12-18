@@ -650,11 +650,8 @@ enum PatternSlot {
 /// not a pattern position at all.
 ///
 /// Scala spells a pattern with the same node kinds as an expression, so the
-/// slot -- not the token -- is what says a name is being bound. `case other`
-/// and `case Other` are spelled identically apart from the capital letter, and
-/// this classifier never reads a spelling to tell them apart: a bare
-/// identifier in a binding slot is a binder, and a qualified chain in the same
-/// slot is a match, which the caller decides from the chain it climbed.
+/// slot determines whether a name can bind; the caller distinguishes variable
+/// patterns from stable identifiers and qualified chains.
 fn scala_pattern_slot(parent: Node<'_>, anchor: Node<'_>) -> Option<PatternSlot> {
     let field = field_name_in_parent(parent, anchor);
     match parent.kind() {
@@ -691,6 +688,16 @@ fn scala_pattern_slot(parent: Node<'_>, anchor: Node<'_>) -> Option<PatternSlot>
         }
         _ => None,
     }
+}
+
+/// Preserve backquoted pattern references until native name identity is fixed (#18786).
+pub fn scala_binder_is_backquoted_pattern(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    !matches!(parent.kind(), "val_definition" | "var_definition")
+        && node.grammar_name() == "_backquoted_id"
+        && scala_pattern_slot(parent, node) == Some(PatternSlot::Binds)
 }
 
 /// Classify one Scala identifier token by its AST position.
@@ -738,11 +745,29 @@ pub fn scala_occurrence_role(node: Node<'_>, source: &str) -> Option<OccurrenceR
         // A chain in a binding slot still matches something declared
         // elsewhere: `case Colors.Red =>` names a constant where
         // `case other =>` introduces a binding.
-        return Some(if slot == PatternSlot::Binds && !chain_tail {
-            OccurrenceRole::Binder
-        } else {
-            OccurrenceRole::PatternPosition
-        });
+        let declaration_name = matches!(parent.kind(), "val_definition" | "var_definition")
+            || (parent.kind() == "identifiers"
+                && parent.parent().is_some_and(|owner| {
+                    matches!(owner.kind(), "val_definition" | "var_definition")
+                }));
+        // The first child of a named pattern is its label, not a pattern.
+        // Preserve its existing classification independently of its spelling.
+        let named_pattern_label = parent.kind() == "named_pattern"
+            && first_named_child(parent).is_some_and(|first| first.id() == anchor.id());
+        return Some(
+            if slot == PatternSlot::Binds
+                && !chain_tail
+                && (declaration_name
+                    || named_pattern_label
+                    // Backquoted lookup identity remains unresolved (#18786).
+                    || node.grammar_name() == "_backquoted_id"
+                    || crate::scala::graph::syntax::is_scala_variable_pattern_name(node, source))
+            {
+                OccurrenceRole::Binder
+            } else {
+                OccurrenceRole::PatternPosition
+            },
+        );
     }
 
     let field = field_name_in_parent(parent, anchor);

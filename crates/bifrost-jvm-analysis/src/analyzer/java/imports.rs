@@ -450,6 +450,105 @@ impl ImportAnalysisProvider for JavaAnalyzer {
         (result, complete)
     }
 
+    fn extra_possible_referencing_files_of(&self, file: &ProjectFile) -> HashSet<ProjectFile> {
+        let cache_fill = brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
+        crate::analyzer::jvm::authority::source_read(
+            self,
+            brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::JavaReferencingFiles,
+        );
+        let cancellation = self.active_query_cancellation().unwrap_or_default();
+        if cancellation.is_cancelled() {
+            return HashSet::default();
+        }
+        if let Some(cached) = self.memo_caches.extra_referencing_files.get(file) {
+            return (**cached).clone();
+        }
+        let confirmed = self.referencing_files_of(file);
+        let Some(universe) = self.inner.reverse_reference_universe(&cancellation) else {
+            return HashSet::default();
+        };
+        let mut exact_targets = HashSet::default();
+        let mut wildcard_targets = HashSet::default();
+        let mut explicit_segments = HashSet::default();
+        let mut wildcard_segments = HashSet::default();
+        for declaration in self.get_declarations(file) {
+            if !declaration.is_class() {
+                continue;
+            }
+            exact_targets.insert(declaration.fq_name());
+            wildcard_targets.insert(declaration.package_name().to_string());
+            explicit_segments.insert(declaration.terminal_name().to_string());
+            wildcard_segments.insert(declaration.terminal_name().to_string());
+            if let Some(segment) = declaration.package_terminal_name() {
+                wildcard_segments.insert(segment.to_string());
+            }
+        }
+        let (plausible, gap_paths) = self.inner.reverse_reference_candidates_in_universe(
+            &universe,
+            &explicit_segments,
+            &wildcard_segments,
+            &HashSet::default(),
+            &cancellation,
+        );
+        if cancellation.is_cancelled() {
+            return HashSet::default();
+        }
+        let gap = self
+            .inner
+            .has_java_pathless_import_gap(&universe, gap_paths, &cancellation);
+        if gap {
+            self.record_query_incomplete(
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceGap(
+                    "Java reverse imports contain unavailable or pathless import facts".into(),
+                ),
+            );
+        }
+        let plausible = plausible.into_iter().collect::<Vec<_>>();
+        let Some(imports_by_file) = self.import_infos_for_files(&plausible) else {
+            return HashSet::default();
+        };
+        let mut facts_complete = true;
+        for candidate in &plausible {
+            if !imports_by_file.contains_key(candidate) {
+                facts_complete = false;
+                self.record_query_incomplete(
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(
+                        candidate.clone(),
+                    ),
+                );
+            }
+        }
+        let extras: HashSet<_> = plausible
+            .into_iter()
+            .filter(|candidate| {
+                if candidate == file || confirmed.contains(candidate) {
+                    return false;
+                }
+                imports_by_file.get(candidate).is_some_and(|imports| {
+                    imports.iter().any(|import| {
+                        let Some(path) = non_static_import_path(import) else {
+                            return false;
+                        };
+                        let path = path.render_segments(".");
+                        exact_targets.contains(&path)
+                            || (import.is_wildcard && wildcard_targets.contains(&path))
+                    })
+                })
+            })
+            .collect();
+        if !gap
+            && facts_complete
+            && !cancellation.is_cancelled()
+            && cache_fill.is_complete()
+            && !brokk_bifrost_analysis::analyzer::i_analyzer::provider_stop_recorded()
+        {
+            self.memo_caches
+                .extra_referencing_files
+                .insert(file.clone(), extras.clone());
+        }
+        extras
+    }
+
     fn import_info_of(&self, token: QueryToken<'_>, file: &ProjectFile) -> Vec<ImportInfo> {
         self.inner.import_info_of(token, file)
     }
@@ -805,7 +904,15 @@ impl JavaAnalyzer {
         let Some(name) = JavaTypeName::from_normalized_spelling(raw_name) else {
             return Ok(None);
         };
-        self.resolve_type_name_at(token, packs, file, &name, selected_jdk_identity, None)
+        self.resolve_type_name_at(
+            token,
+            packs,
+            file,
+            &name,
+            selected_jdk_identity,
+            None,
+            &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
+        )
     }
 
     /// Resolve a written type name through one ladder in Java's order (JLS 6.4.1
@@ -840,6 +947,7 @@ impl JavaAnalyzer {
     /// gap: a name found through the implicit import is hidden by a same-package
     /// type, and a non-JDK package can be split across jars, so no missing jar
     /// can be ruled out without a classpath model.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_type_name_at(
         &self,
         token: QueryToken<'_>,
@@ -848,6 +956,7 @@ impl JavaAnalyzer {
         name: &JavaTypeName,
         selected_jdk_identity: Option<&SelectedJdkIdentity>,
         site: Option<&UseSite<'_>>,
+        type_names: &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
     ) -> Result<Option<JavaTypeResolution>, brokk_bifrost_jvm::ExternalDataStop> {
         Ok(
             match self.resolve_type_name_outcome_at(
@@ -857,6 +966,7 @@ impl JavaAnalyzer {
                 name,
                 selected_jdk_identity,
                 site,
+                type_names,
             )? {
                 TypeNameOutcome::Resolved(resolution) => Some(resolution),
                 TypeNameOutcome::BoundMiss
@@ -869,6 +979,7 @@ impl JavaAnalyzer {
     /// [`Self::resolve_type_name_at`] with the reason a name did not resolve: the
     /// ladder stopped on a bound miss, an ambiguity or an unresolved inherited
     /// member type (and recorded why), or nothing binds the name.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_type_name_outcome_at(
         &self,
         token: QueryToken<'_>,
@@ -877,6 +988,7 @@ impl JavaAnalyzer {
         name: &JavaTypeName,
         selected_jdk_identity: Option<&SelectedJdkIdentity>,
         site: Option<&UseSite<'_>>,
+        type_names: &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
     ) -> Result<TypeNameOutcome, brokk_bifrost_jvm::ExternalDataStop> {
         self.with_type_ladder(
             token,
@@ -885,6 +997,7 @@ impl JavaAnalyzer {
             name,
             selected_jdk_identity,
             site,
+            type_names,
             |ladder| ladder.resolve(name),
         )
     }
@@ -905,6 +1018,7 @@ impl JavaAnalyzer {
         file: &ProjectFile,
         name: &JavaTypeName,
         site: &UseSite<'_>,
+        type_names: &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
     ) -> bool {
         if name.is_dotted() {
             return false;
@@ -916,6 +1030,7 @@ impl JavaAnalyzer {
             name,
             None,
             Some(site),
+            type_names,
             |ladder| {
                 // `bind` also reads the on-demand tier, which holds `java.lang`
                 // itself: a name found there is not unbound, and with no JDK the
@@ -930,6 +1045,7 @@ impl JavaAnalyzer {
                             file,
                             site,
                             name.first(),
+                            type_names,
                         )
                     })
             },
@@ -946,6 +1062,7 @@ impl JavaAnalyzer {
         name: &JavaTypeName,
         selected_jdk_identity: Option<&SelectedJdkIdentity>,
         site: Option<&UseSite<'_>>,
+        type_names: &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
         read: impl FnOnce(&TypeLadder<'_, '_, '_>) -> R,
     ) -> Result<R, brokk_bifrost_jvm::ExternalDataStop> {
         let recorder = QueryGapRecorder::new(self);
@@ -993,6 +1110,7 @@ impl JavaAnalyzer {
             surface_empty: &surface_empty,
             imports: self.inner.import_info_of(token, file),
             site,
+            type_names,
         };
         let (value, stopped) =
             brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
@@ -1099,6 +1217,7 @@ impl JavaAnalyzer {
             selected_jdk_identity,
             None,
             JvmMemberKind::Unknown,
+            &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
         )
     }
 
@@ -1155,6 +1274,7 @@ impl JavaAnalyzer {
         selected_jdk_identity: Option<&SelectedJdkIdentity>,
         site: Option<&UseSite<'_>>,
         kind: JvmMemberKind,
+        type_names: &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
     ) -> Result<Option<JvmExternalMember>, brokk_bifrost_jvm::ExternalDataStop> {
         let normalized = raw_name.trim();
         if normalized.is_empty() {
@@ -1186,6 +1306,7 @@ impl JavaAnalyzer {
             &owner,
             selected_jdk_identity,
             site,
+            type_names,
         )?
         else {
             return Ok(None);
@@ -1276,6 +1397,7 @@ struct TypeLadder<'a, 'q, 'x> {
     /// ladder cannot read lexical scope, so it never applies the reduced gap
     /// rule and every external lookup records every gap.
     site: Option<&'a UseSite<'q>>,
+    type_names: &'a crate::analyzer::jvm::peer_types::JavaTypeNameLog,
 }
 
 fn resolution_fqn(resolution: &JavaTypeResolution) -> String {
@@ -1404,6 +1526,7 @@ impl TypeLadder<'_, '_, '_> {
                     selected_jdk_identity: self.selected_jdk_identity,
                     external: self.external,
                     site: self.site.map(|site| (self.file, site)),
+                    type_names: self.type_names,
                 };
                 let site_enclosing = self
                     .site
@@ -1486,6 +1609,7 @@ impl TypeLadder<'_, '_, '_> {
                 self.file,
                 site,
                 name,
+                self.type_names,
             ) {
                 EnclosingMemberType::None => {}
                 EnclosingMemberType::ShadowedByTypeParameter => {
@@ -1582,6 +1706,7 @@ impl TypeLadder<'_, '_, '_> {
                 self.file,
                 site,
                 name,
+                self.type_names,
             )
         });
         match scope {
@@ -1983,6 +2108,56 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
+    #[hardwon("#22067: Java reverse-import admission dropped the second on-demand candidate")]
+    fn reverse_imports_include_both_on_demand_candidates() {
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("p/Widget.java", "package p; public class Widget {}")
+            .file("q/Widget.java", "package q; public class Widget {}")
+            .file(
+                "p/Types.java",
+                "package p; public class Types { public static class Nested {} }",
+            )
+            .file(
+                "u/PQ.java",
+                "package u; import p.*; import q.*; class PQ { Widget w; }",
+            )
+            .file(
+                "u/QP.java",
+                "package u; import q.*; import p.*; class QP { Widget w; }",
+            )
+            .file(
+                "u/Type.java",
+                "package u; import p.Types.*; class Type { Nested n; }",
+            )
+            .build();
+        let java = JavaAnalyzer::new(project.project_arc());
+        let targets = [
+            project.file("p/Widget.java"),
+            project.file("q/Widget.java"),
+            project.file("p/Types.java"),
+        ];
+        let answers: HashMap<_, _> = targets
+            .iter()
+            .map(|target| {
+                (target.clone(), {
+                    let mut files = java.referencing_files_of(target);
+                    files.extend(java.extra_possible_referencing_files_of(target));
+                    files
+                })
+            })
+            .collect();
+        for target in &targets[..2] {
+            for user in ["u/PQ.java", "u/QP.java"] {
+                assert!(
+                    answers[target].contains(&project.file(user)),
+                    "{target:?} missing {user}"
+                );
+            }
+        }
+        assert!(answers[&targets[2]].contains(&project.file("u/Type.java")));
+    }
+
+    #[test]
     #[hardwon(
         "#18919: Java static-import referrers were missing from reverse import answers, so the dead-code report flagged used static members as unused"
     )]
@@ -2346,6 +2521,7 @@ mod tests {
             &parsed_name,
             None,
             Some(&site),
+            &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
         )
         .expect("external provider available")
     }

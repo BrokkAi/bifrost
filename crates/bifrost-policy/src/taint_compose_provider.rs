@@ -5356,6 +5356,190 @@ mod closed_call_eligibility_tests {
     use brokk_bifrost_flow_lib::taint::compose::{IncompleteCause, OperationalCause};
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22050: (review round 5) possible summary transfer proof cannot make a composition hop proven"
+    )]
+    fn possible_summary_transfer_is_unproven_in_composition() {
+        use crate::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
+        use brokk_bifrost_flow_api::dataflow::reusable_summary::{
+            ExternalSummaryCallShape, ExternalSummaryShapeAuthority,
+        };
+        use brokk_bifrost_flow_lib::taint::TaintUniverse;
+
+        let project = InlineTestProject::with_language(Language::Ruby)
+            .file("app.rb", "def run(x)\n Foo.bar(x)\nend\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let mut budget = SemanticBudget::default();
+        let cancellation = CancellationToken::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("app.rb"),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some("run"))
+            .unwrap();
+        let root = artifact.procedure_handle(procedure.id()).unwrap();
+        let call = root
+            .call_site_handle(root.semantics().call_sites()[0].id)
+            .unwrap();
+        let target = UnmaterializedExternalTarget::new_modeled(
+            "Foo",
+            "bar",
+            SemanticLanguage::Standard(Language::Ruby),
+            1,
+            true,
+        )
+        .unwrap();
+        let possible = SummaryCallBinding::new(
+            target.locator(),
+            ExternalSummaryCallShape {
+                authority: ExternalSummaryShapeAuthority::PossibleRuntimeTarget,
+                ..ExternalSummaryCallShape::default()
+            },
+        );
+        let transfer = SummaryTransfer::try_new(
+            SummaryPort::Parameter(0),
+            SummaryExit::try_new(SummaryExitKind::Normal, SummaryPort::NormalReturn).unwrap(),
+            SummaryEvidence::proven_complete(),
+        )
+        .unwrap();
+        let universe = TaintUniverse::new(vec![
+            brokk_bifrost_flow_lib::taint::SourceClassId::new("input").unwrap(),
+        ])
+        .unwrap();
+        let model = call_model(
+            &call,
+            std::slice::from_ref(&transfer),
+            &[],
+            possible,
+            false,
+            None,
+            &universe,
+        );
+        assert_eq!(
+            model.transfers.len(),
+            1,
+            "the possible summary transfer was applied"
+        );
+        assert!(
+            !model.transfers[0].proven,
+            "a possible dispatch cannot create a proven hop"
+        );
+        let certain = call_model(
+            &call,
+            std::slice::from_ref(&transfer),
+            &[],
+            SummaryCallBinding::default(),
+            true,
+            None,
+            &universe,
+        );
+        assert!(
+            certain.transfers[0].proven,
+            "the authored proof is retained for a certain binding"
+        );
+
+        let origin = ExternalSummaryOrigin::new(
+            ExternalSummaryModelId::new("test.possible").unwrap(),
+            ExternalSummaryContentHash::hash_bytes(b"possible"),
+            1,
+            true,
+        )
+        .unwrap();
+        let formal = target.locator().clone();
+        let internal =
+            ExternalSummaryTarget::internal_summary_locator(&formal, origin.model().as_str())
+                .unwrap();
+        let root_key = root.artifact().key();
+        let artifact_key = SemanticArtifactKey::new(
+            internal.mount(),
+            internal.path().clone(),
+            internal.language(),
+            root_key.revision(),
+            root_key.adapter().clone(),
+            root_key.ir_version(),
+            root_key.configuration(),
+            root_key.dependencies(),
+        );
+        let schema = SummarySchemaVersion::CURRENT;
+        let semantics = SummarySemanticsVersion::hash_bytes(b"possible");
+        let context = SummaryContextKey::hash_bytes(b"possible");
+        let behavior = SummaryBehaviorKey::hash_bytes(b"possible");
+        let identity = ProcedureSummaryIdentity::new(
+            artifact_key,
+            internal.declaration().clone(),
+            schema,
+            semantics,
+            context,
+            behavior,
+            SummaryOrigin::External(origin.clone()),
+        );
+        let summary = SemanticProcedureSummary::try_new(
+            ProcedureSummaryKey::try_new(identity, &[], None).unwrap(),
+            vec![transfer],
+            vec![],
+            vec![],
+            SummaryCompleteness::Complete,
+        )
+        .unwrap();
+        let binding = brokk_bifrost_analysis::analyzer::semantic_model::UnmaterializedExternalSummaryCallShapeBinding {
+            actual_locator: target.locator().clone(), formal_locator: formal, actual_to_formal: None,
+            receiver_binds_first_formal: false, model_id: origin.model().as_str().into(),
+            content: origin.content().digest(), contract_version: 1, covers_overrides: true,
+            possible_runtime_target: true,
+        };
+        let compatibility = ExternalSummaryCompatibilityKey::new(
+            schema,
+            semantics,
+            context,
+            behavior,
+            root_key.dependencies(),
+            UnmodeledCallBehavior::RequireModel,
+        );
+        let summaries =
+            ExternalSemanticSummarySet::try_new_with_unmaterialized_call_shape_bindings(
+                vec![],
+                vec![(binding, summary)],
+                compatibility,
+            )
+            .unwrap();
+        let curated = CuratedCallModel::try_new(
+            ExternalSummaryModelId::new("test.curated").unwrap(),
+            ExternalSummaryContentHash::hash_bytes(b"curated"),
+            vec![],
+        )
+        .unwrap();
+        let models = CallModels {
+            curated: Some(curated.clone()),
+            summaries: Some(summaries),
+            resolved_external: false,
+            receiver_storage_available: true,
+        };
+        let control = CallModels {
+            curated: Some(curated),
+            summaries: None,
+            resolved_external: false,
+            receiver_storage_available: true,
+        };
+        let selected = covering_model(&models, &call, None, &universe, &[]).unwrap();
+        let baseline = covering_model(&control, &call, None, &universe, &[]).unwrap();
+        assert!(selected.transfers.is_empty());
+        assert_eq!(
+            selected.transfers, baseline.transfers,
+            "curated result must match the summary-free control"
+        );
+    }
+
+    #[test]
     fn exact_value_coverage_keeps_store_channels_and_operational_refusals() {
         assert!(permits_closed_call(false, &Completeness::Complete));
         assert!(permits_closed_call(
@@ -8700,7 +8884,7 @@ fn covering_model(
     let mut partial = None;
     for boundary in result.boundaries() {
         if let Some((summary, mapping)) = models.summary_for_boundary(&boundary.kind)
-            && !summary.completeness().is_complete()
+            && (!summary.completeness().is_complete() || mapping.is_possible_runtime_target())
             && partial
                 .replace((summary, mapping, boundary.kind.clone()))
                 .is_some()
@@ -8714,10 +8898,11 @@ fn covering_model(
             summary.transfers(),
             summary.effects(),
             mapping,
-            summary
-                .transfers()
-                .iter()
-                .all(|transfer| transfer.evidence().is_proven()),
+            !mapping.is_possible_runtime_target()
+                && summary
+                    .transfers()
+                    .iter()
+                    .all(|transfer| transfer.evidence().is_proven()),
             Some(Box::default()),
             universe,
         ));
@@ -9016,6 +9201,9 @@ fn call_model(
         };
         let mut removed = BTreeSet::new();
         for effect in effects {
+            if !actual_to_formal.admits_taint_effect(effect) {
+                continue;
+            }
             if let SummaryEffectKey::Sanitize {
                 input,
                 output,
@@ -9031,7 +9219,7 @@ fn call_model(
             actual,
             output,
             function: taint_model_kill(universe, &removed.into_iter().collect::<Vec<_>>()),
-            proven: transfer.evidence().is_proven(),
+            proven: actual_to_formal.transfer_is_proven(transfer.evidence().is_proven()),
             unresolved_output_storage: false,
             preserves_member_contents: transfer.preserves_member_contents(),
         });

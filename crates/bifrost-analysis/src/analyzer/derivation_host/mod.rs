@@ -1246,6 +1246,7 @@ fn verify_query_receipt_with_optional_host(
                     | LookupKind::Callees
                     | LookupKind::Usages
                     | LookupKind::Importers
+                    | LookupKind::ExtraPossibleImporters
                     | LookupKind::ReferenceCandidates
                     | LookupKind::Descendants
                     | LookupKind::Dispatch

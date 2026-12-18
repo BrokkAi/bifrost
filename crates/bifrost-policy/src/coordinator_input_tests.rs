@@ -684,10 +684,14 @@ fn completed_unqualified_persisted_base_is_not_admitted() {
     let evidence = replay_evidence(
         effective_grant(
             PolicyBatchBudget::default(),
-            certified_source_census(&workspace, &subtree, None).unwrap(),
+            certified_source_volume(&workspace, &subtree, None)
+                .unwrap()
+                .census,
         ),
         PolicyRegistryLimits::default(),
-        certified_source_census(&workspace, &subtree, None).unwrap(),
+        certified_source_volume(&workspace, &subtree, None)
+            .unwrap()
+            .census,
     );
     let row = PolicyEvaluationRow {
         cut_hint_digest: None,
@@ -825,11 +829,15 @@ fn persisted_base_replays_only_while_its_selection_reads_hold() {
         WorkspaceUnitInputs::of(&workspace, None, None),
     );
     key.base_tree_oid = subtree.tree_id().to_string();
-    let census = certified_source_census(&workspace, &subtree, None).unwrap();
+    let census = certified_source_volume(&workspace, &subtree, None)
+        .unwrap()
+        .census;
     let evidence = replay_evidence(
         effective_grant(PolicyBatchBudget::default(), census),
         PolicyRegistryLimits::default(),
-        certified_source_census(&workspace, &subtree, None).unwrap(),
+        certified_source_volume(&workspace, &subtree, None)
+            .unwrap()
+            .census,
     );
     // The reads a Go evaluation consumed, as the authority answers them now.
     let read = |name: &str, answer: Option<StableDigest>| {

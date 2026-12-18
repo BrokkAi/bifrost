@@ -132,9 +132,23 @@ pub struct PythonUnknownNameRead {
 
 /// One file's canonical placement and the manifest authority that selected it.
 #[derive(Debug)]
-pub struct PythonWorkspaceRoot {
-    pub canonical: PathBuf,
-    pub declared: Option<PathBuf>,
+pub enum PythonWorkspaceRoot {
+    Selected {
+        canonical: PathBuf,
+        declared: Option<PathBuf>,
+    },
+    Unknown {
+        manifest: PathBuf,
+        cause: PythonWorkspaceRootUnknownCause,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PythonWorkspaceRootUnknownCause {
+    Unavailable,
+    InvalidToml,
+    InvalidTomlShape,
+    InvalidSetupSyntax,
 }
 
 use std::path::PathBuf;

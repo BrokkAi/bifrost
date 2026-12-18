@@ -19993,6 +19993,63 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22041: certified source and binary self-returns must merge under their shared member id"
+    )]
+    fn certified_source_and_binary_self_returns_merge() {
+        let (mut source, mut binary, evidence) = fluent_merge_fixture();
+        let AuthoredPayload::DeclarationFacts { types, members, .. } =
+            &mut source.shards[0].payload
+        else {
+            unreachable!()
+        };
+        members[0].signature.as_mut().unwrap().returns = Some(TypeRef::Declared {
+            id: types[0].id.clone(),
+            arguments: Vec::new(),
+            nullable: false,
+        });
+        let mut diagnostics = Vec::new();
+        let mut suppressed = SuppressedDiagnostics::default();
+        let limits = ArtifactProducerLimits::default();
+        let verified = quarantine_unverified_java_merge(
+            &mut JavaMergeConflict::default(),
+            &mut source,
+            &mut binary,
+            &evidence,
+            &evidence,
+            &mut diagnostics,
+            &mut suppressed,
+            &limits,
+        );
+        quarantine_conflicting_java_members(
+            &mut JavaMergeConflict::default(),
+            &mut source,
+            &mut binary,
+            &verified,
+            &mut diagnostics,
+            &mut suppressed,
+            &limits,
+        );
+        let merged = merge_java_dependency_packs(
+            Some(source),
+            Some(binary),
+            &mut diagnostics,
+            &mut suppressed,
+            &limits,
+        )
+        .unwrap();
+        let AuthoredPayload::DeclarationFacts { types, members, .. } = &merged.shards[0].payload
+        else {
+            unreachable!()
+        };
+        assert_eq!(members.len(), 1);
+        assert!(
+            matches!(members[0].signature.as_ref().unwrap().returns.as_ref(), Some(TypeRef::Declared { id, .. }) if id == &types[0].id)
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[test]
     fn fluent_return_mismatch_or_missing_owner_evidence_is_quarantined() {
         for case in 0..4 {
             let (mut source, mut binary, evidence) = fluent_merge_fixture();
@@ -24632,6 +24689,7 @@ verified_raw_artifacts: Vec::new(),
                             None,
                             None,
                             JvmMemberKind::Method,
+                            &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
                         )
                         .unwrap(),
                     None,

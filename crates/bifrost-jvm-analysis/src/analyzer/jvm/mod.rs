@@ -37,6 +37,7 @@ pub mod native_points;
 pub(crate) mod native_rename;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod native_usages;
+pub(crate) mod peer_types;
 pub(crate) mod producer_codes;
 pub(crate) mod realm_builder;
 pub(crate) mod reflection;
@@ -146,7 +147,8 @@ pub(crate) fn java_array_dimension_count(dimensions: Node<'_>) -> usize {
 // Version 22 is retired: local provisional #21134 and parked #21138 builds used it.
 // #21444 (31): source recovery confined to executable bodies no longer marks a
 // source archive's declaration inventory incomplete.
-const JVM_PACK_PRODUCER_VERSION: u32 = 31;
+// #22041 (35): Java source member identity hashes a certified self-return by its owner's name, as class files do.
+const JVM_PACK_PRODUCER_VERSION: u32 = 35;
 
 pub(crate) fn jvm_pack_producer_version() -> &'static str {
     static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -896,6 +898,9 @@ mod intrinsic_inventory_generator;
 
 #[cfg(test)]
 mod manual_listing_tests;
+
+#[cfg(test)]
+mod pinned_reader_project_tests;
 
 #[doc(hidden)]
 pub mod native_graph;

@@ -86,8 +86,6 @@ use brokk_bifrost_jvm::java::source_facts::JavaFileSourceFacts;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
-/// A single bounded lookup view shared by every structured Java resolver
-/// expansion in one receiver-compatibility request.
 pub(crate) struct JavaResolutionSession<'a> {
     support: &'a dyn BoundedDefinitionLookup,
     /// The shared bounded session: work accounting, budget stops and
@@ -114,6 +112,7 @@ pub(crate) struct JavaResolutionSession<'a> {
     /// nothing resolves (#14293). Such a supertype may declare a member type
     /// that shadows the binding, so the answer is reported as incomplete.
     open_supertype: RefCell<Option<String>>,
+    pub(crate) type_names: crate::analyzer::jvm::peer_types::JavaTypeNameLog,
 }
 
 impl<'a> JavaResolutionSession<'a> {
@@ -134,7 +133,95 @@ impl<'a> JavaResolutionSession<'a> {
             expression_budget: Cell::new(crate::analyzer::java::JAVA_EXPRESSION_DEPTH_LIMIT),
             identity_tree: RefCell::new(None),
             open_supertype: RefCell::new(None),
+            type_names: crate::analyzer::jvm::peer_types::JavaTypeNameLog::default(),
         }
+    }
+
+    fn observe_peer_type(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        token: QueryToken<'_>,
+        java: &JavaAnalyzer,
+        file: &ProjectFile,
+        name: &str,
+    ) {
+        self.type_names.activate(analyzer);
+        if let Some(name) = JavaTypeName::from_normalized_spelling(name) {
+            self.type_names
+                .record(file, &name, false, || java.import_info_of(token, file));
+        }
+    }
+
+    fn record_static_member(
+        &self,
+        token: QueryToken<'_>,
+        java: &JavaAnalyzer,
+        file: &ProjectFile,
+        name: &str,
+    ) {
+        if let Some(name) = JavaTypeName::from_normalized_spelling(name) {
+            self.type_names
+                .record(file, &name, true, || java.import_info_of(token, file));
+        }
+    }
+
+    fn observe_peer_focused_type(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        token: QueryToken<'_>,
+        java: &JavaAnalyzer,
+        file: &ProjectFile,
+        source: &str,
+        node: Node<'_>,
+    ) {
+        let scoped = if node.kind() == "scoped_type_identifier" {
+            Some(node)
+        } else {
+            node.parent()
+                .filter(|parent| parent.kind() == "scoped_type_identifier")
+        };
+        if let Some(scoped) = scoped
+            && scoped.end_byte() == node.end_byte()
+            && let Some(parts) = java_type_name_components(scoped, source)
+            && let Some(name) = JavaTypeName::from_components(parts)
+            && brokk_bifrost_jvm::java::graph_support::java_type_parameter_in_scope(
+                node,
+                source,
+                name.first(),
+            )
+            .is_none()
+        {
+            self.observe_peer_type(analyzer, token, java, file, &name.render());
+        }
+    }
+
+    // The import-boundary function is owned by #21856. Its legacy package
+    // observation has no authority under the type-name rule.
+    fn observe_peer_package(&self, _analyzer: &dyn IAnalyzer, _package: &str) {}
+
+    pub(crate) fn peer_downgrade(&self, analyzer: &dyn IAnalyzer) -> Option<Vec<String>> {
+        self.type_names.activate(analyzer);
+        if !self.observe_cancellation() {
+            return None;
+        }
+        let result =
+            crate::analyzer::jvm::peer_types::decide(&self.type_names, analyzer, self.support);
+        if !self.observe_cancellation() {
+            return None;
+        }
+        match result {
+            Ok(found) if found.is_empty() => None,
+            Ok(found) => Some(found),
+            Err(()) => Some(vec!["peer type inventory unavailable".to_owned()]),
+        }
+    }
+
+    pub(crate) fn with_type_names(
+        mut self,
+        names: &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
+    ) -> Self {
+        self.type_names = names.clone();
+        self
     }
 
     pub(crate) fn set_expression_budget(&self, remaining: usize) {
@@ -192,8 +279,51 @@ impl<'a> JavaResolutionSession<'a> {
     /// dropped and the resolver-owned callee identity is kept.
     pub(crate) fn finish_definition(
         &self,
+        analyzer: &dyn IAnalyzer,
         mut resolution: JavaDefinitionResolution,
     ) -> BoundedResolution<JavaDefinitionResolution> {
+        if let Some(peer_doubt) = self.peer_downgrade(analyzer)
+            && !matches!(
+                resolution.outcome.status,
+                DefinitionLookupStatus::Cancelled
+                    | DefinitionLookupStatus::ExceededBudget(_)
+                    | DefinitionLookupStatus::Unavailable
+            )
+        {
+            if matches!(
+                resolution.outcome.status,
+                DefinitionLookupStatus::NoDefinition
+                    | DefinitionLookupStatus::UnresolvableImportBoundary
+            ) {
+                resolution.outcome.definitions.clear();
+                resolution.outcome.lexical_definition = None;
+            }
+            resolution.outcome.selected_sites.clear();
+            resolution.outcome.selection_reason = None;
+            resolution.outcome.inventory_evidence = None;
+            resolution.outcome.status = DefinitionLookupStatus::Incomplete;
+            resolution.outcome.modeled_definitions.clear();
+            let intrinsic = resolution
+                .outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.kind == "intrinsic_type_reference");
+            if intrinsic {
+                resolution.outcome.reference = None;
+            }
+            resolution.outcome.diagnostics.retain(|diagnostic| {
+                diagnostic.claim.is_none() && diagnostic.kind != "intrinsic_type_reference"
+            });
+            resolution
+                .outcome
+                .diagnostics
+                .push(DefinitionLookupDiagnostic {
+                    kind: "open_jvm_peer_type".into(),
+                    message: format!("peer JVM types may affect this lookup: {peer_doubt:?}"),
+                    claim: None,
+                });
+            resolution.evidence = CallEvidence::default();
+        }
         if let Some(gap) = self.open_supertype.borrow().as_ref()
             && (resolution.outcome.status.carries_definitions()
                 || matches!(
@@ -453,11 +583,13 @@ impl<'a> JavaResolutionSession<'a> {
 
     fn resolve_type_name_in_file(
         &self,
+        analyzer: &dyn IAnalyzer,
         token: QueryToken<'_>,
         java: &JavaAnalyzer,
         file: &ProjectFile,
         name: &str,
     ) -> Option<CodeUnit> {
+        self.observe_peer_type(analyzer, token, java, file, name);
         self.query_optional_row(|| java.resolve_type_name_in_file(token, file, name))
     }
 
@@ -467,11 +599,13 @@ impl<'a> JavaResolutionSession<'a> {
     /// [`Self::resolve_type_name_in_file`], which demands a unique answer.
     fn resolve_type_name_candidates_in_file(
         &self,
+        analyzer: &dyn IAnalyzer,
         token: QueryToken<'_>,
         java: &JavaAnalyzer,
         file: &ProjectFile,
         name: &str,
     ) -> Vec<CodeUnit> {
+        self.observe_peer_type(analyzer, token, java, file, name);
         self.query_rows(|| java.resolve_type_name_candidates_in_file(token, file, name))
     }
 
@@ -547,6 +681,17 @@ impl<'a> JavaResolutionSession<'a> {
         self.query_rows(|| analyzer.direct_children(unit))
     }
 
+    fn observe_peer_supertypes(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        token: QueryToken<'_>,
+        java: &JavaAnalyzer,
+        unit: &CodeUnit,
+    ) {
+        let _ = analyzer;
+        self.type_names.record_supertypes(java, token, unit);
+    }
+
     fn direct_ancestors(
         &self,
         analyzer: &dyn IAnalyzer,
@@ -555,6 +700,10 @@ impl<'a> JavaResolutionSession<'a> {
     ) -> Result<Vec<CodeUnit>, JavaHierarchyFactError> {
         if !self.charge_hierarchy_expansion() {
             return Ok(Vec::new());
+        }
+        if let Some(java) = resolve_analyzer::<JavaAnalyzer>(analyzer) {
+            let scope = AnalyzerQueryScope::new(analyzer);
+            self.observe_peer_supertypes(analyzer, scope.token(), java, unit);
         }
         let ancestors = provider.get_direct_ancestors(unit);
         if !self.observe_cancellation() {
@@ -700,13 +849,17 @@ pub(crate) fn resolve_java_bounded(
 }
 
 fn finish_java(
+    analyzer: &dyn IAnalyzer,
     session: &JavaResolutionSession<'_>,
     outcome: DefinitionLookupOutcome,
 ) -> BoundedResolution<JavaDefinitionResolution> {
-    session.finish_definition(JavaDefinitionResolution {
-        outcome,
-        evidence: CallEvidence::default(),
-    })
+    session.finish_definition(
+        analyzer,
+        JavaDefinitionResolution {
+            outcome,
+            evidence: CallEvidence::default(),
+        },
+    )
 }
 
 fn resolve_java_in_session(
@@ -717,6 +870,7 @@ fn resolve_java_in_session(
     tree: Option<&Tree>,
     site: &ResolvedReferenceSite,
 ) -> BoundedResolution<JavaDefinitionResolution> {
+    session.type_names.activate(analyzer);
     let scope = AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
     // Java's tier ladder resolves the reference this site names, so the deep
@@ -728,18 +882,21 @@ fn resolve_java_in_session(
     let _deep = trace::DeepScope::enter(&site.text);
     if !session.observe_cancellation() {
         return finish_java(
+            analyzer,
             session,
             no_definition("java_resolution_cancelled", "Java resolution was cancelled"),
         );
     }
     let Some(java) = resolve_analyzer::<JavaAnalyzer>(analyzer) else {
         return finish_java(
+            analyzer,
             session,
             no_definition("java_analyzer_unavailable", "Java analyzer is unavailable"),
         );
     };
     let Some(tree) = tree else {
         return finish_java(
+            analyzer,
             session,
             no_definition("java_parse_failed", "Java source could not be parsed"),
         );
@@ -751,6 +908,7 @@ fn resolve_java_in_session(
         session.smallest_named_node_covering(root, site.focus_start_byte, site.focus_end_byte)
     else {
         return finish_java(
+            analyzer,
             session,
             no_definition(
                 "no_indexed_definition",
@@ -764,6 +922,7 @@ fn resolve_java_in_session(
 
     if is_java_declaration_or_import_name(node) {
         return finish_java(
+            analyzer,
             session,
             no_definition(
                 "declaration_or_import_site",
@@ -781,7 +940,8 @@ fn resolve_java_in_session(
                 let (outcome, evidence) = resolve_java_constructor_call(
                     analyzer, token, java, session, file, source, creation,
                 );
-                return session.finish_definition(JavaDefinitionResolution { outcome, evidence });
+                return session
+                    .finish_definition(analyzer, JavaDefinitionResolution { outcome, evidence });
             }
             resolve_java_type_reference(analyzer, java, session, file, source, node)
         }
@@ -812,12 +972,13 @@ fn resolve_java_in_session(
                                 let (outcome, evidence) = resolve_java_method_invocation(
                                     analyzer, token, session, file, source, root, parent,
                                 );
-                                session.finish_definition(JavaDefinitionResolution {
-                                    outcome,
-                                    evidence,
-                                })
+                                session.finish_definition(
+                                    analyzer,
+                                    JavaDefinitionResolution { outcome, evidence },
+                                )
                             }
                             Some(QualifiedAccessFocus::Qualifier) | None => finish_java(
+                                analyzer,
                                 session,
                                 resolve_java_bare_identifier(
                                     analyzer, token, java, session, file, source, root, node,
@@ -827,6 +988,7 @@ fn resolve_java_in_session(
                     }
                     "field_access" => {
                         return finish_java(
+                            analyzer,
                             session,
                             match qualified_access_focus(node, parent, &["object"], &["field"]) {
                                 Some(QualifiedAccessFocus::Qualifier) => {
@@ -850,6 +1012,7 @@ fn resolve_java_in_session(
                     }
                     "switch_label" => {
                         return finish_java(
+                            analyzer,
                             session,
                             resolve_java_switch_label(
                                 analyzer, token, java, session, file, source, root, node,
@@ -858,6 +1021,7 @@ fn resolve_java_in_session(
                     }
                     "method_reference" => {
                         return finish_java(
+                            analyzer,
                             session,
                             if java_method_reference_receiver_contains_focus(parent, node) {
                                 resolve_java_bare_identifier(
@@ -884,10 +1048,13 @@ fn resolve_java_in_session(
             ),
         ),
     };
-    session.finish_definition(JavaDefinitionResolution {
-        outcome,
-        evidence: call_evidence,
-    })
+    session.finish_definition(
+        analyzer,
+        JavaDefinitionResolution {
+            outcome,
+            evidence: call_evidence,
+        },
+    )
 }
 
 fn java_type_lookup_node_fqn(
@@ -905,6 +1072,7 @@ fn java_type_lookup_node_fqn(
         node.kind(),
         "type_identifier" | "scoped_type_identifier" | "generic_type"
     ) {
+        session.observe_peer_focused_type(analyzer, token, java, file, source, node);
         return java_type_from_node_with_context(
             analyzer, token, java, session, file, source, node,
         )
@@ -1147,15 +1315,15 @@ pub(crate) fn resolve_java_type_reference(
             return java_hierarchy_unavailable(&blame);
         }
     }
-    if let Some(outcome) =
-        java_default_import_intrinsic(java, token, session, file, source, node, normalized)
-    {
+    if let Some(outcome) = java_default_import_intrinsic(
+        analyzer, java, token, session, file, source, node, normalized,
+    ) {
         return outcome;
     }
     // `java_import_boundary_for_type` fuses the unresolved-import signal with the
     // workspace-type check; its negation is the workspace-internal gate.
     gated_boundary(
-        || !java_import_boundary_for_type(java, token, session, file, normalized),
+        || !java_import_boundary_for_type(analyzer, java, token, session, file, normalized),
         format!(
             "`{normalized}` appears to cross a Java import boundary not indexed in this workspace"
         ),
@@ -1174,7 +1342,12 @@ pub(crate) fn resolve_java_type_reference(
 /// enclosing class or anonymous class (JLS 8.5), or an unindexed single-type
 /// or on-demand import. Any of these shadows `java.lang`, so each fails
 /// closed and leaves the caller's absence or boundary answer in place.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "workspace and source lookup contexts are independent"
+)]
 fn java_default_import_intrinsic(
+    analyzer: &dyn IAnalyzer,
     java: &JavaAnalyzer,
     token: QueryToken<'_>,
     session: &JavaResolutionSession<'_>,
@@ -1249,7 +1422,7 @@ fn java_default_import_intrinsic(
         }
         current = owner;
     }
-    if java_import_boundary_for_type(java, token, session, file, normalized) {
+    if java_import_boundary_for_type(analyzer, java, token, session, file, normalized) {
         return None;
     }
     let canonical = entry.identity_spelling.to_owned();
@@ -1385,19 +1558,25 @@ fn java_explicit_scoped_type_reference(
             UnindexedClaim::external_boundary(normalized, ClaimSubjectRole::Type),
         ));
     }
-    if java_scoped_type_qualifier_resolves_in_source(session, token, java, file, source, scoped) {
+    if java_scoped_type_qualifier_resolves_in_source(
+        analyzer, session, token, java, file, source, scoped,
+    ) {
         return Some(no_definition(
             "no_indexed_definition",
             format!("`{normalized}` did not resolve to an indexed Java type"),
         ));
     }
     let qualifier_is_in_workspace = java_scoped_type_qualifier_text(session, scoped, source)
-        .is_some_and(|qualifier| java_workspace_package_exists(support, qualifier));
+        .is_some_and(|qualifier| {
+            let exists = java_workspace_package_exists(support, qualifier);
+            session.observe_peer_package(analyzer, qualifier);
+            exists
+        });
     // The `!qualifier_is_in_workspace` disjunct is the #1089 workspace-namespace
     // check, so the negation of the whole condition is the workspace gate.
     Some(gated_boundary(
         || {
-            !java_import_boundary_for_type(java, token, session, file, normalized)
+            !java_import_boundary_for_type(analyzer, java, token, session, file, normalized)
                 && qualifier_is_in_workspace
         },
         format!(
@@ -1465,7 +1644,8 @@ fn java_file_then_qualified_nested_type_candidates(
     node: Node<'_>,
     normalized: &str,
 ) -> JavaQualifiedNestedCandidates {
-    let candidates = session.resolve_type_name_candidates_in_file(token, java, file, normalized);
+    let candidates =
+        session.resolve_type_name_candidates_in_file(analyzer, token, java, file, normalized);
     if !candidates.is_empty() {
         return JavaQualifiedNestedCandidates::Candidates(candidates);
     }
@@ -1608,6 +1788,7 @@ fn shared_implicit_resource_close(
         ReceiverAnalysisBudget::default(),
         request.cancellation,
     );
+    session.type_names.activate(request.analyzer);
     let root = request.tree.root_node();
     let binding = java_bound_method_invocation_binding(
         request.analyzer,
@@ -1631,10 +1812,13 @@ fn shared_implicit_resource_close(
             arity: 0,
         },
     );
-    session.finish_definition(JavaDefinitionResolution {
-        outcome: binding.outcome,
-        evidence: binding.evidence,
-    })
+    session.finish_definition(
+        request.analyzer,
+        JavaDefinitionResolution {
+            outcome: binding.outcome,
+            evidence: binding.evidence,
+        },
+    )
 }
 
 fn implicit_resource_close_resolution(
@@ -3455,7 +3639,8 @@ fn java_candidate_applicability(
     let Some(site) = call_site else {
         return arity_result;
     };
-    if let Some(strict) = java_strict_primitive_applicability(analyzer, &arity_result.winners, site)
+    if let Some(strict) =
+        java_strict_primitive_applicability(analyzer, session, &arity_result.winners, site)
     {
         return arity_result.then(strict);
     }
@@ -3502,6 +3687,7 @@ fn java_candidate_applicability(
 /// is not a readable primitive expression and the arity answer stands.
 fn java_strict_primitive_applicability(
     analyzer: &dyn IAnalyzer,
+    session: &JavaResolutionSession<'_>,
     candidates: &[CodeUnit],
     call_site: JavaCallSite<'_, '_>,
 ) -> Option<ApplicabilityOutcome> {
@@ -3520,6 +3706,7 @@ fn java_strict_primitive_applicability(
                 node,
                 call_site.source,
                 call_site.remaining,
+                &session.type_names,
             )
         })
         .collect::<Option<Vec<_>>>()?;
@@ -3772,6 +3959,8 @@ fn java_source_reference_applicability(
                         _ => return None,
                     }
                 }
+                self.session
+                    .observe_peer_supertypes(self.analyzer, self.token, self.java, &unit);
                 if self.java.raw_supertypes_of(&unit).len() != type_nodes.len() {
                     return None;
                 }
@@ -3990,6 +4179,7 @@ fn java_source_reference_applicability(
                 call_site.file,
                 *node,
                 call_site.source,
+                &session.type_names,
             )
         })
         .collect::<Option<Vec<_>>>()?;
@@ -4007,6 +4197,7 @@ fn java_source_reference_applicability(
             candidate,
             tree.root_node(),
             source,
+            &session.type_names,
         )?);
     }
     // Phase-specific rejection evidence for expanded source varargs is not
@@ -4453,7 +4644,7 @@ fn java_unresolved_receiver_outcome(
     let spelling = format!("{}.{}", java_node_text(object, source), member);
     let java = resolve_analyzer::<JavaAnalyzer>(analyzer);
     let imported_bound = java.and_then(|java| {
-        java_imported_receiver_bound(java, token, session, file, source, root, object)
+        java_imported_receiver_bound(analyzer, java, token, session, file, source, root, object)
     });
     // Pin one model snapshot before resolving the receiver, then use the
     // same authority for its inherited family and selected record.
@@ -4504,7 +4695,7 @@ fn java_unresolved_receiver_outcome(
         let cancellation = java.active_query_cancellation();
         let pattern_names = java_identity_pattern_names(java, session, source, object, cancellation.as_ref())?;
         let identity_support = brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::AnalyzerDefinitionLookup::new(analyzer, Language::Java);
-        let identity_session = JavaResolutionSession::bounded(&identity_support, ReceiverAnalysisBudget::default(), cancellation.as_ref());
+        let identity_session = JavaResolutionSession::bounded(&identity_support, ReceiverAnalysisBudget::default(), cancellation.as_ref()).with_type_names(&session.type_names);
         let session = &identity_session;
         let receiver_type = java_independent_instance_receiver_type(session, file, source, root, object, &pattern_names)?;
         if !java_identity_written_type_closed(analyzer, token, java, session, file, source, receiver_type) { return None; }
@@ -4873,8 +5064,11 @@ fn java_resolve_type_with_selected_jdk(
     site: Option<&UseSite<'_>>,
     session: &JavaResolutionSession<'_>,
 ) -> TypeNameOutcome {
-    java.resolve_type_name_outcome_at(
+    java_resolve_type_with_jdk_snapshot(
+        analyzer,
         token,
+        java,
+        session,
         crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
         file,
         name,
@@ -4885,6 +5079,57 @@ fn java_resolve_type_with_selected_jdk(
         session.provider_stop.set(Some(stop));
         TypeNameOutcome::Stopped
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn java_resolve_type_with_jdk_snapshot(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    java: &JavaAnalyzer,
+    session: &JavaResolutionSession<'_>,
+    models: crate::analyzer::jvm::external::ConsumedJvmModels,
+    file: &ProjectFile,
+    name: &JavaTypeName,
+    identity: Option<&crate::analyzer::jvm::external::SelectedJdkIdentity>,
+    site: Option<&UseSite<'_>>,
+) -> Result<TypeNameOutcome, brokk_bifrost_jvm::ExternalDataStop> {
+    session.observe_peer_type(analyzer, token, java, file, &name.render());
+    java.resolve_type_name_outcome_at(
+        token,
+        models,
+        file,
+        name,
+        identity,
+        site,
+        &session.type_names,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn java_resolve_optional_type_with_jdk_snapshot(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    java: &JavaAnalyzer,
+    session: &JavaResolutionSession<'_>,
+    models: crate::analyzer::jvm::external::ConsumedJvmModels,
+    file: &ProjectFile,
+    raw_name: &str,
+    identity: Option<&crate::analyzer::jvm::external::SelectedJdkIdentity>,
+    site: Option<&UseSite<'_>>,
+) -> Result<Option<JavaTypeResolution>, brokk_bifrost_jvm::ExternalDataStop> {
+    let Some(name) = JavaTypeName::from_normalized_spelling(raw_name) else {
+        return Ok(None);
+    };
+    Ok(
+        match java_resolve_type_with_jdk_snapshot(
+            analyzer, token, java, session, models, file, &name, identity, site,
+        )? {
+            TypeNameOutcome::Resolved(resolution) => Some(resolution),
+            TypeNameOutcome::BoundMiss | TypeNameOutcome::Stopped | TypeNameOutcome::Unbound => {
+                None
+            }
+        },
+    )
 }
 
 #[expect(
@@ -4901,6 +5146,14 @@ fn java_resolve_member_with_selected_jdk(
     kind: JvmMemberKind,
     session: &JavaResolutionSession<'_>,
 ) -> Option<crate::analyzer::jvm::external::JvmExternalMember> {
+    if let Some(parsed) = JavaTypeName::from_normalized_spelling(name) {
+        let mut parts = vec![parsed.first().to_owned()];
+        parts.extend_from_slice(parsed.rest());
+        parts.pop();
+        if let Some(owner) = JavaTypeName::from_components(parts) {
+            session.observe_peer_type(analyzer, token, java, file, &owner.render());
+        }
+    }
     java.resolve_member_name_at(
         token,
         crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
@@ -4909,6 +5162,7 @@ fn java_resolve_member_with_selected_jdk(
         java.selected_jdk_identity_for_file(analyzer, file).as_ref(),
         site,
         kind,
+        &session.type_names,
     )
     .unwrap_or_else(|stop| {
         session.provider_stop.set(Some(stop));
@@ -5870,7 +6124,9 @@ fn java_external_call_return_type_fqn(
         })
     };
     if let Some(brokk_bifrost_analysis::analyzer::semantic_model::TypeRef::Named { name, .. }) =
-        java_selected_external_invocation_return_type(analyzer, file, source, call, &owner, &member)
+        java_selected_external_invocation_return_type(
+            analyzer, file, source, call, &owner, &member, session,
+        )
         && !name.is_empty()
     {
         return Some(JavaExternalCallReturn {
@@ -6058,7 +6314,9 @@ pub(crate) fn java_external_invocation_return_type(
         call,
         JAVA_CHAINED_RECEIVER_LIMIT,
     )?;
-    java_selected_external_invocation_return_type(java, file, source, call, &owner, &member)
+    java_selected_external_invocation_return_type(
+        java, file, source, call, &owner, &member, session,
+    )
 }
 
 /// Derive a formal or return type witness from the written invocation's owner.
@@ -6111,6 +6369,7 @@ fn java_selected_external_invocation_return_type(
     call: Node<'_>,
     owner: &JavaExternalOwner,
     member: &crate::analyzer::jvm::external::JvmExternalMember,
+    session: &JavaResolutionSession<'_>,
 ) -> Option<brokk_bifrost_analysis::analyzer::semantic_model::TypeRef> {
     if !owner.receiver_proven {
         return None;
@@ -6135,8 +6394,14 @@ fn java_selected_external_invocation_return_type(
         .named_children(&mut cursor)
         .filter(|actual| !actual.is_extra())
         .map(|actual| {
-            crate::analyzer::java::legacy_static_argument_type(analyzer, file, actual, source)
-                .unwrap_or(brokk_bifrost_analysis::analyzer::semantic_model::TypeRef::Unknown)
+            crate::analyzer::java::legacy_static_argument_type(
+                analyzer,
+                file,
+                actual,
+                source,
+                &session.type_names,
+            )
+            .unwrap_or(brokk_bifrost_analysis::analyzer::semantic_model::TypeRef::Unknown)
         })
         .collect::<Vec<_>>();
     let instance_receiver = matches!(owner.form, JavaExternalReceiverForm::BoundValue);
@@ -6332,7 +6597,11 @@ fn java_external_call_actual_types(
             }
         }
         let ty = crate::analyzer::java::legacy_static_argument_with_provenance(
-            analyzer, file, expression, source,
+            analyzer,
+            file,
+            expression,
+            source,
+            &session.type_names,
         )?;
         if matches!(ty.ty, TypeRef::Unknown) {
             return None;
@@ -6550,7 +6819,12 @@ fn java_owner_of_external_type(
 /// here is by construction one that resolved to no indexed class. The import
 /// tier is what separates a boundary from a misspelling: a bound with no import
 /// behind it stays a plain miss.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "workspace and source lookup contexts are independent"
+)]
 fn java_imported_receiver_bound(
+    analyzer: &dyn IAnalyzer,
     java: &JavaAnalyzer,
     token: QueryToken<'_>,
     session: &JavaResolutionSession<'_>,
@@ -6567,7 +6841,7 @@ fn java_imported_receiver_bound(
     brokk_bifrost_jvm::java::graph_support::java_type_parameter_bounds(parameter)
         .into_iter()
         .map(|bound| normalize_java_type_text(java_node_text(bound, source)))
-        .find(|bound| java_import_boundary_for_type(java, token, session, file, bound))
+        .find(|bound| java_import_boundary_for_type(analyzer, java, token, session, file, bound))
         .map(str::to_owned)
 }
 
@@ -6622,7 +6896,8 @@ fn resolve_java_bare_identifier(
             }
             JavaContextualTypeOutcome::Unbound | JavaContextualTypeOutcome::OpenSupertype(_) => {}
         }
-        let candidates = session.resolve_type_name_candidates_in_file(token, java, file, name);
+        let candidates =
+            session.resolve_type_name_candidates_in_file(analyzer, token, java, file, name);
         if !candidates.is_empty() {
             return candidates_outcome(candidates);
         }
@@ -6824,7 +7099,7 @@ fn java_bare_name_static_import_or_boundary(
     }
     // Workspace gate is the negation of the fused import-boundary predicate.
     gated_boundary(
-        || !java_import_boundary_for_type(java, token, session, file, name),
+        || !java_import_boundary_for_type(analyzer, java, token, session, file, name),
         format!("`{name}` appears to cross a Java import boundary not indexed in this workspace"),
         // A bare name falls through the variable, member and type tiers before
         // reaching this gate, so its unit kind is not pinned down.
@@ -7452,6 +7727,7 @@ fn java_static_imported_workspace_fields(
     file: &ProjectFile,
     name: &str,
 ) -> Vec<CodeUnit> {
+    session.record_static_member(token, java, file, name);
     let support: &dyn BoundedDefinitionLookup = session;
     let file_package = java.package_name_of(file).unwrap_or_default();
     let mut fields = Vec::new();
@@ -7847,10 +8123,20 @@ fn java_receiver_types_for_java(
             if let Some(field) =
                 java_static_imported_workspace_field(analyzer, token, session, file, name)
             {
-                return java_field_declared_type(analyzer, token, java, session, None, &field)
-                    .map(JavaReceiverType::plain)
-                    .into_iter()
-                    .collect();
+                let Some(owner) = session.parent_of(analyzer, &field) else {
+                    return Vec::new();
+                };
+                return java_field_declared_type(
+                    analyzer,
+                    token,
+                    java,
+                    session,
+                    Some(&owner),
+                    &field,
+                )
+                .map(JavaReceiverType::plain)
+                .into_iter()
+                .collect();
             }
             java_type_text_with_context(analyzer, token, java, session, file, source, name, object)
                 .map(JavaReceiverType::plain)
@@ -7977,8 +8263,7 @@ fn java_field_access_type(
 /// witness 3e6b7efe is exactly this: `configuration.command` is declared
 /// `CCommand`, a type in the owner's package that the reading file never
 /// imports, so typing the receiver against the reading file left the switch
-/// selector unknown (#2043). `owner` is the type the field was read through,
-/// when there is one; a field reached by a static import has none.
+/// selector unknown (#2043). `owner` seeds lookup in the field declaration's enclosing class.
 fn java_field_declared_type(
     analyzer: &dyn IAnalyzer,
     token: QueryToken<'_>,
@@ -8008,11 +8293,21 @@ fn java_field_declared_type(
         | JavaContextualTypeOutcome::ShadowedByTypeParameter => None,
         JavaContextualTypeOutcome::OpenSupertype(open) => {
             session.note_open_supertype(analyzer, &open, normalized);
-            session.resolve_type_name_in_file(token, java, field_unit.source(), normalized)
+            session.resolve_type_name_in_file(
+                analyzer,
+                token,
+                java,
+                field_unit.source(),
+                normalized,
+            )
         }
-        JavaContextualTypeOutcome::Unbound => {
-            session.resolve_type_name_in_file(token, java, field_unit.source(), normalized)
-        }
+        JavaContextualTypeOutcome::Unbound => session.resolve_type_name_in_file(
+            analyzer,
+            token,
+            java,
+            field_unit.source(),
+            normalized,
+        ),
     }
 }
 
@@ -8361,8 +8656,16 @@ fn java_resolve_captured_name(
         return local_type;
     }
     let package = java.cached_package_name(file).unwrap_or_default();
+    let written = name.path().join(".");
     let mut scope_depth = name.lexical_scope().len();
     loop {
+        // Lexical depths above zero name member classes of enclosing
+        // declarations, which shadow every file-level tier (JLS 6.4.1, 8.5).
+        // Only the depth-zero same-package/default-package lookup logs the
+        // written name here; the file-level import fallback below logs itself.
+        if scope_depth == 0 {
+            session.observe_peer_type(analyzer, token, java, file, &written);
+        }
         let mut components = Vec::new();
         if !package.is_empty() {
             components.push(package.as_ref());
@@ -8385,13 +8688,14 @@ fn java_resolve_captured_name(
         }
         scope_depth -= 1;
     }
-    let written = name.path().join(".");
-    if let Some(unit) = session.resolve_type_name_in_file(token, java, file, &written) {
+    if let Some(unit) = session.resolve_type_name_in_file(analyzer, token, java, file, &written) {
         return Some(unit);
     }
     for split in 1..name.path().len() {
         let prefix = name.path()[..split].join(".");
-        let Some(mut owner) = session.resolve_type_name_in_file(token, java, file, &prefix) else {
+        let Some(mut owner) =
+            session.resolve_type_name_in_file(analyzer, token, java, file, &prefix)
+        else {
             continue;
         };
         let mut resolved = true;
@@ -8995,6 +9299,7 @@ fn java_enclosing_scoped_type_identifier<'tree>(
 }
 
 fn java_scoped_type_qualifier_resolves_in_source(
+    analyzer: &dyn IAnalyzer,
     session: &JavaResolutionSession<'_>,
     token: QueryToken<'_>,
     java: &JavaAnalyzer,
@@ -9003,7 +9308,9 @@ fn java_scoped_type_qualifier_resolves_in_source(
     scoped: Node<'_>,
 ) -> bool {
     java_scoped_type_qualifier_text(session, scoped, source)
-        .and_then(|qualifier| session.resolve_type_name_in_file(token, java, file, qualifier))
+        .and_then(|qualifier| {
+            session.resolve_type_name_in_file(analyzer, token, java, file, qualifier)
+        })
         .is_some()
 }
 
@@ -9075,6 +9382,8 @@ impl WorkspaceMemberTypeEnv for SessionMemberTypeEnv<'_, '_, '_> {
     }
 
     fn raw_supertypes_of(&self, unit: &CodeUnit) -> Vec<String> {
+        self.session
+            .observe_peer_supertypes(self.analyzer, self.token, self.java, unit);
         let mut raw = self.java.raw_supertypes_of(unit);
         if let Some(implicit) = implicit_supertype_at_site(self.java, unit, self.site) {
             if let Err(stop) = self.external.get() {
@@ -9127,8 +9436,13 @@ impl WorkspaceMemberTypeEnv for SessionMemberTypeEnv<'_, '_, '_> {
         file: &ProjectFile,
         normalized: &str,
     ) -> Vec<CodeUnit> {
-        self.session
-            .resolve_type_name_candidates_in_file(self.token, self.java, file, normalized)
+        self.session.resolve_type_name_candidates_in_file(
+            self.analyzer,
+            self.token,
+            self.java,
+            file,
+            normalized,
+        )
     }
 
     fn direct_hierarchy_ancestors(&self, unit: &CodeUnit) -> Result<Vec<CodeUnit>, ()> {
@@ -9136,6 +9450,8 @@ impl WorkspaceMemberTypeEnv for SessionMemberTypeEnv<'_, '_, '_> {
             if !self.session.charge_hierarchy_expansion() {
                 return Err(());
             }
+            self.session
+                .observe_peer_supertypes(self.analyzer, self.token, self.java, unit);
             let ancestors = self.java.legacy_direct_ancestors(unit);
             if !self.session.observe_cancellation() || self.session.is_stopped() {
                 return Err(());
@@ -9159,6 +9475,8 @@ impl WorkspaceMemberTypeEnv for SessionMemberTypeEnv<'_, '_, '_> {
     }
 
     fn direct_external_supertypes(&self, unit: &CodeUnit) -> Result<DirectExternalSupertypes, ()> {
+        self.session
+            .observe_peer_supertypes(self.analyzer, self.token, self.java, unit);
         resolve_java_direct_external_supertypes(
             self.java,
             self.token,
@@ -9166,6 +9484,7 @@ impl WorkspaceMemberTypeEnv for SessionMemberTypeEnv<'_, '_, '_> {
             None,
             unit,
             implicit_supertype_at_site(self.java, unit, self.site),
+            &self.session.type_names,
         )
     }
 
@@ -9203,6 +9522,9 @@ fn java_contextual_type_at_site(
     let Some(parsed) = JavaTypeName::from_normalized_spelling(normalized) else {
         return JavaContextualTypeOutcome::Unbound;
     };
+    // File-level lookups log `normalized` when contextual resolution leaves it
+    // unbound. A lexical or member binding shadows every file-level tier (JLS
+    // 6.4.1, 8.5), so it is not checked against a Scala/Kotlin peer (#22190).
     let local_type = java_local_type_in_scope(
         analyzer,
         session,
@@ -9251,7 +9573,7 @@ fn java_file_level_unique_type(
     normalized: &str,
     site: Option<(&str, Node<'_>)>,
 ) -> Option<CodeUnit> {
-    let resolved = session.resolve_type_name_in_file(token, java, file, normalized)?;
+    let resolved = session.resolve_type_name_in_file(analyzer, token, java, file, normalized)?;
     // The workspace resolver cannot see the external surface. A simple name it
     // finds through an on-demand import competes with the other on-demand
     // candidates, `java.lang` included (JLS 6.4.1), and two different types
@@ -9262,7 +9584,7 @@ fn java_file_level_unique_type(
             .iter()
             .any(|import| import.is_wildcard)
         && session.observe_external_result(java_type_name_is_ambiguous(
-            analyzer, token, java, file, normalized, site,
+            analyzer, token, java, session, file, normalized, site,
         ))?
     {
         return None;
@@ -9335,6 +9657,7 @@ fn java_type_name_is_ambiguous(
     analyzer: &dyn IAnalyzer,
     token: QueryToken<'_>,
     java: &JavaAnalyzer,
+    session: &JavaResolutionSession<'_>,
     file: &ProjectFile,
     name: &str,
     site: Option<(&str, Node<'_>)>,
@@ -9348,8 +9671,11 @@ fn java_type_name_is_ambiguous(
         node,
     });
     Ok(!matches!(
-        java.resolve_type_name_outcome_at(
+        java_resolve_type_with_jdk_snapshot(
+            analyzer,
             token,
+            java,
+            session,
             crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
             file,
             &name,
@@ -9871,6 +10197,7 @@ fn java_expression_type_text(
         "identifier" => {
             let name = java_node_text(expression, source);
             java_identifier_type_text_before(
+                analyzer,
                 session,
                 token,
                 java,
@@ -9924,6 +10251,7 @@ fn java_expression_type_text(
 
 #[allow(clippy::too_many_arguments)]
 fn java_identifier_type_text_before(
+    analyzer: &dyn IAnalyzer,
     session: &JavaResolutionSession<'_>,
     token: QueryToken<'_>,
     java: &JavaAnalyzer,
@@ -9979,7 +10307,7 @@ fn java_identifier_type_text_before(
     }
     if found.is_none()
         && session
-            .resolve_type_name_in_file(token, java, file, name)
+            .resolve_type_name_in_file(analyzer, token, java, file, name)
             .is_some()
     {
         found = Some(name.to_string());
@@ -10853,6 +11181,7 @@ fn java_hierarchy_supertype_coverage(
         if !session.observe_cancellation() {
             return JavaHierarchySupertypeCoverage::Unknown;
         }
+        session.observe_peer_supertypes(analyzer, token, java, &unit);
         for raw in java.raw_supertypes_of(&unit) {
             let normalized = normalize_java_type_text(&raw);
             let parent_seed = session.parent_of(analyzer, &unit);
@@ -10885,7 +11214,7 @@ fn java_hierarchy_supertype_coverage(
                 | JavaContextualTypeOutcome::ShadowedByTypeParameter
                 | JavaContextualTypeOutcome::Unbound => {
                     if session
-                        .resolve_type_name_in_file(token, java, unit.source(), normalized)
+                        .resolve_type_name_in_file(analyzer, token, java, unit.source(), normalized)
                         .is_none()
                     {
                         return JavaHierarchySupertypeCoverage::Unindexed;
@@ -11154,6 +11483,7 @@ fn java_static_import_candidates(
             evidence: CallEvidence::default(),
         };
     };
+    session.record_static_member(token, java, file, member);
     let mut candidates = Vec::new();
     let mut single_candidates = Vec::new();
     let mut external_owners = HashSet::default();
@@ -11485,6 +11815,7 @@ pub(crate) fn expand_java_external_static_import_callee(
             Language::Java,
         );
     let session = JavaResolutionSession::unbounded(&support);
+    session.type_names.activate(analyzer);
     let resolution = java_static_import_candidates(
         analyzer,
         scope.token(),
@@ -11500,6 +11831,9 @@ pub(crate) fn expand_java_external_static_import_callee(
     {
         return None;
     }
+    if session.peer_downgrade(analyzer).is_some() || session.is_stopped() {
+        return None;
+    }
     let proof = resolution.evidence.exact_external_call?;
     let identity = resolution.evidence.external_callee_identity?;
     // The evidence carries the selected JDK artifact only when it agrees with
@@ -11508,6 +11842,7 @@ pub(crate) fn expand_java_external_static_import_callee(
 }
 
 fn java_import_boundary_for_type(
+    analyzer: &dyn IAnalyzer,
     java: &JavaAnalyzer,
     token: QueryToken<'_>,
     session: &JavaResolutionSession<'_>,
@@ -11526,14 +11861,20 @@ fn java_import_boundary_for_type(
         }
         if import.is_wildcard {
             let package = path.render_segments(".");
-            if !package.is_empty() && !java_workspace_package_exists(support, &package) {
-                return true;
+            if !package.is_empty() {
+                let exists = java_workspace_package_exists(support, &package);
+                session.observe_peer_package(analyzer, &package);
+                if !exists {
+                    return true;
+                }
             }
             continue;
         }
         if path.segments.last().map(String::as_str) == Some(name) {
             let package = path.segments[..path.segments.len() - 1].join(".");
-            return !java_workspace_package_exists(support, &package);
+            let missing = !java_workspace_package_exists(support, &package);
+            session.observe_peer_package(analyzer, &package);
+            return missing;
         }
     }
     false
@@ -11740,6 +12081,225 @@ mod canonical_constructor_tests {
             .find(|unit| unit.is_class() && unit.identifier() == identifier)
             .expect("written Java owner");
         (java, file, owner)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22013: first peer language must invalidate a warm Java answer without SQL on absent delegates"
+    )]
+    fn pure_java_recorded_peer_questions_issue_no_sql() {
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("App.java", "class App {} ")
+            .build();
+        let java = JavaAnalyzer::new(project.project_dyn());
+        let support = AnalyzerDefinitionLookup::new(&java, Language::Java);
+        let session = JavaResolutionSession::unbounded(&support);
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            java.inner().analyzer_store().as_ref(),
+        );
+        let trace = brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::begin_production_general_sql_trace(store);
+        assert!(!session.fqn("App").is_empty());
+        brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::checkpoint_production_selected_sql_trace();
+        let (_, reads) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads(&java, || {
+                assert!(
+                    session
+                        .fqn_in_language("q.Widget", Language::Scala)
+                        .is_empty()
+                );
+                assert!(
+                    session
+                        .fqn_in_language("q.Widget", Language::Kotlin)
+                        .is_empty()
+                );
+            });
+        let sql = brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::finish_production_general_sql_trace(store);
+        drop(trace);
+        assert_eq!(
+            sql.statement_count(),
+            0,
+            "absent peer delegates issue no SQL"
+        );
+        assert!(
+            !reads.keys().is_empty(),
+            "the negative reads must be recorded"
+        );
+        eprintln!(
+            "#22013 absent peer SQL={} recorded_keys={}",
+            sql.statement_count(),
+            reads.keys().len()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22013: read capture made a pure-Java answer incomplete through the peer work budget"
+    )]
+    fn peer_name_capture_matches_uncaptured_long_names() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads;
+        use brokk_bifrost_analysis::analyzer::read_ledger::{IndexFamily, ReadKey};
+
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Use.java", "class Use {}")
+            .build();
+        let java = JavaAnalyzer::new(project.project_dyn());
+        let support = AnalyzerDefinitionLookup::new(&java, Language::Java);
+        let scope = AnalyzerQueryScope::new(&java);
+        for count in [90, 91, 100] {
+            let parts: Vec<String> = (0..count).map(|n| format!("Name{n}")).collect();
+            let name = parts.join(".");
+            let plain = JavaResolutionSession::unbounded(&support);
+            plain.observe_peer_type(
+                &java,
+                scope.token(),
+                &java,
+                &project.file("Use.java"),
+                &name,
+            );
+            let plain_doubt = plain.peer_downgrade(&java);
+            let captured = JavaResolutionSession::unbounded(&support);
+            let (captured_doubt, reads) = capture_query_reads(&java, || {
+                captured.observe_peer_type(
+                    &java,
+                    scope.token(),
+                    &java,
+                    &project.file("Use.java"),
+                    &name,
+                );
+                captured.peer_downgrade(&java)
+            });
+            assert!(
+                plain_doubt.is_none() && captured_doubt.is_none(),
+                "{count} segments"
+            );
+            assert!(!captured.type_names.state().names.is_empty());
+            for part in &parts {
+                for key in [part.clone(), format!("{part}$")] {
+                    assert!(
+                        reads
+                            .keys()
+                            .contains(&ReadKey::index(IndexFamily::DefinitionIdentifier, key))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22013: peer-name observation consumed the Java scope budget"
+    )]
+    fn peer_name_observation_does_not_charge_scope_budget() {
+        let project = InlineTestProject::new()
+            .file("Use.java", "class Use {}")
+            .file("q/Other.scala", "package q\nclass Other")
+            .build();
+        let workspace =
+            project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+        let analyzer = workspace.analyzer();
+        let scala = brokk_bifrost_analysis::analyzer::resolve_analyzer::<
+            crate::analyzer::scala::ScalaAnalyzer,
+        >(analyzer)
+        .expect("Scala peer delegate");
+        assert!(brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::ForwardQueryProvider::forward_definition_sources_may_exist(scala));
+        let java =
+            brokk_bifrost_analysis::analyzer::resolve_analyzer::<JavaAnalyzer>(analyzer).unwrap();
+        let support = AnalyzerDefinitionLookup::new(analyzer, Language::Java);
+        let session = JavaResolutionSession::new(
+            &support,
+            ResolutionSession::bounded_with_total_work(ReceiverAnalysisBudget::default(), 1, None),
+            true,
+        );
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let (result, _) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads(analyzer, || {
+                session.observe_peer_type(
+                    analyzer,
+                    scope.token(),
+                    java,
+                    &project.file("Use.java"),
+                    "Missing",
+                );
+                assert!(session.peer_downgrade(analyzer).is_none());
+                session.finish(())
+            });
+        assert!(!session.is_stopped());
+        assert!(matches!(result, BoundedResolution::Complete { .. }));
+        assert!(!session.type_names.state().names.is_empty());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22013: cancellation during a peer identifier batch must not publish a Java answer"
+    )]
+    fn peer_identifier_batch_cancellation_stops_answer() {
+        struct CancelDuringBatch<'a>(&'a CancellationToken);
+        impl BoundedDefinitionLookup for CancelDuringBatch<'_> {
+            fn fqn(&self, _: &str) -> Vec<CodeUnit> {
+                unreachable!()
+            }
+            fn fqn_in_language(&self, _: &str, _: Language) -> Vec<CodeUnit> {
+                unreachable!()
+            }
+            fn file_identifier(&self, _: &ProjectFile, _: &str) -> Vec<CodeUnit> {
+                unreachable!()
+            }
+            fn fqn_direct_children(&self, _: &str) -> Vec<CodeUnit> {
+                unreachable!()
+            }
+            fn package_exists(&self, _: &str) -> bool {
+                unreachable!()
+            }
+            fn package_exists_in_language(&self, _: &str, _: Language) -> bool {
+                unreachable!()
+            }
+            fn fqn_prefix_exists(&self, _: &str) -> bool {
+                unreachable!()
+            }
+            fn identifiers_in_language(
+                &self,
+                _: Language,
+                _: &[String],
+            ) -> std::io::Result<Vec<CodeUnit>> {
+                self.0.cancel();
+                Ok(Vec::new())
+            }
+        }
+        let project = InlineTestProject::new()
+            .file("Use.java", "class Use {}")
+            .file("q/Other.scala", "package q\nclass Other")
+            .build();
+        let workspace =
+            project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+        let analyzer = workspace.analyzer();
+        let scala = brokk_bifrost_analysis::analyzer::resolve_analyzer::<
+            crate::analyzer::scala::ScalaAnalyzer,
+        >(analyzer)
+        .expect("Scala peer delegate");
+        assert!(brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::ForwardQueryProvider::forward_definition_sources_may_exist(scala));
+        let java =
+            brokk_bifrost_analysis::analyzer::resolve_analyzer::<JavaAnalyzer>(analyzer).unwrap();
+        let cancellation = CancellationToken::new();
+        let support = CancelDuringBatch(&cancellation);
+        let session = JavaResolutionSession::bounded(
+            &support,
+            ReceiverAnalysisBudget::default(),
+            Some(&cancellation),
+        );
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let (result, _) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads(analyzer, || {
+                session.observe_peer_type(
+                    analyzer,
+                    scope.token(),
+                    java,
+                    &project.file("Use.java"),
+                    "Widget",
+                );
+                assert!(session.peer_downgrade(analyzer).is_none());
+                session.finish_reported(())
+            });
+        assert!(matches!(result, BoundedResolution::Cancelled { .. }));
     }
 
     #[test]

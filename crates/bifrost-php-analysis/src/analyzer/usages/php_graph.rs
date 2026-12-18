@@ -8,6 +8,7 @@
 mod shared;
 
 use brokk_bifrost_analysis::analyzer::read_ledger::ReadKey;
+use brokk_bifrost_analysis::analyzer::usages::inverted_edges::RootedUsageEdges;
 use brokk_bifrost_analysis::analyzer::workspace_authority::{
     ReplayingMemo, ReplayingMemoEntry, memo_attribution,
 };
@@ -372,7 +373,7 @@ pub(crate) fn build_rooted_php_usage_edges<F>(
     analyzer: &dyn IAnalyzer,
     callers: &HashSet<String>,
     keep_file: F,
-) -> Option<UsageEdges>
+) -> Option<RootedUsageEdges>
 where
     F: Fn(&ProjectFile) -> bool + Sync,
 {

@@ -1805,6 +1805,23 @@ impl Project for RevisionImageProject {
             |source| source.as_ref().map(|source| source.oid()),
         )
     }
+
+    fn read_file_snapshot_limited(
+        &self,
+        file: &ProjectFile,
+        max_bytes: usize,
+    ) -> std::io::Result<Option<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot>> {
+        self.project_reads.source(
+            self.as_project(),
+            file,
+            || {
+                Ok(self
+                    .tree_bytes_limited(file, max_bytes)?
+                    .map(brokk_bifrost_core::analyzer::project::ProjectFileSnapshot::disk))
+            },
+            |snapshot| snapshot.as_ref().map(|snapshot| snapshot.oid()),
+        )
+    }
 }
 
 impl RevisionImageProject {
@@ -6511,6 +6528,43 @@ mod tree_project_tests {
             prove_path_absent(&analyzer, Language::Ruby, "Missing.rb", || None, None),
             Ok(()),
             "a path the revision tree lacks stays absent"
+        );
+    }
+
+    #[test]
+    fn revision_image_bounded_raw_snapshot_reads_the_blob_within_the_bound() {
+        use brokk_bifrost_core::analyzer::project::ProjectFileSnapshot;
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let body = [0xff, 0x00, b'a', b'\n'];
+        let blob = db.write_blob(&body).unwrap();
+        let tree = db
+            .write_object(ObjectType::Tree, &tree_entry("100644", b"a.rs", blob))
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let project = RevisionImageProject::from_tree(
+            db,
+            tree.into(),
+            root.path().to_path_buf(),
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let file = ProjectFile::new(project.root().to_path_buf(), "a.rs");
+        let unbounded = project.read_file_snapshot(&file).unwrap();
+        assert_eq!(unbounded, ProjectFileSnapshot::disk(body.to_vec()));
+        assert_eq!(
+            project
+                .read_file_snapshot_limited(&file, body.len())
+                .unwrap(),
+            Some(unbounded)
+        );
+        assert_eq!(
+            project
+                .read_file_snapshot_limited(&file, body.len() - 1)
+                .unwrap(),
+            None
         );
     }
 }

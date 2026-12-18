@@ -2118,6 +2118,10 @@ where
     S: std::ops::Deref,
     S::Target: SelectedTypedFactSource,
 {
+    fn typed_selection_authority(&self) -> Option<[u8; 32]> {
+        None
+    }
+
     fn class_alias_source(
         &self,
         definition: SemanticId,
@@ -3818,7 +3822,7 @@ mod tests {
         // binder and function shape readers; #13601 adds the unseeded Rust root
         // classification; #16663 replaces the generated-items capability with
         // the generated-item scope rule and its discharge read.
-        assert_eq!(typed.len(), 136, "SelectedTypedFactSource: {typed:?}");
+        assert_eq!(typed.len(), 137, "SelectedTypedFactSource: {typed:?}");
         // selected_jvm_declaration_owner; #5658 adds two Python readers;
         // #11325 adds rust_builtin_derive_member; #5658 2b.1 adds five
         // hierarchy readers; #12241 adds the operator provider, selected type

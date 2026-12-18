@@ -343,7 +343,7 @@ fn report_missing_snapshot(
 /// is not an instance method or the call establishes no receiver convention,
 /// the port stays unbound and the caller reports Unknown instead of reading a
 /// different value as the lock.
-fn lock_input_value(
+pub(super) fn resolve_modeled_summary_input(
     handle: &crate::analyzer::semantic::ProcedureHandle,
     site: &crate::analyzer::semantic::SemanticCallSite,
     summary_has_receiver: bool,
@@ -373,7 +373,17 @@ fn lock_input_value(
                     }
                     first
                 }
-                None => usize::try_from(*ordinal).ok()?,
+                None => {
+                    use crate::analyzer::semantic::{ArgumentDomain, CallArgumentExpansion};
+                    if site.arguments.iter().any(|argument| {
+                        argument.keyword.is_some()
+                            || argument.expansion
+                                != CallArgumentExpansion::Direct(ArgumentDomain::Positional)
+                    }) {
+                        return None;
+                    }
+                    usize::try_from(*ordinal).ok()?
+                }
             };
             // A receiver-bearing target whose call proves no receiver route
             // (neither method syntax nor an explicit receiver argument) cannot
@@ -620,7 +630,7 @@ fn apply_member_match(
             else {
                 continue;
             };
-            let Some((value, lock_port)) = lock_input_value(
+            let Some((value, lock_port)) = resolve_modeled_summary_input(
                 &procedure.handle,
                 site,
                 selected.record.target.has_receiver,

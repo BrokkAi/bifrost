@@ -213,7 +213,21 @@ fn list_function_sources_with_selection(
                 .map(crate::result_incomplete::ToolResultIncomplete::from)
                 .collect()
         } else {
-            crate::result_incomplete::query_read_incomplete(&scope)
+            let mut items = crate::result_incomplete::query_read_incomplete(&scope);
+            let mut languages = analyzer.source_publication_incomplete_languages();
+            languages.sort();
+            languages.dedup();
+            for owner in languages {
+                let item = crate::result_incomplete::ToolResultIncomplete::from(
+                    QueryReadIncomplete::SemanticEvidenceUnavailable(
+                        format!("{owner:?} workspace source inventory is incomplete; some sources were not searched").into(),
+                    ),
+                );
+                if !items.contains(&item) {
+                    items.push(item);
+                }
+            }
+            items
         }
     };
     let mut by_file: HashMap<ProjectFile, Vec<(CodeUnit, Option<bool>)>> = HashMap::new();
@@ -683,6 +697,59 @@ mod tests {
                 },
             )
         })
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21944: an alternate header inventory was omitted from the partial-read witness"
+    )]
+    fn alternate_header_partial_inventory_marks_selected_batch_incomplete() {
+        let header =
+            "struct Outer { struct Inner { int value; } member; };\nint header_function(void);\n";
+        let project = InlineTestProject::new()
+            .file("common.h", header)
+            .file(
+                "one.c",
+                "#include \"common.h\"\nint one(void) { return 1; }\n",
+            )
+            .file(
+                "two.cpp",
+                "#include \"common.h\"\nint two() { return 2; }\n",
+            )
+            .file("clean.cpp", "int clean() { return 3; }\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let oid = Oid::hash_object(ObjectType::Blob, header.as_bytes())
+            .unwrap()
+            .to_string();
+        store.conn.execute(move |conn| {
+            let changed = conn.execute("UPDATE blob_meta SET parse_completeness='partial' WHERE blob_id IN (SELECT id FROM blobs WHERE blob_oid=?1 AND lang='cpp:c')", [&oid])?;
+            assert_eq!(changed, 1, "the C header reading must be published");
+            let normal: String = conn.query_row("SELECT m.parse_completeness FROM blob_meta m JOIN blobs b ON b.id=m.blob_id WHERE b.blob_oid=?1 AND b.lang='cpp'", [&oid], |row| row.get(0))?;
+            assert_eq!(normal, "complete");
+            Ok::<_, rusqlite::Error>(())
+        }).unwrap();
+        let result = list_function_sources(
+            analyzer,
+            ListFunctionSourcesParams {
+                paths: Some(vec!["common.h".into()]),
+                include_tests: true,
+            },
+        );
+        assert!(!result.incomplete.is_empty(), "{result:?}");
+        let healthy = list_function_sources(
+            analyzer,
+            ListFunctionSourcesParams {
+                paths: Some(vec!["clean.cpp".into()]),
+                include_tests: true,
+            },
+        );
+        assert!(healthy.incomplete.is_empty(), "{healthy:?}");
+        assert!(!healthy.records.is_empty(), "{healthy:?}");
     }
 
     #[test]

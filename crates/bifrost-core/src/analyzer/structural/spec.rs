@@ -11,7 +11,9 @@
 use super::callable::{CallSiteContext, CallSiteFacts};
 use super::edges::ReferenceEdgeSupport;
 use super::facts::{ArgumentMode, AssignmentShape, IntegerLiteralValue, Span};
-use super::kinds::{NormalizedKind, Role, RoleCoverage, RoleCoverageGap, RoleCoverageGaps};
+use super::kinds::{
+    KindRoleSupport, NormalizedKind, Role, RoleCoverage, RoleCoverageGap, RoleCoverageGaps,
+};
 use super::materialization::{DeclarationMaterializationSupport, SourceExportFacts};
 use super::occurrences::{
     Namespace, OccurrenceRole, OccurrenceRoleSupport, default_occurrence_namespace,
@@ -29,6 +31,169 @@ use crate::analyzer::tree_walk::ParentIndex;
 use crate::analyzer::{Language, Range};
 use crate::cancellation::CancellationToken;
 use tree_sitter::{Language as TsLanguage, Node};
+
+/// Compact exact kind/role lookup for repeated matcher checks.
+#[derive(Debug)]
+pub struct KindRoleCapabilityCache([u128; super::kinds::ALL_KINDS.len()]);
+
+impl KindRoleCapabilityCache {
+    pub const fn from_capabilities(caps: &[(NormalizedKind, Role, KindRoleSupport)]) -> Self {
+        assert!(super::kinds::PERSISTED_ROLES.len() <= 64);
+        let mut cache = Self([0; super::kinds::ALL_KINDS.len()]);
+        let mut i = 0;
+        while i < caps.len() {
+            let (kind, role, support) = caps[i];
+            assert!(support.valid_for_role(role), "invalid kind/role support");
+            assert!(
+                cache.support(kind, role).is_none(),
+                "duplicate kind/role capability"
+            );
+            let bits = match support {
+                KindRoleSupport::Total => 1,
+                KindRoleSupport::CheckedPerFact => 2,
+                KindRoleSupport::EmittedWithoutCoverage => 3,
+            };
+            cache.0[kind as usize] |= bits << (2 * role as u32);
+            i += 1;
+        }
+        cache
+    }
+    pub const fn support(&self, kind: NormalizedKind, role: Role) -> Option<KindRoleSupport> {
+        match (self.0[kind as usize] >> (2 * role as u32)) & 3 {
+            0 => None,
+            1 => Some(KindRoleSupport::Total),
+            2 => Some(KindRoleSupport::CheckedPerFact),
+            3 => Some(KindRoleSupport::EmittedWithoutCoverage),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Statically validated capabilities and their compact exact lookup.
+#[derive(Debug)]
+pub struct KindRoleCapabilityTable {
+    entries: &'static [(NormalizedKind, Role, KindRoleSupport)],
+    cache: KindRoleCapabilityCache,
+}
+impl KindRoleCapabilityTable {
+    pub const EMPTY: Self = Self::new(&[]);
+    pub const fn new(entries: &'static [(NormalizedKind, Role, KindRoleSupport)]) -> Self {
+        Self {
+            entries,
+            cache: KindRoleCapabilityCache::from_capabilities(entries),
+        }
+    }
+    pub const fn entries(&self) -> &'static [(NormalizedKind, Role, KindRoleSupport)] {
+        self.entries
+    }
+    pub const fn support(&self, kind: NormalizedKind, role: Role) -> Option<KindRoleSupport> {
+        self.cache.support(kind, role)
+    }
+
+    pub fn role_coverage_certified_for_fact(
+        &self,
+        primary: NormalizedKind,
+        secondary: Option<NormalizedKind>,
+        role: Role,
+    ) -> bool {
+        if !role.has_coverage() {
+            return false;
+        }
+        let mut kinds = std::iter::once(primary)
+            .chain(secondary)
+            .filter(|&kind| role.valid_for(kind))
+            .peekable();
+        kinds.peek().is_some()
+            && kinds.all(|kind| self.support(kind, role) == Some(KindRoleSupport::CheckedPerFact))
+    }
+}
+
+/// Shared interpretation of adapter kind/role capability declarations.
+#[derive(Clone, Copy)]
+pub struct KindRoleCapabilityView<'a> {
+    pub language: Language,
+    pub reachable: &'a [NormalizedKind],
+    pub table: Option<&'static KindRoleCapabilityTable>,
+    pub legacy_pairs: &'static [(NormalizedKind, Role)],
+    pub operator_values: &'static [(NormalizedKind, &'static str)],
+}
+
+impl<'a> KindRoleCapabilityView<'a> {
+    pub fn exact_owner_support(&self, kind: NormalizedKind, role: Role) -> Option<KindRoleSupport> {
+        self.table.and_then(|table| table.support(kind, role))
+    }
+
+    pub fn exact_owner_role_supported(
+        &self,
+        kind: NormalizedKind,
+        role: Role,
+        value: Option<&str>,
+    ) -> bool {
+        let pair = match self.table {
+            None => role.kind_capability_supported(kind, self.legacy_pairs),
+            Some(_) => {
+                !role.is_public()
+                    || !role.valid_for(kind)
+                    || self.exact_owner_support(kind, role).is_some()
+            }
+        };
+        pair || (role == Role::Operator
+            && value.is_some_and(|value| self.operator_values.contains(&(kind, value))))
+    }
+
+    pub fn kind_role_feature_supported(
+        &self,
+        kind: NormalizedKind,
+        role: Role,
+        value: Option<&str>,
+        if_emitted: bool,
+        via_broad: bool,
+    ) -> bool {
+        if if_emitted && !self.reachable.contains(&kind) {
+            return true;
+        }
+        if self.table.is_some()
+            && via_broad
+            && self.language == Language::Python
+            && kind == NormalizedKind::ComparisonChain
+            && matches!(role, Role::Left | Role::Right | Role::Operator)
+            && self.exact_owner_role_supported(NormalizedKind::Comparison, role, value)
+        {
+            return true;
+        }
+        self.exact_owner_role_supported(kind, role, value)
+    }
+
+    pub fn expanded_owner_feature_supported(
+        &self,
+        kind: NormalizedKind,
+        role: Role,
+        value: Option<&str>,
+    ) -> bool {
+        self.table.is_none() || self.kind_role_feature_supported(kind, role, value, true, true)
+    }
+
+    pub fn broad_owner_feature_supported(
+        &self,
+        kind: NormalizedKind,
+        role: Role,
+        value: Option<&str>,
+    ) -> bool {
+        self.kind_role_feature_supported(kind, role, value, self.table.is_some(), false)
+    }
+
+    pub fn exact_owner_absence_certified(
+        &self,
+        kind: NormalizedKind,
+        role: Role,
+        legacy: &[Role],
+    ) -> bool {
+        match self.table {
+            Some(_) => self.exact_owner_support(kind, role) == Some(KindRoleSupport::Total),
+            None => legacy.contains(&role),
+        }
+    }
+}
 
 pub const fn supports_role_without_iterable_or_element(role: Role) -> bool {
     !matches!(role, Role::Iterable | Role::Element)
@@ -692,6 +857,48 @@ pub trait StructuralSpec: Send + Sync + 'static {
         kinds.sort_unstable();
         kinds.dedup();
         kinds
+    }
+
+    fn kind_role_capabilities(&self) -> Option<&'static KindRoleCapabilityTable> {
+        None
+    }
+
+    fn supports_role_from_capabilities(&self, role: Role) -> Option<bool> {
+        let table = self.kind_role_capabilities()?;
+        Some(
+            table
+                .entries()
+                .iter()
+                .any(|&(kind, candidate, _)| candidate == role && self.emits_kind(kind))
+                || (role == Role::Operator
+                    && self
+                        .supported_kind_operator_values()
+                        .iter()
+                        .any(|&(kind, _)| self.emits_kind(kind))),
+        )
+    }
+
+    fn role_coverage_certified_for(&self, kind: NormalizedKind, role: Role) -> bool {
+        match self.kind_role_capabilities() {
+            Some(table) => table.support(kind, role) == Some(KindRoleSupport::CheckedPerFact),
+            None => self.certified_role_kinds(role).contains(&kind),
+        }
+    }
+
+    fn role_coverage_certified_for_fact(
+        &self,
+        primary: NormalizedKind,
+        secondary: Option<NormalizedKind>,
+        role: Role,
+    ) -> bool {
+        if !role.has_coverage() {
+            return false;
+        }
+        let mut kinds = std::iter::once(primary)
+            .chain(secondary)
+            .filter(|&kind| role.valid_for(kind))
+            .peekable();
+        kinds.peek().is_some() && kinds.all(|kind| self.role_coverage_certified_for(kind, role))
     }
 
     fn emits_kind(&self, kind: NormalizedKind) -> bool {
@@ -2681,5 +2888,173 @@ impl<'a> RoleSink<'a> {
                 name: Some(name),
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod kind_role_capability_tests {
+    use super::*;
+
+    #[test]
+    fn checked_per_fact_and_total_have_distinct_absence_certificates() {
+        let reachable = [NormalizedKind::Function, NormalizedKind::Call];
+        let view = KindRoleCapabilityView {
+            language: Language::Python,
+            reachable: &reachable,
+            table: Some(
+                const {
+                    &KindRoleCapabilityTable::new(&[
+                        (
+                            NormalizedKind::Function,
+                            Role::Parameters,
+                            KindRoleSupport::CheckedPerFact,
+                        ),
+                        (NormalizedKind::Call, Role::Callee, KindRoleSupport::Total),
+                    ])
+                },
+            ),
+            legacy_pairs: &[],
+            operator_values: &[],
+        };
+        assert!(view.exact_owner_role_supported(NormalizedKind::Function, Role::Parameters, None));
+        assert!(!view.exact_owner_absence_certified(
+            NormalizedKind::Function,
+            Role::Parameters,
+            &[]
+        ));
+        assert!(view.exact_owner_absence_certified(NormalizedKind::Call, Role::Callee, &[]));
+        assert!(!view.exact_owner_role_supported(NormalizedKind::Call, Role::Receiver, None));
+        assert!(view.kind_role_feature_supported(
+            NormalizedKind::Method,
+            Role::Parameters,
+            None,
+            true,
+            false
+        ));
+        assert!(!view.kind_role_feature_supported(
+            NormalizedKind::ComparisonChain,
+            Role::Left,
+            None,
+            false,
+            true
+        ));
+        assert!(!view.kind_role_feature_supported(
+            NormalizedKind::ComparisonChain,
+            Role::Left,
+            None,
+            false,
+            false
+        ));
+        let supported = KindRoleCapabilityView {
+            table: Some(
+                const {
+                    &KindRoleCapabilityTable::new(&[(
+                        NormalizedKind::Comparison,
+                        Role::Left,
+                        KindRoleSupport::Total,
+                    )])
+                },
+            ),
+            ..view
+        };
+        assert!(supported.kind_role_feature_supported(
+            NormalizedKind::ComparisonChain,
+            Role::Left,
+            None,
+            false,
+            true
+        ));
+        assert!(!supported.kind_role_feature_supported(
+            NormalizedKind::ComparisonChain,
+            Role::Left,
+            None,
+            false,
+            false
+        ));
+    }
+}
+
+#[cfg(test)]
+mod kind_role_contract_tests {
+    use super::*;
+
+    #[test]
+    fn three_support_states_round_trip() {
+        use KindRoleSupport::*;
+        let caps = &[
+            (NormalizedKind::Call, Role::Callee, Total),
+            (NormalizedKind::Function, Role::Parameters, CheckedPerFact),
+            (
+                NormalizedKind::CollectionLiteral,
+                Role::Element,
+                EmittedWithoutCoverage,
+            ),
+        ];
+        let cache = KindRoleCapabilityCache::from_capabilities(caps);
+        let view = KindRoleCapabilityView {
+            language: Language::Python,
+            reachable: &[],
+            table: Some(
+                const {
+                    &KindRoleCapabilityTable::new(&[
+                        (NormalizedKind::Call, Role::Callee, Total),
+                        (NormalizedKind::Function, Role::Parameters, CheckedPerFact),
+                        (
+                            NormalizedKind::CollectionLiteral,
+                            Role::Element,
+                            EmittedWithoutCoverage,
+                        ),
+                    ])
+                },
+            ),
+            legacy_pairs: &[],
+            operator_values: &[],
+        };
+        for &(kind, role, support) in caps {
+            assert_eq!(cache.support(kind, role), Some(support));
+            assert_eq!(view.exact_owner_support(kind, role), Some(support));
+            assert!(view.exact_owner_role_supported(kind, role, None));
+            assert_eq!(
+                view.exact_owner_absence_certified(kind, role, &[]),
+                support == Total
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn parameters_total_panics() {
+        KindRoleCapabilityCache::from_capabilities(&[(
+            NormalizedKind::Function,
+            Role::Parameters,
+            KindRoleSupport::Total,
+        )]);
+    }
+    #[test]
+    #[should_panic]
+    fn element_total_panics() {
+        KindRoleCapabilityCache::from_capabilities(&[(
+            NormalizedKind::CollectionLiteral,
+            Role::Element,
+            KindRoleSupport::Total,
+        )]);
+    }
+    #[test]
+    #[should_panic]
+    fn callee_checked_panics() {
+        KindRoleCapabilityCache::from_capabilities(&[(
+            NormalizedKind::Call,
+            Role::Callee,
+            KindRoleSupport::CheckedPerFact,
+        )]);
+    }
+    #[test]
+    #[should_panic]
+    fn parameters_uncovered_panics() {
+        KindRoleCapabilityCache::from_capabilities(&[(
+            NormalizedKind::Function,
+            Role::Parameters,
+            KindRoleSupport::EmittedWithoutCoverage,
+        )]);
     }
 }

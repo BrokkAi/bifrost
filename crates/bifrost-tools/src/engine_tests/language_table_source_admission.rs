@@ -198,7 +198,7 @@ mod ruby_extraction_tests {
         );
         let mounted = analyzer
             .workspace_declarations_with_primary_ranges(&CancellationToken::new())
-            .map(|units| unit_names(units.into_iter().map(|(unit, _)| unit).collect()));
+            .map(|units| unit_names(units.rows.into_iter().map(|(unit, _)| unit).collect()));
         let generations: BTreeMap<_, _> = analyzer
             .store_context
             .generations

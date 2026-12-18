@@ -2043,6 +2043,11 @@ pub struct QualifiedMembers<'a>(
 
 #[doc(hidden)]
 pub trait DemandRules {
+    /// Called for every root at lookup and retention; must not record reads, gaps, or perform I/O.
+    fn provider_authority(&self) -> Option<[u8; 32]> {
+        None
+    }
+
     fn begin_close_attempt(&mut self, _relation: &DemandRelationKey, _epoch: u64) {}
     #[allow(private_interfaces)]
     fn certify_external_owner(
@@ -2614,6 +2619,10 @@ impl<R> DemandLanguage for SharedDemand<'_, '_, '_, R>
 where
     R: DemandRules,
 {
+    fn provider_authority(&self) -> Option<[u8; 32]> {
+        self.rules.provider_authority()
+    }
+
     fn root_frame<'a>(&self, question: &'a Self::RootQuestion) -> Option<&'a RootFrame> {
         Some(question)
     }

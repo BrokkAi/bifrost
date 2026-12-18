@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, TryRecvError, sync_channel};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Condvar, LazyLock, LockResult, Mutex, MutexGuard, RwLock, Weak};
 use std::thread::JoinHandle;
 
@@ -42,6 +42,13 @@ pub mod attribution {
 
     pub(crate) fn record_idle(elapsed: std::time::Duration) {
         record_elapsed(&IDLE_NANOS, elapsed);
+    }
+
+    /// Writer work that is not a caller's job, such as the checkpoint the
+    /// actor runs when its queue goes quiet. It counts as busy time but not as a
+    /// job.
+    pub(crate) fn record_busy(elapsed: std::time::Duration) {
+        record_elapsed(&BUSY_NANOS, elapsed);
     }
 
     pub(crate) fn record_job(elapsed: std::time::Duration) {
@@ -92,6 +99,98 @@ static NEXT_WRITER_ID: AtomicUsize = AtomicUsize::new(1);
 
 thread_local! {
     static ON_ANALYZER_WRITER_THREAD: Cell<bool> = const { Cell::new(false) };
+    /// The actor connection's WAL, as its last commit left it: the frame count
+    /// SQLite reported, and whether frames were committed since the actor last
+    /// checkpointed. Only the actor thread commits on its connection, so the
+    /// WAL hook and the actor loop both run here.
+    static ACTOR_WAL: Cell<ActorWal> = const { Cell::new(ActorWal { frames: 0, unchecked: false }) };
+}
+
+/// A commit on the actor connection checkpoints inline once the WAL holds this
+/// many frames (512 MiB at the cache's 32 KiB pages). Below it, consecutive
+/// bulk commits share one checkpoint, which writes each page they all touched
+/// once instead of once per 2,000-frame interval (#21437).
+const ACTOR_INLINE_CHECKPOINT_FRAMES: i32 = 16_384;
+
+/// The actor checkpoints once its queue has stayed empty for
+/// [`ACTOR_QUIET_BEFORE_CHECKPOINT`] and the WAL holds at least this many
+/// frames: the connection's ordinary `wal_autocheckpoint`. Readers that start
+/// after a burst of writes then find the WAL backfilled and read the database
+/// file directly, and small incremental writes checkpoint no more often than
+/// SQLite's default hook would.
+const ACTOR_IDLE_CHECKPOINT_FRAMES: i32 = 2_000;
+
+/// How long the queue must stay empty before the actor checkpoints. A cold
+/// build's producers leave the queue empty between batches all the time;
+/// checkpointing at every such gap gives back almost all of the coalescing
+/// (measured on bifrost-service: 5.26 GB written against 5.31 GB with the
+/// default hook and 4.75 GB with no idle checkpoint at all).
+const ACTOR_QUIET_BEFORE_CHECKPOINT: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Clone, Copy)]
+struct ActorWal {
+    frames: i32,
+    unchecked: bool,
+}
+
+/// Replaces the connection's `wal_autocheckpoint` hook, which would checkpoint
+/// every commit past 2,000 frames.
+fn actor_wal_hook(wal: &rusqlite::hooks::Wal, frames: std::ffi::c_int) -> rusqlite::Result<()> {
+    let mut state = ActorWal {
+        frames,
+        unchecked: true,
+    };
+    if frames >= ACTOR_INLINE_CHECKPOINT_FRAMES {
+        // The commit has already happened. Like SQLite's own hook, a failed
+        // checkpoint must not turn it into a reported error; the next commit
+        // or idle drain tries again.
+        // As in the quiet checkpoint, a reader's older snapshot can stop it
+        // short; it then stays due, so the quiet interval retries it.
+        match wal.checkpoint_v2(rusqlite::hooks::CheckpointMode::PASSIVE) {
+            Ok((log_frames, backfilled_frames)) => state.unchecked = backfilled_frames < log_frames,
+            Err(error) => crate::profiling::note_with(|| {
+                format!("store.writer inline WAL checkpoint failed: {error}")
+            }),
+        }
+    }
+    ACTOR_WAL.with(|wal| wal.set(state));
+    Ok(())
+}
+
+fn actor_wal_checkpoint_due() -> bool {
+    let state = ACTOR_WAL.with(Cell::get);
+    state.unchecked && state.frames >= ACTOR_IDLE_CHECKPOINT_FRAMES
+}
+
+/// Checkpoint the WAL a burst of commits left behind, without waiting for
+/// readers. A reader that still holds an older snapshot keeps the frames after
+/// it unbackfilled; the checkpoint stays due, so the next quiet interval
+/// retries them once that reader moves on.
+fn checkpoint_quiet_actor_wal(conn: &Connection) {
+    let state = ACTOR_WAL.with(Cell::get);
+    let started = std::time::Instant::now();
+    let checkpoint = conn.query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    });
+    attribution::record_busy(started.elapsed());
+    match checkpoint {
+        // While another connection checkpoints, SQLite answers busy with both
+        // frame counts at -1. Nothing says how far that one gets, so the
+        // checkpoint stays due.
+        Ok((busy, log_frames, backfilled_frames)) => ACTOR_WAL.with(|wal| {
+            wal.set(ActorWal {
+                unchecked: busy != 0 || backfilled_frames < log_frames,
+                ..state
+            })
+        }),
+        Err(error) => crate::profiling::note_with(|| {
+            format!("store.writer idle WAL checkpoint failed: {error}")
+        }),
+    }
 }
 
 /// The writable side of one analyzer store.
@@ -1207,12 +1306,36 @@ impl PersistentWriter {
             .name("bifrost-analyzer-writer".to_string())
             .spawn(move || {
                 ON_ANALYZER_WRITER_THREAD.with(|active| active.set(true));
+                conn.wal_hook(Some(actor_wal_hook));
                 let mut pending = VecDeque::new();
                 let mut loaded_statistics_epoch = 0;
                 loop {
-                    let message = match pending.pop_front() {
-                        Some(message) => message,
-                        None => {
+                    let queued = match pending.pop_front() {
+                        Some(message) => Ok(message),
+                        None => receiver.try_recv(),
+                    };
+                    let message = match queued {
+                        Ok(message) => message,
+                        Err(TryRecvError::Disconnected) => break,
+                        Err(TryRecvError::Empty) => {
+                            if actor_wal_checkpoint_due() {
+                                let quiet = std::time::Instant::now();
+                                let received = receiver.recv_timeout(ACTOR_QUIET_BEFORE_CHECKPOINT);
+                                attribution::record_idle(quiet.elapsed());
+                                match received {
+                                    Ok(message) => {
+                                        pending.push_back(message);
+                                        continue;
+                                    }
+                                    Err(RecvTimeoutError::Disconnected) => break,
+                                    // Back to the top: a checkpoint a reader cut
+                                    // short stays due and waits another interval.
+                                    Err(RecvTimeoutError::Timeout) => {
+                                        checkpoint_quiet_actor_wal(&conn);
+                                        continue;
+                                    }
+                                }
+                            }
                             let idle = std::time::Instant::now();
                             #[cfg(test)]
                             thread_idle_wait.enter_wait();
@@ -2170,6 +2293,88 @@ mod tests {
             .unwrap()
             .len(),
             0
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn bulk_commits_defer_the_checkpoint_until_the_actor_is_quiet() {
+        // `mxFrame` and `nBackfill` from the WAL index header (SQLite's
+        // `WalIndexHdr` and `WalCkptInfo`), in native byte order. Read only
+        // ahead of the lock bytes at offset 120, which Windows locks
+        // mandatorily.
+        fn wal_index(db: &std::path::Path) -> (u32, u32) {
+            use std::io::Read;
+            let mut header = [0u8; 100];
+            std::fs::File::open(brokk_bifrost_core::cache_db::store_file_with_suffix(
+                db, "-shm",
+            ))
+            .unwrap()
+            .read_exact(&mut header)
+            .unwrap();
+            let word = |at: usize| u32::from_ne_bytes(header[at..at + 4].try_into().unwrap());
+            (word(16), word(96))
+        }
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let db = temp.path().join("bulk-wal.db");
+        let (writer, _) = StoreWriter::persistent(&db).unwrap();
+        // A reader whose snapshot predates the burst keeps every burst frame
+        // out of the database file until it finishes.
+        let reader = brokk_bifrost_core::cache_db::open_readonly_connection(&db).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        reader
+            .query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get::<_, i64>(0))
+            .unwrap();
+        let rows = super::ACTOR_IDLE_CHECKPOINT_FRAMES + 500;
+        let committed = {
+            let db = db.clone();
+            writer.execute(move |conn| {
+                conn.execute_batch("CREATE TABLE wal_burst(payload BLOB)")
+                    .unwrap();
+                conn.execute(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                     INSERT INTO wal_burst SELECT zeroblob(30000) FROM n",
+                    [rows],
+                )
+                .unwrap();
+                wal_index(&db)
+            })
+        };
+        let (frames, backfilled) = committed;
+        assert!(
+            frames >= super::ACTOR_IDLE_CHECKPOINT_FRAMES as u32
+                && frames < super::ACTOR_INLINE_CHECKPOINT_FRAMES as u32,
+            "the burst lands between the two thresholds: {frames} frames"
+        );
+        assert_eq!(
+            backfilled, 0,
+            "a commit below the inline threshold leaves its frames for the quiet checkpoint"
+        );
+
+        // The quiet checkpoint runs, but cannot pass the reader's snapshot.
+        std::thread::sleep(2 * super::ACTOR_QUIET_BEFORE_CHECKPOINT);
+        let (_, pinned) = wal_index(&db);
+        assert!(
+            pinned < frames,
+            "the reader pins the burst: {pinned} of {frames}"
+        );
+
+        // Once the reader finishes, a later quiet interval retries, and a new
+        // reader finds the WAL backfilled without another commit.
+        reader.execute_batch("ROLLBACK").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let backfilled_after = loop {
+            let (frames_after, backfilled_after) = wal_index(&db);
+            assert_eq!(frames_after, frames, "nothing else committed");
+            if backfilled_after == frames || std::time::Instant::now() > deadline {
+                break backfilled_after;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert_eq!(
+            backfilled_after, frames,
+            "the quiet actor backfilled the whole WAL once the reader finished"
         );
     }
 

@@ -6725,7 +6725,7 @@ pub fn unproven_go_builtin_assumptions(
 ) -> Result<Vec<crate::analyzer::semantic::GoPredeclaredBuiltin>, Interruption> {
     let mut unproven = Vec::new();
     for builtin in procedure
-        .artifact()
+        .semantics()
         .go_predeclared_builtin_assumptions()
         .iter()
         .copied()
@@ -7193,7 +7193,7 @@ pub fn project_procedure_relations(
     // failing to re-derive) it. See `ValueFlowSnapshot::gap_is_discharged`.
     let mut discharged_gaps = Vec::new();
     let mut unproven_go_builtin_assumptions = !procedure
-        .artifact()
+        .semantics()
         .go_predeclared_builtin_assumptions()
         .is_empty();
     if interrupted.is_none() {

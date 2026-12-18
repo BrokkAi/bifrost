@@ -446,6 +446,32 @@ fn dead_code_and_unused_abstraction_smells_report(
             }
         }
     }
+    let peer_counts = ["Java", "Kotlin", "Scala"]
+        .into_iter()
+        .filter_map(|language| {
+            let named = format!("named in {language} ");
+            let convention = format!("{language} convention ");
+            let count = coverage_vetoes
+                .values()
+                .filter(|reason| reason.starts_with(&named) || reason.starts_with(&convention))
+                .count();
+            (count > 0).then(|| format!("{language}: {count}"))
+        })
+        .collect::<Vec<_>>();
+    let unknown_count = coverage_vetoes
+        .values()
+        .filter(|reason| reason.starts_with("unknown JVM name; peer-language sources are present"))
+        .count();
+    let mut peer_counts = peer_counts;
+    if unknown_count > 0 {
+        peer_counts.push(format!("unknown JVM name: {unknown_count}"));
+    }
+    if !peer_counts.is_empty() {
+        scope_notes.push(format!(
+            "Peer-language vetoes ({}).",
+            peer_counts.join(", ")
+        ));
+    }
     scope_notes.sort();
     scope_notes.dedup();
     let mut findings: Vec<DeadCodeFinding> = Vec::new();
@@ -1309,6 +1335,7 @@ mod tests {
                     node.unproven_inbound = self.unproven;
                 }
                 let projection = SelectedWorkspaceUsageGraphProjection {
+                    completeness: brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
                     relative_import_routes: Vec::new(),
                     scope_obligations: Vec::new(),
                     raw_proven_inbound: vec![0; nodes.len()],
@@ -4534,10 +4561,7 @@ fn scoped_declarations_by_key_for_languages(
     languages: &[Language],
 ) -> BTreeMap<UsageNodeKey, Vec<CodeUnit>> {
     let mut declarations: BTreeMap<UsageNodeKey, Vec<CodeUnit>> = BTreeMap::new();
-    for declaration in analyzer
-        .all_declarations()
-        .filter(|unit| languages.contains(&code_unit_language(unit)))
-    {
+    for declaration in analyzer.all_declarations_for_languages(languages) {
         declarations
             .entry(UsageNodeKey::from_unit(&declaration))
             .or_default()

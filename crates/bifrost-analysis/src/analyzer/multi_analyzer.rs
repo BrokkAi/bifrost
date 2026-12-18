@@ -2723,12 +2723,13 @@ fn workspace_import_files(
 
 fn record_importer_lookup(
     analyzer: &dyn IAnalyzer,
+    kind: crate::analyzer::read_ledger::LookupKind,
     target: &ProjectFile,
     referencing: &HashSet<ProjectFile>,
 ) {
     if crate::analyzer::read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
         analyzer.record_read(crate::analyzer::read_ledger::ReadKey::lookup(
-            crate::analyzer::read_ledger::LookupKind::Importers,
+            kind,
             crate::analyzer::read_ledger::LookupQuestion::file(target),
             crate::analyzer::read_ledger::importer_answer_digest(referencing),
         ));
@@ -3122,6 +3123,32 @@ impl ImportAnalysisProvider for MultiAnalyzer {
         answers.remove(file).unwrap_or_default()
     }
 
+    fn extra_possible_referencing_files_of(&self, file: &ProjectFile) -> HashSet<ProjectFile> {
+        let ((extras, complete), _) =
+            crate::analyzer::i_analyzer::capture_subsumed_query_reads(self, || {
+                let probe = crate::analyzer::common::QueryCacheFill::new(self);
+                let extras = self
+                    .delegate_for_file(file)
+                    .and_then(AnalyzerDelegate::import_analysis_provider)
+                    .map(|provider| provider.extra_possible_referencing_files_of(file))
+                    .unwrap_or_default();
+                let complete = probe.is_read_complete();
+                drop(probe);
+                (extras, complete)
+            });
+        if complete {
+            record_importer_lookup(
+                self,
+                crate::analyzer::read_ledger::LookupKind::ExtraPossibleImporters,
+                file,
+                &extras,
+            );
+        } else {
+            self.record_unattributed_read();
+        }
+        extras
+    }
+
     fn referencing_files_of_targets(
         &self,
         targets: &HashSet<ProjectFile>,
@@ -3152,7 +3179,12 @@ impl ImportAnalysisProvider for MultiAnalyzer {
         }
         if complete && deterministic {
             for (target, files) in &answers {
-                record_importer_lookup(self, target, files);
+                record_importer_lookup(
+                    self,
+                    crate::analyzer::read_ledger::LookupKind::Importers,
+                    target,
+                    files,
+                );
             }
         } else {
             self.record_unattributed_read();
@@ -4422,6 +4454,19 @@ impl CodeUnitIndex for MultiAnalyzer {
         )
     }
 
+    fn all_declarations_for_languages(
+        &self,
+        languages: &[Language],
+    ) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
+        let languages = languages.to_vec();
+        Box::new(
+            self.delegates
+                .iter()
+                .filter(move |(language, _)| languages.contains(language))
+                .flat_map(|(_, delegate)| delegate.analyzer().all_declarations()),
+        )
+    }
+
     fn declarations_for_files_answer(
         &self,
         files: &[ProjectFile],
@@ -4733,6 +4778,27 @@ impl CodeUnitIndex for MultiAnalyzer {
             }
         }
         matches
+    }
+
+    fn lookup_candidates_by_identifiers_for_language(
+        &self,
+        language: Language,
+        identifiers: &HashSet<String>,
+        cancellation: Option<&CancellationToken>,
+    ) -> HashMap<String, BTreeSet<CodeUnit>> {
+        // The per-name fact-index receipt of the singular form is recorded by
+        // each delegate's own reads; an absent delegate has nothing to read.
+        self.delegates
+            .get(&language)
+            .map_or_else(HashMap::default, |delegate| {
+                delegate
+                    .analyzer()
+                    .lookup_candidates_by_identifiers_for_language(
+                        language,
+                        identifiers,
+                        cancellation,
+                    )
+            })
     }
 
     fn search_definitions_persisted(&self, pattern: &str) -> BTreeSet<CodeUnit> {
@@ -6065,16 +6131,43 @@ impl IAnalyzer for MultiAnalyzer {
     fn workspace_declarations_with_primary_ranges(
         &self,
         cancellation: &crate::CancellationToken,
-    ) -> Option<Vec<(CodeUnit, Option<Range>)>> {
-        let mut declarations = Vec::new();
+    ) -> Option<crate::analyzer::i_analyzer::DeclarationRangeInventory> {
+        let mut declarations = crate::analyzer::i_analyzer::DeclarationRangeInventory::default();
         for delegate in self.delegates.values() {
-            declarations.extend(
-                delegate
-                    .analyzer()
-                    .workspace_declarations_with_primary_ranges(cancellation)?,
-            );
+            let inventory = delegate
+                .analyzer()
+                .workspace_declarations_with_primary_ranges(cancellation)?;
+            declarations.rows.extend(inventory.rows);
+            declarations
+                .completeness
+                .partial_files
+                .extend(inventory.completeness.partial_files);
         }
         (!cancellation.is_cancelled()).then_some(declarations)
+    }
+
+    fn workspace_declarations_with_primary_ranges_for_languages(
+        &self,
+        languages: &[Language],
+        cancellation: &crate::CancellationToken,
+    ) -> Option<crate::analyzer::i_analyzer::DeclarationRangeInventory> {
+        let mut inventory = crate::analyzer::i_analyzer::DeclarationRangeInventory::default();
+        for (language, delegate) in &self.delegates {
+            let analyzer = delegate.analyzer();
+            if !languages.contains(language) {
+                continue;
+            }
+            let selected = analyzer.workspace_declarations_with_primary_ranges_for_languages(
+                languages,
+                cancellation,
+            )?;
+            inventory.rows.extend(selected.rows);
+            inventory
+                .completeness
+                .partial_files
+                .extend(selected.completeness.partial_files);
+        }
+        (!cancellation.is_cancelled()).then_some(inventory)
     }
 
     fn property_reaching_provider(

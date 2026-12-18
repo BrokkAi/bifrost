@@ -588,6 +588,7 @@ fn ordinary_assignment_relation_expansions<'a>(
                 | FlowStateIncompleteReason::ControlProjectionRejected { .. }
                 | FlowStateIncompleteReason::ModeledControlProjectionIncomplete { .. }
                 | FlowStateIncompleteReason::GoPanicTerminatorUnproven
+                | FlowStateIncompleteReason::GoPredeclaredBuiltinUnproven
                 | FlowStateIncompleteReason::NoStructuralFacts
                 | FlowStateIncompleteReason::BudgetExhausted { .. }
                 | FlowStateIncompleteReason::PropertyBaseNotCanonical { .. }
@@ -1870,6 +1871,9 @@ fn write_liveness_open_reason(
         ModeledControlProjectionIncomplete { detail } => Out::ModeledControlProjectionIncomplete {
             detail: detail.clone(),
         },
+        GoPredeclaredBuiltinUnproven => Out::SemanticAnalysisPartial {
+            detail: "a Go predeclared builtin assumption is not proven to refer to the predeclared identifier".into(),
+        },
         GoPanicTerminatorUnproven => Out::SemanticAnalysisPartial {
             detail: "the Go panic terminator is not proven to refer to the predeclared builtin"
                 .into(),
@@ -2610,6 +2614,25 @@ fn exact_assignment_bindings(
     .then_some((target, binding))
 }
 
+fn identity_preserving_rebinding_gap(
+    semantics: &crate::analyzer::semantic::ProcedureSemantics,
+    gap: &crate::analyzer::semantic::SemanticGap,
+    value: crate::analyzer::semantic::ValueId,
+) -> bool {
+    use crate::analyzer::semantic::SemanticGapImpact;
+    brokk_bifrost_flow_lib::flow_state::rebinding_gap_binding(semantics, gap) == Some(value)
+        && gap.kind == SemanticGapKind::Unsupported
+        && gap.impacts.iter().all(|impact| {
+            matches!(
+                impact,
+                SemanticGapImpact::ValueFlow
+                    | SemanticGapImpact::HeapRead
+                    | SemanticGapImpact::HeapWrite
+                    | SemanticGapImpact::Aliasing
+            )
+        })
+}
+
 /// #6409: assignment relations compare binding identities before reaching or
 /// initialization proofs. All selected bindings need unique self-origins and
 /// exact retained read joins from exact_assignment_bindings. A Value-subject
@@ -2617,8 +2640,10 @@ fn exact_assignment_bindings(
 /// denotes; its kind and ValueFlow/Aliasing impacts cannot equate distinct
 /// bindings. Exempt it only when its binding has a unique self-origin.
 /// Assignments gaps still hide targets. Whole-procedure gaps, missing origins
-/// and non-lowering binding-event evidence keep identity open. This predicate
-/// proves identity alone; it discharges no initialization or crossed-pair gap.
+/// and non-lowering binding-event evidence keep identity open.
+/// A marked rebind cannot rename a local or parameter binding cell. This
+/// proves identity alone; initialization, same-evaluation and swap/overwrite
+/// proofs retain their own contracts.
 fn binding_identities_are_closed(
     procedure: &semantic::SemanticProcedureValue,
     derivation: &FlowStateDerivation,
@@ -2648,6 +2673,11 @@ fn binding_identities_are_closed(
                 bindings.contains(&value)
                     && !(gap.base.capability == SemanticCapability::Values
                         && origins.unique_binding_origin(value) == Some(value))
+                    && !(identity_preserving_rebinding_gap(
+                        procedure.handle.semantics(),
+                        gap.base,
+                        value,
+                    ) && origins.unique_binding_origin(value) == Some(value))
             }
             SemanticGapSubject::Procedure => true,
             _ => false,
@@ -3016,6 +3046,77 @@ mod tests {
     use super::super::tests::inline_project::InlineTestProject;
     use super::*;
     use crate::analyzer::AnalyzerConfig;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21571: only a marked capture rebind with default impacts preserves binding identity"
+    )]
+    fn rebind_identity_guard_rejects_other_gaps() {
+        use crate::analyzer::semantic::{SemanticGapDischarge, SemanticGapImpact};
+        let source =
+            "async function check(run) { let x = 1; run(() => { x = 2; }); await 0; x = x; }";
+        let project = InlineTestProject::with_language(Language::JavaScript)
+            .file("src/main.js", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+        let file = project.file("src/main.js");
+        let mut context = semantic::SemanticQueryContext::new(
+            &workspace,
+            None,
+            CodeQuerySemanticLimits::default(),
+        );
+        let procedures = context.procedure_of_source_range(
+            &file,
+            Range {
+                start_byte: 0,
+                end_byte: source.len(),
+                start_line: 1,
+                end_line: 1,
+            },
+            ContentIdentity::hash_bytes(source.as_bytes()),
+        );
+        let procedure = procedures
+            .iter()
+            .find(|p| {
+                p.handle
+                    .semantics()
+                    .gaps()
+                    .iter()
+                    .any(|g| g.discharge == SemanticGapDischarge::RebindAtCallOrSuspension)
+            })
+            .expect("outer rebind");
+        let semantics = procedure.handle.semantics();
+        let gap = semantics
+            .gaps()
+            .iter()
+            .find(|g| g.discharge == SemanticGapDischarge::RebindAtCallOrSuspension)
+            .unwrap();
+        let SemanticGapSubject::Value(value) = gap.subject else {
+            panic!("value subject")
+        };
+        assert!(identity_preserving_rebinding_gap(semantics, gap, value));
+        let mut changed = gap.clone();
+        changed.kind = SemanticGapKind::ExceededBudget;
+        assert!(!identity_preserving_rebinding_gap(
+            semantics, &changed, value
+        ));
+        changed = gap.clone();
+        changed.impacts = changed.impacts.with(SemanticGapImpact::CallEvaluation);
+        assert!(!identity_preserving_rebinding_gap(
+            semantics, &changed, value
+        ));
+        changed = gap.clone();
+        changed.discharge = SemanticGapDischarge::None;
+        assert!(!identity_preserving_rebinding_gap(
+            semantics, &changed, value
+        ));
+        changed = gap.clone();
+        changed.subject = SemanticGapSubject::Point;
+        assert!(!identity_preserving_rebinding_gap(
+            semantics, &changed, value
+        ));
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(

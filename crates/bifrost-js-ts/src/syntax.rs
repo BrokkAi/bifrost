@@ -4874,18 +4874,24 @@ pub(crate) fn for_in_declaration_kind<'tree>(
 }
 
 /// The runtime operand of a TypeScript type-only wrapper. `x as T`,
-/// `x satisfies T`, `x!` and the legacy `<T>x` all evaluate to `x`.
+/// `x satisfies T`, `x!`, `x<T>` (an instantiation expression) and the legacy
+/// `<T>x` all evaluate to `x`.
 ///
-/// The grammar names no fields on these nodes. `<T>x` is its `type_arguments`
-/// followed by the operand; the other three begin with the operand. `None` for
-/// any other node kind, and for a recovered wrapper whose operand is missing.
+/// The runtime grammar names no fields on these nodes. `<T>x` is its
+/// `type_arguments` followed by the operand; the others begin with the operand.
+/// The type-query form `typeof f<T>` names its operand `function`, which is
+/// also its first named child. `None` for any other node kind, and for a
+/// recovered wrapper whose operand is missing.
 pub fn ts_type_wrapper_operand(node: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = node.walk();
     let mut children = node
         .named_children(&mut cursor)
         .filter(|child| !child.is_extra());
     match node.kind() {
-        "as_expression" | "satisfies_expression" | "non_null_expression" => children.next(),
+        "as_expression"
+        | "satisfies_expression"
+        | "non_null_expression"
+        | "instantiation_expression" => children.next(),
         "type_assertion" => {
             let type_arguments = children.next()?;
             if type_arguments.kind() != "type_arguments" {

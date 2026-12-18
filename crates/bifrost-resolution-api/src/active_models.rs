@@ -81,7 +81,7 @@ impl ActivatedProcedureSummary {
         target: &UnmaterializedExternalTarget,
     ) -> Option<UnmaterializedExternalSummaryCallShapeBinding> {
         let content = parse_lower_sha256(&self.record.content_sha256)?;
-        if !target.admits_authored_summary()
+        if !(target.admits_authored_summary() || target.is_possible_ruby_singleton())
             || self.record.model_id != format!("{}#{}", self.shard.manifest.pack_id, self.record.id)
             || self.record.contract_version == 0
             || !target
@@ -115,6 +115,7 @@ impl ActivatedProcedureSummary {
             content: StableDigest::from_array(content),
             contract_version: self.record.contract_version,
             covers_overrides: self.record.covers_overrides,
+            possible_runtime_target: target.is_possible_runtime_target(),
         })
     }
 
@@ -3541,7 +3542,24 @@ impl ResolvedActiveSemanticModels {
         &self,
         target: &UnmaterializedExternalTarget,
     ) -> ProcedureSummaryMatch {
-        if !target.admits_authored_summary() {
+        self.procedure_summaries_for_external_target_inner(target, false)
+    }
+
+    /// Conditional summary selection for a resolver-proved unshadowed Ruby
+    /// singleton declaration. This grants no runtime-target or closure proof.
+    pub fn procedure_summaries_for_possible_ruby_singleton(
+        &self,
+        target: &UnmaterializedExternalTarget,
+    ) -> ProcedureSummaryMatch {
+        self.procedure_summaries_for_external_target_inner(target, true)
+    }
+
+    fn procedure_summaries_for_external_target_inner(
+        &self,
+        target: &UnmaterializedExternalTarget,
+        possible: bool,
+    ) -> ProcedureSummaryMatch {
+        if !target.admits_authored_summary() && !(possible && target.is_possible_ruby_singleton()) {
             let mut unknown = empty_procedure_match();
             unknown.applicability = ProcedureSummaryApplicability::Incomplete;
             return unknown;
@@ -3582,7 +3600,7 @@ impl ResolvedActiveSemanticModels {
                         explicit.map(|(_, _, domain)| domain), ruby_domains, Some(is_static),
                         brokk_bifrost_semantic::analyzer::semantic::split_qualified_member(&summary.target.symbol).is_some(),
                         // Ruby instance-domain proofs require owner-absence proof.
-                        (target.has_resolver_owned_call_shape() && target.ruby_is_static.is_some())
+                        ((target.has_resolver_owned_call_shape() && target.ruby_is_static.is_some()) || (possible && target.is_possible_ruby_singleton()))
                             .then_some(brokk_bifrost_semantic_model::analyzer::semantic_model::RubyWorkspaceMemberDomains::Empty),
                     );
                     if !matches!(domain_match, RubySummaryDomainMatch::WrongDomain) {
@@ -3618,6 +3636,14 @@ impl ResolvedActiveSemanticModels {
                 if !artifact_applies {
                     ProcedureSummaryAcceptance::Reject
                 } else if let Some(mapping) = actual_to_formal {
+                    if possible && (!summary.target.formals.is_empty()
+                        || summary.effects.iter().any(|effect| matches!(effect,
+                        brokk_bifrost_semantic_model::analyzer::semantic_model::CompiledSummaryEffect::Call { .. }
+                        | brokk_bifrost_semantic_model::analyzer::semantic_model::CompiledSummaryEffect::AmbiguousCall { .. }
+                    ))) {
+                        incomplete.set(true);
+                        return ProcedureSummaryAcceptance::Reject;
+                    }
                     ProcedureSummaryAcceptance::Accept(mapping)
                 } else {
                     ProcedureSummaryAcceptance::Reject
@@ -4061,7 +4087,9 @@ pub fn procedure_summary_actual_to_formal(
         // The retained mapping reaches summary transfers. Other formal-input
         // consumers do not yet carry it, so keep their claims incomplete when
         // a keyword call reorders those inputs.
-        let mapped_claims_supported = !reordered || summary_claims_only_transfers(summary);
+        let mapped_claims_supported = (!reordered
+            && !summary_has_non_transfer_post_rest_formal_claim(summary))
+            || summary_claims_only_transfers(summary);
         mapped_claims_supported.then(|| Some(mapping.to_vec().into_boxed_slice()))
     } else if !summary.target.formals.is_empty() {
         let layout = summary_formal_layout(&summary.target)?;
@@ -4074,7 +4102,9 @@ pub fn procedure_summary_actual_to_formal(
             return None;
         }
         let reordered = mapping_reorders_fixed_formals(&mapping, &summary.target.formals);
-        let mapped_claims_supported = !reordered || summary_claims_only_transfers(summary);
+        let mapped_claims_supported = (!reordered
+            && !summary_has_non_transfer_post_rest_formal_claim(summary))
+            || summary_claims_only_transfers(summary);
         mapped_claims_supported.then_some(Some(mapping))
     } else if let Some(mapping) = target.python_actual_to_formal() {
         // A Python target selected through a model declaration is a typed
@@ -4089,7 +4119,9 @@ pub fn procedure_summary_actual_to_formal(
             return None;
         }
         let reordered = mapping_reorders_fixed_formals(mapping, &summary.target.formals);
-        let mapped_claims_supported = !reordered || summary_claims_only_transfers(summary);
+        let mapped_claims_supported = (!reordered
+            && !summary_has_non_transfer_post_rest_formal_claim(summary))
+            || summary_claims_only_transfers(summary);
         mapped_claims_supported.then(|| Some(mapping.to_vec().into_boxed_slice()))
     } else {
         summary
@@ -7451,6 +7483,13 @@ impl UnmaterializedExternalTarget {
 
     pub const fn is_possible_runtime_target(&self) -> bool {
         self.possible_runtime_target
+    }
+
+    pub fn is_possible_ruby_singleton(&self) -> bool {
+        self.possible_runtime_target
+            && self.target_identity_only
+            && self.language().language() == Language::Ruby
+            && self.ruby_is_static == Some(true)
     }
 
     pub const fn is_target_identity_only(&self) -> bool {

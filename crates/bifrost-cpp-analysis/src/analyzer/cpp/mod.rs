@@ -2962,6 +2962,7 @@ impl CodeUnitIndex for CppAnalyzer {
         is_analyzed,
         known_refused_sources,
         languages,
+        lookup_candidates_by_identifiers_for_language,
         materialization_records,
         owns_source_file,
         parse_completeness,
@@ -3820,7 +3821,7 @@ impl IAnalyzer for CppAnalyzer {
     fn workspace_declarations_with_primary_ranges(
         &self,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
-    ) -> Option<Vec<(CodeUnit, Option<brokk_bifrost_core::analyzer::model::Range>)>> {
+    ) -> Option<brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationRangeInventory> {
         // The usage catalog accepts only classes and callables. Macro-composed
         // C++ fields are intentionally absent from the old per-file summary
         // path and would be filtered after paying to rebuild every file's
@@ -4806,7 +4807,7 @@ impl LanguageEdgePass for CppEdgePass {
     }
 
     fn edge_sites(&self, ctx: &EdgeSiteScanCtx<'_>) -> Option<LanguageEdgeSites> {
-        build_rooted_cpp_usage_edges(ctx.analyzer, ctx.fqns, ctx.keep_file)
+        build_rooted_cpp_usage_edges(ctx.analyzer, ctx.fqns, ctx.cancellation, ctx.keep_file)
             .map(LanguageEdgeSites::Fqn)
     }
 

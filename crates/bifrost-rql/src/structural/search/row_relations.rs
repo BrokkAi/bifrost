@@ -1524,6 +1524,7 @@ fn selected_property_incomplete_message(
             Reason::ModeledControlProjectionIncomplete { .. } => {
                 "ModeledControlProjectionIncomplete"
             }
+            Reason::GoPredeclaredBuiltinUnproven => "GoPredeclaredBuiltinUnproven",
             Reason::GoPanicTerminatorUnproven => "GoPanicTerminatorUnproven",
             Reason::BudgetExhausted { .. } | Reason::PropertySnapshotBudgetExhausted { .. } => {
                 "BudgetExhausted"

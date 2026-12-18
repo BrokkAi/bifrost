@@ -2610,7 +2610,7 @@ void caller(ns::Widget& receiver) {
 
             let expected = reference_catalog_nodes(declarations.clone());
             let actual = WorkspaceUsageCatalog::from_declarations(
-                declarations,
+                declarations, brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
                 &CancellationToken::default(),
             )
             .expect("uncancelled catalog");

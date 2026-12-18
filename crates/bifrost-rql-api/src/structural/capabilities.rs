@@ -13,7 +13,9 @@ use brokk_bifrost_core::analyzer::structural::materialization::MaterializationAx
 use brokk_bifrost_core::analyzer::structural::occurrences::OccurrenceRole;
 use brokk_bifrost_core::analyzer::structural::resolution::EnvironmentAxis;
 use brokk_bifrost_core::analyzer::structural::routes::{IdentityAxis, RouteHopKind};
-use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
+use brokk_bifrost_core::analyzer::structural::spec::{
+    KindRoleCapabilityTable, KindRoleCapabilityView, StructuralSpec,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KindRequirement {
@@ -34,10 +36,15 @@ impl KindRequirement {
 pub enum QueryFeature {
     Kind(NormalizedKind),
     Role(Role),
+    SelectionCallRole(Role),
     KindRole(NormalizedKind, Role),
     KindRoleIfEmitted(NormalizedKind, Role),
+    KindRoleExpanded(NormalizedKind, Role),
+    KindRoleBroadOwner(NormalizedKind, Role),
     KindOperatorValue(NormalizedKind, String),
     KindOperatorValueIfEmitted(NormalizedKind, String),
+    KindOperatorValueExpanded(NormalizedKind, String),
+    KindOperatorValueBroadOwner(NormalizedKind, String),
     DeclarationModifiers(KindRequirement),
     DeclarationTypeKind(KindRequirement),
     /// Exact language-neutral value of a normalized boolean literal.
@@ -115,8 +122,189 @@ pub fn operator_value_supported(
     Role::Operator.kind_capability_supported(kind, pairs) || values.contains(&(kind, value))
 }
 
+/// Lazily shares a provider's emitted-kind inventory across role features.
+pub struct KindRoleFeatureEvaluator<'a> {
+    pub language: Language,
+    pub table: Option<&'static KindRoleCapabilityTable>,
+    pub legacy_pairs: &'static [(NormalizedKind, Role)],
+    pub operator_values: &'static [(NormalizedKind, &'static str)],
+    pub emitted: &'a dyn Fn() -> Vec<NormalizedKind>,
+    pub legacy_role: &'a dyn Fn(Role) -> bool,
+    reachable: std::cell::OnceCell<Vec<NormalizedKind>>,
+}
+impl<'a> KindRoleFeatureEvaluator<'a> {
+    pub fn new(
+        language: Language,
+        table: Option<&'static KindRoleCapabilityTable>,
+        legacy_pairs: &'static [(NormalizedKind, Role)],
+        operator_values: &'static [(NormalizedKind, &'static str)],
+        emitted: &'a dyn Fn() -> Vec<NormalizedKind>,
+        legacy_role: &'a dyn Fn(Role) -> bool,
+    ) -> Self {
+        Self {
+            language,
+            table,
+            legacy_pairs,
+            operator_values,
+            emitted,
+            legacy_role,
+            reachable: std::cell::OnceCell::new(),
+        }
+    }
+    pub fn supports(&self, feature: &QueryFeature) -> bool {
+        use QueryFeature::*;
+        if let Role(role) = feature {
+            return match self.table {
+                None => (self.legacy_role)(*role),
+                Some(table) => {
+                    let reachable = self.reachable.get_or_init(self.emitted);
+                    table.entries().iter().any(|&(kind, candidate, _)| {
+                        candidate == *role && reachable.contains(&kind)
+                    }) || (*role == brokk_bifrost_core::analyzer::structural::kinds::Role::Operator
+                        && self
+                            .operator_values
+                            .iter()
+                            .any(|(kind, _)| reachable.contains(kind)))
+                }
+            };
+        }
+        if let SelectionCallRole(role) = feature {
+            let Some(table) = self.table else {
+                return true;
+            };
+            if !brokk_bifrost_analysis::analyzer::languages::language_knowledge(self.language)
+                .is_some_and(|k| k.has_resolution_decided_applications())
+            {
+                return true;
+            }
+            let backing = match role {
+                brokk_bifrost_core::analyzer::structural::kinds::Role::Callee => {
+                    brokk_bifrost_core::analyzer::structural::kinds::Role::Field
+                }
+                brokk_bifrost_core::analyzer::structural::kinds::Role::Receiver => {
+                    brokk_bifrost_core::analyzer::structural::kinds::Role::Object
+                }
+                _ => unreachable!(),
+            };
+            return !self
+                .reachable
+                .get_or_init(self.emitted)
+                .contains(&NormalizedKind::FieldAccess)
+                || table
+                    .support(NormalizedKind::FieldAccess, backing)
+                    .is_some();
+        }
+        let (kind, role, value, mode) = match feature {
+            KindRole(k, r) => (*k, *r, None, 0),
+            KindRoleIfEmitted(k, r) => (*k, *r, None, 1),
+            KindRoleBroadOwner(k, r) => (*k, *r, None, 2),
+            KindRoleExpanded(k, r) => (*k, *r, None, 3),
+            KindOperatorValue(k, v) => (
+                *k,
+                brokk_bifrost_core::analyzer::structural::kinds::Role::Operator,
+                Some(v.as_str()),
+                0,
+            ),
+            KindOperatorValueIfEmitted(k, v) => (
+                *k,
+                brokk_bifrost_core::analyzer::structural::kinds::Role::Operator,
+                Some(v.as_str()),
+                1,
+            ),
+            KindOperatorValueBroadOwner(k, v) => (
+                *k,
+                brokk_bifrost_core::analyzer::structural::kinds::Role::Operator,
+                Some(v.as_str()),
+                2,
+            ),
+            KindOperatorValueExpanded(k, v) => (
+                *k,
+                brokk_bifrost_core::analyzer::structural::kinds::Role::Operator,
+                Some(v.as_str()),
+                3,
+            ),
+            _ => unreachable!(),
+        };
+        if mode == 3 && self.table.is_none() {
+            return true;
+        }
+        let needs_reachable = mode == 1 || (self.table.is_some() && (mode == 2 || mode == 3));
+        let reachable = if needs_reachable {
+            self.reachable.get_or_init(self.emitted).as_slice()
+        } else {
+            &[]
+        };
+        let view = KindRoleCapabilityView {
+            language: self.language,
+            reachable,
+            table: self.table,
+            legacy_pairs: self.legacy_pairs,
+            operator_values: self.operator_values,
+        };
+        match mode {
+            0 => view.kind_role_feature_supported(kind, role, value, false, false),
+            1 => view.kind_role_feature_supported(kind, role, value, true, true),
+            2 => view.broad_owner_feature_supported(kind, role, value),
+            3 => view.expanded_owner_feature_supported(kind, role, value),
+            _ => unreachable!(),
+        }
+    }
+}
+
+pub fn pattern_constrains_kwargs(pattern: &Pattern) -> bool {
+    let mut pending = vec![pattern];
+    while let Some(p) = pending.pop() {
+        if !p.kwargs.is_empty() || p.count.as_ref().is_some_and(|c| c.role == Role::Kwarg) {
+            return true;
+        }
+        pending.extend(p.nested_patterns());
+    }
+    false
+}
+
 /// Static counterpart to the execution provider's query feature check.
 pub fn spec_supports_feature(spec: &dyn StructuralSpec, feature: QueryFeature) -> bool {
+    let emitted = || spec.emitted_kinds();
+    let legacy_role = |role: Role| {
+        spec.supports_role(role)
+            && (!role.support_requires_certified_kinds()
+                || !spec.certified_role_kinds(role).is_empty())
+    };
+    let evaluator = KindRoleFeatureEvaluator::new(
+        spec.language(),
+        spec.kind_role_capabilities(),
+        spec.supported_kind_roles(),
+        spec.supported_kind_operator_values(),
+        &emitted,
+        &legacy_role,
+    );
+    spec_supports_feature_with(spec, feature, &evaluator)
+}
+pub fn spec_unsupported_features(
+    spec: &dyn StructuralSpec,
+    features: &QueryFeatures,
+) -> UnsupportedQueryFeatures {
+    let emitted = || spec.emitted_kinds();
+    let legacy_role = |role: Role| {
+        spec.supports_role(role)
+            && (!role.support_requires_certified_kinds()
+                || !spec.certified_role_kinds(role).is_empty())
+    };
+    let evaluator = KindRoleFeatureEvaluator::new(
+        spec.language(),
+        spec.kind_role_capabilities(),
+        spec.supported_kind_roles(),
+        spec.supported_kind_operator_values(),
+        &emitted,
+        &legacy_role,
+    );
+    features.unsupported_by(|feature| spec_supports_feature_with(spec, feature, &evaluator))
+}
+fn spec_supports_feature_with(
+    spec: &dyn StructuralSpec,
+    feature: QueryFeature,
+    evaluator: &KindRoleFeatureEvaluator<'_>,
+) -> bool {
     let supports_kinds = |requirement, authoritative: &[NormalizedKind]| {
         spec.emitted_kinds()
             .into_iter()
@@ -134,33 +322,16 @@ pub fn spec_supports_feature(spec: &dyn StructuralSpec, feature: QueryFeature) -
         QueryFeature::DeclarationTypeKind(requirement) => {
             supports_kinds(requirement, spec.authoritative_type_kind_kinds())
         }
-        QueryFeature::Role(role) => {
-            spec.supports_role(role)
-                && (!role.support_requires_certified_kinds()
-                    || !spec.certified_role_kinds(role).is_empty())
-        }
-        QueryFeature::KindRole(kind, role) => {
-            role.kind_capability_supported(kind, spec.supported_kind_roles())
-        }
-        QueryFeature::KindRoleIfEmitted(kind, role) => {
-            !spec.emitted_kinds().contains(&kind)
-                || role.kind_capability_supported(kind, spec.supported_kind_roles())
-        }
-        QueryFeature::KindOperatorValue(kind, value) => operator_value_supported(
-            kind,
-            &value,
-            spec.supported_kind_roles(),
-            spec.supported_kind_operator_values(),
-        ),
-        QueryFeature::KindOperatorValueIfEmitted(kind, value) => {
-            !spec.emitted_kinds().contains(&kind)
-                || operator_value_supported(
-                    kind,
-                    &value,
-                    spec.supported_kind_roles(),
-                    spec.supported_kind_operator_values(),
-                )
-        }
+        feature @ (QueryFeature::Role(_)
+        | QueryFeature::SelectionCallRole(_)
+        | QueryFeature::KindRole(..)
+        | QueryFeature::KindRoleIfEmitted(..)
+        | QueryFeature::KindRoleBroadOwner(..)
+        | QueryFeature::KindRoleExpanded(..)
+        | QueryFeature::KindOperatorValue(..)
+        | QueryFeature::KindOperatorValueIfEmitted(..)
+        | QueryFeature::KindOperatorValueBroadOwner(..)
+        | QueryFeature::KindOperatorValueExpanded(..)) => evaluator.supports(&feature),
         QueryFeature::BooleanLiteralValue => spec.supports_boolean_literal_value(),
         QueryFeature::AsyncCallableValue => spec.supports_async_callable_value(),
         QueryFeature::UnsafeContext => spec.supports_unsafe_context(),
@@ -203,16 +374,37 @@ fn exact_operator_values(pattern: &Pattern) -> Option<Vec<&str>> {
 
 /// Whether an exact positive operator pattern has all required values supported.
 /// Use the same exact-name demands and value support as feature admission.
+pub fn operator_pattern_supported_with(
+    pattern: &Pattern,
+    mut supports: impl FnMut(&str) -> bool,
+) -> bool {
+    fn visit(pattern: &Pattern, supports: &mut impl FnMut(&str) -> bool, found: &mut bool) -> bool {
+        if pattern.not.is_some() || pattern.not_has.is_some() || !pattern.any.is_empty() {
+            return false;
+        }
+        if let Some(StringPredicate::Exact(value)) = &pattern.name {
+            *found = true;
+            if !supports(value) {
+                return false;
+            }
+        }
+        pattern
+            .all
+            .iter()
+            .all(|child| visit(child, supports, found))
+    }
+    let mut found = false;
+    visit(pattern, &mut supports, &mut found) && found
+}
+
 pub fn operator_pattern_supported(
     pattern: &Pattern,
     kind: NormalizedKind,
     pairs: &[(NormalizedKind, Role)],
     values: &[(NormalizedKind, &'static str)],
 ) -> bool {
-    exact_operator_values(pattern).is_some_and(|required| {
-        required
-            .into_iter()
-            .all(|value| operator_value_supported(kind, value, pairs, values))
+    operator_pattern_supported_with(pattern, |value| {
+        operator_value_supported(kind, value, pairs, values)
     })
 }
 
@@ -241,32 +433,81 @@ impl QueryFeatures {
                     } else {
                         None
                     };
-                    let kinds = if owner_kinds.is_empty() {
-                        brokk_bifrost_core::analyzer::structural::kinds::ALL_KINDS
-                    } else {
-                        owner_kinds
-                    };
-                    for &kind in kinds.iter().filter(|&&kind| {
-                        role.needs_kind_capability(kind)
-                            && !owner_exclusions
-                                .iter()
-                                .any(|&excluded| kind.satisfies(excluded))
-                    }) {
-                        if let Some(values) = &values {
-                            features.extend(values.iter().map(|value| {
-                                if owner_kinds.is_empty() {
-                                    QueryFeature::KindOperatorValueIfEmitted(
-                                        kind,
-                                        (*value).to_owned(),
-                                    )
+                    if role.is_public() {
+                        if matches!(role, Role::Callee | Role::Receiver)
+                            && (owner_kinds.is_empty()
+                                || owner_kinds
+                                    .iter()
+                                    .any(|&requested| NormalizedKind::Call.satisfies(requested)))
+                            && !owner_exclusions.iter().any(|&excluded| {
+                                NormalizedKind::Call.satisfies(excluded)
+                                    || NormalizedKind::FieldAccess.satisfies(excluded)
+                            })
+                        {
+                            features.push(QueryFeature::SelectionCallRole(role));
+                        }
+                        let mut unique_owners = owner_kinds.to_vec();
+                        unique_owners.sort_unstable();
+                        unique_owners.dedup();
+                        for &kind in brokk_bifrost_core::analyzer::structural::kinds::ALL_KINDS {
+                            if !role.valid_for(kind)
+                                || owner_exclusions
+                                    .iter()
+                                    .any(|&excluded| kind.satisfies(excluded))
+                            {
+                                continue;
+                            }
+                            if owner_kinds.is_empty() {
+                                if let Some(values) = &values {
+                                    features.extend(values.iter().map(|value| {
+                                        QueryFeature::KindOperatorValueIfEmitted(
+                                            kind,
+                                            (*value).to_owned(),
+                                        )
+                                    }));
                                 } else {
-                                    QueryFeature::KindOperatorValue(kind, (*value).to_owned())
+                                    features.push(QueryFeature::KindRoleIfEmitted(kind, role));
                                 }
-                            }));
-                        } else if owner_kinds.is_empty() {
-                            features.push(QueryFeature::KindRoleIfEmitted(kind, role));
-                        } else {
-                            features.push(QueryFeature::KindRole(kind, role));
+                            } else {
+                                for &requested in unique_owners
+                                    .iter()
+                                    .filter(|&&requested| kind.satisfies(requested))
+                                {
+                                    let broad = kind == requested &&
+                                        brokk_bifrost_core::analyzer::structural::kinds::ALL_KINDS
+                                            .iter()
+                                            .any(|&candidate| {
+                                                candidate != requested
+                                                    && candidate.satisfies(requested)
+                                            });
+                                    if let Some(values) = &values {
+                                        features.extend(values.iter().map(|value| {
+                                            if kind == requested && broad {
+                                                QueryFeature::KindOperatorValueBroadOwner(
+                                                    kind,
+                                                    (*value).to_owned(),
+                                                )
+                                            } else if kind == requested {
+                                                QueryFeature::KindOperatorValue(
+                                                    kind,
+                                                    (*value).to_owned(),
+                                                )
+                                            } else {
+                                                QueryFeature::KindOperatorValueExpanded(
+                                                    kind,
+                                                    (*value).to_owned(),
+                                                )
+                                            }
+                                        }));
+                                    } else if kind == requested && broad {
+                                        features.push(QueryFeature::KindRoleBroadOwner(kind, role));
+                                    } else if kind == requested {
+                                        features.push(QueryFeature::KindRole(kind, role));
+                                    } else {
+                                        features.push(QueryFeature::KindRoleExpanded(kind, role));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -329,6 +570,22 @@ impl QueryFeatures {
         Self { features }
     }
 
+    pub fn constrains_role(&self, role: Role) -> bool {
+        self.features.iter().any(|feature| match feature {
+            QueryFeature::Role(r)
+            | QueryFeature::SelectionCallRole(r)
+            | QueryFeature::KindRole(_, r)
+            | QueryFeature::KindRoleIfEmitted(_, r)
+            | QueryFeature::KindRoleExpanded(_, r)
+            | QueryFeature::KindRoleBroadOwner(_, r) => *r == role,
+            QueryFeature::KindOperatorValue(..)
+            | QueryFeature::KindOperatorValueIfEmitted(..)
+            | QueryFeature::KindOperatorValueExpanded(..)
+            | QueryFeature::KindOperatorValueBroadOwner(..) => role == Role::Operator,
+            _ => false,
+        })
+    }
+
     pub fn unsupported_by(
         &self,
         mut supports: impl FnMut(QueryFeature) -> bool,
@@ -340,12 +597,36 @@ impl QueryFeatures {
             }
             match feature.clone() {
                 QueryFeature::KindOperatorValue(kind, value)
-                | QueryFeature::KindOperatorValueIfEmitted(kind, value) => {
-                    unsupported.kind_operator_values.push((kind, value))
+                | QueryFeature::KindOperatorValueIfEmitted(kind, value)
+                | QueryFeature::KindOperatorValueExpanded(kind, value)
+                | QueryFeature::KindOperatorValueBroadOwner(kind, value) => {
+                    if !unsupported
+                        .kind_operator_values
+                        .contains(&(kind, value.clone()))
+                    {
+                        unsupported.kind_operator_values.push((kind, value));
+                    }
                 }
                 QueryFeature::Kind(kind) => unsupported.kinds.push(kind),
                 QueryFeature::Role(role) => unsupported.roles.push(role),
-                QueryFeature::KindRole(kind, role) => unsupported.kind_roles.push((kind, role)),
+                QueryFeature::KindRole(kind, role)
+                | QueryFeature::KindRoleExpanded(kind, role)
+                | QueryFeature::KindRoleBroadOwner(kind, role) => {
+                    if !unsupported.kind_roles.contains(&(kind, role)) {
+                        unsupported.kind_roles.push((kind, role));
+                    }
+                }
+                QueryFeature::SelectionCallRole(role) => {
+                    let backing = match role {
+                        Role::Callee => Role::Field,
+                        Role::Receiver => Role::Object,
+                        _ => unreachable!(),
+                    };
+                    let pair = (NormalizedKind::FieldAccess, backing);
+                    if !unsupported.kind_roles.contains(&pair) {
+                        unsupported.kind_roles.push(pair);
+                    }
+                }
                 QueryFeature::KindRoleIfEmitted(_, role) => {
                     if !unsupported.roles.contains(&role) {
                         unsupported.roles.push(role);
@@ -754,7 +1035,12 @@ mod tests {
                     .unwrap();
             let features = QueryFeatures::for_query(query.seed().unwrap());
             let diagnostics = features
-                .unsupported_by(|feature| !matches!(feature, QueryFeature::KindRole(_, _)))
+                .unsupported_by(|feature| {
+                    !matches!(
+                        feature,
+                        QueryFeature::KindRole(_, _) | QueryFeature::KindRoleBroadOwner(_, _)
+                    )
+                })
                 .into_diagnostics(Language::Python);
             assert_eq!(diagnostics.len(), 1, "{kind}:{role}");
             assert!(diagnostics[0].message().contains(&format!("{kind}:{role}")));
@@ -763,8 +1049,11 @@ mod tests {
         let query =
             CodeQuery::from_json(&json!({"match": {"kind": "if", "test": {"name": "x"}}})).unwrap();
         assert!(
-            QueryFeatures::for_query(query.seed().unwrap())
-                .unsupported_by(|feature| !matches!(feature, QueryFeature::KindRole(_, _)))
+            !QueryFeatures::for_query(query.seed().unwrap())
+                .unsupported_by(|feature| !matches!(
+                    feature,
+                    QueryFeature::KindRole(_, _) | QueryFeature::KindRoleBroadOwner(_, _)
+                ))
                 .is_empty()
         );
     }
@@ -778,7 +1067,10 @@ mod tests {
         let features = QueryFeatures::for_query(union.seed().unwrap());
         assert!(
             !features
-                .unsupported_by(|f| !matches!(f, QueryFeature::KindRole(_, _)))
+                .unsupported_by(|f| !matches!(
+                    f,
+                    QueryFeature::KindRole(_, _) | QueryFeature::KindRoleBroadOwner(_, _)
+                ))
                 .is_empty()
         );
 
@@ -858,7 +1150,7 @@ mod tests {
             ..Pattern::default()
         }));
         assert!(
-            !QueryFeatures::for_query(&no_gated_role)
+            QueryFeatures::for_query(&no_gated_role)
                 .features
                 .iter()
                 .any(|feature| matches!(feature, QueryFeature::KindRoleIfEmitted(_, Role::Callee)))
@@ -1063,4 +1355,43 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(messages, expected_messages);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn overlapping_owner_kind_role_diagnostics_are_unique() {
+    let query = crate::query::CodeQuery::from_json(&serde_json::json!({"match":{"kind":["binary_expression","comparison"],"operator":{"name":"="}}})).unwrap();
+    let unsupported = QueryFeatures::for_query(query.seed().unwrap()).unsupported_by(|feature| {
+        !matches!(
+            feature,
+            QueryFeature::KindOperatorValue(..)
+                | QueryFeature::KindOperatorValueExpanded(..)
+                | QueryFeature::KindOperatorValueBroadOwner(..)
+        )
+    });
+    assert_eq!(
+        unsupported
+            .kind_operator_values
+            .iter()
+            .filter(|(kind, _)| *kind == NormalizedKind::Comparison)
+            .count(),
+        1
+    );
+    let query = crate::query::CodeQuery::from_json(&serde_json::json!({"match":{"kind":["binary_expression","comparison"],"operator":{"not":{"name":"="}}}})).unwrap();
+    let unsupported = QueryFeatures::for_query(query.seed().unwrap()).unsupported_by(|feature| {
+        !matches!(
+            feature,
+            QueryFeature::KindRole(..)
+                | QueryFeature::KindRoleExpanded(..)
+                | QueryFeature::KindRoleBroadOwner(..)
+        )
+    });
+    assert_eq!(
+        unsupported
+            .kind_roles
+            .iter()
+            .filter(|&&(kind, role)| kind == NormalizedKind::Comparison && role == Role::Operator)
+            .count(),
+        1
+    );
 }

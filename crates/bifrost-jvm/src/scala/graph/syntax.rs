@@ -1105,11 +1105,13 @@ fn scala_pattern_binder_nodes<'tree>(node: Node<'tree>, source: &str) -> Vec<Nod
 /// stable identifier pattern that *matches against* what the name denotes.
 /// Reading `Origin` as a binder made a case-object pattern shadow the object it
 /// names, so the site recorded no reference at all (#2078).
-fn is_scala_variable_pattern_name(node: Node<'_>, source: &str) -> bool {
+pub fn is_scala_variable_pattern_name(node: Node<'_>, source: &str) -> bool {
     let name = node_text(node, source).trim();
-    name.chars()
-        .next()
-        .is_none_or(|first| !first.is_uppercase() && first != '`')
+    node.grammar_name() != "_backquoted_id"
+        && name
+            .chars()
+            .next()
+            .is_none_or(|first| !first.is_uppercase())
 }
 
 /// Whether this exact identifier node declares a case-pattern value binder.

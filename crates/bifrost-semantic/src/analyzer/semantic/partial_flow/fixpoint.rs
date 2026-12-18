@@ -1082,6 +1082,9 @@ pub struct ImplicitHeapRead {
     pub location: AbstractLocation,
     /// Covering source carriers and whether their storage provenance is uncertain.
     pub seed_carriers: Vec<(ValueFlowEndpoint, bool)>,
+    /// Extra seeds, by index, that do not expand onto this read even when
+    /// their carrier covers it: another seed carries the read itself (#12777).
+    pub withheld_seeds: Vec<usize>,
 }
 
 /// Exact prefix coverage for a taint read. Sibling paths and inexact paths
@@ -4744,6 +4747,9 @@ fn compute_partial_flows_filtered_body<
         }
         // Expand at the source's phase, before subsequent strong updates.
         for (extra_index, seed) in extra_seeds.iter().enumerate() {
+            if read.withheld_seeds.contains(&extra_index) {
+                continue;
+            }
             let quality = read
                 .seed_carriers
                 .iter()
@@ -7193,19 +7199,23 @@ impl ParseTimeFlowInputs {
             capability.hash(&mut context);
             support.hash(&mut context);
         }
-        artifact
-            .go_predeclared_builtin_assumptions()
-            .hash(&mut context);
         let with_captures = artifact
             .procedures()
             .iter()
             .map(|procedure| {
                 let mut digest = SemanticDigestHasher::new(b"parse-time-flow-projection-v1");
                 bodies[procedure.id().index()]?.hash(&mut digest);
+                procedure
+                    .go_predeclared_builtin_assumptions()
+                    .hash(&mut digest);
                 // CaptureBind projection reads the child's destination location.
                 // An unverified target prevents reuse of the enclosing projection.
                 for capture in procedure.captures() {
                     bodies[capture.target.index()]?.hash(&mut digest);
+                    artifact
+                        .procedure(capture.target)?
+                        .go_predeclared_builtin_assumptions()
+                        .hash(&mut digest);
                 }
                 Some(digest.finish_digest())
             })

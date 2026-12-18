@@ -27,6 +27,7 @@ use crate::analyzer::{CodeUnit, Language, Project, ProjectFile, Range};
 use crate::analyzer::{IAnalyzer, QueryScope};
 use crate::cancellation::CancellationToken;
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
+use brokk_bifrost_core::analyzer::structural::spec::KindRoleCapabilityTable;
 use brokk_bifrost_core::gitblob::BlobKey;
 use brokk_bifrost_core::path_utils::rel_path_string;
 use brokk_bifrost_core::retention_budget::{
@@ -331,6 +332,10 @@ pub trait StructuralFactProvider: Send + Sync {
     /// Conservative default for providers without an adapter census.
     fn structural_emitted_kinds(&self) -> Vec<NormalizedKind> {
         brokk_bifrost_core::analyzer::structural::kinds::ALL_KINDS.to_vec()
+    }
+
+    fn structural_kind_role_capabilities(&self) -> Option<&'static KindRoleCapabilityTable> {
+        None
     }
 
     fn structural_supports_declaration_modifiers(&self, _kind: NormalizedKind) -> bool {
@@ -2067,6 +2072,14 @@ impl StructuralFactProvider for TreeSitterAnalyzerCore {
         )
     }
 
+    fn structural_kind_role_capabilities(&self) -> Option<&'static KindRoleCapabilityTable> {
+        self.adapter()
+            .structural_spec()
+            .map_or(Some(&KindRoleCapabilityTable::EMPTY), |spec| {
+                spec.kind_role_capabilities()
+            })
+    }
+
     fn structural_supports_declaration_modifiers(&self, kind: NormalizedKind) -> bool {
         self.adapter()
             .structural_spec()
@@ -2081,9 +2094,12 @@ impl StructuralFactProvider for TreeSitterAnalyzerCore {
 
     fn structural_supports_role(&self, role: Role) -> bool {
         self.adapter().structural_spec().is_some_and(|spec| {
-            spec.supports_role(role)
-                && (!role.support_requires_certified_kinds()
-                    || !spec.certified_role_kinds(role).is_empty())
+            spec.supports_role_from_capabilities(role)
+                .unwrap_or_else(|| {
+                    spec.supports_role(role)
+                        && (!role.support_requires_certified_kinds()
+                            || !spec.certified_role_kinds(role).is_empty())
+                })
         })
     }
 
@@ -2354,6 +2370,11 @@ impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
     }
     fn structural_emitted_kinds(&self) -> Vec<NormalizedKind> {
         <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_emitted_kinds(&**self)
+    }
+    fn structural_kind_role_capabilities(&self) -> Option<&'static KindRoleCapabilityTable> {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_kind_role_capabilities(
+            &**self,
+        )
     }
     fn structural_supports_declaration_modifiers(&self, kind: NormalizedKind) -> bool {
         <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_supports_declaration_modifiers(&**self, kind)

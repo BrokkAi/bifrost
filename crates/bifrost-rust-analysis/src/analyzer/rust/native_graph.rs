@@ -291,6 +291,8 @@ fn project_rust_graph_in_operation(
         admitted_callers.insert(file.clone());
     }
     let mut units = Vec::new();
+    let mut inventory_completeness =
+        brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default();
     let mut seen_files = HashSet::default();
     for file in root_files {
         if cancellation.is_cancelled() {
@@ -304,6 +306,9 @@ fn project_rust_graph_in_operation(
             ) else {
                 return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
             };
+            inventory_completeness
+                .partial_files
+                .extend(catalog.completeness.partial_files);
             units.extend(catalog.nodes.into_iter().map(|node| node.primary));
         }
     }
@@ -466,6 +471,7 @@ fn project_rust_graph_in_operation(
     };
     let Some(mut accumulator) = NativeWorkspaceUsageGraphAccumulator::new(
         declarations,
+        inventory_completeness,
         generation,
         UsageEcosystem::Rust,
         &admitted_callers,
@@ -650,7 +656,7 @@ fn attach_implicit_callers(
                     .into_iter()
                     .min_by_key(|range| (range.start_line, range.start_byte));
                 let Some(catalog) = WorkspaceUsageCatalog::from_declarations(
-                    vec![(endpoint.clone(), range)],
+                    vec![(endpoint.clone(), range)], brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
                     cancellation,
                 ) else {
                     return Ok(());

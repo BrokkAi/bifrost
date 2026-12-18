@@ -878,6 +878,7 @@ pub(in crate::analyzer::store::resolution_operation) struct OperationRow {
     mount: u32,
     structural: bool,
     instance_receiver: bool,
+    decorated_receiver: bool,
     site: u32,
     pub(super) form: u8,
     pub(super) replaces_dict: bool,
@@ -1290,6 +1291,31 @@ pub(in crate::analyzer::store::resolution_operation) enum OperationProof {
     },
 }
 
+/// The possible values of the receiver reference's projected frontiers, and
+/// whether every frontier is complete.
+fn receiver_values(
+    selected: &FactResolutionAnswer,
+    receiver: SemanticId,
+) -> (Vec<ResolutionSlotValue>, bool) {
+    let mut values = Vec::new();
+    let mut complete = true;
+    for projection in selected
+        .projections()
+        .iter()
+        .filter(|projection| projection.reference() == receiver)
+    {
+        for frontier in selected
+            .projected_frontiers()
+            .iter()
+            .filter(|frontier| frontier.slot() == projection.output_slot())
+        {
+            complete &= frontier.completion() == &ResolutionCompletion::Complete;
+            values.extend(frontier.possible_values().iter().copied());
+        }
+    }
+    (values, complete)
+}
+
 /// A selected declaration or a complete TypeObject frontier proves a class
 /// object. Runtime(C) never proves a write to C's class dictionary.
 pub(in crate::analyzer::store::resolution_operation) fn prove(
@@ -1307,18 +1333,40 @@ pub(in crate::analyzer::store::resolution_operation) fn prove(
     if row.instance_receiver {
         return Ok(OperationProof::Instance(ResolutionCompletion::Complete));
     }
-    if row.structural {
-        return Ok(OperationProof::Possible {
-            class_object: true,
-            completion: ResolutionCompletion::Complete,
-        });
-    }
     let answer = |reference| {
         answers
             .iter()
             .find(|(key, _)| key.reference == reference)
             .map(|(_, answer)| *answer)
     };
+    if row.structural {
+        // A decorated method's first parameter is an instance only when its
+        // typed receiver proves one. The write is then an instance write; any
+        // other answer keeps the possible class-object write (#22038).
+        if row.decorated_receiver
+            && let Some(receiver) = row.receiver
+        {
+            let Some(selected) = answer(receiver) else {
+                return Ok(OperationProof::Reference(DemandReferenceKey::caller(
+                    receiver,
+                )));
+            };
+            let (values, complete) = receiver_values(selected, receiver);
+            if selected.completion() == &ResolutionCompletion::Complete
+                && complete
+                && !values.is_empty()
+                && values
+                    .iter()
+                    .all(|value| matches!(value, ResolutionSlotValue::Runtime { .. }))
+            {
+                return Ok(OperationProof::Instance(ResolutionCompletion::Complete));
+            }
+        }
+        return Ok(OperationProof::Possible {
+            class_object: true,
+            completion: ResolutionCompletion::Complete,
+        });
+    }
     let mut completion = ResolutionCompletion::Complete;
     let mut class_object = false;
     if let Some(receiver) = row.receiver {
@@ -1328,22 +1376,7 @@ pub(in crate::analyzer::store::resolution_operation) fn prove(
             )));
         };
         completion = completion.combine(selected.completion());
-        let mut values = Vec::new();
-        let mut complete = true;
-        for projection in selected
-            .projections()
-            .iter()
-            .filter(|projection| projection.reference() == receiver)
-        {
-            for frontier in selected
-                .projected_frontiers()
-                .iter()
-                .filter(|frontier| frontier.slot() == projection.output_slot())
-            {
-                complete &= frontier.completion() == &ResolutionCompletion::Complete;
-                values.extend(frontier.possible_values().iter().copied());
-            }
-        }
+        let (values, complete) = receiver_values(selected, receiver);
         rules.observations.borrow_mut().push(format!(
             "dynamic receiver site={} reference={receiver:?} binding-complete={} frontier-complete={complete} targets={:?} values={values:?} completion={:?}",
             row.site, selected.binding().completion() == &ResolutionCompletion::Complete,
@@ -1565,6 +1598,10 @@ pub(in crate::analyzer::store::resolution_operation) struct StructuralMutation {
     builtins: bool,
     open_receiver: bool,
     instance_receiver: bool,
+    /// Every receiver alias is a first parameter of a decorated method (or a
+    /// plain instance method): whether it is an instance is decided by the
+    /// typed receiver, never by the decorator's spelling (#22038).
+    decorated_receiver: bool,
     mount: u32,
     site: u32,
     form: u8,
@@ -1634,6 +1671,7 @@ impl StructuralMutation {
             replaces_class: self.replaces_instance_class(),
             structural: true,
             instance_receiver: self.instance_receiver,
+            decorated_receiver: self.decorated_receiver,
             callee: None,
             receiver: self.receiver,
             owners: std::rc::Rc::from(owners),
@@ -1689,6 +1727,66 @@ fn instance_only_receiver(
     has_receiver: bool,
 ) -> bool {
     !non_instance && !open && has_receiver && kind == Some(StructuralReceiverKind::MethodReceiver)
+}
+
+/// How the first parameter of one method row receives its receiver.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParameterReceiverRole {
+    /// An ordinary instance method: its first parameter is the instance.
+    Instance,
+    /// A property-like or unmodelled decorated method: the decorator's
+    /// spelling proves nothing, so only the typed receiver can say.
+    Decorated,
+    /// Any other receiver: a classmethod candidate or a descriptor hook.
+    ClassLike,
+}
+
+impl ParameterReceiverRole {
+    fn of(kind: i64) -> Self {
+        use crate::analyzer::store::python_member_rows::member_role_code;
+        use brokk_bifrost_core::analyzer::resolution_facts::PythonNativeMemberRole as Role;
+        if kind == member_role_code(Role::OrdinaryFunction) {
+            Self::Instance
+        } else if kind == member_role_code(Role::PropertyCandidate)
+            || kind == member_role_code(Role::Unknown)
+        {
+            Self::Decorated
+        } else {
+            Self::ClassLike
+        }
+    }
+}
+
+/// Folds one parameter's owners into a receiver alias walk. A decorated owner
+/// keeps the class-receiver kind but does not by itself make the receiver
+/// non-instance: the typed receiver decides.
+fn note_parameter_receiver(
+    owners: Vec<(SemanticId, ParameterReceiverRole)>,
+    open_receiver: &mut bool,
+    non_instance_receiver: &mut bool,
+    decorated_parameter: &mut bool,
+    receiver_kind: &mut Option<StructuralReceiverKind>,
+    classes: &mut Vec<SemanticId>,
+) {
+    *open_receiver |= owners.is_empty();
+    *non_instance_receiver |= owners.is_empty()
+        || owners
+            .iter()
+            .any(|(_, role)| *role == ParameterReceiverRole::ClassLike);
+    *decorated_parameter |= owners
+        .iter()
+        .any(|(_, role)| *role == ParameterReceiverRole::Decorated);
+    *receiver_kind = (*receiver_kind).max(Some(if owners.is_empty() {
+        StructuralReceiverKind::Parameter
+    } else if owners
+        .iter()
+        .all(|(_, role)| *role == ParameterReceiverRole::Instance)
+    {
+        StructuralReceiverKind::MethodReceiver
+    } else {
+        StructuralReceiverKind::ClassReceiver
+    }));
+    classes.extend(owners.into_iter().map(|(owner, _)| owner));
 }
 
 impl StructuralReceiverKind {
@@ -1800,25 +1898,26 @@ fn read_structural_mutations(
                     (i64, i64, u32, u32),
                     Vec<String>,
                 >::default();
-            let mut parameter_classes = |blob: i64,
-                                         mount: u32,
-                                         parameter: u32|
-             -> Result<Vec<(SemanticId, bool)>> {
-                let key = (blob, mount, parameter);
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    parameter_owners.entry(key)
-                {
-                    // kind=2 is StaticMethodCandidate: its first argument is not self/cls.
-                    let owners=connection.prepare_cached(
-                        "SELECT owner.semantic_key,role.kind=0 FROM python_member_member_roles role
+            let mut parameter_classes =
+                |blob: i64,
+                 mount: u32,
+                 parameter: u32|
+                 -> Result<Vec<(SemanticId, ParameterReceiverRole)>> {
+                    let key = (blob, mount, parameter);
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        parameter_owners.entry(key)
+                    {
+                        // kind=2 is StaticMethodCandidate: its first argument is not self/cls.
+                        let owners=connection.prepare_cached(
+                        "SELECT owner.semantic_key,role.kind FROM python_member_member_roles role
                          JOIN resolution_semantic_sites owner ON owner.blob_id=role.blob_id AND owner.source_site=role.owner AND owner.semantic_role='definition'
                          WHERE role.blob_id=?1 AND role.receiver_parameter=?2 AND role.kind<>2")?
-                        .query_map(rusqlite::params![blob,parameter],|row|Ok((SemanticId::local(mount,row.get(0)?),row.get::<_,bool>(1)?)))?
+                        .query_map(rusqlite::params![blob,parameter],|row|Ok((SemanticId::local(mount,row.get(0)?),ParameterReceiverRole::of(row.get::<_,i64>(1)?))))?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
-                    entry.insert(owners);
-                }
-                Ok(parameter_owners[&key].clone())
-            };
+                        entry.insert(owners);
+                    }
+                    Ok(parameter_owners[&key].clone())
+                };
 
             for (blob, receiver, slot, name_kind, names, mount, site, form) in rows {
                 if !matches!(form, 0..=7) {
@@ -1834,6 +1933,7 @@ fn read_structural_mutations(
                 let mut builtins = false;
                 let mut open_receiver = false;
                 let mut non_instance_receiver = false;
+                let mut decorated_parameter = false;
                 let mut receiver_kind = None;
                 if let Some(receiver) = receiver {
                     let mut pending = vec![StructuralAlias::Reference(blob, mount, receiver)];
@@ -1908,17 +2008,14 @@ fn read_structural_mutations(
                             .and_then(|event| event.authored)
                         {
                             let owners = parameter_classes(blob, mount, parameter)?;
-                            open_receiver |= owners.is_empty();
-                            non_instance_receiver |=
-                                owners.is_empty() || !owners.iter().all(|(_, instance)| *instance);
-                            receiver_kind = receiver_kind.max(Some(if owners.is_empty() {
-                                StructuralReceiverKind::Parameter
-                            } else if owners.iter().all(|(_, instance)| *instance) {
-                                StructuralReceiverKind::MethodReceiver
-                            } else {
-                                StructuralReceiverKind::ClassReceiver
-                            }));
-                            classes.extend(owners.into_iter().map(|(owner, _)| owner));
+                            note_parameter_receiver(
+                                owners,
+                                &mut open_receiver,
+                                &mut non_instance_receiver,
+                                &mut decorated_parameter,
+                                &mut receiver_kind,
+                                &mut classes,
+                            );
                             continue;
                         }
                         let mut state = if let Some(reference) = reference {
@@ -2053,14 +2150,14 @@ fn read_structural_mutations(
                             } else {
                                 Vec::new()
                             };
-                            open_receiver |= owners.is_empty();
-                            non_instance_receiver |= owners.is_empty() || !owners.iter().all(|(_, instance)| *instance);
-                            receiver_kind = receiver_kind.max(Some(if owners.is_empty() {
-                                StructuralReceiverKind::Parameter
-                            } else {
-                                if owners.iter().all(|(_, instance)| *instance) { StructuralReceiverKind::MethodReceiver } else { StructuralReceiverKind::ClassReceiver }
-                            }));
-                            classes.extend(owners.into_iter().map(|(owner, _)| owner));
+                            note_parameter_receiver(
+                                owners,
+                                &mut open_receiver,
+                                &mut non_instance_receiver,
+                                &mut decorated_parameter,
+                                &mut receiver_kind,
+                                &mut classes,
+                            );
                         },
                         _ => {
                             receiver_kind = receiver_kind.max(Some(StructuralReceiverKind::UnresolvedName));
@@ -2084,6 +2181,10 @@ fn read_structural_mutations(
                     builtins,
                     open_receiver,
                     instance_receiver: instance_only_receiver(receiver_kind, non_instance_receiver, open_receiver, receiver.is_some()),
+                    decorated_receiver: decorated_parameter
+                        && !non_instance_receiver
+                        && !open_receiver
+                        && receiver.is_some(),
                     mount,
                     site,
                     form,
@@ -2225,6 +2326,7 @@ const ALL_STRUCTURAL_MUTATIONS_SQL: &str = "SELECT mounts.blob_id,op.receiver_re
          LEFT JOIN resolution_binding_projections incoming ON incoming.blob_id=transfer.blob_id AND incoming.output_slot=transfer.source_slot AND incoming.kind<>2
          LEFT JOIN resolution_semantic_sites incoming_receiver ON incoming_receiver.blob_id=incoming.blob_id AND incoming_receiver.semantic_key=incoming.reference AND incoming_receiver.semantic_role='reference'
          WHERE mounts.storage_language='python'
+           AND NOT EXISTS (SELECT 1 FROM python_member_operations del WHERE del.blob_id=writes.blob_id AND del.site=writes.site AND del.form=2)
          ORDER BY 6,7,8";
 
 // The hierarchy reads only writes whose names can affect its parents.
@@ -2267,7 +2369,8 @@ const PARENT_STRUCTURAL_MUTATIONS_SQL: &str = "SELECT mounts.blob_id,op.receiver
          LEFT JOIN resolution_type_transfers transfer ON transfer.blob_id=qualified.blob_id AND transfer.target_slot=qualified.qualifier_slot AND transfer.kind=11 AND transfer.value_transform=0
          LEFT JOIN resolution_binding_projections incoming ON incoming.blob_id=transfer.blob_id AND incoming.output_slot=transfer.source_slot AND incoming.kind<>2
          LEFT JOIN resolution_semantic_sites incoming_receiver ON incoming_receiver.blob_id=incoming.blob_id AND incoming_receiver.semantic_key=incoming.reference AND incoming_receiver.semantic_role='reference'
-         WHERE mounts.storage_language='python' AND name.spelling IN ('__bases__','__mro_entries__')
+         WHERE mounts.storage_language='python'
+           AND NOT EXISTS (SELECT 1 FROM python_member_operations del WHERE del.blob_id=writes.blob_id AND del.site=writes.site AND del.form=2) AND name.spelling IN ('__bases__','__mro_entries__')
          ORDER BY 6,7,8";
 
 #[cfg(test)]
@@ -2280,6 +2383,7 @@ mod tests {
             builtins: false,
             open_receiver: false,
             instance_receiver: instance_only_receiver(kind, non_instance, false, true),
+            decorated_receiver: false,
             mount: 0,
             site: 1,
             form: 1,

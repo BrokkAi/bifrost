@@ -127,8 +127,9 @@ pub fn ts_direct_object_literal_value(node: Node<'_>) -> Option<Node<'_>> {
     crate::syntax::js_ts_object_literal_value(node)
 }
 
-/// The expression inside parentheses and `as`, `satisfies` and `<T>` type
-/// assertions. `None` when a recovered wrapper has no operand.
+/// The expression inside parentheses and the erased TypeScript wrappers: `as`,
+/// `satisfies`, `<T>` type assertions, `!` and `<T>` instantiation. `None` when
+/// a recovered wrapper has no operand.
 pub fn ts_unwrap_expression(mut node: Node<'_>) -> Option<Node<'_>> {
     while is_ts_expression_wrapper(node) {
         node = ts_wrapper_operand(node)?;
@@ -140,17 +141,47 @@ pub fn ts_unwrap_expression(mut node: Node<'_>) -> Option<Node<'_>> {
 fn is_ts_expression_wrapper(node: Node<'_>) -> bool {
     matches!(
         node.kind(),
-        "as_expression" | "satisfies_expression" | "type_assertion" | "parenthesized_expression"
+        "as_expression"
+            | "satisfies_expression"
+            | "type_assertion"
+            | "non_null_expression"
+            | "instantiation_expression"
+            | "parenthesized_expression"
     )
+}
+
+/// Whether the call `call` may be a direct eval, which reads and writes the
+/// caller's local bindings. Erased wrappers around the callee keep a direct
+/// eval: ECMAScript groups `(eval)(x)` without dereferencing the reference and
+/// TypeScript emits `eval!(x)` and `(eval<T>)(x)` as `eval(x)`. A sequence
+/// callee `(0, eval)(x)` is indirect and not reported. An escaped identifier
+/// spelling such as `\u0065val` is decoded with `decoded_identifier`; valid
+/// spellings that decode to `eval` and malformed escapes that cannot be decoded
+/// both count, while valid non-`eval` escapes such as `f\u006fo` do not. An
+/// optional call `eval?.(x)` is an indirect eval that still runs in the global
+/// environment and can rebind global and `var` bindings, so it stays in this
+/// fail-closed set.
+pub fn ts_call_may_be_direct_eval(call: Node<'_>, source: &str) -> bool {
+    call.kind() == "call_expression"
+        && call.child_by_field_name("function").is_some_and(|callee| {
+            let callee = ts_unwrap_expression(callee).unwrap_or(callee);
+            callee.kind() == "identifier"
+                && source.get(callee.byte_range()).is_some_and(|text| {
+                    crate::syntax::decoded_identifier(text)
+                        .is_none_or(|name| name.as_ref() == "eval")
+                })
+        })
 }
 
 /// The immediate operand of one wrapper `ts_unwrap_expression` removes. `None`
 /// for any other node or a recovered wrapper without an operand.
 pub fn ts_wrapper_operand(node: Node<'_>) -> Option<Node<'_>> {
     match node.kind() {
-        "as_expression" | "satisfies_expression" | "type_assertion" => {
-            ts_type_wrapper_operand(node)
-        }
+        "as_expression"
+        | "satisfies_expression"
+        | "type_assertion"
+        | "non_null_expression"
+        | "instantiation_expression" => ts_type_wrapper_operand(node),
         "parenthesized_expression" => {
             let mut cursor = node.walk();
             node.named_children(&mut cursor)
@@ -3524,4 +3555,77 @@ pub fn ts_imported_parameter_field<'tree, 'src>(
         binding.module_specifier.clone(),
         imported.to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod erased_wrapper_tests {
+    use super::{ts_call_may_be_direct_eval, ts_unwrap_expression};
+    use crate::structural::callee_spine_step;
+    use crate::test_support::parse_typescript;
+    use brokk_bifrost_core::analyzer::structural::adapter_helpers::terminal_callee_leaf;
+    use brokk_bifrost_test_macros::hardwon;
+    use tree_sitter::Node;
+
+    fn first_call(root: Node<'_>) -> Node<'_> {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "call_expression" {
+                return node;
+            }
+            let mut cursor = node.walk();
+            let children = node.named_children(&mut cursor).collect::<Vec<_>>();
+            stack.extend(children.into_iter().rev());
+        }
+        panic!("no call in {}", root.to_sexp());
+    }
+
+    #[test]
+    #[hardwon("#21899: erased TypeScript wrappers hid a direct eval callee")]
+    fn erased_wrappers_keep_direct_eval_and_comma_form_stays_indirect() {
+        for (source, direct) in [
+            ("eval(x);", true),
+            ("(eval)(x);", true),
+            ("eval!(x);", true),
+            ("(eval<string>)(x);", true),
+            ("(eval as any)(x);", true),
+            (r"\u0065val(x);", true),
+            (r"\u{65}val!(x);", true),
+            (r"f\u006fo(x);", false),
+            ("(0, eval)(x);", false),
+            ("foo!(x);", false),
+        ] {
+            let tree = parse_typescript(source);
+            assert!(!tree.root_node().has_error(), "{source}");
+            let call = first_call(tree.root_node());
+            assert_eq!(ts_call_may_be_direct_eval(call, source), direct, "{source}");
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#21899: non-null and runtime instantiation wrappers stopped callee and receiver lookup"
+    )]
+    fn non_null_and_instantiation_wrappers_reach_the_callee() {
+        for (source, leaf) in [
+            ("obj.m!();", "m"),
+            ("(obj.m<string>)();", "m"),
+            ("f!();", "f"),
+            ("(f<string>)();", "f"),
+        ] {
+            let tree = parse_typescript(source);
+            assert!(!tree.root_node().has_error(), "{source}");
+            let function = first_call(tree.root_node())
+                .child_by_field_name("function")
+                .unwrap();
+            let leaf_node = terminal_callee_leaf(function, callee_spine_step)
+                .unwrap_or_else(|| panic!("{source}: {}", tree.root_node().to_sexp()));
+            assert_eq!(&source[leaf_node.byte_range()], leaf, "{source}");
+            let unwrapped = ts_unwrap_expression(function).unwrap();
+            assert!(
+                matches!(unwrapped.kind(), "member_expression" | "identifier"),
+                "{source}: {}",
+                unwrapped.kind()
+            );
+        }
+    }
 }

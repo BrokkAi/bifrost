@@ -599,6 +599,9 @@ pub fn resolve_java_forward_type_name_candidates(
 /// frontier deduplicates them into one indexed identifier seek. Candidate
 /// selection then compares semantic segment text and never guesses where a
 /// package path becomes a nested type path.
+///
+/// This keeps only a unique answer; [`resolve_java_usage_type_resolution_in`]
+/// also reports the competing candidates of an ambiguous tier.
 pub fn resolve_java_usage_type_components_in(
     source: &dyn JavaSource,
     token: QueryToken<'_>,
@@ -606,8 +609,74 @@ pub fn resolve_java_usage_type_components_in(
     file: &ProjectFile,
     components: &[String],
 ) -> Option<CodeUnit> {
+    match resolve_java_usage_type_resolution_in(source, token, definitions, file, components) {
+        JavaUsageTypeResolution::Unique(unit) => Some(unit),
+        JavaUsageTypeResolution::Ambiguous(_) | JavaUsageTypeResolution::Missing => None,
+    }
+}
+
+/// What the deciding type tier made of one written type name.
+///
+/// The frontier answers exhaustively over the workspace, so a tier either
+/// binds one declaration, binds several that no rule orders, or binds none.
+/// A caller that must not lose a reference (usage scans) reads `Ambiguous`
+/// as "any of these"; one that needs a single type reads it as unresolved.
+pub enum JavaUsageTypeResolution {
+    Unique(CodeUnit),
+    /// Distinct competing bindings of the deciding tier, one per viable
+    /// declaration; physical copies of one fq name are one binding.
+    Ambiguous(Vec<CodeUnit>),
+    Missing,
+}
+
+impl JavaUsageTypeResolution {
+    /// One tier's candidates: all one fq name is one binding, distinct names
+    /// are ambiguous, and none is missing.
+    fn from_candidates(candidates: Vec<CodeUnit>) -> Self {
+        let Some(first) = candidates.first() else {
+            return Self::Missing;
+        };
+        if candidates
+            .iter()
+            .all(|candidate| candidate.fq() == first.fq())
+        {
+            Self::Unique(first.clone())
+        } else {
+            Self::Ambiguous(candidates)
+        }
+    }
+
+    pub fn into_unique(self) -> Option<CodeUnit> {
+        match self {
+            Self::Unique(unit) => Some(unit),
+            Self::Ambiguous(_) | Self::Missing => None,
+        }
+    }
+}
+
+/// Resolve a class by the fully qualified name an import spells. An import
+/// name is canonical: it is read from the root of the declaration index, never
+/// through the file's single-type imports, package or on-demand imports, so a
+/// package component that shares a simple name with an imported type is not
+/// ambiguous.
+pub fn resolve_java_canonical_type_components_in(
+    definitions: &dyn RelationalDefinitionFrontier,
+    components: &[String],
+) -> JavaUsageTypeResolution {
+    JavaUsageTypeResolution::from_candidates(java_usage_type_candidates_at(definitions, components))
+}
+
+/// See [`resolve_java_usage_type_components_in`].
+pub fn resolve_java_usage_type_resolution_in(
+    source: &dyn JavaSource,
+    token: QueryToken<'_>,
+    definitions: &dyn RelationalDefinitionFrontier,
+    file: &ProjectFile,
+    components: &[String],
+) -> JavaUsageTypeResolution {
+    use JavaUsageTypeResolution::{Ambiguous, Missing};
     if components.is_empty() {
-        return None;
+        return Missing;
     }
 
     let candidate = |segments: &[String]| java_usage_type_candidates_at(definitions, segments);
@@ -635,9 +704,14 @@ pub fn resolve_java_usage_type_components_in(
                 // Two written single-type imports that bind the same simple name stay
                 // ambiguous even if only one route currently has an indexed target.
                 if explicit_routes.len() != 1 {
-                    return Some(None);
+                    return Some(Ambiguous(
+                        explicit_routes
+                            .iter()
+                            .flat_map(|route| candidate(route))
+                            .collect(),
+                    ));
                 }
-                return Some(java_single_usage_type_candidate(candidate(
+                return Some(JavaUsageTypeResolution::from_candidates(candidate(
                     &explicit_routes[0],
                 )));
             }
@@ -648,7 +722,7 @@ pub fn resolve_java_usage_type_components_in(
             if components.len() > 1 {
                 let qualified = candidate(components);
                 if !qualified.is_empty() {
-                    return Some(java_single_usage_type_candidate(qualified));
+                    return Some(JavaUsageTypeResolution::from_candidates(qualified));
                 }
             }
 
@@ -673,7 +747,7 @@ pub fn resolve_java_usage_type_components_in(
                 .collect::<Vec<_>>();
             let same_package = candidate(&same_package_segments);
             if !same_package.is_empty() {
-                return Some(java_single_usage_type_candidate(same_package));
+                return Some(JavaUsageTypeResolution::from_candidates(same_package));
             }
 
             None
@@ -705,33 +779,19 @@ pub fn resolve_java_usage_type_components_in(
                     });
                 }
             }
-            let mut wildcard_candidates = Vec::new();
-            for candidates in route_candidates {
-                if candidates.is_empty() {
-                    continue;
-                }
-                let Some(route_candidate) = java_single_usage_type_candidate(candidates) else {
-                    return Some(None);
-                };
-                if wildcard_candidates
-                    .iter()
-                    .any(|candidate: &CodeUnit| candidate.fq() != route_candidate.fq())
-                {
-                    return Some(None);
-                }
-                if !wildcard_candidates.contains(&route_candidate) {
-                    wildcard_candidates.push(route_candidate);
-                }
-            }
+            let wildcard_candidates: Vec<CodeUnit> =
+                route_candidates.into_iter().flatten().collect();
             if wildcard_candidates.is_empty() {
                 None
             } else {
-                Some(java_single_usage_type_candidate(wildcard_candidates))
+                Some(JavaUsageTypeResolution::from_candidates(
+                    wildcard_candidates,
+                ))
             }
         }
         JavaTypeTier::Lexical | JavaTypeTier::JavaLang => None,
     })
-    .flatten()
+    .unwrap_or(Missing)
 }
 
 /// Read every declaration indexed under the terminal type identifier, then
@@ -745,6 +805,22 @@ fn java_usage_type_candidates_at(
     let Some(terminal) = segments.last() else {
         return Vec::new();
     };
+    let mut expected = FqName::new();
+    for segment in segments {
+        expected.push(segment_interner().intern(segment, SegmentKind::Type));
+    }
+    java_class_identifier_candidates(definitions, terminal)
+        .into_iter()
+        .filter(|unit| unit.fq().same_segment_texts(&expected))
+        .collect()
+}
+
+/// Every workspace class whose terminal name is `terminal`: the identifier
+/// question [`java_usage_type_candidates_at`] narrows to one route.
+fn java_class_identifier_candidates(
+    definitions: &dyn RelationalDefinitionFrontier,
+    terminal: &str,
+) -> Vec<CodeUnit> {
     let mut identifier_name = FqName::new();
     identifier_name.push(segment_interner().intern(terminal, SegmentKind::Type));
     let question = RelationalDefinitionQuestion {
@@ -756,27 +832,28 @@ fn java_usage_type_candidates_at(
     else {
         panic!("a Java identifier question returned the wrong shape")
     };
-
-    let mut expected = FqName::new();
-    for segment in segments {
-        expected.push(segment_interner().intern(segment, SegmentKind::Type));
-    }
     identifier_candidates
         .into_iter()
-        .filter(|unit| unit.is_class() && unit.fq().same_segment_texts(&expected))
+        .filter(CodeUnit::is_class)
         .collect()
 }
 
-/// Select an ordinary usage representative only when every source candidate
-/// belongs to the same exact structured FQ name. Physical source copies remain
-/// separate declarations, but one FQ reference is visible from each target
-/// copy; distinct package/type readings stay ambiguous.
-fn java_single_usage_type_candidate(candidates: Vec<CodeUnit>) -> Option<CodeUnit> {
-    let first = candidates.first()?.clone();
-    candidates
-        .iter()
-        .all(|candidate| candidate.fq() == first.fq())
-        .then_some(first)
+/// Whether `unit` is a member type: a class declared inside another. A token
+/// that follows a type prefix can only name one, never a top-level class.
+pub fn is_java_member_type(unit: &CodeUnit) -> bool {
+    unit.is_class() && unit.declaration_segment_count() != 1
+}
+
+/// Every member type spelled `name`, whatever its owner. These are the readings
+/// of a token after an ambiguous type prefix, whose owner is not known.
+pub fn java_member_types_named(
+    definitions: &dyn RelationalDefinitionFrontier,
+    name: &str,
+) -> Vec<CodeUnit> {
+    java_class_identifier_candidates(definitions, name)
+        .into_iter()
+        .filter(is_java_member_type)
+        .collect()
 }
 
 /// The deciding type tier retains peers and missing dependency routes.

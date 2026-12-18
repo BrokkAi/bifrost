@@ -448,6 +448,39 @@ pub(super) fn produce(
                         receiver,
                         value: None,
                     });
+                let name =
+                    t.p.facts
+                        .identifiers
+                        .iter()
+                        .find(|identifier| identifier.site == site)
+                        .expect("deleted attribute reference")
+                        .name;
+                let mut object = target.child_by_field_name("object");
+                while let Some(node) =
+                    object.filter(|node| node.kind() == "parenthesized_expression")
+                {
+                    object = named_children_iter(node).find(|child| !child.is_extra());
+                }
+                let receiver_reference = object.and_then(|object| reference(t, object));
+                debug_assert!(
+                    !t.p.facts
+                        .python_member_operations
+                        .iter()
+                        .any(|operation| operation.site == site
+                            && operation.form == PythonMemberForm::Delattr)
+                );
+                t.p.facts
+                    .python_member_operations
+                    .push(PythonNativeMemberOperationFact {
+                        site,
+                        name_site: site,
+                        form: PythonMemberForm::Delattr,
+                        effect: PythonMemberEffect::Delete,
+                        names: PythonMemberNames::Exact(vec![name]),
+                        callee_reference: None,
+                        receiver_reference,
+                        receiver_slot: Some(receiver),
+                    });
             }
         }
         let mut observations = Vec::new();
@@ -711,5 +744,70 @@ pub(super) fn produce(
                     names,
                 });
         }
+    }
+}
+
+#[cfg(test)]
+mod direct_delete_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::{Language, ProjectFile, project::TestProject};
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#21925: direct attribute deletions retain their exact effect and original reference"
+    )]
+    fn direct_deletion_preserves_receiver_and_reference() {
+        let source = "def f(self, k):\n    del self.x\n    del (self.y)\n    del self.a, self.b\n    del [self.c, self.d]\n    del (self).e\n    del get_obj().f\n    del self.g.h\n    del self.i[k]\n    del Owner.j\n";
+        let file = ProjectFile::new(std::env::temp_dir(), "delete.py");
+        let project = TestProject::new(file.root(), Language::Python);
+        let tree = crate::declarations::parse_python_tree(source).unwrap();
+        let facts =
+            crate::declarations::parse_python_file(&project, &file, source, &tree).resolution_facts;
+        let deletes = facts
+            .python_member_operations
+            .iter()
+            .filter(|op| op.form == PythonMemberForm::Delattr)
+            .collect::<Vec<_>>();
+        let mut names = Vec::new();
+        for op in &deletes {
+            assert_eq!(op.effect, PythonMemberEffect::Delete);
+            assert_eq!(op.site, op.name_site);
+            assert!(op.callee_reference.is_none());
+            assert!(op.receiver_slot.is_some());
+            assert_eq!(
+                facts
+                    .identifiers
+                    .iter()
+                    .filter(|id| id.site == op.site)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                facts
+                    .python_receiver_writes
+                    .iter()
+                    .filter(|write| write.site == op.site && write.value.is_none())
+                    .count(),
+                1
+            );
+            assert_eq!(
+                deletes.iter().filter(|other| other.site == op.site).count(),
+                1
+            );
+            let PythonMemberNames::Exact(values) = &op.names else {
+                panic!("expected exact delete name")
+            };
+            assert_eq!(values.len(), 1);
+            let name = facts.names[values[0].index()].spelling.as_str();
+            if name == "e" || name == "j" {
+                assert!(op.receiver_reference.is_some());
+            }
+            if name == "f" {
+                assert!(op.receiver_reference.is_none());
+            }
+            names.push(name);
+        }
+        assert_eq!(names, ["x", "y", "a", "b", "c", "d", "e", "f", "h", "j"]);
     }
 }

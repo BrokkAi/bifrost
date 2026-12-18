@@ -13,6 +13,7 @@
 //! source over published build output; candidate probing checks which paths
 //! exist, as it does for relative specifiers.
 
+use crate::tsconfig::ModulePathOrigin;
 use brokk_bifrost_core::analyzer::ProjectFile;
 use brokk_bifrost_core::analyzer::project::Project;
 use brokk_bifrost_core::hash::{HashMap, HashSet};
@@ -226,7 +227,7 @@ fn safe_capture(value: &str) -> bool {
 /// naming it may address, in the order they are tried.
 #[derive(Debug)]
 pub struct WorkspacePackageIndex {
-    entries: HashMap<String, Vec<(PathBuf, PackageTargetKind)>>,
+    entries: HashMap<String, Vec<(PathBuf, PackageTargetKind, ModulePathOrigin)>>,
     scopes: Vec<PackageScope>,
     named_scopes: HashMap<String, Option<usize>>,
     scope_dirs: HashMap<PathBuf, usize>,
@@ -348,17 +349,19 @@ impl WorkspacePackageIndex {
                 })
                 .sum::<usize>()
             + self.entries.capacity()
-                * (std::mem::size_of::<(String, Vec<(PathBuf, PackageTargetKind)>)>() + 32)
+                * (std::mem::size_of::<(String, Vec<(PathBuf, PackageTargetKind, ModulePathOrigin)>)>(
+                ) + 32)
             + self
                 .entries
                 .iter()
                 .map(|(name, paths)| {
                     name.capacity() * 2
                         + 64
-                        + paths.capacity() * std::mem::size_of::<(PathBuf, PackageTargetKind)>()
+                        + paths.capacity()
+                            * std::mem::size_of::<(PathBuf, PackageTargetKind, ModulePathOrigin)>()
                         + paths
                             .iter()
-                            .map(|(p, _)| p.capacity() * 2 + 64)
+                            .map(|(p, _, _)| p.capacity() * 2 + 64)
                             .sum::<usize>()
                 })
                 .sum::<usize>()
@@ -378,7 +381,8 @@ impl WorkspacePackageIndex {
         reads: &mut HashSet<PathBuf>,
     ) -> Self {
         let root = project.root();
-        let mut entries: HashMap<String, Vec<(PathBuf, PackageTargetKind)>> = HashMap::default();
+        let mut entries: HashMap<String, Vec<(PathBuf, PackageTargetKind, ModulePathOrigin)>> =
+            HashMap::default();
         let mut scopes = Vec::new();
         let mut named_scopes: HashMap<String, Option<usize>> = HashMap::default();
         let mut scope_dirs: HashMap<PathBuf, usize> = HashMap::default();
@@ -496,13 +500,34 @@ impl WorkspacePackageIndex {
                 // that leaves the workspace is unindexable, and refusing it also
                 // keeps a hostile `"main": "../../../etc/passwd"` out of the
                 // candidate set.
+                let origin = if !target.is_empty()
+                    && !target.contains('*')
+                    && !Path::new(&target).is_absolute()
+                    && brokk_bifrost_core::analyzer_owned_paths::normalize_relative(
+                        &package_dir.join(&target).normalize(),
+                    )
+                    .is_some()
+                    && (kind != PackageTargetKind::ExactMap || target.starts_with("./"))
+                {
+                    ModulePathOrigin::ConfigLiteral
+                } else {
+                    ModulePathOrigin::Listing
+                };
                 let absolute = root.join(package_dir).join(target).normalize();
                 let Ok(relative) = absolute.strip_prefix(root) else {
                     continue;
                 };
                 let relative = relative.to_path_buf();
-                if !bases.iter().any(|(path, _)| path == &relative) {
-                    bases.push((relative, kind));
+                if let Some((_, _, existing_origin)) =
+                    bases.iter_mut().find(|(path, _, _)| path == &relative)
+                {
+                    if *existing_origin == ModulePathOrigin::Listing
+                        && origin == ModulePathOrigin::ConfigLiteral
+                    {
+                        *existing_origin = ModulePathOrigin::ConfigLiteral;
+                    }
+                } else {
+                    bases.push((relative, kind, origin));
                 }
             }
         }
@@ -510,15 +535,24 @@ impl WorkspacePackageIndex {
         names.sort();
         for name in names {
             hash.field("name", name.as_bytes());
-            hash.sequence("entry-targets", &entries[name], |hash, (path, kind)| {
-                hash.value(
-                    brokk_bifrost_core::path_utils::workspace_relative_slash_path(path).as_bytes(),
-                );
-                hash.value(match kind {
-                    PackageTargetKind::ExactMap => b"exact",
-                    PackageTargetKind::LegacyEntry => b"legacy",
-                });
-            });
+            hash.sequence(
+                "entry-targets",
+                &entries[name],
+                |hash, (path, kind, origin)| {
+                    hash.value(
+                        brokk_bifrost_core::path_utils::workspace_relative_slash_path(path)
+                            .as_bytes(),
+                    );
+                    hash.value(match origin {
+                        ModulePathOrigin::Listing => b"listing",
+                        ModulePathOrigin::ConfigLiteral => b"literal",
+                    });
+                    hash.value(match kind {
+                        PackageTargetKind::ExactMap => b"exact",
+                        PackageTargetKind::LegacyEntry => b"legacy",
+                    });
+                },
+            );
         }
         for scope in &scopes {
             let PackageScope {
@@ -647,7 +681,7 @@ impl WorkspacePackageIndex {
     pub fn bases(&self, source: &ProjectFile, specifier: &str) -> Vec<PathBuf> {
         self.bases_with_kinds(source, specifier)
             .into_iter()
-            .map(|(path, _)| path)
+            .map(|(path, _, _)| path)
             .collect()
     }
 
@@ -655,7 +689,7 @@ impl WorkspacePackageIndex {
         &self,
         source: &ProjectFile,
         specifier: &str,
-    ) -> Vec<(PathBuf, PackageTargetKind)> {
+    ) -> Vec<(PathBuf, PackageTargetKind, ModulePathOrigin)> {
         if specifier.starts_with("node:") {
             return Vec::new();
         }
@@ -686,11 +720,17 @@ impl WorkspacePackageIndex {
             }
             let mut bases = Vec::new();
             for target in targets {
+                let origin =
+                    if !target.is_empty() && !target.contains('*') && target.starts_with("./") {
+                        ModulePathOrigin::ConfigLiteral
+                    } else {
+                        ModulePathOrigin::Listing
+                    };
                 let target = substitute_target(target, matched.as_deref());
                 if target.starts_with("./") {
                     bases.extend(
                         self.relative_target(&scope.dir, &target)
-                            .map(|path| (path, PackageTargetKind::ExactMap)),
+                            .map(|path| (path, PackageTargetKind::ExactMap, origin)),
                     );
                 } else if !target.starts_with('#')
                     && !target.starts_with('.')
@@ -751,7 +791,10 @@ impl WorkspacePackageIndex {
         Some(path.strip_prefix(&self.root).ok()?.to_path_buf())
     }
 
-    fn bare_bases_with_kinds(&self, specifier: &str) -> Vec<(PathBuf, PackageTargetKind)> {
+    fn bare_bases_with_kinds(
+        &self,
+        specifier: &str,
+    ) -> Vec<(PathBuf, PackageTargetKind, ModulePathOrigin)> {
         if specifier.starts_with("node:") {
             return Vec::new();
         }
@@ -783,7 +826,13 @@ impl WorkspacePackageIndex {
         let Some(exports) = &scope.exports else {
             return self
                 .relative_target(&scope.dir, &request)
-                .map(|path| (path, PackageTargetKind::LegacyEntry))
+                .map(|path| {
+                    (
+                        path,
+                        PackageTargetKind::LegacyEntry,
+                        ModulePathOrigin::Listing,
+                    )
+                })
                 .into_iter()
                 .collect();
         };
@@ -799,8 +848,14 @@ impl WorkspacePackageIndex {
         targets
             .iter()
             .filter_map(|target| {
+                let origin =
+                    if !target.is_empty() && !target.contains('*') && target.starts_with("./") {
+                        ModulePathOrigin::ConfigLiteral
+                    } else {
+                        ModulePathOrigin::Listing
+                    };
                 self.relative_target(&scope.dir, &substitute_target(target, matched.as_deref()))
-                    .map(|path| (path, PackageTargetKind::ExactMap))
+                    .map(|path| (path, PackageTargetKind::ExactMap, origin))
             })
             .collect()
     }
@@ -1313,6 +1368,38 @@ mod tests {
         std::fs::write(root.join("nested/package.json"), "{}").unwrap();
         files.insert(ProjectFile::new(project.root(), "nested/package.json"));
         assert_ne!(third, build(&files));
+    }
+
+    #[test]
+    #[hardwon(
+        "#21621: absolute package entries are listing paths and duplicate literal entries upgrade authority"
+    )]
+    fn package_entry_origin_matches_literal_target_admission() {
+        use brokk_bifrost_core::analyzer::project::{FilesystemProject, Project};
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root_dir.path()).unwrap();
+        let absolute = root.join("x.ts");
+        let path = root.join("package.json");
+        std::fs::write(root.join("app.ts"), "export const app = 1;").unwrap();
+        std::fs::write(&absolute, "export const x = 1;").unwrap();
+        let check = |module: Option<&str>, expected| {
+            let mut manifest = serde_json::json!({"name":"pkg", "main":absolute});
+            if let Some(module) = module {
+                manifest["module"] = serde_json::json!(module);
+            }
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            let project = FilesystemProject::new(&root).unwrap();
+            let files = project.all_files().unwrap();
+            let index =
+                WorkspacePackageIndex::build_with_reads(&project, &files, &mut HashSet::default());
+            let entries =
+                index.bases_with_kinds(&ProjectFile::new(project.root(), "app.ts"), "pkg");
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].0, Path::new("x.ts"));
+            assert_eq!(entries[0].2, expected);
+        };
+        check(None, ModulePathOrigin::Listing);
+        check(Some("./x.ts"), ModulePathOrigin::ConfigLiteral);
     }
 
     #[test]

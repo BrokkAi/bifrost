@@ -26,11 +26,7 @@ pub(crate) fn static_capability_diagnostics_absent(
                 .peekable();
             matching.peek().is_some()
                 && !matching.any(|provider| {
-                    !features
-                        .unsupported_by(|feature| {
-                            render::provider_supports_feature(*provider, feature)
-                        })
-                        .is_empty()
+                    !render::provider_unsupported_features(*provider, features).is_empty()
                 })
         })
     };

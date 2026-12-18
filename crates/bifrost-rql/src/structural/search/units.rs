@@ -288,6 +288,8 @@ impl PrefixBackendExt for IntersectPrefixProduct {
         query: &CodeQuery,
         limits: &CodeQueryExecutionLimits,
     ) -> Option<MergedLimit> {
+        let effective_query = query.with_intrinsic_language_scopes();
+        let query = effective_query.as_ref();
         if self
             .backend()
             .downcast_ref::<IntersectPrefixPayload>()
@@ -301,6 +303,7 @@ impl PrefixBackendExt for IntersectPrefixProduct {
         };
         let whole = select_physical_plan(query, UnionExecutionStrategy::Sequential, 1, 0)
             .expect("eligible intersect has a physical plan");
+        let whole_caps = whole.step_output_caps();
         let mut cut_node = whole.node(whole.root()).dependencies()[0];
         while matches!(
             whole.node(cut_node).operator(),
@@ -308,7 +311,7 @@ impl PrefixBackendExt for IntersectPrefixProduct {
         ) {
             cut_node = whole.node(cut_node).dependencies()[0];
         }
-        let mut steps = vec![0_u64; unit_step_output_caps(query).len()];
+        let mut steps = vec![0_u64; whole_caps.len()];
         for (branch, operand) in cut.operands(&query.plan).iter().enumerate() {
             let branch_query = CodeQuery {
                 plan: operand.clone(),
@@ -343,7 +346,7 @@ impl PrefixBackendExt for IntersectPrefixProduct {
             self.completion != CodeQueryCompletion::Complete,
             0,
             1,
-            &unit_step_output_caps(query),
+            &whole_caps,
             limits,
             limits.max_pipeline_rows,
             usize::MAX,

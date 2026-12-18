@@ -344,3 +344,87 @@ fn a_legacy_summary_that_is_the_wrong_domain_leaves_the_explicit_summary_unique(
         "Unique"
     );
 }
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22050: composition treated a possible singleton summary as closed"
+)]
+fn composition_possible_singleton_transfer_stays_open() {
+    let mut source: Value = serde_json::from_str(include_str!(
+        "../../bifrost-analysis/testdata/semantic-model-packs/ruby-member-domains.json"
+    ))
+    .unwrap();
+    source["shards"][0]["payload"]["members"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|m| m["is_static"] == true);
+    let summaries = source["shards"][1]["payload"]["summaries"]
+        .as_array_mut()
+        .unwrap();
+    summaries.retain(|s| s["id"] == "summary.mustache-class-render");
+    summaries[0]["target"]["symbol"] = json!("Mustache.render");
+    summaries[0]["target"]["formals"] = serde_json::json!([]);
+    summaries[0]["transfers"] = json!([{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"normal_return"}}]);
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let warm = Warm::new(
+        &[(
+            "app.rb",
+            "def source\n 'x'\nend\ndef sink(x)\nend\ndef run\n sink(Mustache.render(source(), user: {}))\nend\n",
+        )],
+        &pack,
+    );
+    let policy = r#"(policy :schema-version 1 :id "test.22050.composition" :name "Possible summary" :message "flow" :severity warning
+      :analysis (analysis :type taint :mode may :call-modeling (call-modeling :unmodeled require-model)
+        :sources (endpoint-set :entries [(source :id src :display-name "source" :categories [input.user]
+          :selector (rql :schema-version 1 (language ruby (call :callee (name "source")))) :bind return-value :labels [untrusted])])
+        :sinks (endpoint-set :entries [(sink :id dst :display-name "sink" :categories [data.sensitive]
+          :selector (rql :schema-version 1 (language ruby (call :callee (name "sink")))) :dangerous-operand (argument :index 0) :accepts [untrusted])])))"#;
+    let input = PolicyEvaluationInput::embedded(
+        PolicySourceIdentity::new("policies/composition.rqlp"),
+        policy,
+    );
+    let outcome = crate::taint_policy::with_composition_taint_engine_for_test(|| {
+        evaluate_policy_inputs_with_analyzer_and_semantic_models(
+            warm.project.root(),
+            &[input],
+            &warm.workspace,
+            &warm.flow,
+            &crate::test_support::evaluation_options("2026-08-23"),
+            PolicySemanticModelContext {
+                catalog: &warm.catalog,
+                request: &warm.request,
+                persistence: None,
+            },
+            Some(&CancellationToken::default()),
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap()
+    });
+    let run = &outcome.report().runs()[0];
+    assert!(
+        matches!(
+            run.completion(),
+            crate::finding::PolicyRunCompletion::Inconclusive { .. }
+        ),
+        "{run:#?}"
+    );
+    assert_eq!(run.findings().len(), 1, "{run:#?}");
+    let finding = &run.findings()[0];
+    assert!(
+        matches!(
+            finding.certainty(),
+            brokk_bifrost_policy_api::FindingCertainty::Possible { .. }
+        ),
+        "{finding:#?}"
+    );
+    assert_eq!(
+        finding.proof().state(),
+        brokk_bifrost_policy_api::ProofState::Unproven,
+        "{finding:#?}"
+    );
+}

@@ -5,6 +5,7 @@
 //! returned in the unproven usage tier so callers can treat them as
 //! inconclusive evidence instead of query failure.
 
+use brokk_bifrost_analysis::analyzer::usages::inverted_edges::RootedUsageEdges;
 use brokk_bifrost_core::analyzer::usages::parsed_tree::{
     ParseSpec, UsageCandidateParse, parse_indexed_usage_candidate,
 };
@@ -72,8 +73,8 @@ use brokk_bifrost_core::hash::HashSet;
 
 use brokk_bifrost_ruby::graph::RubyGraphSource;
 use brokk_bifrost_ruby::graph::extractor::RubyFileScan;
-use brokk_bifrost_ruby::graph::resolver::RubySemanticIndex;
 use brokk_bifrost_ruby::graph::resolver::RubyTargetSpec;
+use brokk_bifrost_ruby::graph::resolver::{RubySemanticIndex, SharedConstantsIndex};
 use std::collections::BTreeSet;
 
 use crate::analyzer::usages::ruby_graph::shared::RubyEdgeResolver;
@@ -129,6 +130,7 @@ where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let language = tree_sitter_ruby::LANGUAGE.into();
+    let constants_by_identifier = SharedConstantsIndex::default();
     let result = build_edge_output_with_completeness(files, keep_file, |file| {
         // The edge set also proves absence (dead code), so a file whose
         // closure stopped at an unindexed require target is omitted like a
@@ -156,6 +158,7 @@ where
                         file,
                         input,
                         visible_files,
+                        &constants_by_identifier,
                     )
                 })
             },
@@ -187,7 +190,7 @@ pub(crate) fn build_rooted_ruby_usage_edges(
     analyzer: &dyn IAnalyzer,
     callers: &HashSet<String>,
     keep_file: impl Fn(&ProjectFile) -> bool + Sync,
-) -> Option<UsageEdges> {
+) -> Option<RootedUsageEdges> {
     let resolver = RubyEdgeResolver::try_new(analyzer)?;
     resolver.build_rooted_edges(analyzer, callers, keep_file)
 }
@@ -265,6 +268,7 @@ impl RubyQueryResolver<'_> {
         }
         let semantic = RubySemanticIndex::build(graph, ruby, &spec);
         let scan_files = scan_scope.candidate_files();
+        let constants_by_identifier = SharedConstantsIndex::default();
 
         let mut failures = Vec::new();
         let mut hits = BTreeSet::new();
@@ -307,6 +311,7 @@ impl RubyQueryResolver<'_> {
                 let mut scan = RubyFileScan {
                     index: analyzer,
                     semantic: &semantic,
+                    constants_by_identifier: &constants_by_identifier,
                     support,
                     file,
                     source: parsed.source(),

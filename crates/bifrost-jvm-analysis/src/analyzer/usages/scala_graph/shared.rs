@@ -1,5 +1,6 @@
 use brokk_bifrost_jvm::scala::graph::inverted::ProjectTypes;
 
+use brokk_bifrost_analysis::analyzer::usages::inverted_edges::RootedUsageEdges;
 use brokk_bifrost_jvm::scala::graph::inverted::parse_scala_query_file;
 
 use brokk_bifrost_jvm::scala::graph::inverted::scan_edge_file;
@@ -629,6 +630,7 @@ impl<'a> UsageQueryResolver<'a> for ScalaQueryResolver<'a> {
             }
         };
         let mut hits = vec![BTreeSet::new(); overloads.len()];
+        let mut unproven = vec![BTreeSet::new(); overloads.len()];
         let mut observed = UsageAccumulator::bounded(max_usages);
         for file_scan in file_results.into_iter().flatten() {
             for (target_hits, file_target_hits) in hits.iter_mut().zip(file_scan.hits) {
@@ -646,8 +648,10 @@ impl<'a> UsageQueryResolver<'a> for ScalaQueryResolver<'a> {
             && let Some(target) = overloads.first().filter(|target| target.is_class())
         {
             // The cross scans add to the class's own hits, against the budget
-            // those hits already spent. Their unproven hits are dropped like the
-            // Scala walk's own: a Scala query reports proven hits only.
+            // those hits already spent. Their unproven hits are kept, unlike
+            // the Scala walk's own: a Java or Kotlin file that names this class
+            // only ambiguously (competing on-demand imports) is unproven
+            // evidence, and dropping it would let the scan prove absence.
             let mut cross = observed.empty_like();
             cross.merge(std::mem::take(&mut hits[0]), [], 0);
             crate::analyzer::usages::java_graph::scan_java_files_for_foreign_type(
@@ -668,21 +672,32 @@ impl<'a> UsageQueryResolver<'a> for ScalaQueryResolver<'a> {
                 &mut source_failures,
             );
             hits[0] = cross.hits().clone();
+            unproven[0] = cross.unproven_hits().clone();
             observed.absorb(cross);
         }
 
         if observed.limit_reached() {
             return GraphUsageOutcome::source_incomplete(
                 &overloads[0],
-                observed.finish(&overloads[0], 0),
+                observed.finish(&overloads[0], scan_scope.max_unproven()),
                 source_failures,
             );
         }
         let assembled = brokk_bifrost_core::analyzer::usages::outcome::assemble_overload_usages(
-            overloads.iter().cloned().zip(hits).map(|(target, hits)| {
-                let result = FuzzyResult::success(target.clone(), hits);
-                (target, GraphUsageOutcome::Resolved(result))
-            }),
+            overloads
+                .iter()
+                .cloned()
+                .zip(hits.into_iter().zip(unproven))
+                .map(|(target, (hits, mut unproven))| {
+                    unproven.retain(|hit| !hits.contains(hit));
+                    let result = FuzzyResult::success_with_unproven_limit(
+                        target.clone(),
+                        hits,
+                        unproven,
+                        scan_scope.max_unproven(),
+                    );
+                    (target, GraphUsageOutcome::Resolved(result))
+                }),
             max_usages,
         );
         GraphUsageOutcome::source_incomplete(
@@ -746,7 +761,7 @@ impl<'a> ScalaEdgeResolver<'a> {
         token: QueryToken<'_>,
         callers: &HashSet<String>,
         keep_file: F,
-    ) -> UsageEdges
+    ) -> RootedUsageEdges
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {

@@ -708,16 +708,12 @@ fn dynamic_scope_ranges(root: Node<'_>, source: &str) -> Vec<DynamicScope> {
                     range: node_range(node),
                 });
             }
-            (node.kind() == "call_expression")
-                .then(|| node.child_by_field_name("function"))
-                .flatten()
-                .filter(|callee| {
-                    callee.kind() == "identifier" && node_text(source, *callee) == "eval"
-                })
-                .map(|_| DynamicScope {
+            brokk_bifrost_js_ts::ts_owners::ts_call_may_be_direct_eval(node, source).then(|| {
+                DynamicScope {
                     kind: "direct_eval",
                     range: node_range(node),
-                })
+                }
+            })
         })
         .collect::<Vec<_>>();
     scopes.sort_by_key(|scope| scope.range.start_byte);
@@ -1314,4 +1310,45 @@ fn part_range(node: Node<'_>, start_offset: usize, end_offset: usize) -> Range {
 fn children(node: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = node.walk();
     node.children(&mut cursor).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    /// The kinds `dynamic_scope_ranges` reports for `source` as `name`.
+    fn dynamic_kinds(name: &str, language: Language, source: &str) -> Vec<&'static str> {
+        let file = ProjectFile::new(std::env::temp_dir(), name);
+        let tree = parse_tree_for_language(&file, language, source).expect("source parses");
+        dynamic_scope_ranges(tree.root_node(), source)
+            .into_iter()
+            .map(|scope| scope.kind)
+            .collect()
+    }
+
+    #[test]
+    #[hardwon(
+        "#21899: erased-wrapper and escaped direct eval must suppress missing-variable-declaration, an escaped non-eval callee must not"
+    )]
+    fn direct_eval_scope_follows_erased_wrappers_and_decoded_callee_names() {
+        for (source, expected) in [
+            (r#"eval("x");"#, true),
+            (r#"\u0065val("x");"#, true),
+            (r#"eval!("x");"#, true),
+            (r#"(eval<string>)("x");"#, true),
+            (r#"(eval as any)("x");"#, true),
+            (r#"f\u006fo("x");"#, false),
+            (r#"(0, eval)("x");"#, false),
+        ] {
+            let kinds = dynamic_kinds("main.ts", Language::TypeScript, source);
+            assert_eq!(kinds.contains(&"direct_eval"), expected, "{source}");
+            assert_eq!(kinds.len(), usize::from(expected), "{source}");
+        }
+        assert_eq!(
+            dynamic_kinds("main.js", Language::JavaScript, r#"\u0065val("x");"#),
+            vec!["direct_eval"]
+        );
+        assert!(dynamic_kinds("main.js", Language::JavaScript, r#"f\u006fo("x");"#).is_empty());
+    }
 }

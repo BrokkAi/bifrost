@@ -284,6 +284,10 @@ pub(crate) struct CallableSignatureIncomplete {
     /// An unsupported kind/role cannot prove a failed role predicate.
     pub kind_role_unavailable: Cell<bool>,
     pub supported_kind_roles: Cell<&'static [(NormalizedKind, Role)]>,
+    kind_role_table: Cell<
+        Option<&'static brokk_bifrost_core::analyzer::structural::spec::KindRoleCapabilityTable>,
+    >,
+    legacy_kwarg_supported: Cell<bool>,
     pub supported_kind_operator_values: Cell<&'static [(NormalizedKind, &'static str)]>,
     negated_probe: Cell<bool>,
     pub provider_language: Cell<Option<crate::analyzer::Language>>,
@@ -308,6 +312,38 @@ pub(crate) enum MatcherStop {
     Running,
     ExaminedFacts,
     Cancelled,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MatcherProviderCapabilities {
+    language: crate::analyzer::Language,
+    table: Option<&'static brokk_bifrost_core::analyzer::structural::spec::KindRoleCapabilityTable>,
+    pub(crate) legacy_kwarg_supported: bool,
+    certified_roles: &'static [Role],
+    pairs: &'static [(NormalizedKind, Role)],
+    operator_values: &'static [(NormalizedKind, &'static str)],
+    literal_classifier: Option<LiteralClassifier>,
+}
+impl MatcherProviderCapabilities {
+    pub(crate) fn from_provider(
+        provider: &dyn StructuralFactProvider,
+        needs_legacy_kwarg: bool,
+    ) -> Self {
+        let table = provider.structural_kind_role_capabilities();
+        Self {
+            language: provider.structural_language(),
+            table,
+            legacy_kwarg_supported: table.is_some()
+                || !needs_legacy_kwarg
+                || provider.structural_supports_role(Role::Kwarg),
+            certified_roles: provider.structural_certified_roles(),
+            pairs: provider.structural_supported_kind_roles(),
+            operator_values: provider.structural_supported_kind_operator_values(),
+            literal_classifier: provider
+                .structural_literal_classifier()
+                .map(LiteralClassifier),
+        }
+    }
 }
 
 impl CallableSignatureIncomplete {
@@ -388,24 +424,53 @@ impl CallableSignatureIncomplete {
     }
 
     /// Configure the matcher from the provider whose facts it will inspect.
+    #[allow(dead_code)] // Kept for callers that do not cache provider state.
     pub(crate) fn set_provider(&self, provider: &dyn StructuralFactProvider) {
-        self.provider_language
-            .set(Some(provider.structural_language()));
-        self.certified_roles
-            .set(provider.structural_certified_roles());
-        self.supported_kind_roles
-            .set(provider.structural_supported_kind_roles());
+        self.set_provider_capabilities(MatcherProviderCapabilities::from_provider(provider, true));
+    }
+    pub(crate) fn set_provider_capabilities(&self, caps: MatcherProviderCapabilities) {
+        self.provider_language.set(Some(caps.language));
+        self.kind_role_table.set(caps.table);
+        self.legacy_kwarg_supported.set(caps.legacy_kwarg_supported);
+        self.certified_roles.set(caps.certified_roles);
+        self.supported_kind_roles.set(caps.pairs);
         self.supported_kind_operator_values
-            .set(provider.structural_supported_kind_operator_values());
-        self.literal_classifier.set(
-            provider
-                .structural_literal_classifier()
-                .map(LiteralClassifier),
-        );
+            .set(caps.operator_values);
+        self.literal_classifier.set(caps.literal_classifier);
+    }
+    fn with_capability_view<T>(
+        &self,
+        f: impl FnOnce(&brokk_bifrost_core::analyzer::structural::spec::KindRoleCapabilityView<'_>) -> T,
+    ) -> T {
+        let view = brokk_bifrost_core::analyzer::structural::spec::KindRoleCapabilityView {
+            language: self
+                .provider_language
+                .get()
+                .unwrap_or(crate::analyzer::Language::None),
+            reachable: &[],
+            table: self.kind_role_table.get(),
+            legacy_pairs: self.supported_kind_roles.get(),
+            operator_values: self.supported_kind_operator_values.get(),
+        };
+        f(&view)
+    }
+    fn trusted_coverage(
+        &self,
+        facts: &super::facts::FileFacts,
+        node: u32,
+        role: Role,
+    ) -> Option<RoleCoverage> {
+        if let Some(table) = self.kind_role_table.get() {
+            let fact = facts.node(node);
+            if !table.role_coverage_certified_for_fact(fact.kind, fact.secondary_kind, role) {
+                return None;
+            }
+        }
+        facts.role_coverage(node, role)
     }
 
     fn kind_role_unavailable(&self, kind: NormalizedKind, role: Role) -> bool {
-        !role.kind_capability_supported(kind, self.supported_kind_roles.get())
+        self.with_capability_view(|view| !view.exact_owner_role_supported(kind, role, None))
     }
 
     pub(crate) fn kind_role_pattern_unavailable(
@@ -414,15 +479,50 @@ impl CallableSignatureIncomplete {
         role: Role,
         pattern: &Pattern,
     ) -> bool {
-        self.kind_role_unavailable(kind, role)
-            && !(role == Role::Operator
-                && !self.negated_probe.get()
-                && brokk_bifrost_rql_api::structural::capabilities::operator_pattern_supported(
-                    pattern,
-                    kind,
-                    self.supported_kind_roles.get(),
-                    self.supported_kind_operator_values.get(),
-                ))
+        self.with_capability_view(|view| {
+            if view.exact_owner_role_supported(kind, role, None) {
+                return false;
+            }
+            if role == Role::Operator && !self.negated_probe.get() {
+                return !brokk_bifrost_rql_api::structural::capabilities::operator_pattern_supported_with(
+                    pattern, |value| view.exact_owner_role_supported(kind, role, Some(value)),
+                );
+            }
+            true
+        })
+    }
+
+    fn fact_kind_role_unavailable(
+        &self,
+        fact: &super::facts::NormalizedNode,
+        role: Role,
+        selection_call: bool,
+        pattern: Option<&Pattern>,
+    ) -> bool {
+        let unavailable = |kind| match pattern {
+            Some(pattern) => self.kind_role_pattern_unavailable(kind, role, pattern),
+            None => self.kind_role_unavailable(kind, role),
+        };
+        if self.kind_role_table.get().is_none() {
+            return (role == Role::Kwarg
+                && (fact.kinds().any(|kind| role.valid_for(kind)) || selection_call)
+                && !self.legacy_kwarg_supported.get())
+                || unavailable(fact.kind);
+        }
+        fact.kinds()
+            .filter(|&kind| role.valid_for(kind))
+            .any(unavailable)
+            || (selection_call
+                && (unavailable(NormalizedKind::Call)
+                    || match role {
+                        Role::Callee => {
+                            self.kind_role_unavailable(NormalizedKind::FieldAccess, Role::Field)
+                        }
+                        Role::Receiver => {
+                            self.kind_role_unavailable(NormalizedKind::FieldAccess, Role::Object)
+                        }
+                        _ => false,
+                    }))
     }
 
     fn record_fact_budget(&self, consumed: u64, limit: u64) {
@@ -469,6 +569,8 @@ impl CallableSignatureIncomplete {
             role_absence_uncertified,
             kind_role_unavailable,
             supported_kind_roles: _,
+            kind_role_table: _,
+            legacy_kwarg_supported: _,
             supported_kind_operator_values: _,
             negated_probe: _,
             provider_language: _,
@@ -1854,12 +1956,20 @@ fn eval_pattern_inner_with_name(
     // pattern: only a candidate that would otherwise match is reported as
     // incomplete, and it is withheld rather than matched.
     let mut undecided_kind = false;
+    let mut undecided_selection_call = matches!(
+        selection_application(context, node),
+        Some(SelectionApplication::Undecided)
+    ) && pattern.kinds.is_empty();
     if !pattern.kinds.is_empty() {
         let answers = pattern
             .kinds
             .iter()
             .map(|&kind| fact_matches_query_kind(facts, node, kind, context))
             .collect::<Vec<_>>();
+        undecided_selection_call = matches!(
+            selection_application(context, node),
+            Some(SelectionApplication::Undecided)
+        ) && answers.contains(&None);
         if !answers.contains(&Some(true)) {
             if !answers.contains(&None) {
                 return false;
@@ -2249,7 +2359,14 @@ fn eval_pattern_inner_with_name(
             return false;
         }
     }
+    let selection_call = matches!(
+        selection_application(context, node),
+        Some(SelectionApplication::Call)
+    ) || undecided_selection_call;
+    let mut used_undecided_selection_call = false;
     if let Some(count) = &pattern.count {
+        used_undecided_selection_call |=
+            undecided_selection_call && count.role.valid_for(NormalizedKind::Call);
         let mut lower = 0usize;
         let mut unknown_children = 0usize;
         let mut other_unknown_children = 0usize;
@@ -2293,14 +2410,15 @@ fn eval_pattern_inner_with_name(
                 other_unknown_children += usize::from(!qualifying_only);
             }
         }
-        let coverage = if context
-            .incomplete
-            .kind_role_unavailable(fact.kind, count.role)
-        {
-            None
-        } else {
-            facts.role_coverage(node, count.role)
-        };
+        let coverage =
+            if context
+                .incomplete
+                .fact_kind_role_unavailable(fact, count.role, selection_call, None)
+            {
+                None
+            } else {
+                context.incomplete.trusted_coverage(facts, node, count.role)
+            };
         let upper =
             matches!(coverage, Some(RoleCoverage::Complete)).then_some(lower + unknown_children);
         let min = count.min as usize;
@@ -2340,15 +2458,12 @@ fn eval_pattern_inner_with_name(
     // Single-target roles: the first (typically only) edge of that role must
     // match the sub-pattern; a role constraint on a fact without that edge
     // fails.
-    let selection_call = match selection_application(context, node) {
-        Some(SelectionApplication::Call) => true,
-        Some(SelectionApplication::Undecided) => undecided_kind,
-        Some(SelectionApplication::NotCall) | None => false,
-    };
     // A spelled call's callee answers to the call's derived callee name.
     let spelled_callee = facts.spelled_callee_name(node);
     for &role in Role::single_target_roles() {
         if let Some(sub_pattern) = pattern.single_role_pattern(role) {
+            used_undecided_selection_call |=
+                undecided_selection_call && role.valid_for(NormalizedKind::Call);
             let spelled_name = spelled_callee.as_deref().filter(|_| role == Role::Callee);
             let mut saw_target = false;
             let matched = qualifying_any(
@@ -2381,10 +2496,12 @@ fn eval_pattern_inner_with_name(
                 if !saw_target || php_scalar_role_has_multiple_targets(fact.kind, role) {
                     mark_php_recovered_role_gap(facts, fact, role, context.incomplete);
                 }
-                if context
-                    .incomplete
-                    .kind_role_pattern_unavailable(fact.kind, role, sub_pattern)
-                {
+                if context.incomplete.fact_kind_role_unavailable(
+                    fact,
+                    role,
+                    selection_call,
+                    Some(sub_pattern),
+                ) {
                     context.incomplete.kind_role_unavailable.set(true);
                 }
                 // A fact with no edge for a role proves the role absent only
@@ -2394,7 +2511,18 @@ fn eval_pattern_inner_with_name(
                 if role.absence_needs_certification()
                     && fact.kinds().any(|kind| role.valid_for(kind))
                     && !roles.iter().any(|target| target.role == role)
-                    && !context.incomplete.certified_roles.get().contains(&role)
+                    && fact
+                        .kinds()
+                        .filter(|&kind| role.valid_for(kind))
+                        .any(|kind| {
+                            !context.incomplete.with_capability_view(|view| {
+                                view.exact_owner_absence_certified(
+                                    kind,
+                                    role,
+                                    context.incomplete.certified_roles.get(),
+                                )
+                            })
+                        })
                 {
                     context
                         .incomplete
@@ -2423,19 +2551,24 @@ fn eval_pattern_inner_with_name(
         if sub_patterns.is_empty() {
             continue;
         }
+        used_undecided_selection_call |=
+            undecided_selection_call && role.valid_for(NormalizedKind::Call);
         let targets: Vec<&RoleTarget> = roles.iter().filter(|target| target.role == role).collect();
         if let Err(failed) =
             ordered_roles_match(sub_patterns, &targets, fact.kind, facts, captures, context)
         {
             mark_php_recovered_role_gap(facts, fact, role, context.incomplete);
-            if context.incomplete.kind_role_unavailable(fact.kind, role) {
+            if context
+                .incomplete
+                .fact_kind_role_unavailable(fact, role, selection_call, None)
+            {
                 context.incomplete.kind_role_unavailable.set(true);
             }
             if role == Role::Arg {
                 flag_unrecorded_argument_modes(&sub_patterns[failed], facts, fact.span(), context);
             }
             if role.has_coverage() && role_constrainable(fact, role) {
-                let coverage = facts.role_coverage(node, role);
+                let coverage = context.incomplete.trusted_coverage(facts, node, role);
                 if !matches!(coverage, Some(RoleCoverage::Complete)) {
                     context
                         .incomplete
@@ -2454,6 +2587,7 @@ fn eval_pattern_inner_with_name(
 
     // Keyword args match by keyword name.
     for (keyword, value_pattern) in &pattern.kwargs {
+        used_undecided_selection_call |= undecided_selection_call;
         let matched = qualifying_any(
             value_pattern
                 .constrains_qualifying_type()
@@ -2481,6 +2615,14 @@ fn eval_pattern_inner_with_name(
             },
         );
         if !matched {
+            if context.incomplete.fact_kind_role_unavailable(
+                fact,
+                Role::Kwarg,
+                selection_call,
+                None,
+            ) {
+                context.incomplete.kind_role_unavailable.set(true);
+            }
             flag_unrecorded_argument_modes(value_pattern, facts, fact.span(), context);
             return false;
         }
@@ -2678,7 +2820,7 @@ fn eval_pattern_inner_with_name(
         }
     }
 
-    if undecided_kind {
+    if undecided_kind || used_undecided_selection_call {
         context
             .incomplete
             .record_gap(MatcherGap::SelectionApplication, facts, fact.span());
@@ -3250,6 +3392,15 @@ mod gap_site_tests {
         calls: usize,
         ancestor_kind: NormalizedKind,
     ) -> FileFacts {
+        nested_calls_with_coverage(depth, calls, ancestor_kind, None)
+    }
+
+    fn nested_calls_with_coverage(
+        depth: usize,
+        calls: usize,
+        ancestor_kind: NormalizedKind,
+        coverage: Option<Role>,
+    ) -> FileFacts {
         use brokk_bifrost_core::analyzer::source_facts::{
             SourceOccurrence, SourceOccurrenceId, SourceOccurrenceProvenance,
         };
@@ -3325,6 +3476,12 @@ mod gap_site_tests {
                 CompactRows::from_parts(vec![0; total + 1], Vec::new()),
                 CompactRows::from_parts(vec![0; total + 1], Vec::new()),
                 Vec::new(),
+            )
+            .with_coverage(
+                coverage
+                    .into_iter()
+                    .map(|role| (0, role, RoleCoverage::Complete))
+                    .collect(),
             ),
         )
     }
@@ -3951,6 +4108,378 @@ mod gap_site_tests {
             assert_eq!(incomplete.loop_frequency_unrecorded.get(), expect_gap);
             assert_eq!(!capture.gap_sites().select(32).0.is_empty(), expect_gap);
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21741: unsupported keyword negation must not produce a match"
+    )]
+    fn universal_keyword_negation_withholds_only_uncertified_misses() {
+        use brokk_bifrost_core::analyzer::structural::kinds::KindRoleSupport;
+        let facts = nested_calls_with_ancestor(1, 1, NormalizedKind::Block);
+        let query = crate::structural::CodeQuery::from_json(&serde_json::json!({
+            "match": { "kind": "call", "not": { "kind": "call", "kwargs": {"flag": {"name": "x"}} } }
+        }))
+        .unwrap();
+        for supported in [false, true] {
+            let incomplete = CallableSignatureIncomplete::default();
+            let caps: &'static [(NormalizedKind, Role, KindRoleSupport)] = if supported {
+                &[(NormalizedKind::Call, Role::Kwarg, KindRoleSupport::Total)]
+            } else {
+                &[]
+            };
+            incomplete.kind_role_table.set(Some(Box::leak(Box::new(
+                brokk_bifrost_core::analyzer::structural::spec::KindRoleCapabilityTable::new(caps),
+            ))));
+            let rows = match_query_candidates(
+                query.seed().unwrap(),
+                &facts,
+                [1],
+                10,
+                &mut 0,
+                None,
+                None,
+                None,
+                None,
+                &incomplete,
+                &[],
+                None,
+                u64::MAX,
+                |_| true,
+            );
+            assert_eq!(rows.len(), usize::from(supported));
+            assert_eq!(incomplete.kind_role_unavailable.get(), !supported);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21741: only applicable fact kinds can certify persisted coverage"
+    )]
+    fn trusted_coverage_requires_all_applicable_fact_kinds() {
+        use brokk_bifrost_core::analyzer::structural::code::VocabularyCode;
+        use brokk_bifrost_core::analyzer::structural::kinds::KindRoleSupport;
+        use brokk_bifrost_core::analyzer::structural::spec::KindRoleCapabilityTable;
+        let source = nested_calls_with_ancestor(1, 1, NormalizedKind::Assignment);
+        let mut rows = source.persisted_rows().unwrap();
+        rows.nodes[0].secondary_kind = Some(NormalizedKind::Declaration.code());
+        rows.role_coverage.push((0, Role::Members.code(), 0, None));
+        let facts = FileFacts::from_persisted_rows(source.source().into(), rows).unwrap();
+        let incomplete = CallableSignatureIncomplete::default();
+        static CHECKED: KindRoleCapabilityTable = KindRoleCapabilityTable::new(&[(
+            NormalizedKind::Declaration,
+            Role::Members,
+            KindRoleSupport::CheckedPerFact,
+        )]);
+        static UNCOVERED: KindRoleCapabilityTable = KindRoleCapabilityTable::new(&[(
+            NormalizedKind::ListLiteral,
+            Role::Element,
+            KindRoleSupport::EmittedWithoutCoverage,
+        )]);
+        incomplete.kind_role_table.set(Some(&CHECKED));
+        assert_eq!(
+            incomplete.trusted_coverage(&facts, 0, Role::Members),
+            Some(RoleCoverage::Complete)
+        );
+        let invalid_owner =
+            nested_calls_with_coverage(1, 1, NormalizedKind::Assignment, Some(Role::Element));
+        assert_eq!(
+            invalid_owner.role_coverage(0, Role::Element),
+            Some(RoleCoverage::Complete)
+        );
+        assert_eq!(
+            incomplete.trusted_coverage(&invalid_owner, 0, Role::Element),
+            None
+        );
+        let list_source = nested_calls_with_ancestor(1, 1, NormalizedKind::ListLiteral);
+        let mut list_rows = list_source.persisted_rows().unwrap();
+        list_rows
+            .role_coverage
+            .push((0, Role::Element.code(), 0, None));
+        let list_facts =
+            FileFacts::from_persisted_rows(list_source.source().into(), list_rows).unwrap();
+        incomplete.kind_role_table.set(Some(&UNCOVERED));
+        assert_eq!(
+            incomplete.trusted_coverage(&list_facts, 0, Role::Element),
+            None
+        );
+    }
+
+    #[test]
+    fn selected_call_negation_needs_projected_field_capability() {
+        use brokk_bifrost_core::analyzer::structural::kinds::KindRoleSupport;
+        static CALLEE: &[(NormalizedKind, Role, KindRoleSupport)] = &[
+            (NormalizedKind::Call, Role::Callee, KindRoleSupport::Total),
+            (
+                NormalizedKind::FieldAccess,
+                Role::Field,
+                KindRoleSupport::Total,
+            ),
+        ];
+        static RECEIVER: &[(NormalizedKind, Role, KindRoleSupport)] = &[
+            (NormalizedKind::Call, Role::Receiver, KindRoleSupport::Total),
+            (
+                NormalizedKind::FieldAccess,
+                Role::Object,
+                KindRoleSupport::Total,
+            ),
+        ];
+        let facts = nested_calls_with_ancestor(1, 1, NormalizedKind::FieldAccess);
+        let applications = SelectionApplications::from_iter([(0, SelectionApplication::Call)]);
+        for (role, all_caps) in [(Role::Callee, CALLEE), (Role::Receiver, RECEIVER)] {
+            let query = crate::structural::CodeQuery::from_json(&serde_json::json!({
+                "match": {"kind": "call", "not": {"kind": "call", (role.label()): {"name": "missing"}}}
+            })).unwrap();
+            for field_supported in [false, true] {
+                let incomplete = CallableSignatureIncomplete::default();
+                let caps = if field_supported {
+                    all_caps
+                } else {
+                    &all_caps[..1]
+                };
+                incomplete.kind_role_table.set(Some(Box::leak(Box::new(
+                    brokk_bifrost_core::analyzer::structural::spec::KindRoleCapabilityTable::new(
+                        caps,
+                    ),
+                ))));
+                let rows = match_query_candidates(
+                    query.seed().unwrap(),
+                    &facts,
+                    [0],
+                    10,
+                    &mut 0,
+                    None,
+                    Some(&applications),
+                    None,
+                    None,
+                    &incomplete,
+                    &[],
+                    None,
+                    u64::MAX,
+                    |_| true,
+                );
+                assert_eq!(rows.len(), usize::from(field_supported), "{role:?}");
+                assert_eq!(
+                    incomplete.kind_role_unavailable.get(),
+                    !field_supported,
+                    "{role:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_kind_undecided_selection_withholds_projected_calls() {
+        use brokk_bifrost_core::analyzer::source_facts::{
+            SourceOccurrence, SourceOccurrenceId, SourceOccurrenceProvenance,
+        };
+        use brokk_bifrost_core::analyzer::structural::facts::{
+            NormalizedNode as RowNode, RoleTarget as RowTarget,
+        };
+        use brokk_bifrost_core::analyzer::structural::{
+            kinds::KindRoleSupport, spec::KindRoleCapabilityTable,
+        };
+        let occurrences = vec![
+            SourceOccurrence {
+                range: Range {
+                    start_byte: 0,
+                    end_byte: 5,
+                    start_line: 1,
+                    end_line: 1,
+                },
+                provenance: SourceOccurrenceProvenance::PrimaryNode,
+            },
+            SourceOccurrence {
+                range: Range {
+                    start_byte: 2,
+                    end_byte: 5,
+                    start_line: 1,
+                    end_line: 1,
+                },
+                provenance: SourceOccurrenceProvenance::PrimaryNode,
+            },
+        ];
+        let node = RowNode {
+            kind: NormalizedKind::FieldAccess,
+            secondary_kind: None,
+            boolean_value: None,
+            parenthesized: None,
+            assignment_shape: None,
+            integer_literal_value: None,
+            duplicate_key: None,
+            is_async: None,
+            unsafe_context: None,
+            declaration_attributes: None,
+            string_value: None,
+            construct: None,
+            occurrence: SourceOccurrenceId::new(0),
+            parent: None,
+            name: None,
+            extra_names: vec![],
+            subtree_end: 1,
+            call_site: None,
+        };
+        let field = RowTarget {
+            canonical_operator: None,
+            role: Role::Field,
+            mode: ArgumentMode::Plain,
+            keyword: None,
+            node: None,
+            occurrence: SourceOccurrenceId::new(1),
+            name: Some(SourceOccurrenceId::new(1)),
+        };
+        let facts = FileFacts::from_source_and_rows(
+            "x.foo".into(),
+            SourceFactRows::new(occurrences, vec![]),
+            StructuralFactRows::new(
+                vec![node],
+                CompactRows::from_parts(vec![0, 1], vec![field]),
+                CompactRows::from_parts(vec![0, 0], vec![]),
+                vec![],
+            ),
+        );
+        let applications = SelectionApplications::from_iter([(0, SelectionApplication::Undecided)]);
+        let supported = const {
+            &KindRoleCapabilityTable::new(&[
+                (NormalizedKind::Call, Role::Callee, KindRoleSupport::Total),
+                (
+                    NormalizedKind::FieldAccess,
+                    Role::Field,
+                    KindRoleSupport::Total,
+                ),
+            ])
+        };
+        let missing = const {
+            &KindRoleCapabilityTable::new(&[(
+                NormalizedKind::Call,
+                Role::Callee,
+                KindRoleSupport::Total,
+            )])
+        };
+        let no_call = const {
+            &KindRoleCapabilityTable::new(&[(
+                NormalizedKind::FieldAccess,
+                Role::Field,
+                KindRoleSupport::Total,
+            )])
+        };
+        for (pattern, table, expected_rows, expected_undecided, expected_unavailable) in [
+            (
+                serde_json::json!({"kind":["call","field_access"]}),
+                supported,
+                1,
+                false,
+                false,
+            ),
+            (
+                serde_json::json!({"kind":["call","field_access"],"field":{"name":"foo"}}),
+                supported,
+                1,
+                false,
+                false,
+            ),
+            (
+                serde_json::json!({"kind":["call","field_access"],"callee":{"name":"foo"}}),
+                supported,
+                0,
+                true,
+                false,
+            ),
+            (
+                serde_json::json!({"kind":["call","field_access"],"not":{"kind":["call","field_access"],"callee":{"name":"foo"}}}),
+                supported,
+                0,
+                true,
+                false,
+            ),
+            (
+                serde_json::json!({"kind":["call","field_access"],"not":{"kind":["call","field_access"],"callee":{"name":"bar"}}}),
+                missing,
+                0,
+                false,
+                true,
+            ),
+            (
+                serde_json::json!({"kind":["call","field_access"],"not":{"kind":["call","field_access"],"callee":{"name":"bar"}}}),
+                no_call,
+                0,
+                false,
+                true,
+            ),
+        ] {
+            let query =
+                crate::structural::CodeQuery::from_json(&serde_json::json!({"match":pattern}))
+                    .unwrap();
+            let incomplete = CallableSignatureIncomplete::default();
+            incomplete.kind_role_table.set(Some(table));
+            let rows = match_query_candidates(
+                query.seed().unwrap(),
+                &facts,
+                [0],
+                10,
+                &mut 0,
+                None,
+                Some(&applications),
+                None,
+                None,
+                &incomplete,
+                &[],
+                None,
+                u64::MAX,
+                |_| true,
+            );
+            assert_eq!(rows.len(), expected_rows, "{pattern:?}");
+            assert_eq!(
+                incomplete.selection_application_undecided.get(),
+                expected_undecided,
+                "{pattern:?}"
+            );
+            assert_eq!(
+                incomplete.kind_role_unavailable.get(),
+                expected_unavailable,
+                "{pattern:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_keyword_unavailability_only_applies_to_calls() {
+        let incomplete = CallableSignatureIncomplete::default();
+        let facts = nested_calls_with_ancestor(1, 1, NormalizedKind::Identifier);
+        let owner = facts.node(0);
+        assert!(!incomplete.fact_kind_role_unavailable(owner, Role::Kwarg, false, None));
+        assert!(incomplete.fact_kind_role_unavailable(owner, Role::Kwarg, true, None));
+    }
+
+    #[test]
+    fn universal_roles_check_secondary_and_selection_owners() {
+        use brokk_bifrost_core::analyzer::structural::kinds::KindRoleSupport;
+        static CAPS: &[(NormalizedKind, Role, KindRoleSupport)] = &[
+            (NormalizedKind::Call, Role::Callee, KindRoleSupport::Total),
+            (
+                NormalizedKind::FieldAccess,
+                Role::Field,
+                KindRoleSupport::Total,
+            ),
+        ];
+        let incomplete = CallableSignatureIncomplete::default();
+        incomplete.kind_role_table.set(Some(Box::leak(Box::new(
+            brokk_bifrost_core::analyzer::structural::spec::KindRoleCapabilityTable::new(CAPS),
+        ))));
+        let facts = nested_calls_with_ancestor(1, 1, NormalizedKind::Assignment);
+        let mut owner = facts.node(0).clone();
+        owner.secondary_kind = Some(NormalizedKind::Declaration);
+        assert!(incomplete.fact_kind_role_unavailable(&owner, Role::Decorator, false, None));
+        owner.kind = NormalizedKind::FieldAccess;
+        owner.secondary_kind = None;
+        assert!(!incomplete.fact_kind_role_unavailable(&owner, Role::Callee, true, None));
+        assert!(incomplete.fact_kind_role_unavailable(&owner, Role::Receiver, true, None));
+        incomplete.kind_role_table.set(Some(Box::leak(Box::new(
+            brokk_bifrost_core::analyzer::structural::spec::KindRoleCapabilityTable::new(
+                &CAPS[..1],
+            ),
+        ))));
+        assert!(incomplete.fact_kind_role_unavailable(&owner, Role::Callee, true, None));
     }
 
     #[test]

@@ -12,7 +12,7 @@ Bifrost uses those same rules for target-directed reference queries and bulk
 caller-to-callee graphs. An interactive lookup narrows toward its target. A
 bulk build processes admitted files and accumulates graph products.
 
-![A target-directed usage query and a workspace graph build converge on language-specific structured resolution, then produce evidence-bearing hits or exact caller-to-callee edges. Only complete workspace ranking graphs enter the snapshot cache.](../../../assets/design-usage-analysis.svg)
+![A target-directed usage query and a workspace graph build converge on language-specific structured resolution, then produce evidence-bearing hits or exact caller-to-callee edges. Reusable workspace ranking graphs carry their completeness evidence in the snapshot cache.](../../../assets/design-usage-analysis.svg)
 
 ## Reference queries and workspace graphs
 
@@ -307,10 +307,13 @@ leaves the key valid; an in-scope edit changes it.
 
 The graph follows the shared
 [complete-value cache contract](../storage-and-cache/#complete-bounded-derived-values):
-same-key work is single-flight, only complete values publish, and an oversized
-complete graph may be returned without retention. Its graph-specific guard
-rechecks content identity at publication. An update racing the build then leaves
-the completed graph unpublished.
+same-key work is single-flight and an oversized finished graph may be returned
+without retention. A finished graph may carry a deterministic partial
+declaration-inventory witness; the cache retains that witness with the graph
+and reports it on every acquisition. Other incomplete or execution-dependent
+builds are not shared across requests. The graph-specific guard rechecks
+content identity at publication. An update racing the build leaves the graph
+unpublished.
 
 ## Persisted inputs and compositional usage facts
 
@@ -320,8 +323,9 @@ the completed graph unpublished.
 > context in each query. Go's rooted and whole-workspace graphs use the same
 > native engine. Other languages persist declaration and identifier
 > projections, own language-specific indexes and prepared facts, and build
-> target-directed or bulk usage products on demand. Only complete workspace
-> ranking graphs are retained under exact content keys.
+> target-directed or bulk usage products on demand. Finished workspace ranking
+> graphs are retained under exact content keys together with any partial
+> declaration-inventory witness.
 
 Languages other than Rust and Go assemble workspace graphs by revisiting their
 resolution process. Some analyzers cache or persist file-derived inputs, and the

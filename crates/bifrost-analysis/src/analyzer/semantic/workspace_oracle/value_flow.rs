@@ -2188,7 +2188,7 @@ impl WorkspaceSemanticOracle<'_> {
         let cancellation = request.cancellation;
         let predeclared_readings_hold = |procedure: &ProcedureHandle, staged: &mut WorkStager| {
             for builtin in procedure
-                .artifact()
+                .semantics()
                 .go_predeclared_builtin_assumptions()
                 .iter()
                 .filter(|builtin| builtin.is_type())

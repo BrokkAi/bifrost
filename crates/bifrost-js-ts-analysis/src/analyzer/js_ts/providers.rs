@@ -72,6 +72,7 @@ const MAX_USAGE_INDEX_RECEIPT_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) fn alias_resolver(
     inner: &brokk_bifrost_analysis::analyzer::TreeSitterAnalyzerCore,
+    memo_caches: Arc<JsTsMemoCaches>,
 ) -> Arc<brokk_bifrost_js_ts::tsconfig::AliasResolver> {
     let recorder =
         brokk_bifrost_analysis::analyzer::workspace_authority::js_ts_configuration_read_recorder(
@@ -107,6 +108,81 @@ pub(crate) fn alias_resolver(
         ));
         Some(selected)
     });
+    let authority_analyzer = inner.clone_for_read_attribution();
+    let language = inner.adapter().language();
+    let authority: brokk_bifrost_js_ts::tsconfig::JsTsModulePathAuthority = Arc::new(move |path| {
+        use brokk_bifrost_analysis::analyzer::semantic::StableDigest;
+        use brokk_bifrost_analysis::analyzer::{
+            FactSubject, LookupKind, LookupQuestion, WorkspaceFactFamily,
+        };
+        use brokk_bifrost_core::analyzer::project_reads::{
+            WorkspacePathKind, observed_path_kind_digest,
+        };
+        use brokk_bifrost_js_ts::tsconfig::JsTsModulePathLookup as Lookup;
+        let analyzer = &authority_analyzer;
+        let project = analyzer.project();
+        let Some(norm) = brokk_bifrost_core::analyzer_owned_paths::normalize_relative(path) else {
+            return Lookup::DelegateToProject;
+        };
+        let membership = analyzer.generation_membership();
+        let kind = match super::cache::decide_folded_module_path(
+            membership.as_ref(),
+            project,
+            &memo_caches,
+            &norm,
+        ) {
+            super::cache::FoldedModulePathDecision::Folded(kind) => kind,
+            super::cache::FoldedModulePathDecision::DelegateOutsideFold => {
+                return Lookup::DelegateToProject;
+            }
+            super::cache::FoldedModulePathDecision::DelegateUncertified => {
+                let capability = memo_attribution(analyzer);
+                if capability.is_capturing() {
+                    if capability.capture_identity().is_none() {
+                        capability.record_unattributed();
+                    } else {
+                        analyzer.record_read(ReadKey::lookup(
+                            LookupKind::WorkspaceFact,
+                            LookupQuestion::WorkspaceFact { language: Language::None, family: WorkspaceFactFamily::WorkspaceOmissionCertification, subject: FactSubject::Whole },
+                            StableDigest::from_array(brokk_bifrost_core::analyzer::project_reads::workspace_omission_certification_digest(false)),
+                        ));
+                    }
+                }
+                return Lookup::DelegateToProject;
+            }
+        };
+        let capability = memo_attribution(analyzer);
+        if capability.is_capturing() {
+            if capability.capture_identity().is_none() {
+                capability.record_unattributed();
+            }
+            if kind == WorkspacePathKind::Indeterminate {
+                analyzer.record_query_incomplete(brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::SemanticEvidenceUnavailable("JS/TS module path lookup indeterminate".into()));
+            } else if let Some(digest) = observed_path_kind_digest(kind) {
+                if cfg!(unix) && norm.as_os_str().as_encoded_bytes().contains(&b'\\') {
+                    capability.record_unattributed();
+                } else {
+                    let file = ProjectFile::new(project.root(), &norm);
+                    analyzer.record_read(ReadKey::lookup(
+                        LookupKind::WorkspaceFact,
+                        LookupQuestion::WorkspaceFact {
+                            family: WorkspaceFactFamily::JsTsModulePaths,
+                            language,
+                            subject: FactSubject::FileNamedMember {
+                                rel_path: brokk_bifrost_core::path_utils::rel_path_string(&file)
+                                    .into(),
+                                owner: super::workspace_facts::FOLDED_MODULE_PATH_OWNER.into(),
+                                member: "".into(),
+                                environment: None,
+                            },
+                        },
+                        StableDigest::from_array(digest),
+                    ));
+                }
+            }
+        }
+        Lookup::Kind(kind)
+    });
     Arc::new(
         brokk_bifrost_js_ts::tsconfig::AliasResolver::new_budgeted(
             inner.shared_project(),
@@ -119,7 +195,8 @@ pub(crate) fn alias_resolver(
             ),
         )
         .with_capture_identity(capture_identity)
-        .with_source_admission(source_admission),
+        .with_source_admission(source_admission)
+        .with_module_path_authority(authority),
     )
 }
 

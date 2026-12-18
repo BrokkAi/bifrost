@@ -6003,6 +6003,7 @@ impl<'store> ReadySelectedResolution<'store, '_> {
                         .with_authority_models(selected_read_models)
                     }),
             )
+            .with_completed_root_authority()
     }
 
     /// Read route-prefix spellings from the selected ordinary or stage source.

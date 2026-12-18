@@ -29,6 +29,7 @@ fn shared_query_registers_only_bounded_output_consumers_once() {
         workspace.analyzer(),
         registry.policies(),
         &budget,
+        &|_| budget,
         hosts.clone(),
     );
     let evaluator = DefaultPolicyEvaluator::new().with_anchor_host_cache(hosts.clone());
@@ -91,7 +92,7 @@ fn shared_selector_verifies_each_distinct_bound_once() {
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
     let hosts = crate::anchor_verifier::AnchorHostCache::new(None);
     let mut registrations = HashMap::new();
-    let key = ("one shared selector".to_string(), false, false, None);
+    let key = ("one shared selector".to_string(), false, false, None, 0);
     let narrow = BTreeSet::from([Language::Rust]);
     let broad = BTreeSet::from([Language::Rust, Language::Python]);
     for bound in [narrow.clone(), broad.clone(), narrow, broad] {
@@ -207,7 +208,7 @@ fn incomplete_subject_product_cannot_mask_a_complete_followup() {
         workspace.analyzer(),
         None,
         |retained| &mut retained.subjects,
-        ("subject".to_string(), false, false, None),
+        ("subject".to_string(), false, false, None, 0),
         None,
         || Arc::clone(&incomplete),
     );
@@ -219,7 +220,7 @@ fn incomplete_subject_product_cannot_mask_a_complete_followup() {
         workspace.analyzer(),
         None,
         |retained| &mut retained.subjects,
-        ("subject".to_string(), false, false, None),
+        ("subject".to_string(), false, false, None, 0),
         None,
         || Arc::clone(&complete),
     );
@@ -490,6 +491,7 @@ fn subject_product_is_never_reused_across_consumer_options() {
                     depth_opt_in,
                     barrier_out_at_sinks,
                     guard.map(str::to_string),
+                    0,
                 ),
                 None,
                 || {

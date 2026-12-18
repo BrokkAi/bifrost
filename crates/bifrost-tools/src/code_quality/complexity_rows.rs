@@ -295,12 +295,20 @@ pub(crate) fn assess_file(
     {
         test_failures.push(reason.clone());
     }
-    let projection = analyzer.summary_file_projection(file);
-    let inventory = FileInventory {
-        functions: declared_functions_in_file(analyzer, file, projection.as_deref()),
-        projection,
-    };
     let excluded_file = matches!(file_is_test, Ok(true)) && !include_tests;
+    let read_inventory = || {
+        let projection = analyzer.summary_file_projection(file);
+        FileInventory {
+            functions: declared_functions_in_file(analyzer, file, projection.as_deref()),
+            projection,
+        }
+    };
+    let inventory = if excluded_file {
+        let _classification = AnalyzerQueryScope::capturing_candidate_classification(analyzer);
+        read_inventory()
+    } else {
+        read_inventory()
+    };
     let mut result = FileAssessment {
         excluded: if excluded_file {
             inventory.functions.len()
@@ -2272,6 +2280,7 @@ mod tests {
         inner: MultiAnalyzer,
         refused_test: bool,
         unpublished: bool,
+        projection_failure: Option<Arc<std::sync::atomic::AtomicBool>>,
     }
 
     impl brokk_bifrost_analysis::analyzer::CodeUnitIndex for GapAnalyzer {
@@ -2358,7 +2367,16 @@ mod tests {
         fn indexed_source(&self, file: &ProjectFile) -> Option<String> {
             self.inner.indexed_source(file)
         }
-        // `summary_file_projection` keeps its default: `None`.
+        fn summary_file_projection(
+            &self,
+            _file: &ProjectFile,
+        ) -> Option<Arc<SummaryFileProjection>> {
+            if let Some(observed) = &self.projection_failure {
+                observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.record_query_failure(StoreError::new("injected excluded inventory failure"));
+            }
+            None
+        }
     }
 
     impl IAnalyzer for GapAnalyzer {
@@ -2414,6 +2432,40 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#21944: excluded test inventory reads suppressed operational failures")]
+    fn excluded_test_inventory_propagates_store_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fixture =
+            AnalyzerFixture::new(&[("handler_test.go", "package main\nfunc TestHandler() {}\n")]);
+        let WorkspaceAnalyzer::Multi(multi) = &fixture.analyzer else {
+            panic!("expected multi analyzer")
+        };
+        for (name, tool) in TOOLS {
+            let observed = Arc::new(AtomicBool::new(false));
+            let wrapped = GapAnalyzer {
+                inner: (**multi).clone(),
+                refused_test: false,
+                unpublished: false,
+                projection_failure: Some(Arc::clone(&observed)),
+            };
+            let result = tool(
+                &wrapped,
+                ComplexityParams {
+                    file_paths: vec!["handler_test.go".into()],
+                    include_tests: false,
+                    ..all_rows()
+                },
+            )
+            .unwrap();
+            assert!(
+                observed.load(Ordering::SeqCst),
+                "{name}: inventory read ran"
+            );
+            assert!(!result.complete, "{name}: {result:?}");
+        }
+    }
+
+    #[test]
     #[hardwon(
         "#20348: excluded test-file admission refusals must not make production complexity incomplete"
     )]
@@ -2428,6 +2480,7 @@ mod tests {
                     inner: (**multi).clone(),
                     refused_test: true,
                     unpublished: false,
+                    projection_failure: None,
                 };
                 let result = tool(
                     &wrapped,
@@ -2444,6 +2497,7 @@ mod tests {
                 inner: (**multi).clone(),
                 refused_test: false,
                 unpublished: true,
+                projection_failure: None,
             };
             let result = tool(
                 &wrapped,

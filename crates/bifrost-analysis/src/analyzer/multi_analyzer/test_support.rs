@@ -39,6 +39,9 @@ pub fn acquire_usage_graph(
         &crate::cancellation::CancellationToken::default(),
         || {
             WorkspaceUsageGraphCacheBuildOutcome::Complete(WorkspaceUsageRankingGraph {
+                completion: None,
+                completeness:
+                    crate::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
                 nodes: Vec::new(),
                 edges: Vec::new(),
                 node_indices_by_file: crate::hash::HashMap::default(),

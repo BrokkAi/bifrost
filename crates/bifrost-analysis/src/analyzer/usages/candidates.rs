@@ -296,6 +296,8 @@ fn find_import_graph_candidates_in_language(
                     return candidates;
                 }
                 candidates.extend(import_provider.referencing_files_of(&source_file));
+                candidates
+                    .extend(import_provider.extra_possible_referencing_files_of(&source_file));
             }
         }
     }

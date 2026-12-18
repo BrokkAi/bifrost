@@ -31,3 +31,5 @@
 21280-python-rebound-receiver-fields
 21554-python-class-literal-attrs
 21684-python-alias-binder-panic
+21925-python-direct-del-member-operation
+21936-python-language-class-receiver-roles

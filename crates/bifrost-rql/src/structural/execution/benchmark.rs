@@ -406,6 +406,14 @@ impl Project for PersistentFileSetProject {
     ) -> io::Result<Option<brokk_bifrost_analysis::analyzer::ProjectSourceSnapshot>> {
         self.sources.read_source_snapshot_limited(file, max_bytes)
     }
+
+    fn read_file_snapshot_limited(
+        &self,
+        file: &ProjectFile,
+        max_bytes: usize,
+    ) -> std::io::Result<Option<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot>> {
+        self.sources.read_file_snapshot_limited(file, max_bytes)
+    }
 }
 
 #[derive(Debug)]

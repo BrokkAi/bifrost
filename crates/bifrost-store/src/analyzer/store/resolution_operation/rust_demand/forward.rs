@@ -17,6 +17,7 @@ use crate::analyzer::resolution::{
 
 /// A demand handle retains no file, crate, profile, or endpoint inventory.
 pub(crate) struct RustDemandPreparation {
+    authority: [u8; 32],
     pub(crate) completion: ResolutionCompletion,
     /// The Cargo topologies the request is made on behalf of, in summary
     /// order, or empty when it names no crate.
@@ -122,7 +123,14 @@ impl DemandInstall for RustDemandInstaller {
 
 impl RustDemandPreparation {
     pub(crate) fn new(topologies: Box<[i64]>) -> Self {
+        let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
+            b"bifrost-rust-demand-preparation-v1",
+        );
+        for topology in &topologies {
+            hash.field("topology", &topology.to_be_bytes());
+        }
         Self {
+            authority: hash.finish(),
             completion: ResolutionCompletion::Complete,
             topologies,
         }
@@ -212,6 +220,21 @@ impl RustRules<'_, '_, '_> {
 }
 
 impl<'a, 'store, 'input> DemandRules for RustRules<'a, 'store, 'input> {
+    fn provider_authority(&self) -> Option<[u8; 32]> {
+        if self.prepared.demand.completion != ResolutionCompletion::Complete {
+            return None;
+        }
+        let authority = self.prepared.base.selection_authority()?;
+        let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
+            b"bifrost-rust-demand-provider-v1",
+        );
+        hash.field("preparation", &self.prepared.demand.authority);
+        hash.field("request", &authority.request.to_be_bytes());
+        hash.field("epoch", &authority.content_epoch.to_be_bytes());
+        hash.field("scope", &authority.scope);
+        Some(hash.finish())
+    }
+
     fn rust_export_topology(
         &self,
         source: &SelectedRootPathHalf,

@@ -347,6 +347,7 @@ pub trait SelectedImplicitInputProvider {
 /// Operation-local typed reader over one retained selected inventory.
 #[doc(hidden)]
 pub struct SelectedResolutionTypedSource<'selection, 'store> {
+    base_authority: Option<[u8; 32]>,
     selection: &'selection SelectedResolutionMountInventory<'store>,
     source_project_root: Option<&'selection std::path::Path>,
     binding_cache: Option<&'selection super::cache_budget::StoreCacheBudget>,
@@ -840,6 +841,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         authority: Rc<SelectedResolutionAuthority<'selection>>,
     ) -> Self {
         Self {
+            base_authority: None,
             selection,
             source_project_root: None,
             binding_cache: None,
@@ -878,10 +880,38 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         }
     }
 
+    pub(super) fn with_completed_root_authority(mut self) -> Self {
+        let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
+            b"bifrost-typed-source-base-v1",
+        );
+        let authority = self.selection.seed_read_authority();
+        hash.field("request", &authority.request.to_be_bytes());
+        hash.field("routing", &self.selection.routing_digest());
+        for provider in &self.external_providers {
+            hash.field("provider", provider.as_bytes());
+        }
+        for (language, _) in &self.namespace_classifiers {
+            hash.field("namespace-classifier", language.as_bytes());
+        }
+        let mut families = self.external_provider_families.iter().collect::<Vec<_>>();
+        families.sort_unstable_by_key(|(name, _)| *name);
+        for (name, family) in families {
+            hash.field("family", name.as_bytes());
+            hash.field("kind", format!("{family:?}").as_bytes());
+        }
+        hash.field(
+            "refusal",
+            format!("{:?}", self.external_inventory_refusal).as_bytes(),
+        );
+        self.base_authority = Some(hash.finish());
+        self
+    }
+
     pub(super) fn with_selected_read(
         mut self,
         selected_read: Option<super::selected_read::SelectedRead<'selection>>,
     ) -> Self {
+        self.base_authority = None;
         self.selected_read = selected_read;
         self
     }
@@ -891,6 +921,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         cache: &'selection super::cache_budget::StoreCacheBudget,
     ) -> Self {
         assert!(self.binding_cache.is_none());
+        self.base_authority = None;
         self.binding_cache = Some(cache);
         self
     }
@@ -909,6 +940,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
             self.implicit_input_provider.is_none(),
             "implicit input authority is fixed"
         );
+        self.base_authority = None;
         self.implicit_environment = Some(environment);
         self.implicit_language_version = declared_version;
         self
@@ -925,6 +957,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         );
         assert_eq!(self.implicit_environment, Some(provider.environment()));
         assert_eq!(self.implicit_language_version, provider.declared_version());
+        self.base_authority = None;
         self.implicit_input_provider = Some(provider);
         self
     }
@@ -941,6 +974,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
     }
 
     pub(super) fn with_source_project_root(mut self, root: &'selection std::path::Path) -> Self {
+        self.base_authority = None;
         self.source_project_root = Some(root);
         self
     }
@@ -949,6 +983,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         mut self,
         services: Option<&'selection dyn super::resolution_operation::SelectedAnalyzerServices>,
     ) -> Self {
+        self.base_authority = None;
         self.receiver_proof_services =
             services.map(super::resolution_operation::ReceiverProofBridge);
         self
@@ -958,6 +993,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         mut self,
         provider: &'selection dyn SelectedNominalKindProvider,
     ) -> Self {
+        self.base_authority = None;
         self.nominal_kind_provider = Some(provider);
         self
     }
@@ -972,6 +1008,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
             self.implicit_inputs.0.borrow().is_empty(),
             "implicit inputs cannot outlive an external-model change"
         );
+        self.base_authority = None;
         self.external_models = models;
         self
     }
@@ -986,6 +1023,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
             self.implicit_inputs.0.borrow().is_empty(),
             "implicit inputs cannot outlive a model-authority change"
         );
+        self.base_authority = None;
         self.model_authority = authority;
         self
     }
@@ -1015,6 +1053,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
             self.implicit_inputs.0.borrow().is_empty(),
             "implicit inputs cannot outlive an external-provider change"
         );
+        self.base_authority = None;
         self.external_providers = providers;
         for provider in &self.external_providers {
             self.external_provider_families
@@ -1038,6 +1077,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         mut self,
         clock: Option<super::jvm_external_publication::PublicationClock>,
     ) -> Self {
+        self.base_authority = None;
         self.external_inventory_generation = clock;
         self
     }
@@ -1046,6 +1086,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         mut self,
         refusal: Option<crate::analyzer::semantic_model::FamilyOpen>,
     ) -> Self {
+        self.base_authority = None;
         self.external_inventory_refusal = refusal;
         self
     }
@@ -1054,6 +1095,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         mut self,
         families: HashMap<String, ExternalProviderFamily>,
     ) -> Self {
+        self.base_authority = None;
         self.external_provider_families = families;
         self
     }
@@ -1067,6 +1109,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         heads: &'selection dyn super::language_support::SelectedTypeHeadSource,
         provider: Option<&'selection dyn super::language_support::BinaryOperationTypeProvider>,
     ) -> Self {
+        self.base_authority = None;
         self.type_heads = Some(heads);
         self.binary_operation_type_provider = provider;
         self
@@ -1075,6 +1118,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         mut self,
         binder: &'selection dyn GoDefinitionContextBinder,
     ) -> Self {
+        self.base_authority = None;
         self.go_context_binder = Some(binder);
         self
     }
@@ -1087,6 +1131,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
             self.implicit_inputs.0.borrow().is_empty(),
             "implicit inputs cannot outlive a context-identity change"
         );
+        self.base_authority = None;
         self.context_identities = identities;
         self
     }
@@ -2258,6 +2303,48 @@ impl SelectedResolutionTypedSource<'_, '_> {
 }
 
 impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
+    fn typed_selection_authority(&self) -> Option<[u8; 32]> {
+        let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
+            b"bifrost-typed-source-authority-v1",
+        );
+        hash.field("base", &self.base_authority?);
+        let authority = self.selection.seed_read_authority();
+        hash.field("request", &authority.request.to_be_bytes());
+        hash.field("epoch", &authority.content_epoch.to_be_bytes());
+        hash.field("scope", &authority.scope);
+        // Unreplayable provider and model consultations block completed-root retention.
+        // This authority covers the replayable selection inputs.
+        if let Some(authority) = &self.model_authority {
+            hash.field("models", authority.active_model_set_hash().as_bytes());
+        }
+        hash.field(
+            "external-models",
+            &[u8::from(self.external_models.is_some())],
+        );
+        if let Some(clock) = &self.external_inventory_generation {
+            let snapshot = clock.snapshot();
+            hash.field(
+                "jvm-captured",
+                &snapshot.captured_generation().to_be_bytes(),
+            );
+            hash.field("jvm-generation", &snapshot.generation().to_be_bytes());
+        }
+        if let Some(binder) = self.go_context_binder
+            && let Some((package, role)) = binder.active_package()
+        {
+            hash.field("go-package", &package.to_be_bytes());
+            hash.field("go-role", role.unwrap_or("").as_bytes());
+        }
+        if let Some(environment) = self.implicit_environment {
+            hash.field("implicit-environment", &environment.to_be_bytes());
+        }
+        if let Some((major, minor)) = self.implicit_language_version {
+            hash.field("implicit-major", &major.to_be_bytes());
+            hash.field("implicit-minor", &minor.to_be_bytes());
+        }
+        Some(hash.finish())
+    }
+
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn base_preservation_reference_complete(
         &self,
@@ -2776,6 +2863,31 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
         if !self.validate_selected_interiors(cancellation)? {
             return Ok(Vec::new());
         }
+        // The selected model authority names the declaration behind a token a
+        // hook read from a settled reference answer (#22038).
+        struct SelectedModels<'s, 'a, 'b>(&'s SelectedResolutionTypedSource<'a, 'b>);
+        impl crate::analyzer::resolution::fact_source::ConditionalModelDeclarations
+            for SelectedModels<'_, '_, '_>
+        {
+            fn model_symbol(
+                &self,
+                token: SemanticId,
+                cancellation: &CancellationToken,
+            ) -> StoreResult<Option<crate::analyzer::resolution::fact_source::ConditionalModelSymbol>>
+            {
+                use crate::analyzer::semantic_model::SemanticModelSymbolKind as Kind;
+                Ok(self.0.model_declaration(token, cancellation)?.map(|owner| {
+                    let declaration = &owner.declaration;
+                    crate::analyzer::resolution::fact_source::ConditionalModelSymbol {
+                        qualified_name: declaration.qualified_name.clone(),
+                        class: declaration.kind == Kind::Class,
+                        function: matches!(declaration.kind, Kind::Function | Kind::Method),
+                        ambiguous: declaration.composed_identity().ambiguous,
+                    }
+                }))
+            }
+        }
+        let models = SelectedModels(self);
         let mut seeds = Vec::new();
         for &slot in slots {
             if cancellation.is_cancelled() {
@@ -2793,7 +2905,8 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
                 let context = crate::analyzer::resolution::ConditionalTypeSeedContext::new(
                     &self.context_identities,
                 )
-                .with_reader(reader);
+                .with_reader(reader)
+                .with_models(&models);
                 let outcome = support.selected_conditional_type_seed(
                     self.selection,
                     slot,

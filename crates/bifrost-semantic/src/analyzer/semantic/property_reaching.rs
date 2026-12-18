@@ -1374,6 +1374,11 @@ where
     let reads = projection.reads;
     let mut incomplete_reasons = projection.incomplete_reasons;
     let mut evaluation_incomplete_reasons = Vec::new();
+    if snapshot.has_unproven_go_builtin_assumptions() {
+        evaluation_incomplete_reasons.push(PropertyReachingIncompleteReason::CandidateCoverage(
+            CandidateCoverage::Open,
+        ));
+    }
 
     if relation_limit < relations.len() {
         incomplete_reasons.push(
@@ -2110,8 +2115,21 @@ fn selected_property_coordinate_reasons(
         }
 
         if receiver != selected_read.location.receiver {
-            let receiver_aliases =
-                closed_local_allocation_aliases(snapshot, relations, &receiver, cancellation);
+            // A selected receiver with a closed local alias component cannot
+            // be stored into another object or published across a procedure
+            // boundary. Another relation is disjoint from it when its receiver
+            // names a separate procedure-local allocation whose only
+            // cross-object publication is storage into closed local
+            // allocations, and whose exact value aliases do not intersect the
+            // selected component.
+            let mut visiting = HashSet::new();
+            let receiver_aliases = closed_container_allocation_aliases(
+                snapshot,
+                relations,
+                &receiver,
+                cancellation,
+                &mut visiting,
+            );
             if cancellation.is_cancelled() {
                 reasons.push(PropertyReachingIncompleteReason::Cancelled);
                 return (reasons, scoped_event_keys);
@@ -2541,6 +2559,9 @@ fn property_candidate_coverage<'store, 'read>(
     if relation_limit < relations.len() || snapshot.coverage().is_truncated() {
         return CandidateCoverage::Truncated;
     }
+    if snapshot.has_unproven_go_builtin_assumptions() {
+        return CandidateCoverage::Open;
+    }
     let stores = stores.collect::<Vec<_>>();
     let reads = reads.collect::<Vec<_>>();
     let stored_paths = stores
@@ -2586,12 +2607,13 @@ fn property_candidate_coverage<'store, 'read>(
     }
 }
 
-/// Return the exact procedure-local aliases of one allocation when none of
-/// them crosses a boundary that can hide property stores. `None` is the typed
-/// open case. The walk consumes only value-flow endpoints and semantic gap
-/// subjects; it never reconstructs an alias from spelling or source order.
-fn closed_local_allocation_aliases(
-    snapshot: &ValueFlowSnapshot,
+/// Follow one allocation's exact procedure-local value aliases through
+/// `Allocation` and non-transfer `Assignment` relations. `None` means the
+/// receiver names no single allocation in this procedure or an alias edge is
+/// not proven complete. This proves allocation identity only; callers that
+/// need the allocation's property stores closed must apply the boundary
+/// checks in [`closed_local_allocation_aliases`].
+fn allocation_value_aliases(
     relations: &[ValueFlowRelation],
     receiver: &crate::analyzer::semantic::oracle::DurableObjectIdentity,
     cancellation: &CancellationToken,
@@ -2672,6 +2694,109 @@ fn closed_local_allocation_aliases(
     if cancellation.is_cancelled() {
         return None;
     }
+    Some(aliases)
+}
+
+/// Return the exact procedure-local aliases of one allocation when none of
+/// them crosses a boundary that can hide property stores. `None` is the typed
+/// open case. The walk consumes only value-flow endpoints and semantic gap
+/// subjects; it never reconstructs an alias from spelling or source order.
+fn closed_local_allocation_aliases(
+    snapshot: &ValueFlowSnapshot,
+    relations: &[ValueFlowRelation],
+    receiver: &crate::analyzer::semantic::oracle::DurableObjectIdentity,
+    cancellation: &CancellationToken,
+) -> Option<HashSet<ValueId>> {
+    let aliases = allocation_value_aliases(relations, receiver, cancellation)?;
+    if !closed_local_boundaries_hold(snapshot, relations, &aliases) {
+        return None;
+    }
+    if relations.iter().any(|relation| {
+        let ValueFlowEndpoint::Value(source) = &relation.source else {
+            return false;
+        };
+        aliases.contains(&source.id()) && relation.kind == ValueFlowRelationKind::MemoryStore
+    }) {
+        return None;
+    }
+    Some(aliases)
+}
+
+/// Return the exact local aliases of one allocation when it does not escape
+/// except by storage into other closed local allocations.
+///
+/// The visited set rejects cyclic storage graphs that cannot be certified in
+/// one finite walk.
+fn closed_container_allocation_aliases(
+    snapshot: &ValueFlowSnapshot,
+    relations: &[ValueFlowRelation],
+    receiver: &crate::analyzer::semantic::oracle::DurableObjectIdentity,
+    cancellation: &CancellationToken,
+    visiting: &mut HashSet<crate::analyzer::semantic::oracle::DurableObjectIdentity>,
+) -> Option<HashSet<ValueId>> {
+    if cancellation.is_cancelled() || !visiting.insert(receiver.clone()) {
+        return None;
+    }
+    let result = closed_container_allocation_aliases_inner(
+        snapshot,
+        relations,
+        receiver,
+        cancellation,
+        visiting,
+    );
+    visiting.remove(receiver);
+    result
+}
+
+fn closed_container_allocation_aliases_inner(
+    snapshot: &ValueFlowSnapshot,
+    relations: &[ValueFlowRelation],
+    receiver: &crate::analyzer::semantic::oracle::DurableObjectIdentity,
+    cancellation: &CancellationToken,
+    visiting: &mut HashSet<crate::analyzer::semantic::oracle::DurableObjectIdentity>,
+) -> Option<HashSet<ValueId>> {
+    let aliases = allocation_value_aliases(relations, receiver, cancellation)?;
+    if !closed_local_boundaries_hold(snapshot, relations, &aliases) {
+        return None;
+    }
+    for relation in relations {
+        if relation.kind != ValueFlowRelationKind::MemoryStore {
+            continue;
+        }
+        // Supplemental rows only mark a wildcard/container cell of the same
+        // store; the canonical row names the actual target allocation.
+        if relation
+            .memory_origin()
+            .is_some_and(|origin| origin.role() == MemoryRelationRole::Supplemental)
+        {
+            continue;
+        }
+        let ValueFlowEndpoint::Value(source) = &relation.source else {
+            continue;
+        };
+        if !aliases.contains(&source.id()) {
+            continue;
+        }
+        if !relation.is_proven_complete() {
+            return None;
+        }
+        let ValueFlowEndpoint::Location(location) = &relation.target else {
+            return None;
+        };
+        if !location.path().is_exact() {
+            return None;
+        }
+        let target = location.object().identity().durable_identity().ok()?;
+        closed_container_allocation_aliases(snapshot, relations, &target, cancellation, visiting)?;
+    }
+    Some(aliases)
+}
+
+fn closed_local_boundaries_hold(
+    snapshot: &ValueFlowSnapshot,
+    relations: &[ValueFlowRelation],
+    aliases: &HashSet<ValueId>,
+) -> bool {
     let semantics = snapshot.procedure().semantics();
     if semantics.call_sites().iter().any(|call| {
         call.receiver.is_some_and(|value| aliases.contains(&value))
@@ -2680,7 +2805,7 @@ fn closed_local_allocation_aliases(
                 .iter()
                 .any(|argument| aliases.contains(&argument.value))
     }) {
-        return None;
+        return false;
     }
     if relations.iter().any(|relation| {
         let ValueFlowEndpoint::Value(source) = &relation.source else {
@@ -2693,25 +2818,21 @@ fn closed_local_allocation_aliases(
                     | ValueFlowRelationKind::Receiver
                     | ValueFlowRelationKind::NormalReturn
                     | ValueFlowRelationKind::ExceptionalReturn
-                    | ValueFlowRelationKind::MemoryStore
                     | ValueFlowRelationKind::Capture
                     | ValueFlowRelationKind::HandlerBinding
                     | ValueFlowRelationKind::LanguageDefined
             )
     }) {
-        return None;
+        return false;
     }
-    if semantics.logical_gaps().any(|logical| {
+    !semantics.logical_gaps().any(|logical| {
         let gap = logical.base;
         !snapshot.gap_is_discharged(logical.key())
             && (gap.impacts.contains(SemanticGapImpact::Aliasing)
                 || gap.impacts.contains(SemanticGapImpact::HeapRead)
                 || gap.impacts.contains(SemanticGapImpact::HeapWrite))
-            && property_gap_mentions_alias(semantics, logical.subject(), &aliases)
-    }) {
-        return None;
-    }
-    Some(aliases)
+            && property_gap_mentions_alias(semantics, logical.subject(), aliases)
+    })
 }
 
 fn property_gap_mentions_alias(
@@ -3323,4 +3444,476 @@ fn project_location(
         access_path: access_path.into_boxed_slice(),
         member: member.locator().clone(),
     })
+}
+
+#[cfg(test)]
+mod go_predeclared_property_tests {
+    use super::*;
+    use crate::analyzer::semantic::*;
+    use brokk_bifrost_test_macros::hardwon;
+    use std::sync::Arc;
+    const SOURCE: SourceMappingId = SourceMappingId::new(0);
+    const EVIDENCE: EvidenceId = EvidenceId::new(0);
+
+    fn anchor(start: u32) -> SourceAnchor {
+        SourceAnchor::new(
+            SourceSpan::new(
+                SourcePosition::new(start, 0, start),
+                SourcePosition::new(start + 1, 0, start + 1),
+            )
+            .unwrap(),
+            0,
+        )
+    }
+
+    fn value(id: u32, kind: SemanticValueKind) -> SemanticValue {
+        SemanticValue {
+            actual_borrow: Default::default(),
+            static_type_origin: None,
+            static_type_class: Default::default(),
+            id: ValueId::new(id),
+            kind,
+            source: SOURCE,
+            evidence: EVIDENCE,
+        }
+    }
+
+    fn local(id: u32) -> SemanticValue {
+        value(id, SemanticValueKind::Local)
+    }
+
+    fn location(id: u32, kind: MemoryLocationKind) -> MemoryLocation {
+        MemoryLocation {
+            value_copy: MemoryValueCopy::Reference,
+            id: MemoryLocationId::new(id),
+            kind,
+            source: SOURCE,
+            evidence: EVIDENCE,
+        }
+    }
+
+    fn property(id: u32, base: u32, key: &str) -> MemoryLocation {
+        location(
+            id,
+            MemoryLocationKind::Property {
+                base: ValueId::new(base),
+                key: key.into(),
+            },
+        )
+    }
+
+    fn load(location: u32, result: u32, kind: MemoryAccessKind) -> SemanticEffect {
+        SemanticEffect::MemoryLoad {
+            kind,
+            location: MemoryLocationId::new(location),
+            result: ValueId::new(result),
+        }
+    }
+
+    fn store(location: u32, value: u32) -> SemanticEffect {
+        SemanticEffect::MemoryStore {
+            kind: MemoryAccessKind::Property,
+            location: MemoryLocationId::new(location),
+            value: ValueId::new(value),
+        }
+    }
+
+    /// One Java-keyed procedure (a language whose properties are members, so
+    /// only the access chain can justify a container endpoint):
+    ///
+    /// ```text
+    /// elem = xs[i]; table.k = elem; bar = table.k; bar.attr      // redirected
+    /// other.attr                                               // no index
+    /// a = b.j; b = a.j; a.j = b; b.j = a; c = a.j; c.attr       // cyclic stores
+    /// ```
+    fn procedure_with_conflict(conflict: bool) -> ProcedureHandle {
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"store-redirect"),
+            WorkspaceRelativePath::try_from_path(std::path::Path::new("Redirect.java")).unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Java),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"store-redirect"),
+            },
+            AdapterSemanticsVersion::new("store-redirect", StableDigest::sha256(b"redirect"))
+                .unwrap(),
+            SemanticIrVersion::current(),
+            ConfigurationFingerprint::hash_bytes(b"store-redirect"),
+            DependencyFingerprint::hash_bytes(b"store-redirect"),
+        );
+        let declaration = DeclarationLocator::new(vec![
+            DeclarationSegment::named(DeclarationSegmentKind::File, "Redirect.java", anchor(0), 0)
+                .unwrap(),
+            DeclarationSegment::named(DeclarationSegmentKind::Function, "run", anchor(1), 0)
+                .unwrap(),
+        ])
+        .unwrap();
+        let locator = SemanticLocator::new(
+            key.mount(),
+            key.path().clone(),
+            key.language(),
+            declaration,
+            SemanticRole::Procedure,
+            anchor(1),
+        );
+        let mut parts = ProcedureSemanticsParts::new(
+            ProcedureId::new(0),
+            locator.clone(),
+            ProcedureKind::Function,
+            SOURCE,
+            EVIDENCE,
+            ProcedureSemanticsParts::may_replace_properties(),
+        );
+        parts.source_mappings.push(SourceMapping {
+            id: SOURCE,
+            locator,
+            kind: SourceMappingKind::Exact,
+            ast_identity: None,
+        });
+        parts.evidence_rows.push(Evidence {
+            id: EVIDENCE,
+            proof: ProofStatus::Proven,
+            completeness: EvidenceCompleteness::Complete,
+            sources: vec![SOURCE].into_boxed_slice(),
+        });
+        let parameter = |id, ordinal| {
+            value(
+                id,
+                SemanticValueKind::Parameter {
+                    ordinal,
+                    multiplicity: FormalMultiplicity::One,
+                    name: None,
+                    passing_mode: FormalParameterPassingMode::PositionalOrNamed,
+                },
+            )
+        };
+        // 0 xs, 1 i, 2 elem, 3 table, 4 bar, 5 bar.attr, 6 other, 7 other.attr,
+        // 8 a, 9 b, 10 c, 11 c.attr
+        parts.values.extend([
+            parameter(0, 0),
+            parameter(1, 1),
+            local(2),
+            local(3),
+            local(4),
+            local(5),
+            parameter(6, 2),
+            local(7),
+            local(8),
+            local(9),
+            local(10),
+            local(11),
+        ]);
+        parts.memory_locations.extend([
+            location(
+                0,
+                MemoryLocationKind::Index {
+                    base: ValueId::new(0),
+                    index: Some(ValueId::new(1)),
+                    constant_index: None,
+                    identity: IndexedLocationIdentity::Element,
+                },
+            ),
+            property(1, 3, "k"),
+            property(2, 4, "attr"),
+            property(3, 6, "attr"),
+            property(4, 8, "j"),
+            property(5, 9, "j"),
+            property(6, 10, "attr"),
+        ]);
+        let entry = ProgramPointId::new(0);
+        let normal_exit = ProgramPointId::new(1);
+        let exceptional_exit = ProgramPointId::new(2);
+        let event = |effect| SemanticEvent::new(effect, SOURCE, EVIDENCE);
+        parts.blocks.push(BasicBlock {
+            id: BlockId::new(0),
+            points: vec![entry, normal_exit, exceptional_exit].into_boxed_slice(),
+            source: SOURCE,
+            evidence: EVIDENCE,
+        });
+        parts.points.extend([
+            ProgramPoint {
+                id: entry,
+                block: BlockId::new(0),
+                events: vec![
+                    event(SemanticEffect::Entry),
+                    event(load(0, 2, MemoryAccessKind::Index)),
+                    event(store(1, 2)),
+                    event(load(1, 4, MemoryAccessKind::Property)),
+                    event(load(2, 5, MemoryAccessKind::Property)),
+                    event(load(3, 7, MemoryAccessKind::Property)),
+                    event(load(5, 8, MemoryAccessKind::Property)),
+                    event(load(4, 9, MemoryAccessKind::Property)),
+                    event(store(4, 9)),
+                    event(store(5, 8)),
+                    event(load(4, 10, MemoryAccessKind::Property)),
+                    event(load(6, 11, MemoryAccessKind::Property)),
+                ]
+                .into_boxed_slice(),
+                source: SOURCE,
+                evidence: EVIDENCE,
+            },
+            ProgramPoint {
+                id: normal_exit,
+                block: BlockId::new(0),
+                events: vec![event(SemanticEffect::NormalExit)].into_boxed_slice(),
+                source: SOURCE,
+                evidence: EVIDENCE,
+            },
+            ProgramPoint {
+                id: exceptional_exit,
+                block: BlockId::new(0),
+                events: vec![event(SemanticEffect::ExceptionalExit)].into_boxed_slice(),
+                source: SOURCE,
+                evidence: EVIDENCE,
+            },
+        ]);
+        let _ = conflict;
+        let member = SemanticLocator::new(
+            key.mount(),
+            key.path().clone(),
+            key.language(),
+            parts.source_mappings[0].locator.declaration().clone(),
+            SemanticRole::MemoryLocation,
+            anchor(1),
+        );
+        parts.memory_locations[1].kind = MemoryLocationKind::Field {
+            base: ValueId::new(3),
+            member,
+        };
+        parts.allocations.push(AllocationSite {
+            id: AllocationId::new(0),
+            point: entry,
+            result: ValueId::new(3),
+            kind: AllocationKind::Object,
+            source: SOURCE,
+            evidence: EVIDENCE,
+        });
+        parts.points[0].events = vec![
+            event(SemanticEffect::Entry),
+            event(SemanticEffect::Allocation {
+                allocation: AllocationId::new(0),
+            }),
+            event(SemanticEffect::MemoryStore {
+                kind: MemoryAccessKind::Field,
+                location: MemoryLocationId::new(1),
+                value: ValueId::new(2),
+            }),
+            event(SemanticEffect::MemoryLoad {
+                kind: MemoryAccessKind::Field,
+                location: MemoryLocationId::new(1),
+                result: ValueId::new(4),
+            }),
+        ]
+        .into_boxed_slice();
+        parts.control_edges.extend([
+            ControlEdge {
+                source_point: entry,
+                target_point: normal_exit,
+                kind: ControlEdgeKind::Normal,
+                source: SOURCE,
+                evidence: EVIDENCE,
+            },
+            ControlEdge {
+                source_point: entry,
+                target_point: exceptional_exit,
+                kind: ControlEdgeKind::Exceptional,
+                source: SOURCE,
+                evidence: EVIDENCE,
+            },
+        ]);
+        let mut capabilities = SemanticCapabilities::builder();
+        for capability in [
+            SemanticCapability::Procedures,
+            SemanticCapability::EntryBoundary,
+            SemanticCapability::NormalExitBoundary,
+            SemanticCapability::ExceptionalExitBoundary,
+            SemanticCapability::BasicBlocks,
+            SemanticCapability::ProgramPoints,
+            SemanticCapability::NormalControlFlow,
+            SemanticCapability::ExceptionalControlFlow,
+            SemanticCapability::Values,
+            SemanticCapability::Assignments,
+            SemanticCapability::FieldMemory,
+            SemanticCapability::IndexMemory,
+            SemanticCapability::Allocations,
+        ] {
+            capabilities = capabilities.complete(capability);
+        }
+        Arc::new(
+            SemanticArtifact::try_new(key, capabilities.build(), vec![parts])
+                .expect("the synthetic procedure satisfies the semantic IR contract"),
+        )
+        .procedure_handle(ProcedureId::new(0))
+        .unwrap()
+    }
+
+    #[test]
+    #[hardwon("#21607: an unproven Go builtin must keep property and evaluation coverage open")]
+    fn property_reaching_unproven_go_builtin() {
+        let procedure = procedure_with_conflict(false);
+        use crate::analyzer::semantic::oracle::value_flow::{
+            MemoryRelationOrigin, MemoryRelationRole, ValueFlowRelationPayload,
+        };
+        let context = OracleCallContext::empty();
+        let limits = OracleLimits::default();
+        let point = procedure.point_handle(ProgramPointId::new(0)).unwrap();
+        let receiver = procedure.value_handle(ValueId::new(3)).unwrap();
+        let root =
+            AccessPathRoot::Allocation(procedure.allocation_handle(AllocationId::new(0)).unwrap());
+        let object = AbstractObject::new(root.clone(), ObjectCardinality::Singleton).unwrap();
+        let allocation = AbstractLocation::new(
+            object.clone(),
+            AccessPath::exact(root.clone(), vec![], limits).unwrap(),
+        )
+        .unwrap();
+        let MemoryLocationKind::Field { member, .. } = &procedure
+            .semantics()
+            .memory_location(MemoryLocationId::new(1))
+            .unwrap()
+            .kind
+        else {
+            panic!("field");
+        };
+        let member = member.clone();
+        let field = AbstractLocation::new(
+            object,
+            AccessPath::exact(
+                root,
+                vec![AccessSelector::Field(
+                    ScopedSemanticLocator::new(Arc::clone(procedure.artifact()), member).unwrap(),
+                )],
+                limits,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let payload = |event_index, kind, source, target| ValueFlowRelationPayload {
+            point: point.clone(),
+            event_index,
+            kind,
+            transfer: None,
+            source,
+            target,
+            collapse_read: None,
+            proof: ProofStatus::Proven,
+            completeness: EvidenceCompleteness::Complete,
+            strong_update: false,
+            direct_cell_overwrite: false,
+        };
+        let value =
+            |id| ValueFlowEndpoint::Value(procedure.value_handle(ValueId::new(id)).unwrap());
+        let location = || ValueFlowEndpoint::Location(Box::new(field.clone()));
+        let payloads = [
+            payload(
+                1,
+                ValueFlowRelationKind::Allocation,
+                ValueFlowEndpoint::Location(Box::new(allocation)),
+                ValueFlowEndpoint::Value(receiver),
+            ),
+            payload(2, ValueFlowRelationKind::MemoryStore, value(2), location()),
+            payload(3, ValueFlowRelationKind::MemoryLoad, location(), value(4)),
+        ];
+        let origins = [
+            None,
+            Some(MemoryRelationOrigin::new(
+                point.id(),
+                2,
+                MemoryLocationId::new(1),
+                MemoryRelationRole::Canonical,
+            )),
+            Some(MemoryRelationOrigin::new(
+                point.id(),
+                3,
+                MemoryLocationId::new(1),
+                MemoryRelationRole::Canonical,
+            )),
+        ];
+        let records = payloads
+            .iter()
+            .zip(origins)
+            .map(|(payload, origin)| {
+                let record = OracleRelationRecord::new(
+                    OracleRelationKind::ValueFlow,
+                    [procedure.evidence_handle(EVIDENCE).unwrap()],
+                    limits,
+                )
+                .unwrap();
+                match origin {
+                    Some(origin) => {
+                        record.with_memory_origin(origin, payload.memory_seal(&origin, &context))
+                    }
+                    None => record,
+                }
+            })
+            .collect();
+        let arena = OracleRelationArena::new(
+            OracleRelationOwner::ProcedureValueFlow {
+                procedure: procedure.clone(),
+                context: context.clone(),
+            },
+            records,
+            limits,
+        )
+        .unwrap();
+        let relations = payloads
+            .into_iter()
+            .enumerate()
+            .map(|(i, payload)| {
+                let id = arena.handle(OracleRelationId::new(i as u32)).unwrap();
+                match origins[i] {
+                    Some(origin) => {
+                        let seal = payload.memory_seal(&origin, &context);
+                        ValueFlowRelation::sealed(id, payload, seal)
+                    }
+                    None => ValueFlowRelation::unsealed(id, payload),
+                }
+            })
+            .collect();
+        let snapshot = ValueFlowSnapshot::new(
+            procedure.clone(),
+            context,
+            relations,
+            CandidateCoverage::Exhaustive,
+            limits,
+        )
+        .expect("snapshot");
+        let cancellation = CancellationToken::default();
+        let limits = PropertyReachingLimits::default();
+        let baseline = derive_property_reaching(&snapshot, limits, &cancellation);
+        assert_eq!(baseline.coverage(), CandidateCoverage::Exhaustive);
+        assert!(!baseline.reads().is_empty());
+        assert!(!baseline.stores().is_empty());
+        let unproven = snapshot.clone().with_unproven_go_builtin_assumptions(true);
+        let whole = derive_property_reaching(&unproven, limits, &cancellation);
+        assert_eq!(whole.coverage(), CandidateCoverage::Open);
+        assert!(!whole.is_complete());
+        assert!(!whole.evaluation_incomplete_reasons().is_empty());
+        let read_source = whole.reads().first().expect("property read").source;
+        assert!(
+            !whole
+                .for_source_mapping(read_source)
+                .expect("source result")
+                .evaluations_complete()
+        );
+        let semantics = procedure.semantics();
+        let baseline_selected = derive_selected_property_reaching_over_graph(
+            &snapshot,
+            semantics,
+            semantics.entry_point(),
+            semantics.entry_point(),
+            limits,
+            &cancellation,
+        );
+        assert_eq!(baseline_selected.coverage(), CandidateCoverage::Exhaustive);
+        assert!(!baseline_selected.reads().is_empty());
+        let selected = derive_selected_property_reaching_over_graph(
+            &unproven,
+            semantics,
+            semantics.entry_point(),
+            semantics.entry_point(),
+            limits,
+            &cancellation,
+        );
+        assert!(!selected.is_complete());
+        assert_eq!(selected.coverage(), CandidateCoverage::Open);
+    }
 }

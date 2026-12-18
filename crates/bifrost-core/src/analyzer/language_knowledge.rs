@@ -179,6 +179,25 @@ pub trait LanguageKnowledge: Send + Sync {
         Cow::Borrowed(name)
     }
 
+    /// The catalog buckets (kinds) a graph declaration is indexed under in a
+    /// terminal catalog, given the kinds of the graph declarations that share
+    /// its rendered name. A bucket is a per-language namespace, not a
+    /// declaration kind: most languages look every name up as a callable, so
+    /// the default is `Function` for every declaration. A language with
+    /// separate namespaces (PHP) returns `declared`. The one owner of this
+    /// rule for both the closed catalogs and the rooted resolver.
+    fn terminal_catalog_kinds(&self, _declared: &[CodeUnitType]) -> Vec<CodeUnitType> {
+        vec![CodeUnitType::Function]
+    }
+
+    /// Whether [`Self::normalize_terminal_name`] folds ASCII case for `kind`,
+    /// so two spellings that differ only by case share a catalog entry. A
+    /// resolver that finds declarations by exact spelling cannot see the
+    /// others and must report itself incomplete.
+    fn folds_terminal_case(&self, _kind: CodeUnitType) -> bool {
+        false
+    }
+
     /// Promote the exact static operand type names for one numeric expression
     /// to the intrinsic result type. Names come from selected type descriptors,
     /// never source-text parsing.

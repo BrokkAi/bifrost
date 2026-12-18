@@ -63,3 +63,4 @@
 # #21672: compatible StaticMemory gaps merge into one row.
 21672-shared-compatible-gap-merge
 21453-publication-exceeded-partial-flow-summary
+22039-go-per-procedure-builtins

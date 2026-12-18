@@ -343,7 +343,11 @@ impl PythonEnvironmentPublicationEngineExt for PythonEnvironmentPublication {
             .map(|file| {
                 Ok(WorkspaceConfigurationInput::new(
                     portable(file.rel_path()),
-                    project.read_source(&file)?.into_bytes().into_boxed_slice(),
+                    project
+                        .read_file_snapshot(&file)?
+                        .bytes()
+                        .to_vec()
+                        .into_boxed_slice(),
                 ))
             })
             .collect::<Result<Vec<_>>>()?;

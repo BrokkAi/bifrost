@@ -2321,6 +2321,9 @@ pub struct GenerationWorkspaceMembership {
     ignore_observation: RetainedIgnoreObservation,
     listing: Option<SharedWorkspaceFileListing>,
     configuration_omissions_complete: bool,
+    /// The workspace-relative prefixes the listing answers for; `None` covers
+    /// the whole workspace.
+    listing_covered_prefixes: Option<Arc<[std::path::PathBuf]>>,
     listing_error: Option<String>,
     selection: Option<
         Result<MembershipSelection, brokk_bifrost_core::analyzer::project::IgnoreObservationError>,
@@ -2693,6 +2696,7 @@ impl GenerationWorkspaceMembership {
                 ignore_observation: RetainedIgnoreObservation::Unavailable,
                 listing: None,
                 configuration_omissions_complete: false,
+                listing_covered_prefixes: None,
                 listing_error: None,
                 selection: None,
                 ignored: MembershipSelection::default(),
@@ -2759,6 +2763,7 @@ impl GenerationWorkspaceMembership {
         #[cfg(not(any(test, feature = "test-support")))]
         let _ = project;
         let configuration_omissions_complete = observed.configuration_omissions_complete;
+        let listing_covered_prefixes = observed.selection.covered_prefixes();
         let lineage = observed
             .selection
             .point_observation()
@@ -2777,6 +2782,7 @@ impl GenerationWorkspaceMembership {
         let record_mut = Arc::get_mut(&mut record).expect("new membership");
         record_mut.lineage = lineage;
         record_mut.configuration_omissions_complete = configuration_omissions_complete;
+        record_mut.listing_covered_prefixes = listing_covered_prefixes;
         record_mut.project_retention_lease = project_retention_lease;
         record_mut.git_backed = git_backed;
         record_mut.listing_enumerated_by_update = project.enumerates_listing_per_observation();
@@ -2806,6 +2812,7 @@ impl GenerationWorkspaceMembership {
             let record_mut = Arc::get_mut(&mut record).expect("new membership");
             record_mut.project_retention_lease = project_retention_lease;
             record_mut.configuration_omissions_complete = observed.configuration_omissions_complete;
+            record_mut.listing_covered_prefixes = observed.selection.covered_prefixes();
             record_mut.git_backed = observed.selection.git_backed();
             record_mut.listing_enumerated_by_update = project.enumerates_listing_per_observation();
             return Self::with_ignore_observation(record, observed.ignore_observation, budget);
@@ -3071,6 +3078,7 @@ impl GenerationWorkspaceMembership {
                 lineage: Some(proof.lineage),
                 listing: Some(listing.clone()),
                 configuration_omissions_complete: false,
+                listing_covered_prefixes: None,
                 listing_error: None,
                 selection: Some(Ok(selection)),
                 ignored,
@@ -3317,6 +3325,7 @@ impl GenerationWorkspaceMembership {
             listing_storage,
             listing,
             configuration_omissions_complete: false,
+            listing_covered_prefixes: None,
             listing_error,
             selection,
             ignored,
@@ -3335,6 +3344,22 @@ impl GenerationWorkspaceMembership {
     /// require this.
     pub fn configuration_omissions_complete(&self) -> bool {
         self.configuration_omissions_complete
+    }
+
+    /// The workspace-relative prefixes this generation's listing answers for,
+    /// or `None` when it answers for the whole workspace.
+    pub fn listing_covered_prefixes(&self) -> Option<Arc<[std::path::PathBuf]>> {
+        self.listing_covered_prefixes.clone()
+    }
+
+    /// Whether `rel` lies in the domain this generation's certified listing
+    /// answers for; see
+    /// [`brokk_bifrost_core::analyzer::project::CapturedWorkspaceSelection::covers_relative_path`].
+    pub fn covers_relative_path(&self, rel: &std::path::Path) -> bool {
+        brokk_bifrost_core::analyzer::project::covered_prefixes_cover_relative_path(
+            self.listing_covered_prefixes.as_deref(),
+            rel,
+        )
     }
 
     pub fn listing(&self) -> Result<&SharedWorkspaceFileListing, GenerationListingUnavailable> {
@@ -8067,7 +8092,9 @@ type PreparedSyntaxRequestCache = HashMap<
 type SourceSnapshotFileStateIndex = HashMap<FileStateCacheKey, Arc<FileState>>;
 type TopLevelClassUnitsByPackageCell = Arc<
     crate::analyzer::common::QueryCacheCell<
-        crate::analyzer::common::ReplayableQueryCacheValue<Arc<HashMap<String, Vec<CodeUnit>>>>,
+        crate::analyzer::common::ReplayableQueryCacheValue<
+            Arc<(HashMap<String, Vec<CodeUnit>>, Arc<[ProjectFile]>)>,
+        >,
     >,
 >;
 type DefinitionUnitsMemoValue = (Vec<CodeUnit>, Vec<QueryReadIncomplete>);
@@ -18074,6 +18101,18 @@ impl TreeSitterAnalyzerCore {
         "dirty parse-incomplete file state".into()
     }
 
+    fn observe_declaration_inventory(
+        &self,
+        file: &ProjectFile,
+        completeness: crate::analyzer::ParseCompleteness,
+    ) {
+        if completeness == crate::analyzer::ParseCompleteness::Partial {
+            self.record_query_incomplete(crate::analyzer::i_analyzer::declaration_inventory_gap(
+                file,
+            ));
+        }
+    }
+
     fn observe_parse_completeness(
         &self,
         state: &Arc<FileState>,
@@ -25957,6 +25996,7 @@ impl TreeSitterAnalyzerCore {
                         }
                     });
                 if let Some((state, is_dirty)) = state {
+                    self.observe_declaration_inventory(file, state.completeness);
                     if is_dirty {
                         self.observe_dirty_file_state(&state, Self::dirty_parse_incomplete_detail);
                     } else {
@@ -25997,7 +26037,7 @@ impl TreeSitterAnalyzerCore {
             if keys.iter().any(|key| !present.contains(key)) {
                 return Err(StoreError::new("selected declaration product unavailable"));
             }
-            let rows = self
+            let (rows, partial) = self
                 .store_context
                 .store
                 .mounted_declaration_rows_for_files(
@@ -26007,6 +26047,10 @@ impl TreeSitterAnalyzerCore {
                     &entries,
                 )
                 .map_err(|error| error.context("scanning all mounted declarations"))?;
+            for path in partial {
+                let file = ProjectFile::new(self.project.root(), path);
+                self.observe_declaration_inventory(&file, crate::analyzer::ParseCompleteness::Partial);
+            }
             units.extend(
                 self.resolve_mounted_candidate_rows(rows)
                     .map_err(|error| error.context("hydrating mounted declarations"))?
@@ -26080,13 +26124,62 @@ impl TreeSitterAnalyzerCore {
         }
     }
 
+    /// The persisted Partial inventory paths as files, in the order
+    /// [`Self::observe_workspace_inventory`] needs.
+    fn sorted_partial_inventory_files(&self, partial: Vec<String>) -> Vec<ProjectFile> {
+        let mut files: Vec<_> = partial
+            .into_iter()
+            .map(|path| ProjectFile::new(self.project.root(), path))
+            .collect();
+        files.sort_unstable();
+        files
+    }
+
+    fn reconciled_inventory_partials<'a>(
+        partial: &'a [ProjectFile],
+        authoritative: &'a HashSet<ProjectFile>,
+        states: &'a [(ProjectFile, Arc<FileState>)],
+    ) -> (
+        impl Iterator<Item = &'a ProjectFile>,
+        impl Iterator<Item = &'a ProjectFile>,
+    ) {
+        (
+            partial.iter().filter(|file| !authoritative.contains(*file)),
+            states.iter().filter_map(|(file, state)| {
+                (state.completeness == crate::analyzer::ParseCompleteness::Partial).then_some(file)
+            }),
+        )
+    }
+
+    /// `partial` is sorted, so the persisted witness is the first path no
+    /// authoritative state supersedes: a cached package lookup stops there
+    /// instead of visiting every Partial path on each hit.
+    fn observe_workspace_inventory(
+        &self,
+        partial: &[ProjectFile],
+        authoritative: &HashSet<ProjectFile>,
+        states: &[(ProjectFile, Arc<FileState>)],
+    ) {
+        debug_assert!(partial.is_sorted());
+        let (mut persisted, overlay) =
+            Self::reconciled_inventory_partials(partial, authoritative, states);
+        let witness = persisted.next().into_iter().chain(overlay).cloned().min();
+        if let Some(file) = witness {
+            self.observe_declaration_inventory(&file, crate::analyzer::ParseCompleteness::Partial);
+        }
+    }
+
     fn sql_all_declarations_vec(&self) -> Option<Vec<CodeUnit>> {
         self.full_declaration_scan_count
             .fetch_add(1, Ordering::Relaxed);
         let (authoritative_states, authoritative_paths) =
-            self.authoritative_file_states_for_queries();
+            if self.overlay_authoritative_states_may_exist() {
+                self.authoritative_file_states_with_paths_already_owned()
+            } else {
+                (Vec::new(), HashSet::default())
+            };
         let storage_languages = self.storage_language_keys_for_queries();
-        let rows = self.store_query_or_record(
+        let (rows, partial) = self.store_query_or_record(
             |sink| sink.push(self.scope_read_key()),
             self.store_context.store.mounted_declaration_rows_for_langs(
                 self.selected_workspace_snapshots().as_ref(),
@@ -26095,6 +26188,11 @@ impl TreeSitterAnalyzerCore {
             ),
             "scanning all mounted declarations",
         )?;
+        self.observe_workspace_inventory(
+            &self.sorted_partial_inventory_files(partial),
+            &authoritative_paths,
+            &authoritative_states,
+        );
         let units = self.store_query_or_record(
             |sink| sink.push(self.scope_read_key()),
             self.resolve_mounted_candidate_rows(rows),
@@ -26102,7 +26200,7 @@ impl TreeSitterAnalyzerCore {
         )?;
         let mut overlay_rows = authoritative_states
             .iter()
-            .flat_map(|state| {
+            .flat_map(|(_, state)| {
                 state
                     .declarations
                     .iter()
@@ -27882,12 +27980,16 @@ impl TreeSitterAnalyzerCore {
         matches
     }
 
-    /// Batched exact-identifier form of [`Self::lookup_declarations_by_identifier`].
+    /// Batched form of [`Self::lookup_declarations_by_identifier`].
     ///
-    /// C and C++ have no decorated source identifiers, so one indexed `IN`
-    /// query per bounded chunk replaces thousands of otherwise identical
-    /// transactions during a multi-root visibility build. Dirty and
-    /// non-persisted declarations are scanned once for the whole request.
+    /// One indexed `IN` query per bounded chunk replaces thousands of
+    /// otherwise identical transactions during a multi-root visibility build
+    /// or a rooted usage graph. A language whose declarations are persisted
+    /// under a decorated spelling (C# generic arity, TypeScript `$static`,
+    /// Scala objects) adds that exact spelling to the same chunks; only the
+    /// open-ended arity prefix of C# costs one range seek per identifier.
+    /// Dirty and non-persisted declarations are scanned once for the whole
+    /// request.
     #[doc(hidden)]
     pub fn lookup_declarations_by_identifiers(
         &self,
@@ -27897,12 +27999,23 @@ impl TreeSitterAnalyzerCore {
         if identifiers.is_empty() || !self.workspace_declaration_identities_authoritative() {
             return HashMap::default();
         }
-        debug_assert!(identifiers.iter().all(|identifier| {
-            decorated_identifier_seeks(self.adapter.language(), identifier).is_empty()
-        }));
 
-        let mut ordered = identifiers.iter().map(String::as_str).collect::<Vec<_>>();
+        let language = self.adapter.language();
+        let mut spellings: HashSet<String> = identifiers.clone();
+        let mut prefixes = Vec::new();
+        for identifier in identifiers {
+            for seek in decorated_identifier_seeks(language, identifier) {
+                match seek {
+                    IdentifierSeek::Exact(spelling) => {
+                        spellings.insert(spelling);
+                    }
+                    IdentifierSeek::Prefix(prefix) => prefixes.push(prefix),
+                }
+            }
+        }
+        let mut ordered = spellings.iter().map(String::as_str).collect::<Vec<_>>();
         ordered.sort_unstable();
+        prefixes.sort_unstable();
         let langs = self.storage_language_keys_for_queries();
         let mut grouped = HashMap::default();
         {
@@ -27945,6 +28058,27 @@ impl TreeSitterAnalyzerCore {
                                 chunk,
                             ),
                         format!("querying declarations by identifiers {chunk:?}"),
+                    )
+                    .unwrap_or_default();
+                for unit in self.resolve_candidate_rows(rows) {
+                    add(unit);
+                }
+            }
+            for prefix in &prefixes {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    break;
+                }
+                let rows = self
+                    .store_query_or_record(
+                        |sink| sink.push(self.scope_read_key()),
+                        self.store_context
+                            .store
+                            .declaration_candidate_rows_by_identifier_prefix_for_langs(
+                                &langs,
+                                self.store_context.generations.as_ref(),
+                                prefix,
+                            ),
+                        format!("querying declarations by decorated identifier prefix `{prefix}`"),
                     )
                     .unwrap_or_default();
                 for unit in self.resolve_candidate_rows(rows) {
@@ -30195,10 +30329,23 @@ impl TreeSitterAnalyzerCore {
             self.record_unattributed_read();
             return Vec::new();
         }
-        let mut matches = self.persisted_top_level_classes_in_package(package_name);
-        matches.extend(self.dirty_units_matching(false, |unit| {
-            unit.is_class() && unit.package_name() == package_name
+        let (states, authoritative_paths) = if self.overlay_authoritative_states_may_exist() {
+            self.authoritative_file_states_with_paths_already_owned()
+        } else {
+            (Vec::new(), HashSet::default())
+        };
+        let (mut matches, partial) = self.persisted_top_level_classes_in_package(package_name);
+        matches.retain(|unit| !authoritative_paths.contains(unit.source()));
+        matches.extend(states.iter().flat_map(|(_, state)| {
+            state
+                .declarations
+                .iter()
+                .filter(|unit| unit.is_class() && state.top_level_declarations.contains(unit))
+                .cloned()
+                .flat_map(|unit| self.place_declaration(unit))
+                .filter(|unit| unit.package_name() == package_name)
         }));
+        self.observe_workspace_inventory(&partial, &authoritative_paths, &states);
         matches.extend(
             self.sql_nonpersisted_workspace_declarations_vec_matching(|unit| {
                 unit.is_class() && unit.package_name() == package_name
@@ -30230,7 +30377,10 @@ impl TreeSitterAnalyzerCore {
     /// returned set is identical either way; only the number of scans differs.
     /// Without an active query scope there is nothing to retain the map against,
     /// so the single-package path runs exactly as before.
-    fn persisted_top_level_classes_in_package(&self, package_name: &str) -> Vec<CodeUnit> {
+    fn persisted_top_level_classes_in_package(
+        &self,
+        package_name: &str,
+    ) -> (Vec<CodeUnit>, Arc<[ProjectFile]>) {
         // The cached value contains buckets for every package from one
         // whole-workspace scan. A change in any package can change a later
         // bucket lookup, so the fill's package-name key cannot certify hits.
@@ -30241,15 +30391,18 @@ impl TreeSitterAnalyzerCore {
             .query_read_cache_lock()
             .top_level_class_units_by_package_cell()
         else {
-            return self
-                .hydrated_persisted_top_level_classes(package_name)
-                .into_iter()
-                .filter(|unit| unit.package_name() == package_name)
-                .collect();
+            let (units, partial) = self.hydrated_persisted_top_level_classes(package_name);
+            return (
+                units
+                    .into_iter()
+                    .filter(|unit| unit.package_name() == package_name)
+                    .collect(),
+                self.sorted_partial_inventory_files(partial).into(),
+            );
         };
 
         let index = crate::analyzer::common::replayable_query_cache_cell(self, &cell, || {
-            let units = self.hydrated_persisted_top_level_classes(package_name);
+            let (units, partial) = self.hydrated_persisted_top_level_classes(package_name);
             let mut index: HashMap<String, Vec<CodeUnit>> = HashMap::default();
             for unit in units {
                 index
@@ -30257,15 +30410,21 @@ impl TreeSitterAnalyzerCore {
                     .or_default()
                     .push(unit);
             }
-            Arc::new(index)
+            Arc::new((index, self.sorted_partial_inventory_files(partial).into()))
         });
-        index.get(package_name).cloned().unwrap_or_default()
+        (
+            index.0.get(package_name).cloned().unwrap_or_default(),
+            index.1.clone(),
+        )
     }
 
-    fn hydrated_persisted_top_level_classes(&self, package_name: &str) -> Vec<CodeUnit> {
+    fn hydrated_persisted_top_level_classes(
+        &self,
+        package_name: &str,
+    ) -> (Vec<CodeUnit>, Vec<String>) {
         self.package_declaration_scan_count
             .fetch_add(1, Ordering::Relaxed);
-        let rows = self
+        let (rows, partial) = self
             .store_query_or_record(
                 |sink| sink.push(ReadKey::index(IndexFamily::PackageMembership, package_name)),
                 self.store_context.store.mounted_declaration_rows_for_langs(
@@ -30275,18 +30434,22 @@ impl TreeSitterAnalyzerCore {
                 ),
                 format!("querying class declarations in package `{package_name}`"),
             )
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let rows = rows
             .into_iter()
             .filter(|row| {
                 row.candidate.kind == CodeUnitType::Class && row.candidate.flags.is_top_level
             })
             .collect();
-        self.store_query_or_record(
-            |sink| sink.push(ReadKey::index(IndexFamily::PackageMembership, package_name)),
-            self.resolve_mounted_candidate_rows(rows),
-            format!("hydrating class declarations in package `{package_name}`"),
+        (
+            self.store_query_or_record(
+                |sink| sink.push(ReadKey::index(IndexFamily::PackageMembership, package_name)),
+                self.resolve_mounted_candidate_rows(rows),
+                format!("hydrating class declarations in package `{package_name}`"),
+            )
+            .unwrap_or_default(),
+            partial,
         )
-        .unwrap_or_default()
     }
 
     fn prepare_request_cache_domain(
@@ -31875,6 +32038,7 @@ impl crate::analyzer::CodeUnitIndex for TreeSitterAnalyzerCore {
         }
         self.fetch_file_state(file)
             .map(|state| {
+                self.observe_declaration_inventory(file, state.completeness);
                 state
                     .top_level_declarations
                     .iter()
@@ -31922,6 +32086,8 @@ impl crate::analyzer::CodeUnitIndex for TreeSitterAnalyzerCore {
             .expect("summary file projection cache mutex poisoned")
             .get(&cache_key)
         {
+            self.record_reads(|sink| self.record_selected_file_key(sink, file, oid));
+            self.observe_declaration_inventory(file, projection.parse_completeness);
             return Some(projection);
         }
         let generation = self.store_context.generations.get(storage_key).copied()?;
@@ -31939,6 +32105,7 @@ impl crate::analyzer::CodeUnitIndex for TreeSitterAnalyzerCore {
                 format!("hydrating summary projection for `{file}`"),
             )
             .flatten()?;
+        self.observe_declaration_inventory(file, projection.parse_completeness);
         for children in projection.children.values_mut() {
             Self::canonicalize_children(children, &projection.ranges);
         }
@@ -32331,6 +32498,7 @@ impl crate::analyzer::CodeUnitIndex for TreeSitterAnalyzerCore {
         }
         self.structural_file_state(file)
             .map(|state| {
+                self.observe_declaration_inventory(file, state.completeness);
                 state
                     .declarations
                     .iter()
@@ -32349,6 +32517,7 @@ impl crate::analyzer::CodeUnitIndex for TreeSitterAnalyzerCore {
         self.fetch_file_state(file)
             .or_else(|| self.fetch_file_state_from_current_source(file))
             .map(|state| {
+                self.observe_declaration_inventory(file, state.completeness);
                 state
                     .declarations
                     .iter()
@@ -32372,6 +32541,7 @@ impl crate::analyzer::CodeUnitIndex for TreeSitterAnalyzerCore {
                 .fetch_file_state(file)
                 .or_else(|| self.fetch_file_state_from_current_source(file))
                 .is_some_and(|state| {
+                    self.observe_declaration_inventory(file, state.completeness);
                     state.declarations.contains(unit.physical_unit())
                         && (self.declaration_placement_provider().is_none()
                             || self
@@ -32387,6 +32557,7 @@ impl crate::analyzer::CodeUnitIndex for TreeSitterAnalyzerCore {
         self.fetch_file_state(file)
             .or_else(|| self.fetch_file_state_from_current_source(file))
             .map(|state| {
+                self.observe_declaration_inventory(file, state.completeness);
                 Self::filter_declarations_named(state.declarations.iter(), identifier)
                     .into_iter()
                     .flat_map(|unit| self.place_declaration(unit))
@@ -32416,6 +32587,7 @@ impl crate::analyzer::CodeUnitIndex for TreeSitterAnalyzerCore {
             for (file, state) in
                 self.bulk_file_states(chunk.iter().cloned(), BulkFileStateSource::Omit)
             {
+                self.observe_declaration_inventory(&file, state.completeness);
                 declarations.insert(
                     file,
                     state
@@ -32721,6 +32893,22 @@ impl crate::analyzer::CodeUnitIndex for TreeSitterAnalyzerCore {
 
     fn lookup_candidates_by_identifier(&self, identifier: &str) -> BTreeSet<CodeUnit> {
         self.lookup_declarations_by_identifier(identifier)
+    }
+
+    fn lookup_candidates_by_identifiers_for_language(
+        &self,
+        language: Language,
+        identifiers: &HashSet<String>,
+        cancellation: Option<&CancellationToken>,
+    ) -> HashMap<String, BTreeSet<CodeUnit>> {
+        let mut grouped = self.lookup_declarations_by_identifiers(identifiers, cancellation);
+        grouped.retain(|_, units| {
+            units.retain(|unit| {
+                crate::analyzer::common::declaration_language_for_file(unit.source()) == language
+            });
+            !units.is_empty()
+        });
+        grouped
     }
 
     fn has_complete_symbol_lookup_index(&self) -> bool {
@@ -33388,18 +33576,24 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
         }
         self.fetch_file_state(file)
             .or_else(|| self.fetch_file_state_from_current_source(file))
-            .map(|state| {
-                state
-                    .declarations
-                    .iter()
-                    .filter(|unit| {
-                        !unit.is_file_scope()
-                            && crate::analyzer::read_ledger::declaration_question_matches(
-                                question, unit,
-                            )
-                    })
-                    .cloned()
-                    .collect()
+            .and_then(|state| {
+                if state.completeness == crate::analyzer::ParseCompleteness::Partial {
+                    self.observe_declaration_inventory(file, state.completeness);
+                    return None;
+                }
+                Some(
+                    state
+                        .declarations
+                        .iter()
+                        .filter(|unit| {
+                            !unit.is_file_scope()
+                                && crate::analyzer::read_ledger::declaration_question_matches(
+                                    question, unit,
+                                )
+                        })
+                        .cloned()
+                        .collect(),
+                )
             })
     }
 
@@ -33775,14 +33969,18 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
     fn workspace_declarations_with_primary_ranges(
         &self,
         cancellation: &CancellationToken,
-    ) -> Option<Vec<(CodeUnit, Option<Range>)>> {
+    ) -> Option<crate::analyzer::i_analyzer::DeclarationRangeInventory> {
         if cancellation.is_cancelled() || !self.workspace_declaration_identities_authoritative() {
             return None;
         }
         self.full_declaration_scan_count
             .fetch_add(1, Ordering::Relaxed);
         let (authoritative_states, authoritative_paths) =
-            self.authoritative_file_states_for_queries();
+            if self.overlay_authoritative_states_may_exist() {
+                self.authoritative_file_states_with_paths_already_owned()
+            } else {
+                (Vec::new(), HashSet::default())
+            };
         let storage_languages = self.storage_language_keys_for_queries();
         let rows = self.store_query_or_record(
             |sink| sink.push(self.scope_read_key()),
@@ -33796,14 +33994,23 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
                 ),
             "scanning mounted declarations with primary ranges",
         )?;
-        let rows = rows?;
+        let (rows, partial) = rows?;
+        let partial = self.sorted_partial_inventory_files(partial);
+        let (persisted, overlay) = Self::reconciled_inventory_partials(
+            &partial,
+            &authoritative_paths,
+            &authoritative_states,
+        );
+        let mut partial_files: Vec<_> = persisted.chain(overlay).cloned().collect();
+        partial_files.sort_unstable();
+        partial_files.dedup();
         let mut units = self.store_query_or_record(
             |sink| sink.push(self.scope_read_key()),
             self.resolve_mounted_candidate_primary_range_rows(rows, cancellation),
             "resolving mounted declarations with primary ranges",
         )??;
         Self::retain_non_authoritative_declaration_rows(&mut units, &authoritative_paths);
-        for state in authoritative_states {
+        for (_, state) in authoritative_states {
             if cancellation.is_cancelled() {
                 return None;
             }
@@ -33820,7 +34027,14 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
         }
         units.extend(synthetic.rows.into_iter().map(|unit| (unit, None)));
         Self::finish_workspace_declaration_rows(&mut units);
-        (!cancellation.is_cancelled()).then_some(units)
+        (!cancellation.is_cancelled()).then_some(
+            crate::analyzer::i_analyzer::DeclarationRangeInventory {
+                rows: units,
+                completeness: crate::analyzer::i_analyzer::DeclarationInventoryCompleteness {
+                    partial_files,
+                },
+            },
+        )
     }
 
     fn invalidate_cached_file_identities(&self) {
@@ -40526,6 +40740,16 @@ impl<A: LanguageAdapter> crate::analyzer::CodeUnitIndex for TreeSitterAnalyzer<A
             &self.core, identifier,
         )
     }
+    fn lookup_candidates_by_identifiers_for_language(
+        &self,
+        language: Language,
+        identifiers: &HashSet<String>,
+        cancellation: Option<&CancellationToken>,
+    ) -> HashMap<String, BTreeSet<CodeUnit>> {
+        <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::lookup_candidates_by_identifiers_for_language(
+            &self.core, language, identifiers, cancellation,
+        )
+    }
     fn has_complete_symbol_lookup_index(&self) -> bool {
         <TreeSitterAnalyzerCore as crate::analyzer::CodeUnitIndex>::has_complete_symbol_lookup_index(
             &self.core,
@@ -40780,7 +41004,7 @@ impl<A: LanguageAdapter> crate::analyzer::IAnalyzer for TreeSitterAnalyzer<A> {
     fn workspace_declarations_with_primary_ranges(
         &self,
         cancellation: &CancellationToken,
-    ) -> Option<Vec<(CodeUnit, Option<Range>)>> {
+    ) -> Option<crate::analyzer::i_analyzer::DeclarationRangeInventory> {
         <TreeSitterAnalyzerCore as crate::analyzer::IAnalyzer>::workspace_declarations_with_primary_ranges(&self.core, cancellation)
     }
     fn invalidate_cached_file_identities(&self) {

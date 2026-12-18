@@ -27,3 +27,4 @@
 
 # #13791: track dropped pointees and initialization writes.
 13791-rust-drop-in-place
+22039-go-per-procedure-builtins

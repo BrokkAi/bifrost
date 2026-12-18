@@ -80,6 +80,7 @@ pub use provider::{
     StaticLoadInventory, StoreChannelLink, StoreChannelLinks, StoreWriteObservation,
     ValueTypeBarrierCheck, ValueTypeBarrierFindingNotes, WritebackBinding,
     bound_return_member_matches, bound_return_selector_matches, closed_call_ports_covered,
+    is_returned_member,
 };
 pub use report::ComposedStoreCrossing;
 #[doc(hidden)]

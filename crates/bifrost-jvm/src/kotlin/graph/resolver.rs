@@ -641,10 +641,8 @@ pub fn binding_type_fq_name(
     token: QueryToken<'_>,
     ctx: &mut impl KotlinResolutionCtx,
 ) -> Option<String> {
-    if let Some(components) = kotlin_binding_type_components(binding, ctx.source())
-        && let Some(fqn) = ctx.resolve_type_components(&components, binding.start_byte())
-    {
-        return Some(fqn);
+    if let Some(components) = kotlin_binding_type_components(binding, ctx.source()) {
+        return ctx.resolve_type_components(&components, binding.start_byte());
     }
     let owner = if binding.kind() == "variable_declaration" {
         binding.parent()?

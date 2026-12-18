@@ -933,24 +933,23 @@ fn read_project_bounded_bytes_inner(
         WorkspacePathKind::File => {
             let file = file.expect("File observation names the file");
             let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-            match project.read_source_limited(&file, limit) {
-                Ok(Some(_)) => {}
+            let snapshot = match project.read_file_snapshot_limited(&file, limit) {
+                Ok(Some(snapshot)) => snapshot,
                 Ok(None) => {
                     return Err(format!(
                         "declaration file is not a regular file within {max_bytes} bytes"
                     ));
                 }
                 Err(error) => return Err(format!("could not read declaration file: {error}")),
-            }
-            let snapshot = project
-                .read_file_snapshot(&file)
-                .map_err(|error| format!("could not read declaration file: {error}"))?;
-            let bytes = snapshot.bytes().to_vec();
-            if bytes.len() as u64 > max_bytes {
+            };
+            // The raw read must keep refusing the binary content the text probe refused.
+            if brokk_bifrost_core::analyzer::project::is_nul_binary_source(snapshot.bytes()) {
                 return Err(format!(
-                    "declaration file is not a regular file within {max_bytes} bytes"
+                    "could not read declaration file: {}",
+                    brokk_bifrost_core::analyzer::project::BinarySourceRejection
                 ));
             }
+            let bytes = snapshot.bytes().to_vec();
             Ok(Some(bytes))
         }
         WorkspacePathKind::Directory
@@ -1644,6 +1643,99 @@ mod tests {
                 unverifiable,
                 file_b,
             ]
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#21893: a bounded dependency read took a text probe and then an unbounded raw second read"
+    )]
+    fn bounded_project_bytes_take_one_bounded_raw_read() {
+        use super::read_project_bounded_bytes;
+        use crate::analyzer::{FilesystemProject, Language, Project, ProjectFile};
+        use brokk_bifrost_core::analyzer::project::ProjectFileSnapshot;
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counting {
+            delegate: FilesystemProject,
+            bounded: AtomicUsize,
+            other: AtomicUsize,
+        }
+        impl Project for Counting {
+            fn root(&self) -> &Path {
+                self.delegate.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.delegate.analyzer_languages()
+            }
+            fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+                self.delegate.all_files()
+            }
+            fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+                self.delegate.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+                self.delegate.file_by_rel_path(rel_path)
+            }
+            fn lookup_literal(&self, rel_path: &Path) -> (Option<ProjectFile>, WorkspacePathKind) {
+                self.delegate.lookup_literal(rel_path)
+            }
+            fn read_file_snapshot_limited(
+                &self,
+                file: &ProjectFile,
+                max_bytes: usize,
+            ) -> io::Result<Option<ProjectFileSnapshot>> {
+                self.bounded.fetch_add(1, Ordering::Relaxed);
+                self.delegate.read_file_snapshot_limited(file, max_bytes)
+            }
+            fn read_file_snapshot(&self, file: &ProjectFile) -> io::Result<ProjectFileSnapshot> {
+                self.other.fetch_add(1, Ordering::Relaxed);
+                self.delegate.read_file_snapshot(file)
+            }
+            fn read_source_limited(
+                &self,
+                file: &ProjectFile,
+                max_bytes: usize,
+            ) -> io::Result<Option<String>> {
+                self.other.fetch_add(1, Ordering::Relaxed);
+                self.delegate.read_source_limited(file, max_bytes)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("valid"), b"declare\n").unwrap();
+        std::fs::write(root.join("lossy"), [0xff, b'a']).unwrap();
+        std::fs::write(root.join("binary"), [0xff, 0x00, b'a']).unwrap();
+        let project = Counting {
+            delegate: FilesystemProject::new(&root).unwrap(),
+            bounded: AtomicUsize::new(0),
+            other: AtomicUsize::new(0),
+        };
+        let read =
+            |name: &str, max: u64| read_project_bounded_bytes(&project, Path::new(name), max);
+        assert_eq!(read("valid", 100).unwrap().unwrap(), b"declare\n");
+        assert_eq!(read("lossy", 100).unwrap().unwrap(), [0xff, b'a']);
+        assert_eq!(
+            read("binary", 100).unwrap_err(),
+            "could not read declaration file: source contains NUL bytes"
+        );
+        assert_eq!(
+            read("valid", 3).unwrap_err(),
+            "declaration file is not a regular file within 3 bytes"
+        );
+        assert_eq!(read("absent", 100).unwrap(), None);
+        assert_eq!(
+            project.bounded.load(Ordering::Relaxed),
+            4,
+            "one raw read per file"
+        );
+        assert_eq!(
+            project.other.load(Ordering::Relaxed),
+            0,
+            "no text probe or second read"
         );
     }
 }

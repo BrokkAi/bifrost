@@ -3,7 +3,7 @@ use brokk_bifrost_analysis::analyzer::semantic::lowering::schedule_sequential_wo
 use crate::analyzer::js_ts::semantic::syntax::*;
 
 use crate::analyzer::js_ts::semantic::values::LexicalValue;
-use crate::analyzer::js_ts::semantic::values::stable_member_key;
+use crate::analyzer::js_ts::semantic::values::{constant_array_index, stable_member_key};
 
 use crate::analyzer::js_ts::semantic::*;
 
@@ -59,7 +59,6 @@ pub(in crate::analyzer::js_ts::semantic) fn lower_procedure<'tree, 'targets>(
         structural_node_index,
         session,
         expression_values: HashMap::default(),
-        constant_index_values: HashMap::default(),
         parameters: HashMap::default(),
         formal_patterns: HashMap::default(),
         formal_binders: HashSet::default(),
@@ -262,6 +261,33 @@ pub(super) fn js_ts_operator_result_is_data_free(node: Node<'_>) -> bool {
 }
 
 impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
+    fn synthetic_constant_index_value(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        array: Node<'tree>,
+        index: u64,
+    ) -> Result<ValueId, TsLoweringError> {
+        let start_byte = array.start_byte();
+        let start_position = array.start_position();
+        let occurrence = self.session.next_source_occurrence(start_byte, start_byte);
+        let anchor = source_anchor_from_positions(
+            start_byte,
+            start_position,
+            start_byte,
+            start_position,
+            occurrence,
+        )
+        .map_err(TsLoweringError::Invalid)?;
+        let metadata = self
+            .session
+            .add_mapping(builder, anchor, SourceMappingKind::Synthetic)?;
+        self.session.add_value_with_metadata(
+            builder,
+            metadata,
+            SemanticValueKind::UnsignedInteger(u128::from(index)),
+        )
+    }
+
     fn local_declaration(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -1147,7 +1173,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 MemoryLocationKind::Index {
                     base,
                     index: Some(index_value),
-                    constant_index: None,
+                    constant_index: constant_array_index(self.prepared.source(), index).map(u128::from),
                     identity: brokk_bifrost_analysis::analyzer::semantic::IndexedLocationIdentity::Element,
                 },
             )?;
@@ -2205,8 +2231,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     /// can write) whose every declaration initializes it with a primitive
     /// literal or nothing, and whose every write, in this procedure or a
     /// nested closure, is an update, an arithmetic compound assignment (each
-    /// yields a primitive), or a plain assignment of a primitive literal.
+    /// yields a primitive), or a plain assignment of a primitive literal. A
+    /// file with a possible direct `eval` or a `with` proves nothing.
     fn binding_holds_only_primitives(&self, target: Node<'tree>) -> bool {
+        // A direct `eval` anywhere can assign any visible binding, and a `with`
+        // object can intercept the name, so neither the indexed writes nor the
+        // declarations bound what the binding holds.
+        if self.has_direct_eval || self.has_with_statement {
+            return false;
+        }
         let source = self.prepared.source();
         let root = self.prepared.tree().root_node();
         let lexical = self.lexical_bindings;
@@ -3043,11 +3076,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             | "satisfies_expression"
             | "type_assertion"
             | "instantiation_expression" => {
-                let value = match node.kind() {
-                    "instantiation_expression" => node.child_by_field_name("function"),
-                    _ => ts_type_wrapper_operand(node),
-                };
-                if let Some(value) = value {
+                // The runtime instantiation operand is unfielded, as for the
+                // other wrappers.
+                if let Some(value) = ts_type_wrapper_operand(node) {
                     // These wrappers have no runtime effect: the operand's
                     // value is this node's value, exactly as parentheses do.
                     // Unlike parentheses, they do not end a continuous
@@ -3207,9 +3238,64 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 };
                 self.session
                     .add_allocation(builder, terminal, result, allocation_kind)?;
+                if node.kind() == "array" {
+                    let mut cursor = node.walk();
+                    let mut index = 0_u64;
+                    let mut unknown = false;
+                    for child in node.children(&mut cursor) {
+                        if child.is_extra() || child.kind() == "comment" {
+                            continue;
+                        }
+                        if child.kind() == "," {
+                            index += 1;
+                            continue;
+                        }
+                        if matches!(child.kind(), "[" | "]") {
+                            continue;
+                        }
+                        if !child.is_named()
+                            || child.kind() == "spread_element"
+                            || child.is_error()
+                            || child.is_missing()
+                        {
+                            unknown = true;
+                            continue;
+                        }
+                        if unknown {
+                            continue;
+                        }
+                        let value = self.node_value(builder, child)?;
+                        let index_value =
+                            self.synthetic_constant_index_value(builder, node, index)?;
+                        let location = self.session.add_memory_location(builder, terminal, MemoryLocationKind::Index {
+                            base: result, index: Some(index_value), constant_index: Some(u128::from(index)),
+                            identity: brokk_bifrost_analysis::analyzer::semantic::IndexedLocationIdentity::Element,
+                        })?;
+                        self.append_effect(
+                            builder,
+                            terminal,
+                            SemanticEffect::MemoryStore {
+                                kind: MemoryAccessKind::Index,
+                                location,
+                                value,
+                            },
+                        )?;
+                    }
+                    if unknown {
+                        self.session.add_partitioned_gap(
+                            builder,
+                            terminal,
+                            SemanticGapSubject::Value(result),
+                            SemanticCapability::IndexMemory,
+                            SemanticGapImpacts::single(SemanticGapImpact::HeapWrite),
+                            SemanticGapKind::Unsupported,
+                            "array literal element stores are not fully modeled",
+                        )?;
+                    }
+
                 // A plain literal names each member by a distinct stable key,
                 // so every data property is one store into the fresh object.
-                if is_plain_object_literal(self.prepared.source(), node) {
+                } else if is_plain_object_literal(self.prepared.source(), node) {
                     let local = node
                         .parent()
                         .filter(|parent| {
@@ -3251,6 +3337,17 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             },
                         )?;
                     }
+                } else {
+                    self.session.add_gap_with_impacts_and_discharge(
+                        builder,
+                        terminal,
+                        SemanticGapSubject::Value(result),
+                        SemanticCapability::Values,
+                        SemanticGapImpacts::NONE,
+                        SemanticGapKind::Unsupported,
+                        brokk_bifrost_analysis::analyzer::semantic::SemanticGapDischarge::DataDependency,
+                        "non-plain object literal property stores are not modeled",
+                    )?;
                 }
                 self.edge(builder, terminal, next)?;
                 let children = named_children(node)
@@ -3416,6 +3513,34 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 };
                 let conversion = self.property_key_step(builder, key, node, next, scope, stack)?;
                 self.schedule_expressions(builder, entry, &children, conversion, scope, stack)
+            }
+            "spread_element"
+                if node
+                    .parent()
+                    .is_some_and(|parent| matches!(parent.kind(), "array" | "object")) =>
+            {
+                let operation = self.point(builder, node, Vec::new())?;
+                self.session.add_gap_with_impacts(
+                    builder,
+                    operation,
+                    SemanticGapSubject::Point,
+                    SemanticCapability::Calls,
+                    SemanticGapImpacts::single(SemanticGapImpact::HeapRead)
+                        .with(SemanticGapImpact::HeapWrite)
+                        .with(SemanticGapImpact::Aliasing),
+                    SemanticGapKind::Unknown,
+                    "literal spread may invoke user code and mutate state",
+                )?;
+                self.implicit_abort_route(builder, node, operation, scope, stack)?;
+                self.edge(builder, operation, next)?;
+                self.expression_children(
+                    builder,
+                    node,
+                    entry,
+                    EdgeTarget::normal(operation),
+                    scope,
+                    stack,
+                )
             }
             "pair"
             | "spread_element"
@@ -3590,7 +3715,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     None => MemoryLocationKind::Index {
                         base,
                         index: Some(index_value),
-                        constant_index: None,
+                        constant_index: constant_array_index(self.prepared.source(), index).map(u128::from),
                         identity: brokk_bifrost_analysis::analyzer::semantic::IndexedLocationIdentity::Element,
                     },
                     Some(brokk_bifrost_js_ts::syntax::JsTsRuntimeAccessKey::Dynamic)
